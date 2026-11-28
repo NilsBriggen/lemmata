@@ -305,6 +305,8 @@ pub struct ProjectAnalysis {
     pub macro_text: String,
     pub cites: Vec<lemmata_bib::Entry>,
     pub pdf_current: bool,
+    /// Packages loaded across the project's preamble (`\input`, `.sty`, `.cls`) for `ED-3`.
+    pub loaded_packages: Vec<String>,
 }
 
 fn rel_string(p: &Path) -> String {
@@ -347,6 +349,7 @@ fn analysis_of_with(
     let files = lemmata_bib::bib_files_with_sources(p, &tree, &sources);
     let cites = lemmata_bib::entries(&p.root, p.trusted, &files);
     let pdf_current = lemmata_tex::up_to_date_with_tree(p, &tree);
+    let loaded_packages = lemmata_project::loaded_packages(p);
     ProjectAnalysis {
         info: project_info_with_tree(p, tree),
         outline: analysis.outline,
@@ -354,6 +357,7 @@ fn analysis_of_with(
         macro_text: analysis.macro_text,
         cites,
         pdf_current,
+        loaded_packages,
     }
 }
 
@@ -366,6 +370,7 @@ fn analysis_of_cached(shell: &Shell, p: &Project, tree: Vec<Entry>) -> ProjectAn
     let files = lemmata_bib::bib_files_with_sources(p, &tree, &sources);
     let cites = shell.cached_bib_entries(&p.root, p.trusted, &files);
     let pdf_current = lemmata_tex::up_to_date_with_tree(p, &tree);
+    let loaded_packages = lemmata_project::loaded_packages(p);
     ProjectAnalysis {
         info: project_info_with_tree(p, tree),
         outline: analysis.outline,
@@ -373,6 +378,7 @@ fn analysis_of_cached(shell: &Shell, p: &Project, tree: Vec<Entry>) -> ProjectAn
         macro_text: analysis.macro_text,
         cites,
         pdf_current,
+        loaded_packages,
     }
 }
 

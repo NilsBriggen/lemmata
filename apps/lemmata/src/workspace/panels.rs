@@ -356,7 +356,7 @@ impl Workspace {
     }
 
     /// The open file's comment ranges (unresolved ones), for its editor.
-    pub fn comment_ranges(&self, path: &str) -> Vec<(String, usize, usize, bool)> {
+    pub fn comment_ranges(&self, path: &str) -> Vec<crate::editor::view::CommentMark> {
         let Some(ed) = self.editors.get(path) else {
             return Vec::new();
         };
@@ -373,13 +373,11 @@ impl Workspace {
         mine.into_iter()
             .filter_map(|t| {
                 let (a, b, _) = review::locate(&text, t.line, &t.quote)?;
-                (b > a).then(|| {
-                    (
-                        t.id.clone(),
-                        a,
-                        b,
-                        self.comments.active.as_deref() == Some(t.id.as_str()),
-                    )
+                (b > a).then(|| crate::editor::view::CommentMark {
+                    id: t.id.clone(),
+                    from: a,
+                    to: b,
+                    active: self.comments.active.as_deref() == Some(t.id.as_str()),
                 })
             })
             .collect()
@@ -797,24 +795,17 @@ impl Workspace {
             backend,
             |shell| shell.project_info_cmd(),
             |ws, b, r| {
-                if let Ok(info) = r {
-                    ws.info = info;
-                    ws.tree_rows = None;
-                }
+                ws.on_info(b, r);
                 let open: Vec<String> = ws
                     .editors
                     .keys()
-                    .filter(|p| !ws.buffers.is_dirty(p))
+                    .chain(ws.viewers.keys())
                     .cloned()
                     .collect();
                 for path in open {
-                    let p = path.clone();
-                    ws.spawn(b, move |shell| {
-                        crate::backend::Msg::DiskText(p.clone(), shell.read_text(p))
-                    });
+                    ws.reload(b, &path);
                 }
                 ws.load_comments(b);
-                ws.refresh_outline(b);
                 ws.build_soon(false, false);
             },
         );
@@ -1950,5 +1941,199 @@ impl Workspace {
                         });
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Dirs, Settings};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn after_git_change_drops_deleted_tabs_reloads_viewers_and_preserves_inflight_config() {
+        // BUG-077: after_git_change must route project_info through on_info (preserving in-flight
+        // config writes) and call reload() for both open editors and open viewers (dropping
+        // deleted tabs cleanly without DiskText errors).
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nOld\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("gone.tex"), "Will be deleted by git\n").unwrap();
+        // Minimal valid 1x1 PNG -> will be replaced with 2x1 PNG to verify viewer reload.
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .save(proj.join("fig.png"))
+            .unwrap();
+
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = Settings::default();
+
+        ws.open_file(&backend, "main.tex");
+        ws.open_file(&backend, "gone.tex");
+        ws.open_file(&backend, "fig.png");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ws.editors.contains_key("main.tex")
+            || !ws.editors.contains_key("gone.tex")
+            || !matches!(
+                ws.viewers.get("fig.png"),
+                Some(super::super::viewer::Viewer::Image { size: [1, 1], .. })
+            )
+        {
+            assert!(Instant::now() < deadline, "timed out opening initial tabs");
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Simulate git checkout/pull changes on disk while a config write is in flight.
+        ws.config_writing = true;
+        ws.info.config.draft = true;
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nFromGit\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::remove_file(proj.join("gone.tex")).unwrap();
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([0, 255, 0, 255]))
+            .save(proj.join("fig.png"))
+            .unwrap();
+        ws.notices.clear();
+
+        ws.after_git_change(&backend);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.editors.contains_key("gone.tex")
+            || !ws.editors["main.tex"].doc.text().contains("FromGit")
+            || !matches!(
+                ws.viewers.get("fig.png"),
+                Some(super::super::viewer::Viewer::Image { size: [2, 1], .. })
+            )
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for after_git_change"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain any trailing messages to confirm no error toast arrived for gone.tex.
+        std::thread::sleep(Duration::from_millis(30));
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(&backend, &settings, msg);
+        }
+
+        assert!(
+            !ws.tabs.contains(&"gone.tex".to_owned()),
+            "deleted tab must be closed cleanly"
+        );
+        assert!(
+            ws.info.config.draft,
+            "in-flight config write must not be clobbered by after_git_change"
+        );
+        assert!(
+            !ws.notices.iter().any(|n| n.tone == Tone::Error),
+            "unexpected error notice after git delete: {:?}",
+            ws.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn comment_ranges_builds_comment_marks_for_unresolved_threads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nAlpha beta gamma\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("Alpha beta gamma\n", true),
+        );
+        ws.comments.active = Some("t1".into());
+        ws.comments.threads = vec![
+            review::Thread {
+                id: "t1".into(),
+                file: "main.tex".into(),
+                line: 1,
+                quote: "Alpha".into(),
+                body: "open active".into(),
+                created: 1.0,
+                resolved: false,
+                replies: vec![],
+            },
+            review::Thread {
+                id: "t2".into(),
+                file: "main.tex".into(),
+                line: 1,
+                quote: "beta".into(),
+                body: "open inactive".into(),
+                created: 2.0,
+                resolved: false,
+                replies: vec![],
+            },
+            review::Thread {
+                id: "t3".into(),
+                file: "main.tex".into(),
+                line: 1,
+                quote: "gamma".into(),
+                body: "resolved".into(),
+                created: 3.0,
+                resolved: true,
+                replies: vec![],
+            },
+        ];
+        let marks = ws.comment_ranges("main.tex");
+        assert_eq!(marks.len(), 2);
+        assert_eq!(
+            (
+                marks[0].id.as_str(),
+                marks[0].from,
+                marks[0].to,
+                marks[0].active
+            ),
+            ("t1", 0, 5, true)
+        );
+        assert_eq!(
+            (
+                marks[1].id.as_str(),
+                marks[1].from,
+                marks[1].to,
+                marks[1].active
+            ),
+            ("t2", 6, 10, false)
+        );
     }
 }

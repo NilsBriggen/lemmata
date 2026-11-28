@@ -126,6 +126,19 @@ pub fn remap(p: &str, from: &str, to: &str) -> String {
     }
 }
 
+/// Remaps and deduplicates files whose references were rewritten during a rename (`BUG-080`).
+fn remapped_reload_paths(reload: &[String], from: &str, to: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(reload.len());
+    let mut out = Vec::with_capacity(reload.len());
+    for f in reload {
+        let path = remap(f, from, to);
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct TreeSel {
     pub selected: Vec<String>,
@@ -337,11 +350,11 @@ impl Workspace {
                     && let Some(mut ed) = self.editors.remove(&k)
                 {
                     ed.path = n.clone();
-                    self.buffers.rename(&k, &n);
                     self.editors.insert(n, ed);
                 }
             }
         }
+        self.buffers.rename(from, to);
         for k in self.viewers.keys().cloned().collect::<Vec<_>>() {
             let n = moved(&k);
             if n != k
@@ -370,6 +383,20 @@ impl Workspace {
         {
             *p = moved(p);
         }
+        if let Some((tabs, active)) = &mut self.restoring {
+            for p in tabs.iter_mut() {
+                *p = moved(p);
+            }
+            if let Some(a) = active {
+                *a = moved(a);
+            }
+        }
+        self.collapsed = self.collapsed.drain().map(|k| moved(&k)).collect();
+        self.tree_rows = None;
+        self.cursor.0 = moved(&self.cursor.0);
+        self.reloading = self.reloading.drain().map(|k| moved(&k)).collect();
+        self.no_build = self.no_build.drain().map(|k| moved(&k)).collect();
+        self.auto_writes = self.auto_writes.drain().map(|k| moved(&k)).collect();
         self.history.remap(from, to);
         self.build.remap(from, to);
         self.pending_line = self
@@ -1741,8 +1768,8 @@ impl Workspace {
                                     ws.file_failure(format!("Renamed, but {missed} file{} naming it could not be updated.", if missed == 1 { "" } else { "s" }));
                                 }
                                 if update {
-                                    for f in &reload {
-                                        ws.reload(b, f);
+                                    for f in remapped_reload_paths(&reload, &from, &to) {
+                                        ws.reload(b, &f);
                                     }
                                 }
                                 ws.push_undo(
@@ -1929,5 +1956,90 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn renamed_remaps_all_path_keyed_fields_including_directory_prefixes_and_reloads() {
+        // BUG-080: Workspace::renamed must remap collapsed, cursor.0, reloading, no_build,
+        // auto_writes, and restoring (including directory prefix renames), and rename-reload
+        // paths must remap self-referenced files inside renamed folders.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(proj.join("ch/sub")).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\input{ch/a}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("ch/a.tex"), "\\input{ch/b}\n").unwrap();
+        std::fs::write(proj.join("ch/b.tex"), "hello\n").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        let mut ed = crate::editor::view::Editor::new("\\input{ch/b}\n", true);
+        ed.path = "ch/a.tex".into();
+        ws.editors.insert("ch/a.tex".into(), ed);
+        ws.buffers.loaded("ch/a.tex", "\\input{ch/b}\n");
+        ws.collapsed.insert("ch".into());
+        ws.collapsed.insert("ch/sub".into());
+        ws.collapsed.insert("other".into());
+        ws.cursor = ("ch/a.tex".into(), 3);
+        ws.reloading.insert("ch/a.tex".into());
+        ws.no_build.insert("ch/a.tex".into());
+        ws.auto_writes.insert("ch/a.tex".into());
+        ws.restoring = Some((
+            vec!["ch/a.tex".into(), "main.tex".into()],
+            Some("ch/a.tex".into()),
+        ));
+
+        ws.renamed(&backend, "ch", "chapters");
+
+        assert!(ws.editors.contains_key("chapters/a.tex"));
+        assert_eq!(ws.editors["chapters/a.tex"].path, "chapters/a.tex");
+        assert!(ws.buffers.last_saved.contains_key("chapters/a.tex"));
+        assert!(ws.collapsed.contains("chapters"));
+        assert!(ws.collapsed.contains("chapters/sub"));
+        assert!(ws.collapsed.contains("other"));
+        assert!(!ws.collapsed.contains("ch"));
+        assert!(!ws.collapsed.contains("ch/sub"));
+        assert_eq!(ws.cursor, ("chapters/a.tex".into(), 3));
+        assert!(ws.reloading.contains("chapters/a.tex") && !ws.reloading.contains("ch/a.tex"));
+        assert!(ws.no_build.contains("chapters/a.tex") && !ws.no_build.contains("ch/a.tex"));
+        assert!(ws.auto_writes.contains("chapters/a.tex") && !ws.auto_writes.contains("ch/a.tex"));
+        assert_eq!(
+            ws.restoring,
+            Some((
+                vec!["chapters/a.tex".into(), "main.tex".into()],
+                Some("chapters/a.tex".into())
+            ))
+        );
+
+        // Reload paths for references inside a renamed folder remap cleanly and deduplicate.
+        let reload = vec![
+            "main.tex".to_owned(),
+            "ch/a.tex".to_owned(),
+            "ch/a.tex".to_owned(),
+            "chx/stay.tex".to_owned(),
+        ];
+        assert_eq!(
+            remapped_reload_paths(&reload, "ch", "chapters"),
+            vec![
+                "main.tex".to_owned(),
+                "chapters/a.tex".to_owned(),
+                "chx/stay.tex".to_owned(),
+            ]
+        );
     }
 }

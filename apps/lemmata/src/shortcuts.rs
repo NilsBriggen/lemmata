@@ -365,7 +365,20 @@ pub fn spec_of(mods: Modifiers, key: Key) -> Option<String> {
     let typed = key.name().chars().count() == 1
         || matches!(
             key,
-            Key::Space | Key::Enter | Key::Tab | Key::Backspace | Key::Delete
+            Key::Space
+                | Key::Enter
+                | Key::Tab
+                | Key::Backspace
+                | Key::Delete
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Escape
         );
     if typed && !(mods.command || mods.mac_cmd || mods.ctrl || mods.alt) {
         return None;
@@ -505,6 +518,10 @@ fn key_of(name: &str) -> Option<Key> {
 
 /// The key and modifiers a spec stands for.
 pub fn parse(spec: &str) -> Option<(Modifiers, Key)> {
+    parse_for(spec, MAC)
+}
+
+fn parse_for(spec: &str, mac: bool) -> Option<(Modifiers, Key)> {
     let parts = split(spec);
     let (key, mods) = parts.split_last()?;
     let mut m = Modifiers::NONE;
@@ -518,7 +535,7 @@ pub fn parse(spec: &str) -> Option<(Modifiers, Key)> {
         }
     }
     if m.command {
-        if MAC {
+        if mac {
             m.mac_cmd = true;
         } else {
             m.ctrl = true;
@@ -529,15 +546,27 @@ pub fn parse(spec: &str) -> Option<(Modifiers, Key)> {
 
 /// Does this key press match the spec? Mod-Shift-/ also matches with the key reported as "?".
 pub fn matches_spec(spec: &str, mods: Modifiers, key: Key) -> bool {
-    let Some((want, want_key)) = parse(spec) else {
+    matches_spec_for(spec, mods, key, MAC)
+}
+
+fn matches_spec_for(spec: &str, mods: Modifiers, key: Key, mac: bool) -> bool {
+    let Some((want, want_key)) = parse_for(spec, mac) else {
         return false;
     };
-    let ctrl = mods.ctrl || mods.mac_cmd || mods.command;
-    let want_ctrl = want.ctrl || want.mac_cmd || want.command;
+    let primary_ok = if mac {
+        // On macOS, Cmd (`mac_cmd`/`Mod`) and Ctrl (`ctrl`) are distinct modifiers (`BUG-034`).
+        let cmd = mods.mac_cmd || (mods.command && !mods.ctrl);
+        let want_cmd = want.mac_cmd || want.command;
+        cmd == want_cmd && mods.ctrl == want.ctrl
+    } else {
+        let ctrl = mods.ctrl || mods.mac_cmd || mods.command;
+        let want_ctrl = want.ctrl || want.mac_cmd || want.command;
+        ctrl == want_ctrl
+    };
     // German and French keyboards type `/` with Shift+7: Mod-/ arrives with Shift held, so a
     // shifted slash is Mod-/, and Mod-Shift-/ is the `?` key (Shift+/ on US keyboards).
     let shifted_slash = want_key == Key::Slash && !want.shift && mods.shift && key == Key::Slash;
-    ctrl == want_ctrl
+    primary_ok
         && (mods.shift == want.shift || shifted_slash)
         && mods.alt == want.alt
         && if want_key == Key::Slash && want.shift {
@@ -688,21 +717,23 @@ mod tests {
 
     #[test]
     fn specs_parse_and_match() {
-        let ctrl_shift = Modifiers {
-            ctrl: true,
+        let mod_shift = Modifiers {
+            ctrl: !MAC,
+            mac_cmd: MAC,
             shift: true,
-            command: !MAC,
+            command: true,
             ..Modifiers::NONE
         };
-        assert!(matches_spec("Mod-Shift-p", ctrl_shift, Key::P));
-        assert!(!matches_spec("Mod-p", ctrl_shift, Key::P));
-        assert!(matches_spec("Mod-Shift-/", ctrl_shift, Key::Questionmark));
+        assert!(matches_spec("Mod-Shift-p", mod_shift, Key::P));
+        assert!(!matches_spec("Mod-p", mod_shift, Key::P));
+        assert!(matches_spec("Mod-Shift-/", mod_shift, Key::Questionmark));
         assert!(matches_spec("F8", Modifiers::NONE, Key::F8));
         assert!(matches_spec(
             "Mod-]",
             Modifiers {
-                ctrl: true,
-                command: !MAC,
+                ctrl: !MAC,
+                mac_cmd: MAC,
+                command: true,
                 ..Modifiers::NONE
             },
             Key::CloseBracket
@@ -717,6 +748,62 @@ mod tests {
             Key::ArrowDown
         ));
         assert_eq!(split("Mod--"), vec!["Mod", "-"]);
+    }
+
+    #[test]
+    fn macos_ctrl_and_cmd_are_matched_separately() {
+        // BUG-034: on macOS, Ctrl+key must not match Mod-key and Cmd+key must not match Ctrl-key.
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mac_ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let mac_both = Modifiers {
+            ctrl: true,
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        assert!(matches_spec_for("Mod-w", mac_cmd, Key::W, true));
+        assert!(!matches_spec_for("Mod-w", mac_ctrl, Key::W, true));
+        assert!(!matches_spec_for("Mod-w", mac_both, Key::W, true));
+        assert!(matches_spec_for("Ctrl-Tab", mac_ctrl, Key::Tab, true));
+        assert!(!matches_spec_for("Ctrl-Tab", mac_cmd, Key::Tab, true));
+        assert!(!matches_spec_for("Ctrl-Tab", mac_both, Key::Tab, true));
+        assert!(matches_spec_for("Mod-Ctrl-w", mac_both, Key::W, true));
+        assert!(!matches_spec_for("Mod-Ctrl-w", mac_cmd, Key::W, true));
+        assert!(!matches_spec_for("Mod-Ctrl-w", mac_ctrl, Key::W, true));
+        // Non-macOS keeps Mod == Ctrl.
+        assert!(matches_spec_for("Mod-w", mac_ctrl, Key::W, false));
+        assert!(matches_spec_for("Ctrl-Tab", mac_ctrl, Key::Tab, false));
+    }
+
+    #[test]
+    fn bare_navigation_and_escape_keys_cannot_be_bound() {
+        // BUG-112: bare navigation and Escape keys (with or without Shift) are rejected by spec_of.
+        for key in [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Escape,
+        ] {
+            assert_eq!(spec_of(Modifiers::NONE, key), None, "bare {key:?}");
+            assert_eq!(spec_of(Modifiers::SHIFT, key), None, "shift {key:?}");
+            // With Alt or Command, binding is still permitted.
+            assert!(
+                spec_of(Modifiers::ALT, key).is_some(),
+                "Alt+{key:?} should still be bindable"
+            );
+        }
     }
 
     #[test]

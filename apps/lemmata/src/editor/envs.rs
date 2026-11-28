@@ -25,8 +25,17 @@ pub struct Token {
     /// The name between the braces, in chars.
     pub from: usize,
     pub to: usize,
+    /// 0-based line number of this token.
+    pub line: usize,
     /// Index of the partner token, if paired.
     pub partner: Option<usize>,
+}
+
+impl Token {
+    /// Char offset of the leading `\` in `\begin{...}` or `\end{...}`.
+    pub fn start(&self) -> usize {
+        self.from - if self.begin { 7 } else { 5 }
+    }
 }
 
 /// All `\begin`/`\end` tokens, paired by nesting. Commented parts are skipped.
@@ -50,7 +59,7 @@ fn scan(d: &Doc) -> Vec<Token> {
     // Typed at every key near a token, in thesis-sized files: lines are borrowed from the rope,
     // and only those that can hold a token are looked at.
     let mut next = 0;
-    for slice in d.rope.lines() {
+    for (line_no, slice) in d.rope.lines().enumerate() {
         let start = next;
         next += slice.len_chars();
         let owned;
@@ -65,12 +74,28 @@ fn scan(d: &Doc) -> Vec<Token> {
             continue;
         }
         let line = line.trim_end_matches(['\n', '\r']);
-        let comment =
-            comment_start(line).map(|c| line.char_indices().nth(c).map_or(line.len(), |(b, _)| b));
+        let comment_from = |slice: &str, base: usize| -> Option<usize> {
+            comment_start(slice)
+                .map(|c| base + slice.char_indices().nth(c).map_or(slice.len(), |(b, _)| b))
+        };
+        let mut comment = if literal.is_some() {
+            None
+        } else {
+            comment_from(line, 0)
+        };
         for m in TOKEN.captures_iter(line) {
             let whole = m.get(0).unwrap();
             if comment.is_some_and(|c| whole.start() >= c) {
                 break;
+            }
+            // Odd number of backslashes before `\begin`/`\end` means `\\` line break + literal text (`BUG-109`).
+            let bs_before = line.as_bytes()[..whole.start()]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if literal.is_none() && bs_before % 2 == 1 {
+                continue;
             }
             let name = m.get(2).unwrap();
             if let Some(v) = &literal {
@@ -78,8 +103,10 @@ fn scan(d: &Doc) -> Vec<Token> {
                     continue;
                 }
                 literal = None;
+                comment = comment_from(&line[whole.end()..], whole.end());
             } else if &m[1] == "begin" && super::commands::VERBATIM.contains(&name.as_str()) {
                 literal = Some(name.as_str().to_owned());
+                comment = None;
             }
             let from = start + line[..name.start()].chars().count();
             let t = Token {
@@ -87,6 +114,7 @@ fn scan(d: &Doc) -> Vec<Token> {
                 name: name.as_str().into(),
                 from,
                 to: from + name.as_str().chars().count(),
+                line: line_no,
                 partner: None,
             };
             let i = out.len();
@@ -94,13 +122,38 @@ fn scan(d: &Doc) -> Vec<Token> {
             out.push(t);
             if begin {
                 stack.push(i);
-            } else if let Some(b) = stack.pop() {
+            } else if let Some(pos) = stack.iter().rposition(|&b| out[b].name == out[i].name) {
+                let b = stack[pos];
                 out[i].partner = Some(b);
                 out[b].partner = Some(i);
+                stack.truncate(pos);
             }
         }
     }
     out
+}
+
+/// The name-aware stack of environments open strictly before char offset `pos` (outermost first).
+/// Tokens that span across `pos` (cursor inside `\begin{...}` or `\end{...}`) have not completed yet.
+pub fn open_envs_at(d: &Doc, pos: usize) -> Vec<Token> {
+    let toks = tokens(d);
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.to + 1 > pos {
+            break;
+        }
+        if t.begin {
+            stack.push(i);
+        } else if let Some(k) = stack.iter().rposition(|&b| toks[b].name == t.name) {
+            stack.truncate(k);
+        }
+    }
+    stack.into_iter().map(|i| toks[i].clone()).collect()
+}
+
+/// The innermost environment open strictly before char offset `pos` (`ED-6`).
+pub fn open_env_at(d: &Doc, pos: usize) -> Option<Token> {
+    open_envs_at(d, pos).pop()
 }
 
 /// Whether line `n` could hold a token, so an edit there is worth checking.
@@ -326,6 +379,87 @@ mod tests {
         assert_eq!(
             unmatched(&Doc::new("\\begin{a}\n\\begin{b}\n\\end{b}")),
             [(0, 9)]
+        );
+    }
+
+    #[test]
+    fn name_aware_stack_pairs_outer_env_when_inner_is_unclosed() {
+        // ED-6 / BUG-033: unclosed inner `\begin{itemize}` inside closed `\begin{document}...\end{document}`
+        // must pair `document` with `document`, leaving `itemize` unpaired so Enter auto-closes it.
+        let src = "\\begin{document}\n\\begin{itemize}\n\\end{document}";
+        let d = Doc::new(src);
+        let toks = tokens(&d);
+        assert_eq!(toks.len(), 3);
+        assert_eq!(
+            (toks[0].name.as_str(), toks[0].line, toks[0].partner),
+            ("document", 0, Some(2))
+        );
+        assert_eq!(
+            (toks[1].name.as_str(), toks[1].line, toks[1].partner),
+            ("itemize", 1, None)
+        );
+        assert_eq!(
+            (toks[2].name.as_str(), toks[2].line, toks[2].partner),
+            ("document", 2, Some(0))
+        );
+        assert_eq!(unmatched(&d), [(17, 32)]);
+
+        // `open_env_at` reports `itemize` before `\end{document}` and `None` after it.
+        assert_eq!(
+            open_env_at(&d, 33).map(|t| (t.name, t.line)),
+            Some(("itemize".into(), 1))
+        );
+        // Inside `\begin{item|ize}` (before `}`), `itemize` is not open yet; inside `\end{doc|ument}`,
+        // `document` has not closed yet.
+        assert_eq!(
+            open_env_at(&d, 26).map(|t| (t.name, t.line)),
+            Some(("document".into(), 0))
+        );
+        assert_eq!(
+            open_env_at(&d, 40).map(|t| (t.name, t.line)),
+            Some(("itemize".into(), 1))
+        );
+        assert_eq!(open_env_at(&d, d.len()), None);
+
+        // Enter right after `\begin{itemize}` inside `\begin{document}...\end{document}` inserts `\end{itemize}`.
+        let mut d = Doc::new(src);
+        d.selection = Selection::cursor(32);
+        assert!(close_environment(&mut d, Indent::Spaces(2)));
+        assert_eq!(
+            d.text(),
+            "\\begin{document}\n\\begin{itemize}\n  \n\\end{itemize}\n\\end{document}"
+        );
+    }
+
+    #[test]
+    fn escaped_backslashes_before_begin_are_ignored() {
+        // BUG-109: `\\begin{foo}` (odd preceding `\`) is a line break + text; `\\\begin{foo}` (even) is real.
+        let d = Doc::new("a \\\\begin{foo}\n\\\\\\begin{bar}\n\\end{bar}");
+        let toks = tokens(&d);
+        assert_eq!(toks.len(), 2);
+        assert_eq!(toks[0].name, "bar");
+        assert_eq!(toks[0].line, 1);
+        assert_eq!(toks[0].partner, Some(1));
+        assert_eq!(toks[1].name, "bar");
+        assert_eq!(toks[1].line, 2);
+    }
+
+    #[test]
+    fn percent_inside_verbatim_does_not_hide_end_verbatim() {
+        // `%` is literal text inside verbatim, while `%` after `\end{verbatim}` is a real comment.
+        let d = Doc::new(
+            "\\begin{verbatim}\nprintf(\"%d\"); \\end{verbatim} % \\begin{fake}\n\\begin{itemize}\n\\end{itemize}",
+        );
+        let toks = tokens(&d);
+        let names: Vec<(bool, &str)> = toks.iter().map(|t| (t.begin, t.name.as_str())).collect();
+        assert_eq!(
+            names,
+            vec![
+                (true, "verbatim"),
+                (false, "verbatim"),
+                (true, "itemize"),
+                (false, "itemize"),
+            ]
         );
     }
 }

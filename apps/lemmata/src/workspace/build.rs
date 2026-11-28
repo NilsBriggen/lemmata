@@ -452,6 +452,28 @@ impl BuildState {
                 .collect()
         })
     }
+
+    /// Builds the `pane::Build` view shared by `problems_sidebar` and `pdf_pane`, always keying
+    /// `id` by `diag_gen` so raw-log fetches (`PaneAction::ReadLog`) never desync (`BUG-076`).
+    fn pane_build<'a>(
+        &'a self,
+        diagnostics: &'a [Diagnostic],
+        problems_open: bool,
+        source: &'a dyn Fn(&str, usize, usize) -> Vec<String>,
+    ) -> pane::Build<'a> {
+        pane::Build {
+            diagnostics,
+            building: self.building,
+            note: self.note.as_deref(),
+            failed: self.failed(),
+            status: self.outcome.as_ref().map(|o| o.status),
+            pdf_freshness: self.pdf_freshness,
+            id: self.diag_gen,
+            problems_open,
+            raw_log_open: self.raw_log_open,
+            source,
+        }
+    }
 }
 
 impl Workspace {
@@ -736,7 +758,7 @@ impl Workspace {
     pub(crate) fn apply_magic_engine(&mut self, engine: lemmata_project::Engine) {
         if self.info.config.engine != engine
             && !self.config_writing
-            && self.config_queued.is_none()
+            && self.config_queued.is_empty()
             && !self.config_waiting
         {
             self.info.config.engine = engine;
@@ -944,18 +966,7 @@ impl Workspace {
         let root = &self.info.root;
         let build = &self.build;
         let source = |f: &str, from: usize, to: usize| build.source_excerpt(root, f, from, to);
-        let b = pane::Build {
-            diagnostics: &combined_diags,
-            building: build.building,
-            note: build.note.as_deref(),
-            failed: build.failed(),
-            status: build.outcome.as_ref().map(|o| o.status),
-            pdf_freshness: build.pdf_freshness,
-            id: build.seq,
-            problems_open: true,
-            raw_log_open: build.raw_log_open,
-            source: &source,
-        };
+        let b = build.pane_build(&combined_diags, true, &source);
         let actions = self.pane.problems.show_sidebar(ui, p, &b);
         self.handle_pane_actions(ui.ctx(), actions, backend, settings)
     }
@@ -977,18 +988,7 @@ impl Workspace {
         let root = &self.info.root;
         let build = &self.build;
         let source = |f: &str, from: usize, to: usize| build.source_excerpt(root, f, from, to);
-        let b = pane::Build {
-            diagnostics: &combined_diags,
-            building: build.building,
-            note: build.note.as_deref(),
-            failed: build.failed(),
-            status: build.outcome.as_ref().map(|o| o.status),
-            pdf_freshness: build.pdf_freshness,
-            id: build.diag_gen,
-            problems_open,
-            raw_log_open: build.raw_log_open,
-            source: &source,
-        };
+        let b = build.pane_build(&combined_diags, problems_open, &source);
         self.pane.allow_shortcuts =
             !self.modal_open() && !self.app_modal_open && self.menu.is_none();
         let actions = self.pane.show(ui, p, &b);
@@ -1479,20 +1479,49 @@ impl Workspace {
     /// Writes lemmata.toml one write at a time, the newest choice last: two quick changes can't
     /// land on disk in the wrong order, and an older write's answer can't undo the newer one.
     fn write_config(&mut self, backend: &Backend, next: lemmata_project::Config) {
+        self.write_config_with(backend, next, None);
+    }
+
+    /// Serializes a `lemmata.toml` write behind any in-flight `write_config` job (`BUG-082`).
+    /// When `on_done` is `Some`, its callback handles the result (and is never dropped by
+    /// coalescing); otherwise consecutive plain writes coalesce to the newest config.
+    pub(super) fn write_config_with(
+        &mut self,
+        backend: &Backend,
+        next: lemmata_project::Config,
+        on_done: Option<super::ConfigDone>,
+    ) {
         self.config_waiting = false;
         if self.config_writing {
-            self.config_queued = Some(next);
+            if on_done.is_none()
+                && let Some(back) = self.config_queued.back_mut()
+                && back.on_done.is_none()
+            {
+                back.config = next;
+                return;
+            }
+            self.config_queued.push_back(super::ConfigWrite {
+                config: next,
+                on_done,
+            });
             return;
         }
         self.config_writing = true;
         Workspace::job(
             backend,
             move |shell| shell.set_config(next),
-            |ws, b, r| {
+            move |ws, b, r| {
                 ws.config_writing = false;
-                match ws.config_queued.take() {
-                    Some(newer) => ws.write_config(b, newer),
-                    None => ws.on_info(b, r),
+                if let Some(done) = on_done {
+                    done(ws, b, r);
+                    if let Some(newer) = ws.config_queued.pop_front() {
+                        ws.write_config_with(b, newer.config, newer.on_done);
+                    }
+                } else {
+                    match ws.config_queued.pop_front() {
+                        Some(newer) => ws.write_config_with(b, newer.config, newer.on_done),
+                        None => ws.on_info(b, r),
+                    }
                 }
             },
         );
@@ -2081,5 +2110,71 @@ mod tests {
             ws.notices.is_empty(),
             "must not emit engine-switch notice when lemmata.toml pins engine"
         );
+    }
+
+    #[test]
+    fn problems_sidebar_and_read_log_unify_diag_gen_when_seq_diverges() {
+        // BUG-076: cancelling a build bumps `seq` without `diag_gen`, and live texlab
+        // diagnostics bump `diag_gen` without `seq`. `pane_build` (used by both
+        // `problems_sidebar` and `pdf_pane`) and `PaneAction::ReadLog` must all use `diag_gen`.
+        let (_tmp, ctx, backend, mut ws) = test_workspace(true);
+        let mut settings = Settings::default();
+        std::fs::create_dir_all(ws.info.root.join(".lemmata/build")).unwrap();
+        std::fs::write(
+            ws.info.root.join(".lemmata/build/main.log"),
+            "This is pdfTeX\n! Undefined control sequence.\n",
+        )
+        .unwrap();
+
+        ws.build.seq = 9;
+        ws.build.diag_gen = 4;
+        let source = |_: &str, _: usize, _: usize| Vec::new();
+        let sidebar_build = ws.build.pane_build(&[], true, &source);
+        let pdf_build = ws.build.pane_build(&[], false, &source);
+        assert_eq!(sidebar_build.id, 4);
+        assert_eq!(pdf_build.id, 4);
+
+        // Drain any startup messages, then trigger `PaneAction::ReadLog`.
+        while backend.rx.try_recv().is_ok() {}
+        ws.handle_pane_actions(&ctx, vec![PaneAction::ReadLog], &backend, &mut settings);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_log_id = None;
+        while got_log_id.is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for Msg::Log");
+            while let Ok(msg) = backend.rx.try_recv() {
+                if let Msg::Project(_, ref inner) = msg
+                    && let Msg::Log(id, _) = inner.as_ref()
+                {
+                    got_log_id = Some(*id);
+                }
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            got_log_id,
+            Some(4),
+            "ReadLog must tag Msg::Log with build.diag_gen"
+        );
+
+        // Rendering the raw log with the unified `pane_build` must NOT re-request `ReadLog`.
+        let mut h = crate::testing::cpu_harness_state(
+            [640.0, 320.0],
+            crate::theme::LIGHT,
+            move |ui, ws| {
+                let source = |_: &str, _: usize, _: usize| Vec::new();
+                let b = ws.build.pane_build(&[], true, &source);
+                let acts = ws
+                    .pane
+                    .problems
+                    .show_raw_log(ui, &crate::theme::LIGHT, &b, false);
+                assert!(
+                    !acts.iter().any(|a| matches!(a, PaneAction::ReadLog)),
+                    "matched diag_gen log must not trigger another ReadLog"
+                );
+            },
+            ws,
+        );
+        h.run_steps(2);
     }
 }

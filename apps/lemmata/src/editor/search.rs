@@ -65,18 +65,18 @@ impl Search {
         self.current
     }
 
-    /// The matches inside `from..to`.
+    /// The matches overlapping `from..to` (including multi-line matches that cross boundaries).
     pub fn matches_between(
         &self,
         from: usize,
         to: usize,
     ) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let start = self.matches.partition_point(|m| m.1 < from);
+        let start = self.matches.partition_point(|m| m.1 <= from);
         self.matches[start..]
             .iter()
             .copied()
-            .take_while(move |m| m.0 <= to)
-            .filter(move |m| m.1 <= to && m.0 >= from)
+            .take_while(move |m| m.0 < to || (from == to && m.0 < from))
+            .filter(move |m| m.1 > from && (m.0 < to || (from == to && m.0 < from)))
     }
 
     /// Finds the matches again if the text or the query changed (the text is only copied then).
@@ -746,5 +746,24 @@ mod tests {
         ed.search.as_mut().unwrap().replace = "xy".into();
         replace_all(&mut ed);
         assert_eq!(ed.doc.text(), "xy b xy b xy");
+    }
+
+    #[test]
+    fn multiline_regex_matches_overlap_every_spanned_line() {
+        // BUG-039: multi-line regex matches must be returned by matches_between on every line they cross.
+        let doc = Doc::new("foo\n\nbar\nbaz");
+        let mut s = Search::open(None, "", true);
+        s.query = r"foo\n\nbar".into();
+        s.regexp = true;
+        s.refresh(&doc);
+        assert_eq!(s.matches, vec![(0, 8)]);
+        // Line 0: "foo" (0..3)
+        assert_eq!(s.matches_between(0, 3).collect::<Vec<_>>(), vec![(0, 8)]);
+        // Line 1: "" (4..4)
+        assert_eq!(s.matches_between(4, 4).collect::<Vec<_>>(), vec![(0, 8)]);
+        // Line 2: "bar" (5..8)
+        assert_eq!(s.matches_between(5, 8).collect::<Vec<_>>(), vec![(0, 8)]);
+        // Line 3: "baz" (9..12) — does not overlap
+        assert!(s.matches_between(9, 12).collect::<Vec<_>>().is_empty());
     }
 }

@@ -49,6 +49,9 @@ pub struct Settings {
     /// Compile after every save, or only with Ctrl+S or an explicit Recompile.
     pub auto_compile: bool,
     pub auto_close: bool,
+    /// Enter on a `\item` line inside a list inserts the next `\item`.
+    #[serde(default)]
+    pub auto_item: bool,
     pub autocomplete: bool,
     pub env_sync: bool,
     pub folding: bool,
@@ -128,6 +131,7 @@ impl Default for Settings {
             autosave_ms: 600.0,
             auto_compile: true,
             auto_close: true,
+            auto_item: false,
             autocomplete: true,
             env_sync: true,
             folding: true,
@@ -956,5 +960,16 @@ mod tests {
             let s = Settings::from_saved(&saved);
             assert_eq!(s.indent.as_u64(), Some(expected));
         }
+    }
+
+    #[test]
+    fn auto_item_defaults_false_on_legacy_json_and_round_trips() {
+        let legacy: Map<String, Value> =
+            serde_json::from_value(json!({ "autoClose": true })).unwrap();
+        assert!(!Settings::from_saved(&legacy).auto_item);
+
+        let enabled: Map<String, Value> =
+            serde_json::from_value(json!({ "autoItem": true })).unwrap();
+        assert!(Settings::from_saved(&enabled).auto_item);
     }
 }

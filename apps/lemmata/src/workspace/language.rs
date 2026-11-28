@@ -74,10 +74,23 @@ impl Workspace {
                 path,
                 head,
                 from,
+                is_incomplete,
                 items,
             } => {
-                self.lookups.server = Some((path, head, from, items));
-                self.lookups.generation += 1;
+                let prefix = self
+                    .editors
+                    .get(&path)
+                    .and_then(|ed| ed.server_prefix_for(from, head));
+                if let Some(prefix) = prefix {
+                    self.lookups.server = Some(crate::editor::complete::ServerCache {
+                        path,
+                        from,
+                        prefix,
+                        is_incomplete,
+                        items,
+                    });
+                    self.lookups.generation += 1;
+                }
             }
             Answer::Hover {
                 path,

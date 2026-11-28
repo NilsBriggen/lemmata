@@ -43,6 +43,8 @@ pub struct Style {
     pub indent: Indent,
     pub wrap: bool,
     pub auto_close: bool,
+    /// Opt-in: Enter on a `\item` / `\bibitem` line inside a list inserts the next `\item` (`ED-7`).
+    pub auto_item: bool,
     /// Sections, environments and comment blocks can fold.
     pub folding: bool,
     /// Renaming `\begin{x}` renames its `\end{x}`; Enter closes an open environment.
@@ -70,6 +72,15 @@ pub enum Severity {
     Error,
     Warning,
     Info,
+}
+
+/// A review comment highlight on this document (`BUG-036`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentMark {
+    pub id: String,
+    pub from: usize,
+    pub to: usize,
+    pub active: bool,
 }
 
 /// 1-based line, optional 0-based char column range, severity, and message.
@@ -225,11 +236,11 @@ pub struct Editor {
     grammar_window: usize,
     /// Grammar findings in the source, for a (document version, findings generation).
     grammar_marks: ((u64, u64), Vec<GrammarMark>),
-    /// A completion asked of texlab: the cursor and whether it was Ctrl-Space; its answer opens
-    /// the list even when nothing local matched.
-    awaiting_server: Option<(usize, bool)>,
-    /// Review comments on this file: thread id, char range, whether it's the active one.
-    pub comments: Vec<(String, usize, usize, bool)>,
+    /// A completion asked of texlab: `(from, head, prefix, explicit, doc_version)`. Its answer
+    /// opens the list even when nothing local matched and seeds the prefix-reusable `ServerCache` (`ED-4`).
+    awaiting_server: Option<(usize, usize, String, bool, u64)>,
+    /// Review comments on this file (`BUG-036`).
+    pub comments: Vec<CommentMark>,
     /// What the comment ranges were computed for (comments generation, document version).
     pub comments_key: (u64, u64),
     /// The hover card on screen: its line, what it shows, and where the card was drawn.
@@ -334,9 +345,9 @@ impl Editor {
     pub fn insert_template(&mut self, template: &str, indent: Indent) {
         self.end_snippet();
         flush_journal(self);
-        let fields = cmd::insert_template(&mut self.doc, template, indent);
+        let (fields, exit) = cmd::insert_template(&mut self.doc, template, indent);
         flush_journal(self);
-        self.snippet = super::snippet::Active::start(fields);
+        self.snippet = super::snippet::Active::start(fields, exit);
         after_command(self);
     }
 
@@ -376,13 +387,32 @@ impl Editor {
         self.refocus = true;
     }
 
+    /// Exact prefix sent to texlab for a pending completion at `(from, head)` (`ED-4`).
+    /// Requires the document version to still match so stale/out-of-order replies never poison `ServerCache`.
+    pub(crate) fn server_prefix_for(&self, from: usize, head: usize) -> Option<String> {
+        self.awaiting_server
+            .as_ref()
+            .filter(|(f, h, _, _, ver)| *f == from && *h == head && *ver == self.doc.version)
+            .map(|(_, _, p, _, _)| p.clone())
+    }
+
     /// Replaces `from..to` with a snippet (a completion).
     pub fn apply_snippet(&mut self, from: usize, to: usize, template: &str, indent: Indent) {
         self.end_snippet();
         flush_journal(self);
-        let fields = super::snippet::insert(&mut self.doc, from, to, template, indent);
+        let (fields, exit) = super::snippet::insert(&mut self.doc, from, to, template, indent);
         flush_journal(self);
-        self.snippet = super::snippet::Active::start(fields);
+        self.snippet = super::snippet::Active::start(fields, exit);
+        self.reveal = true;
+    }
+
+    /// Replaces `from..to` with an LSP-syntax snippet from texlab (`ED-4`).
+    pub fn apply_lsp_snippet(&mut self, from: usize, to: usize, template: &str, indent: Indent) {
+        self.end_snippet();
+        flush_journal(self);
+        let (fields, exit) = super::snippet::insert_lsp(&mut self.doc, from, to, template, indent);
+        flush_journal(self);
+        self.snippet = super::snippet::Active::start(fields, exit);
         self.reveal = true;
     }
 
@@ -453,14 +483,9 @@ impl Editor {
         self.jump_among(lines, forward)
     }
 
-    /// F9 / Shift-F9: the next (or previous) open review comment.
+    /// F9 / Shift-F9: the next (or previous) open review comment (`BUG-036`).
     fn next_comment(&mut self, forward: bool) -> bool {
-        let open = self
-            .comments
-            .iter()
-            .filter(|c| !c.3)
-            .map(|c| (c.1, c.2))
-            .collect();
+        let open = self.comments.iter().map(|c| (c.from, c.to)).collect();
         self.jump_among(open, forward)
     }
 
@@ -1282,7 +1307,22 @@ pub fn show(
                     } else {
                         Palette::mix(p.warn, 30.0)
                     };
-                    span(a - start, b - start, fill);
+                    // BUG-039: clamp multi-line matches to this line's visible char span.
+                    let ca = a.max(start) - start;
+                    let cb = b.min(start + len) - start;
+                    if cb > ca {
+                        span(ca, cb, fill);
+                    } else if a < start && b > start + len {
+                        // Spanned empty line: paint a visible half-column marker like a newline selection.
+                        let (pa, ra) = col_pos(&l, 0, cw, tab);
+                        let y = base.y + ra as f32 * lh;
+                        let x0 = base.x + pa.x;
+                        painter.rect_filled(
+                            Rect::from_min_max(pos2(x0, y), pos2(x0 + (cw * 0.5).max(3.0), y + lh)),
+                            0,
+                            fill,
+                        );
+                    }
                 }
             }
             if let Some((a, b)) = bracket {
@@ -1293,15 +1333,15 @@ pub fn show(
                 }
             }
             // .cm-comment: commented text on a yellow ground with a darker line under it.
-            for (_, a, b, active) in ed
+            for c in ed
                 .comments
                 .iter()
-                .filter(|c| c.2 > start && c.1 < start + len)
+                .filter(|c| c.to > start && c.from < start + len)
             {
-                let (pa, ra) = col_pos(&l, a.max(&start) - start, cw, tab);
-                let (pb, rb) = col_pos(&l, (*b).min(start + len) - start, cw, tab);
+                let (pa, ra) = col_pos(&l, c.from.max(start) - start, cw, tab);
+                let (pb, rb) = col_pos(&l, c.to.min(start + len) - start, cw, tab);
                 let fill =
-                    Color32::from_rgba_unmultiplied(240, 190, 40, if *active { 107 } else { 56 });
+                    Color32::from_rgba_unmultiplied(240, 190, 40, if c.active { 107 } else { 56 });
                 for row in ra..=rb {
                     let y = base.y + row as f32 * lh;
                     let x0 = if row == ra {
@@ -1484,11 +1524,11 @@ pub fn show(
                 lint_marker(&painter, r, worst);
                 lint_marks.push((r.expand(2.0), n));
             }
-            // .cm-snippetFieldPosition: a dotted line where an empty field waits.
+            // .cm-snippetFieldPosition: a dotted line where an empty field or exit stop waits.
             if let Some(sn) = &ed.snippet {
-                for &(a, b) in sn.fields.iter().flatten() {
-                    if a == b && a >= start && a <= start + len {
-                        let pt = at(a - start);
+                let draw_marker = |pos: usize| {
+                    if pos >= start && pos <= start + len {
+                        let pt = at(pos - start);
                         let mut y = pt.y + 2.0;
                         while y < pt.y + lh - 2.0 {
                             painter.vline(
@@ -1499,6 +1539,20 @@ pub fn show(
                             y += 2.8;
                         }
                     }
+                };
+                let mut drew_exit = false;
+                for &(a, b) in sn.fields.iter().flatten() {
+                    if a == b {
+                        draw_marker(a);
+                        if sn.exit == Some(a) {
+                            drew_exit = true;
+                        }
+                    }
+                }
+                if let Some(e) = sn.exit
+                    && !drew_exit
+                {
+                    draw_marker(e);
                 }
             }
             // .cm-foldPlaceholder: "…" in an accent pill after a folded line; a click unfolds.
@@ -1949,8 +2003,8 @@ pub fn show(
             out.comment_click = ed
                 .comments
                 .iter()
-                .find(|c| at >= c.1 && at < c.2)
-                .map(|c| c.0.clone());
+                .find(|c| at >= c.from && at < c.to)
+                .map(|c| c.id.clone());
         }
         // Right-click: Cut, Copy, Paste; on a misspelled word also suggestions and "Add to
         // dictionary". Outside the selection the caret moves there first, as in other editors.
@@ -2280,8 +2334,27 @@ pub fn show(
     if !focused {
         ed.preedit = None;
     }
+    let cmd_span = |d: &Doc, head: usize| -> (usize, usize, String) {
+        let n = d.line_of(head);
+        let before = d.slice(d.line_start(n), head);
+        let after = d.slice(head, d.line_end(n));
+        let name: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let tail = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .count();
+        (head - name.chars().count(), head + tail, name)
+    };
     if !focused || !main.is_empty() || ed.doc.selection.ranges.len() > 1 {
         ed.completion = None;
+        ed.awaiting_server = None;
     } else if let Some(explicit) = wanted
         .or_else(|| {
             ed.completion
@@ -2290,19 +2363,20 @@ pub fn show(
                 .map(|c| c.explicit)
         })
         .or_else(|| {
-            // texlab answered for this cursor after the list closed (or never opened).
+            // texlab answered for this command after the list closed (or never opened).
             ed.awaiting_server
-                .filter(|(h, _)| {
-                    *h == main.head
+                .as_ref()
+                .and_then(|(req_from, _, _, e, _)| {
+                    let (cur_from, _, cur_typed) = cmd_span(&ed.doc, main.head);
+                    (*req_from == cur_from
                         && look
                             .server
                             .as_ref()
-                            .is_some_and(|s| s.0 == ed.path && s.1 == main.head)
+                            .is_some_and(|s| s.matches(&ed.path, cur_from, &cur_typed)))
+                    .then_some(*e)
                 })
-                .map(|(_, e)| e)
         })
     {
-        ed.awaiting_server = None;
         let mut found: Vec<complete::Found> = [
             complete::latex(&ed.doc, main.head, look, explicit),
             complete::snippets(&ed.doc, main.head, look),
@@ -2310,27 +2384,36 @@ pub fn show(
         .into_iter()
         .flatten()
         .collect();
-        // texlab's extra commands arrive on their own and join the list (lspCommandCompletions).
+        // texlab's extra commands arrive on their own and join the list (lspCommandCompletions, ED-4).
         if complete::wants_server(&ed.doc, main.head, explicit) {
+            let (cur_from, cur_to, cur_typed) = cmd_span(&ed.doc, main.head);
             match &look.server {
-                Some((path, head, from, names)) if *path == ed.path && *head == main.head => {
+                Some(cache) if cache.matches(&ed.path, cur_from, &cur_typed) => {
+                    ed.awaiting_server = None;
                     found.push(complete::Found {
-                        items: complete::server_items(names, *from, main.head),
+                        items: complete::server_items(&cache.items, cur_from, cur_to),
                         filter: true,
                     });
                 }
                 _ => {
-                    let n = ed.doc.line_of(main.head);
-                    let before = ed.doc.slice(ed.doc.line_start(n), main.head);
-                    let name = before
-                        .chars()
-                        .rev()
-                        .take_while(|c| c.is_ascii_alphabetic())
-                        .count();
-                    out.server_complete = Some((main.head, main.head - name));
-                    ed.awaiting_server = Some((main.head, explicit));
+                    let already_pending =
+                        ed.awaiting_server
+                            .as_ref()
+                            .is_some_and(|(f, h, p, _, ver)| {
+                                *f == cur_from
+                                    && *h == main.head
+                                    && *p == cur_typed
+                                    && *ver == ed.doc.version
+                            });
+                    if !already_pending {
+                        out.server_complete = Some((main.head, cur_from));
+                        ed.awaiting_server =
+                            Some((cur_from, main.head, cur_typed, explicit, ed.doc.version));
+                    }
                 }
             }
+        } else {
+            ed.awaiting_server = None;
         }
         let prev_selected = if wanted.is_none() {
             ed.completion
@@ -2404,6 +2487,7 @@ pub fn show(
                 }
                 let code = match &it.apply {
                     Apply::Snippet(a) => a.replace("${}", "▢"),
+                    Apply::LspSnippet(a) => super::snippet::parse_lsp(a).text,
                     _ => t.clone(),
                 };
                 ui.label(
@@ -2423,7 +2507,7 @@ pub fn show(
             &mut glyph,
             &mut info,
         ) {
-            accept(ed, i, style.indent, &mut out);
+            accept(ed, i, style.indent, style.env_sync, &mut out);
             ui.memory_mut(|m| m.request_focus(id));
         }
     }
@@ -2553,11 +2637,11 @@ pub fn show(
 
     // Map edits typed during this frame before checking whether the cursor left the snippet.
     flush_journal(ed);
-    // Leaving the snippet's fields ends it.
+    // Leaving the snippet's fields or deleting its closing delimiter ends it (`ED-5`).
     if ed
         .snippet
         .as_ref()
-        .is_some_and(|s| !s.contains(&ed.doc.selection))
+        .is_some_and(|s| !s.is_valid() || !s.contains(&ed.doc.selection))
     {
         ed.end_snippet();
     }
@@ -2825,10 +2909,13 @@ fn key_press(
     {
         ed.completion = None;
     }
-    // completionKeymap: the open list takes the arrows, Enter and Escape.
+    // completionKeymap: the open list takes plain arrows/Page keys, Enter, Tab and Escape.
+    // Shift+Arrow / Shift+Enter remain free for text selection / plain newline (`BUG-122`), and
+    // plain Tab accepts an open completion ahead of active snippet stops (`ED-2`).
     if let Some(c) = &mut ed.completion
         && !modk
         && !m.alt
+        && !shift
     {
         match key {
             Key::ArrowDown => {
@@ -2855,13 +2942,14 @@ fn key_press(
                     true
                 };
             }
-            Key::Enter => {
+            Key::Enter | Key::Tab => {
                 let i = c.selected;
-                accept(ed, i, style.indent, out);
+                accept(ed, i, style.indent, style.env_sync, out);
                 return true;
             }
             Key::Escape => {
                 ed.completion = None;
+                ed.awaiting_server = None;
                 return true;
             }
             _ => {}
@@ -2871,16 +2959,17 @@ fn key_press(
         ed.complete_wanted = Some(true);
         return true;
     }
-    // Enter after an unclosed \begin{X} adds its \end (environmentSync's keymap, Prec.high).
-    if ed.tex
-        && style.env_sync
-        && key == Key::Enter
-        && !modk
-        && !m.alt
-        && !shift
-        && envs::close_environment(&mut ed.doc, style.indent)
-    {
-        return reveal(ed);
+    // Smart Enter for TeX (`ED-7`, bypassed by Shift+Enter):
+    // 1. close unclosed `\begin{X}`, 2. close standalone `\[`, 3. opt-in `\item` continuation
+    //    (ahead of `{|}` so empty `\bibitem{|}` clears instead of expanding), 4. expand `{|}` / `\[|\]`.
+    if ed.tex && key == Key::Enter && !modk && !m.alt && !shift {
+        let handled = (style.env_sync && envs::close_environment(&mut ed.doc, style.indent))
+            || (style.env_sync && cmd::close_display_math(&mut ed.doc, style.indent))
+            || (style.auto_item && cmd::continue_list_item(&mut ed.doc, style.indent))
+            || cmd::expand_pair_enter(&mut ed.doc, style.indent);
+        if handled {
+            return reveal(ed);
+        }
     }
     let d = &mut ed.doc;
     let keep_goal = matches!(
@@ -3136,15 +3225,17 @@ fn key_press(
         }
         Key::Tab if !modk && !m.alt && ed.snippet.is_some() => {
             // nextSnippetField / prevSnippetField: keep the snippet active on the last field so
-            // Shift-Tab can step back; pressing Tab past the last field ends the snippet cleanly.
+            // Shift-Tab can step back; pressing Tab past the last field jumps to the exit stop (`ED-5`).
             let s = ed.snippet.as_mut().unwrap();
             if !shift && s.current + 1 >= s.fields.len() {
                 let mut now = s.clone();
                 now.map(&ed.doc.journal);
-                let end = now.fields[s.current]
-                    .first()
-                    .map(|&(_, b)| b)
-                    .unwrap_or_else(|| ed.doc.selection.main().to());
+                let end = now.exit.unwrap_or_else(|| {
+                    now.fields[s.current]
+                        .first()
+                        .map(|&(_, b)| b)
+                        .unwrap_or_else(|| ed.doc.selection.main().to())
+                });
                 ed.snippet = None;
                 ed.doc.selection = Selection::cursor(end.min(ed.doc.len()));
                 ed.doc.break_group();
@@ -3442,42 +3533,109 @@ fn problem_tooltip<'a>(
     picked
 }
 
+/// Leading command prefix (`\cmd` or `cmd`, optional `*`) of a snippet immediately followed by `{` or `[`.
+fn snippet_cmd_prefix(t: &str) -> Option<&str> {
+    let lead_bs = usize::from(t.starts_with('\\'));
+    let rest = &t[lead_bs..];
+    let n = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if n == 0 {
+        return None;
+    }
+    let star = usize::from(rest.as_bytes().get(n) == Some(&b'*'));
+    let prefix_len = lead_bs + n + star;
+    t[prefix_len..]
+        .starts_with(['{', '['])
+        .then_some(&t[..prefix_len])
+}
+
 /// Inserts completion `i` and closes the list (`\begin` opens the list of environments next).
-fn accept(ed: &mut Editor, i: usize, indent: Indent, out: &mut Output) {
+fn accept(ed: &mut Editor, i: usize, indent: Indent, env_sync: bool, out: &mut Output) {
     let Some(c) = ed.completion.take() else {
         return;
     };
+    ed.awaiting_server = None;
     let Some((it, _)) = c.items.into_iter().nth(i) else {
         return;
     };
     let head = ed.doc.selection.main().head;
-    let to = it.to.max(head);
-    match &it.apply {
-        Apply::Snippet(t) => ed.apply_snippet(it.from, to, t, indent),
-        Apply::Text(t) => {
-            let at = it.from + t.chars().count();
-            ed.doc.apply(
-                super::buffer::ChangeSet::new(vec![super::buffer::Change {
+    let to = it.to.max(head).min(ed.doc.len());
+    // ED-2: brace-aware insertion — when `{` or `[` already immediately follows `to`, strip the
+    // snippet's duplicate opening delimiters and insert just the bare command name.
+    let next_ch = (to < ed.doc.len())
+        .then(|| ed.doc.slice(to, to + 1).chars().next())
+        .flatten();
+    let has_following_delim = matches!(next_ch, Some('{' | '['));
+    let stripped_cmd: Option<&str> = if has_following_delim
+        && matches!(it.kind, complete::Kind::Function | complete::Kind::Keyword)
+    {
+        match &it.apply {
+            Apply::Snippet(t) | Apply::LspSnippet(t) => snippet_cmd_prefix(t),
+            Apply::Begin if next_ch == Some('{') => Some("\\begin"),
+            Apply::Begin | Apply::Text(_) => None,
+        }
+    } else {
+        None
+    };
+    if let Some(insert) = stripped_cmd {
+        let insert = insert.to_owned();
+        let at = it.from + insert.chars().count();
+        ed.doc.apply(
+            super::buffer::ChangeSet::new(vec![super::buffer::Change {
+                from: it.from,
+                to,
+                insert,
+            }]),
+            Selection::cursor(at),
+            super::buffer::EditKind::Other,
+        );
+    } else {
+        match &it.apply {
+            Apply::Snippet(t) => ed.apply_snippet(it.from, to, t, indent),
+            Apply::LspSnippet(t) => ed.apply_lsp_snippet(it.from, to, t, indent),
+            Apply::Text(t) => {
+                // ED-2: preserve an active outer snippet when accepting plain text (e.g. a label
+                // or citation key inside a snippet field).
+                // ED-9: snapshot environment tokens before the edit so paired `\end{...}` syncs
+                // in the same undo step when renaming an environment via autocomplete.
+                let sync_toks = (ed.tex
+                    && env_sync
+                    && envs::near_token(&ed.doc, ed.doc.line_of(it.from.min(ed.doc.len()))))
+                .then(|| envs::tokens(&ed.doc));
+                let env_preserved_close = it.kind == complete::Kind::Class
+                    && !t.starts_with('\\')
+                    && !t.ends_with('}')
+                    && next_ch == Some('}');
+                let change = super::buffer::ChangeSet::new(vec![super::buffer::Change {
                     from: it.from,
                     to,
                     insert: t.clone(),
-                }]),
-                Selection::cursor(at),
-                super::buffer::EditKind::Other,
-            );
-        }
-        Apply::Begin => {
-            let t = "\\begin{";
-            ed.doc.apply(
-                super::buffer::ChangeSet::new(vec![super::buffer::Change {
-                    from: it.from,
-                    to,
-                    insert: t.into(),
-                }]),
-                Selection::cursor(it.from + t.chars().count()),
-                super::buffer::EditKind::Other,
-            );
-            ed.complete_wanted = Some(true);
+                }]);
+                // UTF-8 safe char offset (`ED-9`): advance past preserved `}` on ENV completions.
+                let at = it.from + t.chars().count() + usize::from(env_preserved_close);
+                ed.doc.apply(
+                    change.clone(),
+                    Selection::cursor(at),
+                    super::buffer::EditKind::Other,
+                );
+                if let Some(toks) = sync_toks
+                    && let Some(p) = envs::paired_edit(&toks, &change, &ed.doc)
+                {
+                    ed.doc.apply_merged(p);
+                }
+            }
+            Apply::Begin => {
+                let t = "\\begin{";
+                ed.doc.apply(
+                    super::buffer::ChangeSet::new(vec![super::buffer::Change {
+                        from: it.from,
+                        to,
+                        insert: t.into(),
+                    }]),
+                    Selection::cursor(it.from + t.chars().count()),
+                    super::buffer::EditKind::Other,
+                );
+                ed.complete_wanted = Some(true);
+            }
         }
     }
     ed.doc.break_group();
@@ -3754,13 +3912,26 @@ mod tests {
         assert_eq!(line(&ed), 1, "wraps to the first");
         ed.next_todo(false);
         assert_eq!(line(&ed), 3, "and back to the last");
-        ed.comments = vec![("x".into(), 0, 1, false), ("y".into(), 13, 14, true)];
+        ed.comments = vec![
+            CommentMark {
+                id: "x".into(),
+                from: 0,
+                to: 1,
+                active: false,
+            },
+            CommentMark {
+                id: "y".into(),
+                from: 13,
+                to: 14,
+                active: true,
+            },
+        ];
+        // BUG-036: both active and inactive open comments are visited by next_comment.
+        ed.doc.selection = Selection::cursor(2);
         assert!(ed.next_comment(true));
-        assert_eq!(
-            ed.doc.selection.main(),
-            Range::new(0, 1),
-            "resolved ones are skipped"
-        );
+        assert_eq!(ed.doc.selection.main(), Range::new(13, 14));
+        assert!(ed.next_comment(true));
+        assert_eq!(ed.doc.selection.main(), Range::new(0, 1));
         assert!(!Editor::new("none", true).next_todo(true));
     }
 
@@ -3808,6 +3979,7 @@ mod tests {
             indent: Indent::Spaces(4),
             wrap: true,
             auto_close: true,
+            auto_item: false,
             folding: true,
             env_sync: true,
             autocomplete: true,
@@ -4725,5 +4897,445 @@ mod tests {
         h.run_steps(2);
         assert!(h.query_by_label("No suggestions").is_some());
         assert!(h.query_by_label("Finding suggestions…").is_none());
+    }
+
+    fn editor_harness_with_lookups(
+        text: &str,
+        caret: usize,
+        lookups: Lookups,
+    ) -> egui_kittest::Harness<'static, Editor> {
+        let mut ed = Editor::new(text, true);
+        ed.doc.selection = Selection::cursor(caret);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 260.0])
+            .with_context_setup(move |ctx| {
+                ctx.add_font_provider(std::sync::Arc::new(
+                    egui_system_font_provider::SystemFontProvider::new(),
+                ));
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, ed: &mut Editor| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-p2b"),
+                        "Editor",
+                        &lookups,
+                        &mut crate::writing::Checks::default(),
+                    );
+                },
+                ed,
+            );
+        h.run();
+        h.get_by_label("Editor").focus();
+        h.run();
+        h
+    }
+
+    #[test]
+    fn ed2_tab_accepts_completion_preserves_outer_snippet_and_strips_braces() {
+        let mut look = Lookups::default();
+        look.labels.push(lemmata_project::extras::Label {
+            label: "eq:main".into(),
+            file: "main.tex".into(),
+            line: 1,
+            context: "x=1".into(),
+            env: "equation".into(),
+            snippet: String::new(),
+            graphic: String::new(),
+        });
+        let mut h = editor_harness_with_lookups("", 0, look);
+        // Insert a 2-field outer snippet whose first field is inside \ref{...}.
+        h.state_mut()
+            .insert_template(r"See \ref{${}} and ${after}", Indent::Spaces(2));
+        h.run_steps(2);
+        assert!(h.state().snippet.is_some());
+        // Type "eq" inside field 0 -> opens completion popup for "eq:main".
+        h.input_mut().events.push(egui::Event::Text("eq".into()));
+        h.run_steps(2);
+        assert!(
+            h.state().completion.is_some(),
+            "completion should open inside snippet field"
+        );
+        // Pressing Tab accepts completion (precedence over snippet Tab) AND preserves outer snippet.
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        assert_eq!(h.state().doc.text(), r"See \ref{eq:main} and after");
+        assert!(
+            h.state().snippet.is_some(),
+            "Accepting Apply::Text must preserve the outer snippet"
+        );
+        // Next Tab advances to the second field ("after").
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        assert_eq!(h.state().selected_text(), "after");
+
+        // Brace-aware insertion: accepting \section before existing `{Title}` does not add `{}`.
+        let mut h2 = editor_harness_with_lookups(r"\se{Title}", 3, Lookups::default());
+        h2.input_mut().events.push(egui::Event::Text("c".into()));
+        h2.run_steps(2);
+        let idx = h2
+            .state()
+            .completion
+            .as_ref()
+            .expect("completion open")
+            .items
+            .iter()
+            .position(|(it, _)| it.label == "\\section")
+            .expect("\\section present");
+        h2.state_mut().completion.as_mut().unwrap().selected = idx;
+        h2.key_press(egui::Key::Tab);
+        h2.run_steps(2);
+        assert_eq!(h2.state().doc.text(), r"\section{Title}");
+    }
+
+    #[test]
+    fn ed5_single_field_snippet_tab_exit_and_closing_delim_delete() {
+        let mut h = editor_harness_with_lookups("", 0, Lookups::default());
+        h.state_mut()
+            .insert_template(r"\textbf{${}}", Indent::Spaces(2));
+        h.run_steps(2);
+        assert!(
+            h.state().snippet.is_some(),
+            "single-field snippet with exit > field.end must activate"
+        );
+        h.input_mut().events.push(egui::Event::Text("bold".into()));
+        h.run_steps(2);
+        assert!(h.state().snippet.is_some());
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        assert!(h.state().snippet.is_none());
+        assert_eq!(
+            h.state().doc.selection.main().head,
+            r"\textbf{bold}".chars().count(),
+            "Tab exits past the closing brace"
+        );
+
+        // Deleting the closing `}` collapses exit <= field.end and immediately ends the snippet.
+        let mut h2 = editor_harness_with_lookups("", 0, Lookups::default());
+        h2.state_mut()
+            .insert_template(r"\textbf{${}}", Indent::Spaces(2));
+        h2.run_steps(2);
+        assert!(h2.state().snippet.is_some());
+        h2.key_press(egui::Key::Delete);
+        h2.run_steps(2);
+        assert_eq!(h2.state().doc.text(), r"\textbf{");
+        assert!(
+            h2.state().snippet.is_none(),
+            "deleting closing delimiter must clear single-field snippet"
+        );
+    }
+
+    #[test]
+    fn ed9_paired_env_completion_syncs_in_one_undo_and_handles_utf8() {
+        let doc = "\\begin{al}\nx\n\\end{al}";
+        let mut h = editor_harness_with_lookups(doc, 9, Lookups::default());
+        h.state_mut().complete_wanted = Some(true);
+        h.run_steps(2);
+        let idx = h
+            .state()
+            .completion
+            .as_ref()
+            .expect("env completion open")
+            .items
+            .iter()
+            .position(|(it, _)| it.label == "align")
+            .expect("align present");
+        h.state_mut().completion.as_mut().unwrap().selected = idx;
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().doc.text(), "\\begin{align}\nx\n\\end{align}");
+        assert_eq!(
+            h.state().doc.selection.main().head,
+            "\\begin{align}".chars().count()
+        );
+        // One undo reverts BOTH \begin{align} and \end{align}.
+        h.state_mut().doc.undo();
+        assert_eq!(h.state().doc.text(), doc);
+
+        // Non-ASCII environment name: cursor advances by char count, not UTF-8 byte length.
+        let udoc = "\\begin{übung}\n\\end{übung}\n\\begin{üb}\n\\end{üb}";
+        let caret = "\\begin{übung}\n\\end{übung}\n\\begin{üb".chars().count();
+        let mut h2 = editor_harness_with_lookups(udoc, caret, Lookups::default());
+        h2.state_mut().complete_wanted = Some(true);
+        h2.run_steps(2);
+        let idx = h2
+            .state()
+            .completion
+            .as_ref()
+            .expect("unicode env completion open")
+            .items
+            .iter()
+            .position(|(it, _)| it.label == "übung")
+            .expect("übung present");
+        h2.state_mut().completion.as_mut().unwrap().selected = idx;
+        h2.key_press(egui::Key::Enter);
+        h2.run_steps(2);
+        assert_eq!(
+            h2.state().doc.text(),
+            "\\begin{übung}\n\\end{übung}\n\\begin{übung}\n\\end{übung}"
+        );
+        assert_eq!(
+            h2.state().doc.selection.main().head,
+            "\\begin{übung}\n\\end{übung}\n\\begin{übung}"
+                .chars()
+                .count()
+        );
+    }
+
+    #[test]
+    fn bug122_shift_arrows_and_shift_enter_are_not_swallowed_by_completion() {
+        let mut h = editor_harness_with_lookups("\\se\nsecond", 3, Lookups::default());
+        h.state_mut().complete_wanted = Some(true);
+        h.run_steps(2);
+        assert!(h.state().completion.is_some());
+        // Shift+ArrowDown extends selection rather than stepping the popup.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowDown);
+        h.run_steps(2);
+        assert!(
+            !h.state().doc.selection.main().is_empty(),
+            "Shift+ArrowDown must extend selection instead of moving popup selection"
+        );
+
+        // Shift+Enter inserts a newline instead of accepting completion.
+        let mut h2 = editor_harness_with_lookups("\\sec", 4, Lookups::default());
+        h2.state_mut().complete_wanted = Some(true);
+        h2.run_steps(2);
+        assert!(h2.state().completion.is_some());
+        h2.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h2.run_steps(2);
+        assert_eq!(h2.state().doc.text(), "\\sec\n");
+    }
+
+    #[test]
+    fn bug039_multiline_regex_search_renders_without_panicking() {
+        let mut h = editor_harness_with_lookups("alpha\n\nbeta\ngamma", 0, Lookups::default());
+        let mut s = Search::open(None, r"alpha\n\nbeta", false);
+        s.regexp = true;
+        h.state_mut().search = Some(s);
+        h.run_steps(2);
+        let matches = h
+            .state()
+            .search
+            .as_ref()
+            .unwrap()
+            .matches_between(7, 11)
+            .collect::<Vec<_>>();
+        assert_eq!(matches, vec![(0, 11)]);
+    }
+
+    #[test]
+    fn ed7_smart_enter_expands_pairs_and_closes_display_math_unless_shift() {
+        // {|} expansion on Enter.
+        let mut h = editor_harness_with_lookups("\\foo{}", 5, Lookups::default());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().doc.text(), "\\foo{\n    \n}");
+
+        // Standalone \[ auto-close on Enter.
+        let mut h2 = editor_harness_with_lookups("\\[", 2, Lookups::default());
+        h2.key_press(egui::Key::Enter);
+        h2.run_steps(2);
+        assert_eq!(h2.state().doc.text(), "\\[\n    \n\\]");
+
+        // Shift+Enter bypasses smart Enter expansion.
+        let mut h3 = editor_harness_with_lookups("\\foo{}", 5, Lookups::default());
+        h3.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h3.run_steps(2);
+        assert_eq!(h3.state().doc.text(), "\\foo{\n}");
+    }
+
+    #[test]
+    fn ed7_auto_item_continues_when_enabled_and_respects_shift_bypass() {
+        let src = "\\begin{itemize}\n    \\item first\n\\end{itemize}";
+        let caret = "\\begin{itemize}\n    \\item first".chars().count();
+        let make = |auto_item: bool| {
+            let mut ed = Editor::new(src, true);
+            ed.doc.selection = Selection::cursor(caret);
+            let p = theme::LIGHT;
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([520.0, 260.0])
+                .with_context_setup(move |ctx| {
+                    ctx.add_font_provider(std::sync::Arc::new(
+                        egui_system_font_provider::SystemFontProvider::new(),
+                    ));
+                    theme::install_fonts(ctx);
+                    theme::apply(ctx, &p);
+                })
+                .build_ui_state(
+                    move |ui, ed: &mut Editor| {
+                        let rect = ui.ctx().content_rect();
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        show(
+                            &mut child,
+                            &p,
+                            ed,
+                            &Style {
+                                auto_item,
+                                ..style()
+                            },
+                            egui::Id::unique(("ed-auto-item", auto_item)),
+                            "Editor",
+                            &Lookups::default(),
+                            &mut crate::writing::Checks::default(),
+                        );
+                    },
+                    ed,
+                );
+            h.run();
+            h.get_by_label("Editor").focus();
+            h.run();
+            h
+        };
+        // Default (`auto_item: false`): plain indented newline.
+        let mut off = make(false);
+        off.key_press(egui::Key::Enter);
+        off.run_steps(2);
+        assert_eq!(
+            off.state().doc.text(),
+            "\\begin{itemize}\n    \\item first\n    \n\\end{itemize}"
+        );
+
+        // Opt-in (`auto_item: true`): Enter inserts `\item `, second Enter clears it.
+        let mut on = make(true);
+        on.key_press(egui::Key::Enter);
+        on.run_steps(2);
+        assert_eq!(
+            on.state().doc.text(),
+            "\\begin{itemize}\n    \\item first\n    \\item \n\\end{itemize}"
+        );
+        on.key_press(egui::Key::Enter);
+        on.run_steps(2);
+        assert_eq!(
+            on.state().doc.text(),
+            "\\begin{itemize}\n    \\item first\n\n\\end{itemize}"
+        );
+
+        // Shift+Enter bypasses `auto_item: true`.
+        let mut bypassed = make(true);
+        bypassed.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        bypassed.run_steps(2);
+        assert_eq!(
+            bypassed.state().doc.text(),
+            "\\begin{itemize}\n    \\item first\n    \n\\end{itemize}"
+        );
+
+        // `thebibliography` double-Enter clears empty `\bibitem{|}` instead of expanding `{|}` (`ED-7`).
+        let bib_src =
+            "\\begin{thebibliography}{9}\n  \\bibitem{knuth} TeXbook\n\\end{thebibliography}";
+        let bib_caret = "\\begin{thebibliography}{9}\n  \\bibitem{knuth} TeXbook"
+            .chars()
+            .count();
+        let mut bib_ed = Editor::new(bib_src, true);
+        bib_ed.doc.selection = Selection::cursor(bib_caret);
+        let p = theme::LIGHT;
+        let mut bib_h = egui_kittest::Harness::builder()
+            .with_size([520.0, 260.0])
+            .with_context_setup(move |ctx| {
+                ctx.add_font_provider(std::sync::Arc::new(
+                    egui_system_font_provider::SystemFontProvider::new(),
+                ));
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, ed: &mut Editor| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &Style {
+                            auto_item: true,
+                            ..style()
+                        },
+                        egui::Id::unique("ed-auto-item-bib"),
+                        "Editor",
+                        &Lookups::default(),
+                        &mut crate::writing::Checks::default(),
+                    );
+                },
+                bib_ed,
+            );
+        bib_h.run();
+        bib_h.get_by_label("Editor").focus();
+        bib_h.run();
+        bib_h.key_press(egui::Key::Enter);
+        bib_h.run_steps(2);
+        assert_eq!(
+            bib_h.state().doc.text(),
+            "\\begin{thebibliography}{9}\n  \\bibitem{knuth} TeXbook\n  \\bibitem{}\n\\end{thebibliography}"
+        );
+        bib_h.key_press(egui::Key::Enter);
+        bib_h.run_steps(2);
+        assert_eq!(
+            bib_h.state().doc.text(),
+            "\\begin{thebibliography}{9}\n  \\bibitem{knuth} TeXbook\n\n\\end{thebibliography}"
+        );
+    }
+
+    #[test]
+    fn ed2_ed4_lsp_snippet_brace_strip_and_stale_awaiting_server_guards() {
+        // LSP snippet whose `label` includes `{arg}` still strips duplicate braces before `{foo}`.
+        let look = Lookups {
+            server: Some(complete::ServerCache {
+                path: String::new(),
+                from: 1,
+                prefix: "myc".into(),
+                is_incomplete: false,
+                items: vec![crate::lsp::CompletionItem {
+                    label: "mycmd{arg}".into(),
+                    detail: Some("macro".into()),
+                    documentation: None,
+                    insert_text: Some("mycmd{${1:arg}}".into()),
+                    filter_text: Some("mycmd".into()),
+                    kind: Some(15),
+                    is_snippet: true,
+                }],
+            }),
+            ..Lookups::default()
+        };
+        let mut h = editor_harness_with_lookups("\\myc{foo}", 4, look);
+        h.state_mut().complete_wanted = Some(true);
+        h.run_steps(2);
+        let idx = h
+            .state()
+            .completion
+            .as_ref()
+            .expect("completion open")
+            .items
+            .iter()
+            .position(|(it, _)| it.label == "mycmd")
+            .expect("mycmd present");
+        h.state_mut().completion.as_mut().unwrap().selected = idx;
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        assert_eq!(h.state().doc.text(), "\\mycmd{foo}");
+        // Accepting completion clears `awaiting_server` so late LSP replies never reopen the popup.
+        assert!(h.state().awaiting_server.is_none());
+
+        // `server_prefix_for` rejects stale replies once the document version advances.
+        let mut ed = Editor::new("\\se", true);
+        let v0 = ed.doc.version;
+        ed.awaiting_server = Some((1, 3, "se".into(), false, v0));
+        assert_eq!(ed.server_prefix_for(1, 3).as_deref(), Some("se"));
+        ed.doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                from: 2,
+                to: 3,
+                insert: "a".into(),
+            }]),
+            Selection::cursor(3),
+            super::super::buffer::EditKind::Input,
+        );
+        assert_eq!(ed.server_prefix_for(1, 3), None);
     }
 }

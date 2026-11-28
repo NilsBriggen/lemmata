@@ -32,7 +32,7 @@ use buffers::{Buffers, OutsideChange, WriteResult};
 use eframe::egui::{self, FontId, Rect, Stroke, Ui, pos2, vec2};
 use lemmata_project::Heading;
 use lemmata_shell::ProjectInfo;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// What the editor screen asks of the app.
@@ -158,6 +158,16 @@ pub enum Menu {
 /// Work that waits for the writes in flight.
 pub type AfterWrites = Box<dyn FnOnce(&mut Workspace, &Backend)>;
 
+/// Callback run when a serialized `lemmata.toml` write completes.
+pub(super) type ConfigDone =
+    Box<dyn FnOnce(&mut Workspace, &Backend, Result<lemmata_shell::ProjectInfo, String>) + Send>;
+
+/// One pending `lemmata.toml` write queued behind an in-flight `write_config` (`BUG-082`).
+pub(super) struct ConfigWrite {
+    pub(super) config: lemmata_project::Config,
+    pub(super) on_done: Option<ConfigDone>,
+}
+
 pub struct Workspace {
     pub info: ProjectInfo,
     pub root: String,
@@ -242,9 +252,9 @@ pub struct Workspace {
     offered: HashSet<String>,
     /// Files whose disk version the user chose over theirs, until it's read.
     reloading: HashSet<String>,
-    /// A lemmata.toml write is under way, and the newest choice waiting for it.
+    /// A lemmata.toml write is under way, and pending writes waiting behind it.
     config_writing: bool,
-    config_queued: Option<lemmata_project::Config>,
+    config_queued: VecDeque<ConfigWrite>,
     /// A settings change made on screen whose write waits for the saves before it.
     config_waiting: bool,
     /// The symbol palette, while open.
@@ -414,7 +424,7 @@ impl Workspace {
             offered: HashSet::new(),
             reloading: HashSet::new(),
             config_writing: false,
-            config_queued: None,
+            config_queued: VecDeque::new(),
             config_waiting: false,
             symbols: None,
             cite: None,
@@ -583,6 +593,19 @@ impl Workspace {
 
     /// Something just inserted needs `pkg`: offer to load it, once, if the document doesn't.
     pub fn needs_package(&mut self, backend: &Backend, pkg: String) {
+        let loads = |set: &HashSet<String>| {
+            set.contains(&pkg) || (pkg == "graphicx" && set.contains("beamer"))
+        };
+        if loads(&self.lookups.loaded_packages) {
+            return;
+        }
+        if let Some(ed) = self.editors.get(&self.info.main)
+            && loads(&crate::editor::complete::buffer_loaded_packages(
+                &ed.doc, None,
+            ))
+        {
+            return;
+        }
         if self.offered.insert(pkg.clone()) {
             self.spawn(backend, move |shell| {
                 let has = shell.has_package(pkg.clone()).unwrap_or(true);
@@ -657,7 +680,7 @@ impl Workspace {
         match r {
             Ok(mut info) => {
                 // Read while a settings write is under way: the choices made since stay.
-                if self.config_writing || self.config_queued.is_some() || self.config_waiting {
+                if self.config_writing || !self.config_queued.is_empty() || self.config_waiting {
                     info.config = self.info.config.clone();
                 }
                 self.info = info;
@@ -695,6 +718,7 @@ impl Workspace {
         self.total_words = analysis.outline.total_words;
         self.lookups.labels = analysis.labels;
         self.lookups.cites = analysis.cites;
+        self.lookups.loaded_packages = analysis.loaded_packages.into_iter().collect();
         // The maths previews' macros follow the analysis, which runs after a save, not at once.
         crate::writing::render::set_macro_defs(crate::writing::math::collect_macro_defs(
             &analysis.macro_text,
@@ -804,8 +828,15 @@ impl Workspace {
                 .iter()
                 .all(|t| self.editors.contains_key(t) || !tree::is_text_file(t))
         {
-            self.tabs = tabs.clone();
-            self.active = active.clone();
+            let mut merged = tabs.clone();
+            for t in &self.tabs {
+                if !merged.contains(t) {
+                    merged.push(t.clone());
+                }
+            }
+            let active = self.active.clone().or_else(|| active.clone());
+            self.tabs = merged;
+            self.active = active;
             self.pin_first();
             self.restoring = None;
         }
@@ -1039,6 +1070,14 @@ impl Workspace {
         match msg {
             // Read twice (two quick opens): the editor from the first read keeps what was typed in it.
             Msg::FileRead(path, Ok(_)) if self.editors.contains_key(&path) => {}
+            // Tab was closed or deleted externally (`close_gone`) while `FileRead` was in flight:
+            // ignore both late `Ok` (no zombie editor) and late `Err` (no stale `open_error`, `BUG-083`).
+            Msg::FileRead(path, _)
+                if !self.tabs.iter().any(|t| t == &path)
+                    && !self
+                        .restoring
+                        .as_ref()
+                        .is_some_and(|(tabs, _)| tabs.iter().any(|t| t == &path)) => {}
             Msg::FileRead(path, Ok(text)) => {
                 let tex = tree::is_tex(&path);
                 let mut ed = Editor::new(&text, tex);
@@ -1293,15 +1332,29 @@ impl Workspace {
             self.conflict_deferred.remove(p);
         }
         let gone = |p: &str| in_removed(p) && !kept.iter().any(|k| k == p);
+        let mut restoring_removed = false;
+        if let Some((tabs, active)) = &mut self.restoring {
+            let before = tabs.len();
+            tabs.retain(|t| !gone(t));
+            if active.as_deref().is_some_and(gone) {
+                *active = tabs.last().cloned();
+            }
+            restoring_removed = tabs.len() != before;
+        }
         let closing: Vec<String> = self
             .editors
             .keys()
             .chain(self.viewers.keys())
+            .chain(self.tabs.iter())
+            .chain(self.pinned.iter())
             .filter(|p| gone(p))
             .cloned()
             .collect();
         if closing.is_empty() {
-            return !kept.is_empty();
+            if restoring_removed {
+                self.finish_restore();
+            }
+            return !kept.is_empty() || restoring_removed;
         }
         for p in &closing {
             self.buffers.forget(p);
@@ -1327,6 +1380,9 @@ impl Workspace {
             {
                 self.open_file(backend, &next);
             }
+        }
+        if restoring_removed {
+            self.finish_restore();
         }
         true
     }
@@ -2215,10 +2271,11 @@ impl Workspace {
                         .is_none_or(|h| h.0 != path || h.1 != doc_ver || h.2 != line || h.3 != col)
                 {
                     let u = at(line, col);
-                    if let Some(msg) = self.lsp.hover(&path, doc_ver, line, u, col) {
+                    let hover_msgs = self.lsp.hover(&path, doc_ver, line, u, col);
+                    if !hover_msgs.is_empty() {
                         self.lookups.hover =
                             Some((path.clone(), doc_ver, line, col, String::new()));
-                        msgs.push(msg);
+                        msgs.extend(hover_msgs);
                     }
                 }
                 if let Some((line, c0, c1)) = lsp_asks.3
@@ -2538,6 +2595,7 @@ pub fn editor_style(ctx: &egui::Context, s: &Settings, focus: bool) -> view::Sty
         indent: Indent::from_setting(&s.indent),
         wrap: s.word_wrap,
         auto_close: s.auto_close,
+        auto_item: s.auto_item,
         folding: s.folding,
         env_sync: s.env_sync,
         autocomplete: s.autocomplete,
@@ -2811,6 +2869,131 @@ mod tests {
         .unwrap();
         assert!(with_ed.contains("UNSAVED EDIT"), "{with_ed}");
         assert!(!with_ed.contains("TOP SECRET"), "{with_ed}");
+    }
+
+    #[test]
+    fn close_gone_removes_deleted_loading_tabs_and_retains_unrelated_loading_tabs() {
+        // BUG-083: a still-loading tab (in `tabs`/`pinned`, not yet in `editors`/`viewers`) must
+        // be removed when deleted externally, retained when unaffected, and not resurrected by a
+        // late `Msg::FileRead`.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("keep.tex"), "keep").unwrap();
+        std::fs::write(proj.join("loading.tex"), "gone soon").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+
+        // Simulate two still-loading tabs (not in `editors` or `viewers` yet).
+        ws.restoring = None;
+        ws.editors.clear();
+        ws.tabs = vec!["keep.tex".into(), "loading.tex".into()];
+        ws.pinned = vec!["keep.tex".into(), "loading.tex".into()];
+        ws.active = Some("loading.tex".into());
+
+        // Deleting `loading.tex` must evict it from `tabs`, `pinned`, and `active`, while
+        // retaining `keep.tex` (which is also still loading).
+        let changed = ws.close_gone(&backend, &["loading.tex".into()], true);
+        assert!(changed);
+        assert_eq!(ws.tabs, vec!["keep.tex".to_owned()]);
+        assert_eq!(ws.pinned, vec!["keep.tex".to_owned()]);
+        assert_eq!(ws.active.as_deref(), Some("keep.tex"));
+
+        // A late `FileRead` (Ok or Err) for the already-evicted tab must neither insert a zombie
+        // editor nor flash a stale `open_error`.
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::FileRead("loading.tex".into(), Ok("stale".into())),
+        );
+        assert!(!ws.editors.contains_key("loading.tex"));
+        ws.open_error = None;
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::FileRead("loading.tex".into(), Err("No such file".into())),
+        );
+        assert!(ws.open_error.is_none());
+
+        // While the retained still-loading tab loads normally when its `FileRead` arrives.
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::FileRead("keep.tex".into(), Ok("keep".into())),
+        );
+        assert!(ws.editors.contains_key("keep.tex"));
+    }
+
+    #[test]
+    fn needs_package_short_circuits_on_loaded_packages_and_dirty_main() {
+        // ED-3: `needs_package` must not spawn/offer when `lookups.loaded_packages` or an open
+        // dirty `main.tex` already loads the package (including `beamer` -> `graphicx`).
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        // 1. Short-circuit via `lookups.loaded_packages` (direct and `beamer` -> `graphicx`).
+        ws.lookups.loaded_packages.insert("booktabs".into());
+        ws.lookups.loaded_packages.insert("beamer".into());
+        ws.needs_package(&backend, "booktabs".into());
+        ws.needs_package(&backend, "graphicx".into());
+        assert!(!ws.offered.contains("booktabs"));
+        assert!(!ws.offered.contains("graphicx"));
+
+        // 2. Short-circuit via dirty open `main.tex` (direct and `beamer` -> `graphicx`).
+        ws.lookups.loaded_packages.clear();
+        let mut ed = super::Editor::new(
+            "\\documentclass{beamer}\n\\usepackage{siunitx}\n\\begin{document}\nHi\n\\end{document}\n",
+            true,
+        );
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+        ws.buffers.edit("main.tex", std::time::Instant::now(), 1000);
+        ws.needs_package(&backend, "siunitx".into());
+        ws.needs_package(&backend, "graphicx".into());
+        assert!(!ws.offered.contains("siunitx"));
+        assert!(!ws.offered.contains("graphicx"));
+
+        // 3. A package loaded nowhere still queues a check and marks `offered`.
+        ws.needs_package(&backend, "minted".into());
+        assert!(ws.offered.contains("minted"));
     }
 }
 

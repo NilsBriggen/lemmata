@@ -80,6 +80,13 @@ fn valid(name: &str) -> bool {
             .any(|c| c.is_whitespace() || ",{}()\\%#~".contains(c))
 }
 
+/// Whether renaming `old` to `new` is valid after trimming surrounding whitespace (`BUG-085`).
+fn can_rename(old: &str, new: &str, has_uses: bool, busy: bool) -> bool {
+    let old = old.trim();
+    let new = new.trim();
+    !old.is_empty() && valid(new) && new != old && has_uses && !busy
+}
+
 pub struct RenameSymbol {
     kind: SymbolKind,
     old: String,
@@ -162,9 +169,12 @@ impl Workspace {
 
     fn apply_rename(&mut self, backend: &Backend, settings: &Settings) {
         let Some(d) = &mut self.rename else { return };
+        let (kind, old, new) = (d.kind, d.old.trim().to_owned(), d.new.trim().to_owned());
+        if !can_rename(&old, &new, !d.uses.is_empty(), d.busy) {
+            return;
+        }
         d.busy = true;
         d.error = None;
-        let (kind, old, new) = (d.kind, d.old.trim().to_owned(), d.new.trim().to_owned());
         self.after_saving(backend, settings, move |_, b| {
             Workspace::job(
                 b,
@@ -226,7 +236,7 @@ impl Workspace {
             f.dedup();
             f.len()
         };
-        let ok = valid(d.new.trim()) && d.new != d.old && !d.uses.is_empty() && !d.busy;
+        let ok = can_rename(&d.old, &d.new, !d.uses.is_empty(), d.busy);
         let (mut apply, mut enter, mut cancel) = (false, false, false);
         let subtitle = if history_on {
             "Changes every use in the project. A snapshot is saved first."
@@ -415,5 +425,22 @@ mod tests {
         );
         assert_eq!(at("@article{knuth84,", "article", true), None);
         assert!(valid("sec:a") && !valid("a b") && !valid(""));
+    }
+
+    #[test]
+    fn rename_validation_trims_whitespace_and_rejects_noop_or_blank_names() {
+        // BUG-085: surrounding whitespace must be trimmed before comparing old vs new and
+        // validating emptiness.
+        assert!(!can_rename("sec:intro", "sec:intro ", true, false));
+        assert!(!can_rename(" sec:intro", "sec:intro", true, false));
+        assert!(!can_rename("sec:intro", "  sec:intro\t", true, false));
+        assert!(!can_rename("sec:intro", "", true, false));
+        assert!(!can_rename("sec:intro", "   \t ", true, false));
+        assert!(!can_rename("   ", "sec:new", true, false));
+        assert!(!can_rename("sec:intro", "sec:new name", true, false));
+        assert!(!can_rename("sec:intro", "sec:new", false, false));
+        assert!(!can_rename("sec:intro", "sec:new", true, true));
+        assert!(can_rename("sec:intro", "sec:overview", true, false));
+        assert!(can_rename(" sec:intro ", " sec:overview ", true, false));
     }
 }

@@ -1122,23 +1122,14 @@ impl Workspace {
         );
     }
 
-    /// Saves unsaved .bib files, then runs `then` when the writes are done (beforeBibChange), so a
-    /// change on disk doesn't lose them.
+    /// Saves unsaved files (including `.bib`), then runs `then` when the writes are done
+    /// (beforeBibChange), so a change on disk doesn't lose them (`BUG-084`).
     fn after_bib_saved(
         &mut self,
         backend: &Backend,
         settings: &Settings,
         then: impl FnOnce(&mut Workspace, &Backend) + 'static,
     ) {
-        for p in self
-            .buffers
-            .unsaved()
-            .into_iter()
-            .filter(|p| p.ends_with(".bib"))
-        {
-            self.no_build.insert(p.clone());
-            self.write(backend, &p, settings);
-        }
         self.after_saving(backend, settings, then);
     }
 
@@ -1461,10 +1452,6 @@ impl Workspace {
     /// "Add it": loads zotero.bib in the main file.
     pub(super) fn link_zotero(&mut self, backend: &Backend, settings: &Settings) {
         let main = self.info.main.clone();
-        if self.buffers.unsaved().contains(&main) {
-            self.no_build.insert(main.clone());
-            self.write(backend, &main, settings);
-        }
         self.after_saving(backend, settings, move |_, b| {
             Workspace::job(
                 b,
@@ -1581,6 +1568,78 @@ mod tests {
         assert!(
             close_r.top() >= screen.top() && close_r.bottom() <= screen.bottom(),
             "CitePicker escaped 900x560: {close_r:?} vs {screen:?}"
+        );
+    }
+
+    #[test]
+    fn after_bib_saved_writes_dirty_bib_once_without_retry_deadline() {
+        // BUG-084: after_bib_saved must delegate directly to after_saving without an extra
+        // pre-write loop that hits `in_flight` and schedules a spurious 50 ms retry autosave.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("refs.bib"), "@misc{a, title={Old}}\n").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = Settings::default();
+
+        let edited = "@misc{a, title={New}}\n";
+        ws.editors.insert(
+            "refs.bib".into(),
+            crate::editor::view::Editor::new(edited, false),
+        );
+        ws.buffers.loaded("refs.bib", "@misc{a, title={Old}}\n");
+        ws.buffers.edit("refs.bib", std::time::Instant::now(), 0);
+
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2 = ran.clone();
+        ws.after_bib_saved(&backend, &settings, move |_, _| {
+            ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        assert!(ws.in_flight.contains("refs.bib"));
+        assert!(
+            ws.buffers.next_deadline().is_none(),
+            "BUG-084: single write must not schedule a spurious retry autosave deadline"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.writing() || !ws.after_writes.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for refs.bib save"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            if !ws.writing() && !ws.after_writes.is_empty() {
+                for then in std::mem::take(&mut ws.after_writes) {
+                    then(&mut ws, &backend);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            std::fs::read_to_string(proj.join("refs.bib")).unwrap(),
+            edited
         );
     }
 }

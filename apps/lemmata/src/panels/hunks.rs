@@ -249,16 +249,40 @@ pub fn compute(old: &str, new: &str) -> Vec<Hunk> {
     out
 }
 
-/// The current text with these hunks put back as they were in the snapshot.
-pub fn reject(new: &str, hunks: &[Hunk]) -> String {
-    let mut out = new.to_owned();
+/// Validates and applies hunk rejections atomically. Returns `Err` if any hunk has
+/// out-of-bounds offsets, lands inside a multi-byte UTF-8 character, or overlaps another hunk.
+pub fn try_reject(new: &str, hunks: &[Hunk]) -> Result<String, &'static str> {
     let mut hs: Vec<&Hunk> = hunks.iter().collect();
-    // From the end, so earlier offsets stay valid.
-    hs.sort_by_key(|h| std::cmp::Reverse(h.new_from));
-    for h in hs {
+    // Sort ascending to validate bounds, UTF-8 char boundaries, and non-overlap before mutating.
+    hs.sort_by_key(|h| (h.new_from, h.new_to));
+    let mut prev: Option<(usize, usize)> = None;
+    for h in &hs {
+        if h.new_from > h.new_to || h.new_to > new.len() {
+            return Err("hunk offsets are out of bounds");
+        }
+        if !new.is_char_boundary(h.new_from) || !new.is_char_boundary(h.new_to) {
+            return Err("hunk offsets are not on UTF-8 character boundaries");
+        }
+        if let Some((pf, pt)) = prev
+            && (h.new_from < pt || (pf == pt && h.new_from == pt && h.new_to == pt))
+        {
+            return Err("hunks overlap");
+        }
+        prev = Some((h.new_from, h.new_to));
+    }
+    let mut out = new.to_owned();
+    // Apply from the end, so earlier offsets stay valid.
+    for h in hs.into_iter().rev() {
         out.replace_range(h.new_from..h.new_to, &h.old_text);
     }
-    out
+    Ok(out)
+}
+
+/// The current text with these hunks put back as they were in the snapshot.
+/// Returns `new` unchanged if any hunk is out of bounds, off a UTF-8 boundary, or overlapping.
+#[cfg(test)]
+pub fn reject(new: &str, hunks: &[Hunk]) -> String {
+    try_reject(new, hunks).unwrap_or_else(|_| new.to_owned())
 }
 
 /// Files that are plain text; binaries can't be reviewed.
@@ -388,5 +412,50 @@ mod tests {
             is_text_path("chapters/a.tex") && is_text_path("refs.bib") && is_text_path("Makefile")
         );
         assert!(!is_text_path("fig/plot.png") && !is_text_path("main.pdf"));
+    }
+
+    #[test]
+    fn reject_validates_bounds_utf8_boundaries_and_non_overlap() {
+        let mk = |new_from, new_to, old_text: &str| Hunk {
+            key: format!("{new_from}-{new_to}"),
+            old_from: 0,
+            old_to: old_text.len(),
+            new_from,
+            new_to,
+            old_text: old_text.into(),
+            new_text: String::new(),
+            line: 1,
+        };
+
+        // Out of bounds and inverted ranges fail cleanly without panicking.
+        let text = "abc\n";
+        assert!(try_reject(text, &[mk(0, 10, "x")]).is_err());
+        assert_eq!(reject(text, &[mk(0, 10, "x")]), text);
+        assert!(try_reject(text, &[mk(3, 1, "x")]).is_err());
+        assert_eq!(reject(text, &[mk(3, 1, "x")]), text);
+
+        // Multi-byte UTF-8 boundary violations ('é' occupies bytes 1..3 in "héllo\n").
+        let utf8 = "héllo\n";
+        assert!(try_reject(utf8, &[mk(2, 4, "x")]).is_err());
+        assert!(try_reject(utf8, &[mk(0, 2, "x")]).is_err());
+        assert_eq!(reject(utf8, &[mk(2, 4, "x")]), utf8);
+        assert_eq!(try_reject(utf8, &[mk(1, 3, "e")]).unwrap(), "hello\n");
+
+        // Overlapping hunks (partial overlap, identical range, duplicate pure insertion).
+        let line = "abcdef";
+        assert!(try_reject(line, &[mk(0, 4, "X"), mk(2, 6, "Y")]).is_err());
+        assert_eq!(reject(line, &[mk(0, 4, "X"), mk(2, 6, "Y")]), line);
+        assert!(try_reject(line, &[mk(1, 3, "X"), mk(1, 3, "Y")]).is_err());
+        assert!(try_reject(line, &[mk(2, 2, "X"), mk(2, 2, "Y")]).is_err());
+
+        // Atomic validation: a valid hunk paired with an invalid one leaves text untouched.
+        assert!(try_reject(line, &[mk(0, 2, "AB"), mk(4, 99, "Z")]).is_err());
+        assert_eq!(reject(line, &[mk(0, 2, "AB"), mk(4, 99, "Z")]), line);
+
+        // Adjacent non-overlapping hunks still apply cleanly.
+        assert_eq!(
+            try_reject(line, &[mk(3, 6, "DEF"), mk(0, 3, "ABC")]).unwrap(),
+            "ABCDEF"
+        );
     }
 }

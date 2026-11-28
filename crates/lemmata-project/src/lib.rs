@@ -1050,6 +1050,210 @@ fn preamble_uses_biblatex(project: &Project) -> bool {
     )
 }
 
+/// Collects all package names loaded across `project`'s preamble (`ED-3`), recursively following
+/// `\input`/`\include`/`\import`/`\subimport` files, local `.sty` packages, and local `.cls`
+/// classes (respecting `project.trusted` containment and capping recursion depth).
+pub fn loaded_packages(project: &Project) -> Vec<String> {
+    let Ok(main_text) = lemmata_env::fs::read_project_text(
+        &project.root,
+        project.trusted,
+        &project.main,
+        lemmata_env::fs::TEXT_LIMIT,
+    ) else {
+        return Vec::new();
+    };
+    let main_dir = project
+        .main
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(project.main.clone());
+    let mut pkgs = std::collections::BTreeSet::new();
+
+    fn walk_preamble(
+        project: &Project,
+        text: &str,
+        base: &Path,
+        main_dir: &Path,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        pkgs: &mut std::collections::BTreeSet<String>,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let masked = mask_lines(text);
+        let clean_rel = |p: PathBuf| -> PathBuf {
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect()
+        };
+        let append_ext = |p: &Path, ext: &str| -> PathBuf {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".");
+            s.push(ext);
+            PathBuf::from(s)
+        };
+        let read_if_file = |rel: &Path| -> Option<String> {
+            lemmata_env::fs::read_project_text(
+                &project.root,
+                project.trusted,
+                rel,
+                lemmata_env::fs::TEXT_LIMIT,
+            )
+            .ok()
+        };
+        let bytes = masked.as_bytes();
+        let mut i = 0;
+        while let Some(rel_pos) = masked[i..].find('\\') {
+            let bs = i + rel_pos;
+            let preceding = bytes[..bs]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if preceding % 2 == 1 {
+                i = bs + 1;
+                continue;
+            }
+            let rest = &masked[bs + 1..];
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            let name = &rest[..name_len];
+            let after = rest[name_len..].trim_start_matches('*');
+            i = bs + 1 + name_len;
+            match name {
+                "usepackage" | "RequirePackage" | "RequirePackageWithOptions" => {
+                    if let Some(list) = braced(skip_optional(after)) {
+                        for pkg in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            pkgs.insert(pkg.to_owned());
+                            let raw = Path::new(pkg);
+                            let found = [main_dir.join(raw), raw.to_path_buf(), base.join(raw)]
+                                .into_iter()
+                                .map(clean_rel)
+                                .find_map(|p| {
+                                    let mut cands = Vec::with_capacity(2);
+                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty"))
+                                    {
+                                        cands.push(append_ext(&p, "sty"));
+                                    }
+                                    cands.push(p);
+                                    cands
+                                        .into_iter()
+                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                                });
+                            if let Some((child, body)) = found
+                                && seen.insert(child.clone())
+                            {
+                                let next_base =
+                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
+                                walk_preamble(
+                                    project,
+                                    &body,
+                                    &next_base,
+                                    main_dir,
+                                    seen,
+                                    pkgs,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+                "documentclass" | "LoadClass" | "LoadClassWithOptions" => {
+                    if let Some(cls) = braced(skip_optional(after)) {
+                        let cls = cls.trim();
+                        if !cls.is_empty() {
+                            pkgs.insert(cls.to_owned());
+                            let raw = Path::new(cls);
+                            let found = [main_dir.join(raw), raw.to_path_buf(), base.join(raw)]
+                                .into_iter()
+                                .map(clean_rel)
+                                .find_map(|p| {
+                                    let mut cands = Vec::with_capacity(2);
+                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("cls"))
+                                    {
+                                        cands.push(append_ext(&p, "cls"));
+                                    }
+                                    cands.push(p);
+                                    cands
+                                        .into_iter()
+                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                                });
+                            if let Some((child, body)) = found
+                                && seen.insert(child.clone())
+                            {
+                                let next_base =
+                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
+                                walk_preamble(
+                                    project,
+                                    &body,
+                                    &next_base,
+                                    main_dir,
+                                    seen,
+                                    pkgs,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(target) = include_target(name, after) {
+                        let raw = Path::new(target.trim());
+                        let bases: [&Path; 3] = if name == "subimport" {
+                            [base, main_dir, Path::new("")]
+                        } else {
+                            [main_dir, Path::new(""), base]
+                        };
+                        let found =
+                            bases
+                                .into_iter()
+                                .map(|b| clean_rel(b.join(raw)))
+                                .find_map(|p| {
+                                    let mut cands = Vec::with_capacity(2);
+                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex"))
+                                    {
+                                        cands.push(append_ext(&p, "tex"));
+                                    }
+                                    cands.push(p);
+                                    cands
+                                        .into_iter()
+                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                                });
+                        if let Some((child, body)) = found
+                            && seen.insert(child.clone())
+                        {
+                            let next_base =
+                                child.parent().map(Path::to_path_buf).unwrap_or_default();
+                            walk_preamble(
+                                project,
+                                &body,
+                                &next_base,
+                                main_dir,
+                                seen,
+                                pkgs,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    walk_preamble(
+        project,
+        preamble_or_all(&main_text),
+        &main_dir,
+        &main_dir,
+        &mut seen,
+        &mut pkgs,
+        0,
+    );
+    pkgs.into_iter().collect()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
     pub name: String,
@@ -2904,6 +3108,92 @@ mod tests {
             a.macro_text.contains("\\TexCmd"),
             "missing dotted .tex macro: {}",
             a.macro_text
+        );
+    }
+
+    #[test]
+    fn loaded_packages_walks_preamble_inputs_sty_and_cls_safely() {
+        // ED-3: project-wide recursive preamble package walker covering `\input`, local `.sty`,
+        // and local `.cls` `\RequirePackage`, while skipping comments, escaped `\\`, body text,
+        // and cycles.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            concat!(
+                "\\documentclass[11pt]{myclass}\n",
+                "\\usepackage[utf8]{amsmath, graphicx}\n",
+                "\\usepackage{mystyle}\n",
+                "\\input{preamble}\n",
+                "% \\usepackage{commentedpkg}\n",
+                "\\\\usepackage{escapedpkg}\n",
+                "\\begin{document}\n",
+                "\\usepackage{bodypkg}\n",
+                "\\end{document}\n",
+            ),
+        );
+        write(
+            d.path(),
+            "myclass.cls",
+            "\\LoadClass{article}\n\\RequirePackage{booktabs}\n",
+        );
+        write(
+            d.path(),
+            "mystyle.sty",
+            "\\RequirePackage[dvipsnames]{xcolor, cleveref}\n\\RequirePackage{mystyle}\n",
+        );
+        write(
+            d.path(),
+            "preamble.tex",
+            "\\usepackage{siunitx}\n\\input{preamble}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+        let pkgs = loaded_packages(&p);
+        for want in [
+            "myclass", "article", "amsmath", "graphicx", "mystyle", "booktabs", "xcolor",
+            "cleveref", "siunitx",
+        ] {
+            assert!(
+                pkgs.iter().any(|x| x == want),
+                "expected {want} in {pkgs:?}"
+            );
+        }
+        for bad in ["commentedpkg", "escapedpkg", "bodypkg"] {
+            assert!(
+                !pkgs.iter().any(|x| x == bad),
+                "unexpected {bad} in {pkgs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loaded_packages_resolves_subimport_and_blocks_untrusted_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "leak.sty", "\\RequirePackage{secretpkg}\n");
+        write(
+            d.path(),
+            "main.tex",
+            concat!(
+                "\\documentclass{article}\n",
+                "\\subimport{pre/}{init}\n",
+                "\\usepackage{evil}\n",
+                "\\begin{document}\n\\end{document}\n",
+            ),
+        );
+        write(d.path(), "pre/init.tex", "\\subimport{nested/}{defs}\n");
+        write(d.path(), "pre/nested/defs.tex", "\\usepackage{mathtools}\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("leak.sty"), d.path().join("evil.sty"))
+            .unwrap();
+
+        let mut p = Project::open(d.path()).unwrap();
+        p.trusted = false;
+        let pkgs = loaded_packages(&p);
+        assert!(pkgs.iter().any(|x| x == "mathtools"), "{pkgs:?}");
+        assert!(
+            !pkgs.iter().any(|x| x == "secretpkg"),
+            "untrusted symlink must not be followed: {pkgs:?}"
         );
     }
 }

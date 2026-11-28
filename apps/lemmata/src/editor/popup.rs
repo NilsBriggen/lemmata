@@ -97,6 +97,7 @@ pub fn show(
     let size = font.size;
     let row_h = (size * 1.2 + 12.0).round().max(28.0);
     let rows = c.items.len().min(ROWS);
+    c.top = c.top.min(c.items.len().saturating_sub(rows));
     let screen = ctx.content_rect();
     let list_pad = 4.0;
     let list_h = rows as f32 * row_h + list_pad * 2.0 + 2.0;
@@ -105,21 +106,24 @@ pub fn show(
         .get(c.selected)
         .is_some_and(|(it, _)| it.info.is_some() || it.preview.is_some());
     let est_h = list_h + if has_info { 42.0 } else { 0.0 };
-    // Below the line, or above it when there is no room.
+    // Below the line, or above it anchored at LEFT_BOTTOM so tall info footers never cover the line (`BUG-110`).
     let below = anchor.y + line_h + 4.0 + est_h <= screen.bottom();
-    let top_left = if below {
-        pos2(anchor.x - 4.0, anchor.y + line_h + 4.0)
+    let (pivot, pos) = if below {
+        (
+            Align2::LEFT_TOP,
+            pos2(anchor.x - 4.0, anchor.y + line_h + 4.0),
+        )
     } else {
-        pos2(anchor.x - 4.0, anchor.y - est_h - 4.0)
+        (Align2::LEFT_BOTTOM, pos2(anchor.x - 4.0, anchor.y - 4.0))
     };
     let mono = FontId::monospace(size);
     let mono_bold = FontId::new(size, theme::font::mono_500());
     let det_font = FontId::proportional(12.0);
-    let mut list_rect = Rect::NOTHING;
     let selected_item = c.items.get(c.selected).map(|(it, _)| it.clone());
-    egui::Area::new(egui::Id::unique("completion"))
+    let area = egui::Area::new(egui::Id::unique("completion"))
         .order(egui::Order::Tooltip)
-        .fixed_pos(top_left)
+        .pivot(pivot)
+        .fixed_pos(pos)
         .constrain_to(screen.shrink(4.0))
         .show(ctx, |ui| {
             // Width: widest of the shown rows, between 280 and 480 px (clamped to viewport).
@@ -158,7 +162,6 @@ pub fn show(
                     list.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::ListBox, true, "Suggestions")
                     });
-                    list_rect = rect;
                     let clip = rect;
                     for (k, i) in (c.top..(c.top + rows).min(c.items.len())).enumerate() {
                         let (it, hits) = &c.items[i];
@@ -302,6 +305,81 @@ pub fn show(
                     }
                 });
         });
-    c.rect = list_rect;
+    c.rect = area.response.rect;
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::complete::{Apply, Item, Kind};
+
+    #[test]
+    fn bug110_above_anchor_popup_stays_above_line_with_tall_footer() {
+        // When opened above the active line (`!below`), `Align2::LEFT_BOTTOM` must keep the
+        // popup's bottom edge at or above `anchor.y - 4.0` even with a tall multi-line footer.
+        let item = Item {
+            label: "\\section".into(),
+            display: None,
+            detail: None,
+            info: Some(
+                "Line 1 of documentation\nLine 2 of documentation\nLine 3 of documentation\n\
+                 Line 4 of documentation\nLine 5 of documentation\nLine 6 of documentation"
+                    .into(),
+            ),
+            preview: None,
+            kind: Kind::Function,
+            boost: 0,
+            apply: Apply::Text("\\section".into()),
+            pkg: None,
+            from: 0,
+            to: 0,
+        };
+        let comp = Completion {
+            items: vec![(item, vec![0, 1])],
+            selected: 0,
+            explicit: true,
+            key: (0, 0, 0),
+            top: 99, // also exercises defensive `c.top` clamping
+            scrolled: 0.0,
+            rect: Rect::NOTHING,
+        };
+        let anchor = pos2(40.0, 320.0);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([500.0, 360.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, c: &mut Completion| {
+                    let mut no_glyph = |_: &Ui, _: &str, _: Pos2, _: f32| 0.0;
+                    let mut render_info = |ui: &mut Ui, it: &Item| {
+                        if let Some(txt) = &it.info {
+                            ui.label(txt);
+                        }
+                    };
+                    show(
+                        ui.ctx(),
+                        &p,
+                        &FontId::monospace(14.0),
+                        anchor,
+                        20.0,
+                        c,
+                        &mut no_glyph,
+                        &mut render_info,
+                    );
+                },
+                comp,
+            );
+        h.run_steps(3);
+        let r = h.state().rect;
+        assert!(r.height() > 100.0, "expected tall popup with footer: {r:?}");
+        assert!(
+            r.bottom() <= anchor.y - 4.0 + 1.0,
+            "above-anchor popup overlapped active line: rect={r:?}, anchor={anchor:?}"
+        );
+        assert_eq!(h.state().top, 0);
+    }
 }

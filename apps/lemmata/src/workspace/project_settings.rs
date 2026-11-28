@@ -99,7 +99,12 @@ impl Workspace {
         let mut config = self.info.config.clone();
         config.main.get_or_insert_with(|| self.info.main.clone());
         let timeout = config.timeout_secs.to_string();
-        let chapters = lemmata_env::fs::read_text(self.info.root.join(&self.info.main))
+        // Prefer the open (possibly unsaved) main editor buffer over stale disk text (`BUG-082`).
+        let chapters = self
+            .editors
+            .get(&self.info.main)
+            .map(|ed| ed.doc.text())
+            .or_else(|| lemmata_env::fs::read_text(self.info.root.join(&self.info.main)).ok())
             .map(|t| lemmata_project::included_chapters(&t))
             .unwrap_or_default();
         self.project_settings = Some(ProjectSettings {
@@ -150,20 +155,20 @@ impl Workspace {
         let trust = d.trusted || grants_shell_escape_trust(&config, trusted, was_on);
         let trust_changed = trust != trusted;
         let main_changed = config.main.as_deref() != Some(self.info.main.as_str());
-        self.after_saving(backend, settings, move |_, b| {
-            Workspace::job(
+        self.after_saving(backend, settings, move |ws, b| {
+            // Serialize through `write_config_with` so concurrent `update_config` writes cannot
+            // race on `lemmata.toml` or clobber `ws.info` (`BUG-082`).
+            ws.write_config_with(
                 b,
-                move |s| s.set_config(config),
-                move |ws, b, r| match r {
+                config,
+                Some(Box::new(move |ws, b, r| match r {
                     Ok(info) => {
                         ws.project_settings = None;
                         ws.project_settings_saved = true;
                         ws.checks.grammar.ignored =
                             info.config.grammar_ignore.iter().cloned().collect();
                         ws.checks.grammar.generation += 1;
-                        ws.info = info;
-                        ws.tree_rows = None;
-                        ws.refresh_analysis(b);
+                        ws.on_info(b, Ok(info));
                         if main_changed {
                             let main = ws.info.main.clone();
                             ws.open_file(b, &main);
@@ -184,7 +189,7 @@ impl Workspace {
                         }
                         ws.notice(msg, Tone::Error);
                     }
-                },
+                })),
             );
         });
     }
@@ -712,6 +717,81 @@ mod tests {
         assert!(
             !toml.contains("bib ="),
             "BD-1: saving Tectonic Project Settings must omit Bib::Auto from lemmata.toml: {toml}"
+        );
+    }
+
+    #[test]
+    fn open_project_settings_reads_dirty_main_buffer_and_save_serializes_with_write_config() {
+        // BUG-082: open_project_settings_on reads the dirty main editor buffer for `\include`
+        // chapters, and save_project_settings serializes behind in-flight `write_config` writes.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("thesis");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\include{ch1}\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        // Edit `main.tex` in memory without saving to disk.
+        let dirty = "\\documentclass{article}\n\\begin{document}\n\\include{ch1}\n\\include{ch2_unsaved}\n\\end{document}\n";
+        ws.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new(dirty, true),
+        );
+        ws.open_project_settings();
+        assert_eq!(
+            ws.project_settings.as_ref().unwrap().chapters,
+            vec!["ch1".to_owned(), "ch2_unsaved".to_owned()],
+            "open_project_settings_on must inspect the dirty main editor buffer"
+        );
+
+        // Start a concurrent `update_config` write so `config_writing == true`, then save
+        // Project Settings; the Project Settings write must queue cleanly instead of racing.
+        ws.update_config(&backend, |c| c.words.push("lemmata".into()));
+        assert!(ws.config_writing);
+        ws.project_settings.as_mut().unwrap().config.engine = Engine::Xelatex;
+        let mut settings = Settings::default();
+        ws.save_project_settings(&backend, &mut settings);
+        // Drain `after_writes` immediately (no dirty buffers tracked in `ws.buffers`).
+        for then in std::mem::take(&mut ws.after_writes) {
+            then(&mut ws, &backend);
+        }
+        assert!(
+            !ws.config_queued.is_empty(),
+            "save_project_settings must queue behind in-flight write_config"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ws.project_settings_saved || ws.config_writing || !ws.config_queued.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out draining serialized config writes"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ws.info.config.engine, Engine::Xelatex);
+        let toml = std::fs::read_to_string(proj.join("lemmata.toml")).unwrap();
+        assert!(
+            toml.contains("engine = \"xelatex\""),
+            "serialized Project Settings write must land last: {toml}"
         );
     }
 }

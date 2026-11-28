@@ -136,11 +136,17 @@ impl Shell {
         }
     }
 
-    /// Whether the main file loads `package` (directly or via a list).
+    /// Whether the project preamble loads `package` (directly, via `\input`/`.sty`/`.cls`, or
+    /// implicitly via `beamer` -> `graphicx`, `ED-3`).
     pub fn has_package(&self, package: String) -> CmdResult<bool> {
         let p = project(self)?;
         let text = lemmata_env::fs::read_text(p.main_abs()).map_err(err)?;
-        Ok(text_has_package(&text, &package))
+        if text_has_package(&text, &package) {
+            return Ok(true);
+        }
+        let loaded = lemmata_project::loaded_packages(&p);
+        Ok(loaded.iter().any(|pkg| pkg == &package)
+            || (package == "graphicx" && loaded.iter().any(|pkg| pkg == "beamer")))
     }
 }
 
@@ -283,6 +289,51 @@ mod tests {
             "graphicx"
         ));
         assert!(!text_has_package("\\usepackage{graphicx}\n", ""));
+    }
+
+    /// ED-3: `Shell::has_package` follows `\input` / `.sty` / `.cls` and preserves `beamer` -> `graphicx`.
+    #[test]
+    fn shell_has_package_follows_inputs_sty_cls_and_beamer() {
+        let proj = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(proj.path()).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            concat!(
+                "\\documentclass{myclass}\n",
+                "\\input{preamble}\n",
+                "\\usepackage{mystyle}\n",
+                "\\begin{document}\nHi\n\\end{document}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("preamble.tex"), "\\usepackage{booktabs}\n").unwrap();
+        std::fs::write(root.join("mystyle.sty"), "\\RequirePackage{siunitx}\n").unwrap();
+        std::fs::write(
+            root.join("myclass.cls"),
+            "\\LoadClass{beamer}\n\\RequirePackage{xcolor}\n",
+        )
+        .unwrap();
+
+        let shell = crate::Shell::new(
+            crate::Dirs {
+                resources: data.path().into(),
+                data: data.path().into(),
+                cache: data.path().into(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), true)
+            .unwrap();
+
+        assert!(shell.has_package("booktabs".into()).unwrap());
+        assert!(shell.has_package("siunitx".into()).unwrap());
+        assert!(shell.has_package("xcolor".into()).unwrap());
+        assert!(shell.has_package("graphicx".into()).unwrap());
+        assert!(!shell.has_package("minted".into()).unwrap());
+        assert!(!shell.has_package(String::new()).unwrap());
     }
 
     /// BUG-131: `unique()` skips broken symlinks and concurrent `save_pasted_image` calls never collide.

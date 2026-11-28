@@ -130,7 +130,10 @@ impl ChangeSet {
         let mut merged: Vec<Change> = Vec::with_capacity(changes.len());
         for c in changes {
             match merged.last_mut() {
-                Some(prev) if c.from < prev.to => {
+                Some(prev)
+                    if c.from < prev.to
+                        || (c.from == prev.to && prev.from == prev.to && c.from == c.to) =>
+                {
                     prev.to = prev.to.max(c.to);
                     prev.insert.push_str(&c.insert);
                 }
@@ -414,6 +417,7 @@ impl Doc {
         if changes.is_empty() {
             return;
         }
+        let before = self.selection.clone();
         let ranges = self
             .selection
             .ranges
@@ -425,8 +429,9 @@ impl Doc {
         lsp_record(&self.rope, &mut self.lsp_edits, &changes);
         let inverse = changes.apply(&mut self.rope);
         self.journal.push(changes.clone());
-        self.selection = sel;
+        self.selection = clamp(sel, self.rope.len_chars());
         self.version += 1;
+        self.redo.clear();
         match self.undo.last_mut() {
             Some(step) => {
                 step.inverses.insert(0, inverse);
@@ -436,7 +441,7 @@ impl Doc {
             None => self.undo.push(Step {
                 inverses: vec![inverse],
                 redos: vec![changes],
-                before: self.selection.clone(),
+                before,
                 after: self.selection.clone(),
             }),
         }
@@ -562,23 +567,123 @@ impl Doc {
         &self,
         mut f: impl FnMut(&Doc, Range) -> (Vec<Change>, Range),
     ) -> (ChangeSet, Selection) {
-        let mut all = Vec::new();
-        let mut ranges = Vec::with_capacity(self.selection.ranges.len());
-        let mut shift: isize = 0;
-        for &r in &self.selection.ranges {
+        let mut tagged: Vec<(usize, usize, Change)> = Vec::new();
+        let mut per_range = Vec::with_capacity(self.selection.ranges.len());
+        for (ri, &r) in self.selection.ranges.iter().enumerate() {
             let (changes, nr) = f(self, r);
-            let own: isize = changes.iter().map(Change::delta).sum();
-            // Changes of earlier ranges moved this range by `shift`.
-            let mv = |p: usize| (p as isize + shift).max(0) as usize;
-            ranges.push(Range::new(mv(nr.anchor), mv(nr.head)));
-            shift += own;
-            all.extend(changes);
+            let own = ChangeSet::new(changes);
+            for (ci, c) in own.0.iter().enumerate() {
+                tagged.push((ri, ci, c.clone()));
+            }
+            per_range.push((own, nr));
         }
-        (
-            ChangeSet::new(all),
-            Selection::normalized(ranges, self.selection.main),
-        )
+        tagged.sort_by_key(|(_, _, c)| (c.from, c.to));
+        let mut merged: Vec<Change> = Vec::with_capacity(tagged.len());
+        // `(range_idx, own_change_idx, merged_idx, char_prefix_in_merged, inserted_chars)`
+        let mut merged_slices: Vec<(usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(tagged.len());
+        for (ri, ci, c) in tagged {
+            let ins_len = c.insert.chars().count();
+            match merged.last_mut() {
+                Some(prev)
+                    if c.from < prev.to
+                        || (c.from == prev.to && prev.from == prev.to && c.from == c.to) =>
+                {
+                    let prefix = prev.insert.chars().count();
+                    prev.to = prev.to.max(c.to);
+                    prev.insert.push_str(&c.insert);
+                    merged_slices.push((ri, ci, merged.len() - 1, prefix, ins_len));
+                }
+                _ => {
+                    let mi = merged.len();
+                    merged.push(c);
+                    merged_slices.push((ri, ci, mi, 0, ins_len));
+                }
+            }
+        }
+        let cs = ChangeSet(merged);
+        let mut cs_starts = Vec::with_capacity(cs.0.len());
+        let mut shift: isize = 0;
+        for m in &cs.0 {
+            cs_starts.push((m.from as isize + shift) as usize);
+            shift += m.delta();
+        }
+        let mut own_starts: Vec<Vec<usize>> = per_range
+            .iter()
+            .map(|(own, _)| vec![0; own.0.len()])
+            .collect();
+        for &(ri, ci, mi, prefix, _) in &merged_slices {
+            own_starts[ri][ci] = cs_starts[mi] + prefix;
+        }
+        let ranges = per_range
+            .into_iter()
+            .enumerate()
+            .map(|(ri, (own, nr))| {
+                Range::new(
+                    map_own_pos(&own, &own_starts[ri], &cs, &merged_slices, ri, nr.anchor),
+                    map_own_pos(&own, &own_starts[ri], &cs, &merged_slices, ri, nr.head),
+                )
+            })
+            .collect();
+        (cs, Selection::normalized(ranges, self.selection.main))
     }
+}
+
+/// Translates `p` from post-`own` coordinates into post-`cs` coordinates (where `cs` is the
+/// merged `ChangeSet` containing `own` and all sibling ranges' changes, `BUG-037`).
+fn map_own_pos(
+    own: &ChangeSet,
+    own_starts: &[usize],
+    cs: &ChangeSet,
+    merged_slices: &[(usize, usize, usize, usize, usize)],
+    ri: usize,
+    p: usize,
+) -> usize {
+    let map_orig = |orig: usize| -> usize {
+        let mut shift: isize = 0;
+        for (mi, m) in cs.0.iter().enumerate() {
+            let m_start = (m.from as isize + shift) as usize;
+            if m.from == m.to {
+                if orig < m.from {
+                    break;
+                }
+                if orig == m.from {
+                    let before_ri: usize = merged_slices
+                        .iter()
+                        .filter(|&&(e_ri, _, e_mi, _, _)| e_mi == mi && e_ri < ri)
+                        .map(|&(_, _, _, _, len)| len)
+                        .sum();
+                    return m_start + before_ri;
+                }
+            } else {
+                if orig <= m.from {
+                    break;
+                }
+                if orig < m.to {
+                    return m_start;
+                }
+            }
+            shift += m.delta();
+        }
+        (orig as isize + shift) as usize
+    };
+    let mut shift: isize = 0;
+    for (c, &cs_start) in own.0.iter().zip(own_starts) {
+        let start = (c.from as isize + shift) as usize;
+        let inserted = c.insert.chars().count();
+        let end = start + inserted;
+        if p < start {
+            let orig = (p as isize - shift).max(0) as usize;
+            return map_orig(orig);
+        }
+        if p <= end {
+            let off = p - start;
+            return cs_start + off;
+        }
+        shift += c.delta();
+    }
+    let orig = (p as isize - shift).max(0) as usize;
+    map_orig(orig)
 }
 
 fn clamp(mut s: Selection, len: usize) -> Selection {
@@ -826,5 +931,98 @@ mod tests {
         d.selection = Selection::cursor(keep_pos);
         d.replace_all("LINE 1\nkeep me\nLINE 3\n");
         assert_eq!(d.line_of(d.selection.main().head), 1);
+    }
+
+    #[test]
+    fn same_offset_pure_insertions_merge_and_map_correctly() {
+        // BUG-042: adjacent pure insertions at the same offset merge so map(5, 1) accounts for both.
+        let cs = ChangeSet::new(vec![Change::insert(5, "a"), Change::insert(5, "b")]);
+        assert_eq!(cs.0.len(), 1);
+        assert_eq!(cs.0[0], Change::insert(5, "ab"));
+        assert_eq!(cs.map(5, -1), 5);
+        assert_eq!(cs.map(5, 1), 7);
+        assert_eq!(cs.map(6, 1), 8);
+    }
+
+    #[test]
+    fn change_by_range_maps_third_cursor_after_overlapping_deletions() {
+        // BUG-037: 3 cursors in `"hello world"` at 2, 4, 11 pressing Ctrl+Backspace:
+        // ranges 0..2 and 0..4 merge into 0..4 (delta -4, not -6), so cursor 3 lands at 2.
+        let mut d = doc("hello world", &[(2, 2), (4, 4), (11, 11)]);
+        crate::editor::commands::delete_group_backward(&mut d);
+        assert_eq!(d.text(), "o ");
+        assert_eq!(d.selection.ranges, vec![Range::cursor(0), Range::cursor(2)]);
+
+        // Overlapping forward deletions at 1, 3 and a third at 6.
+        let mut d = doc("hello world", &[(1, 1), (3, 3), (6, 6)]);
+        crate::editor::commands::delete_group_forward(&mut d);
+        assert_eq!(d.text(), "h ");
+        assert_eq!(d.selection.ranges, vec![Range::cursor(1), Range::cursor(2)]);
+
+        // BUG-037: touching ranges `"ab%cd"` (`r1 = 0..3` wraps with `(` `)`, emitting pure
+        // insertion at `3..3`; `r2 = 3..5` is in `%` comment and replaces `3..5` with `(`).
+        let mut d = doc("ab%cd", &[(0, 3), (3, 5)]);
+        assert!(crate::editor::commands::close_brackets_input(&mut d, '('));
+        assert_eq!(d.text(), "(ab%)(");
+        assert_eq!(d.selection.ranges, vec![Range::new(1, 4), Range::cursor(6)]);
+
+        // Same touching layout with both `off == 0` (anchor) and `off > 0` (head) inside `r2`'s replacement.
+        let d = doc("ab%cd", &[(0, 3), (3, 5)]);
+        let (cs, sel) = d.change_by_range(|_, r| {
+            if r.from() == 0 {
+                (
+                    vec![Change::insert(0, "("), Change::insert(3, ")")],
+                    Range::new(1, 4),
+                )
+            } else {
+                (
+                    vec![Change {
+                        from: 3,
+                        to: 5,
+                        insert: "(".into(),
+                    }],
+                    Range::new(3, 4),
+                )
+            }
+        });
+        assert_eq!(cs.0.len(), 3);
+        assert_eq!(sel.ranges, vec![Range::new(1, 4), Range::new(5, 6)]);
+
+        // Same-offset merged pure insertions from two ranges with interior cursor offsets:
+        // `r1` inserts `"AA"` at 3 (cursor at `off = 1`), `r2` inserts `"BB"` at 3 (cursor at `off = 1`).
+        let mut d = doc("abcdef", &[(0, 3), (3, 6)]);
+        let (cs, sel) = d.change_by_range(|_, r| {
+            if r.from() == 0 {
+                (vec![Change::insert(3, "AA")], Range::cursor(4))
+            } else {
+                (vec![Change::insert(3, "BB")], Range::cursor(4))
+            }
+        });
+        d.apply(cs, sel, EditKind::Other);
+        assert_eq!(d.text(), "abcAABBdef");
+        assert_eq!(d.selection.ranges, vec![Range::cursor(4), Range::cursor(6)]);
+    }
+
+    #[test]
+    fn apply_merged_preserves_pre_edit_selection_clamps_and_clears_redo() {
+        // BUG-043: empty undo stack captures pre-edit `before`, clamps `sel`, and clears `redo`.
+        let mut d = doc("hello world", &[(5, 5)]);
+        d.apply_merged(ChangeSet::new(vec![Change::delete(0, 11)]));
+        assert_eq!(d.text(), "");
+        assert_eq!(d.selection.main(), Range::cursor(0));
+        assert!(d.undo());
+        assert_eq!(d.text(), "hello world");
+        assert_eq!(d.selection.main(), Range::cursor(5));
+
+        // After an undo (so `redo` is populated), `apply_merged` must clear `redo`.
+        let mut d = doc("abc", &[(0, 0)]);
+        type_text(&mut d, "X");
+        d.break_group();
+        type_text(&mut d, "Y");
+        assert!(d.undo());
+        assert_eq!(d.text(), "Xabc");
+        d.apply_merged(ChangeSet::new(vec![Change::insert(4, "Z")]));
+        assert_eq!(d.text(), "XabcZ");
+        assert!(!d.redo(), "apply_merged must clear redo stack");
     }
 }

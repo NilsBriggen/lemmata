@@ -1145,6 +1145,15 @@ fn show_app_section(
                 None,
                 &mut s.line_numbers,
                 "Line numbers",
+                false,
+            );
+            changed |= setting_switch(
+                ui,
+                p,
+                "Continue \\item on Enter",
+                Some("Insert a new \\item when pressing Enter inside a list."),
+                &mut s.auto_item,
+                "Insert a new item when pressing Enter inside a list",
                 true,
             );
         }

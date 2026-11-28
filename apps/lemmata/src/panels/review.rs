@@ -32,50 +32,62 @@ pub struct Thread {
     pub replies: Vec<Reply>,
 }
 
-/// Threads from the file, and whether damaged ones were skipped (writing back would lose them).
-/// None when the file isn't JSON at all.
+/// Threads from the file, and whether damaged ones (or damaged replies) were skipped (writing
+/// back would lose them). None when the file isn't valid JSON or lacks a `"threads"` array.
 pub fn parse(json: &str) -> Option<(Vec<Thread>, bool)> {
     let data = serde_json::from_str::<Value>(json).ok()?;
     let list = match &data {
-        Value::Array(a) => a.clone(),
-        v => v
-            .get("threads")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+        Value::Array(a) => a,
+        Value::Object(map) => map.get("threads")?.as_array()?,
+        _ => return None,
     };
-    let threads: Vec<Thread> = list
-        .iter()
-        .filter_map(|t| {
-            Some(Thread {
-                id: t.get("id")?.as_str()?.to_owned(),
-                file: t.get("file")?.as_str()?.to_owned(),
-                body: t.get("body")?.as_str()?.to_owned(),
-                line: t
-                    .get("line")
-                    .and_then(Value::as_i64)
-                    .filter(|l| *l > 0)
-                    .unwrap_or(1) as usize,
-                quote: t
-                    .get("quote")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                created: t.get("created").and_then(Value::as_f64).unwrap_or(0.0),
-                resolved: t.get("resolved").and_then(Value::as_bool) == Some(true),
-                replies: t
-                    .get("replies")
-                    .and_then(Value::as_array)
-                    .map(|r| {
-                        r.iter()
-                            .filter_map(|r| serde_json::from_value(r.clone()).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            })
-        })
-        .collect();
-    let skipped = threads.len() < list.len();
+    let mut skipped = false;
+    let mut threads = Vec::with_capacity(list.len());
+    for t in list {
+        let (Some(id), Some(file), Some(body)) = (
+            t.get("id").and_then(Value::as_str),
+            t.get("file").and_then(Value::as_str),
+            t.get("body").and_then(Value::as_str),
+        ) else {
+            skipped = true;
+            continue;
+        };
+        let replies = match t.get("replies") {
+            None => Vec::new(),
+            Some(Value::Array(raw)) => {
+                let parsed: Vec<Reply> = raw
+                    .iter()
+                    .filter_map(|r| serde_json::from_value(r.clone()).ok())
+                    .collect();
+                if parsed.len() < raw.len() {
+                    skipped = true;
+                }
+                parsed
+            }
+            Some(_) => {
+                skipped = true;
+                Vec::new()
+            }
+        };
+        threads.push(Thread {
+            id: id.to_owned(),
+            file: file.to_owned(),
+            body: body.to_owned(),
+            line: t
+                .get("line")
+                .and_then(Value::as_i64)
+                .filter(|l| *l > 0)
+                .unwrap_or(1) as usize,
+            quote: t
+                .get("quote")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            created: t.get("created").and_then(Value::as_f64).unwrap_or(0.0),
+            resolved: t.get("resolved").and_then(Value::as_bool) == Some(true),
+            replies,
+        });
+    }
     Some((threads, skipped))
 }
 
@@ -678,5 +690,51 @@ mod tests {
         // Overlapping copies (they share the middle ä), in chars, not bytes.
         assert_eq!(locate("ää\nä\nä", 2, "ä\nä"), Some((3, 6, 2)));
         assert_eq!(locate("ää\nä\nä", 1, "ä\nä"), Some((1, 4, 1)));
+    }
+
+    #[test]
+    fn rejects_missing_or_non_array_threads_and_flags_malformed_replies() {
+        // BUG-073: missing or non-array "threads" and non-container roots must return None
+        // rather than Some((vec![], false)) so callers never overwrite damaged files.
+        assert_eq!(parse("{}"), None);
+        assert_eq!(parse(r#"{"version":1}"#), None);
+        assert_eq!(parse(r#"{"threads":null}"#), None);
+        assert_eq!(parse(r#"{"threads":{}}"#), None);
+        assert_eq!(parse(r#"{"threads":"corrupt"}"#), None);
+        assert_eq!(parse(r#"{"threads":42}"#), None);
+        assert_eq!(parse("null"), None);
+        assert_eq!(parse("42"), None);
+        assert_eq!(parse("\"hello\""), None);
+
+        // Legitimate empty lists still parse cleanly with skipped == false.
+        assert_eq!(
+            parse(r#"{"version":1,"threads":[]}"#),
+            Some((vec![], false))
+        );
+        assert_eq!(parse("[]"), Some((vec![], false)));
+
+        // Malformed replies inside an otherwise valid thread must set skipped == true.
+        let (threads, skipped) = parse(
+            r#"{"threads":[{"id":"a","file":"main.tex","body":"check","replies":[{"body":"good","created":1.0},{"body":123},{"missing_body":true}]}]}"#,
+        )
+        .unwrap();
+        assert!(skipped, "dropped replies must set skipped = true");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(
+            threads[0].replies,
+            vec![Reply {
+                body: "good".into(),
+                created: 1.0,
+            }]
+        );
+
+        // Non-array "replies" field on a thread must also set skipped == true.
+        let (threads, skipped) = parse(
+            r#"{"threads":[{"id":"a","file":"main.tex","body":"check","replies":"corrupt"}]}"#,
+        )
+        .unwrap();
+        assert!(skipped, "non-array replies must set skipped = true");
+        assert_eq!(threads.len(), 1);
+        assert!(threads[0].replies.is_empty());
     }
 }

@@ -2304,6 +2304,8 @@ pub fn menus(
                             _ => {
                                 if let Some((e, _)) = ENGINES.iter().find(|(_, l)| *l == label) {
                                     let e = *e;
+                                    // Keep `c.bib` unmutated on Tectonic selection (BUG-081 / EGM-M3):
+                                    // Tectonic uses BibTeX internally without clobbering `lemmata.toml`.
                                     ws.set_config(backend, settings, |c| c.engine = e);
                                 }
                             }
@@ -2716,6 +2718,50 @@ mod tests {
         assert_eq!(
             tabs_to_the_right(&s(&["a.tex", "b.tex", "c.tex"]), "b.tex"),
             &s(&["c.tex"])[..]
+        );
+    }
+
+    #[test]
+    fn compile_menu_tectonic_selection_does_not_mutate_config_bib() {
+        // BUG-081 / EGM-M3: switching compiler to Tectonic via Menu::Compile updates only
+        // `config.engine` and leaves `config.bib` (Auto or Biber) unmutated.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("lemmata.toml"), "bib = \"biber\"\n").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+        assert_eq!(ws.info.config.bib, lemmata_project::Bib::Biber);
+
+        let (e, _) = super::ENGINES
+            .iter()
+            .find(|(_, l)| *l == "Tectonic")
+            .copied()
+            .unwrap();
+        ws.set_config(&backend, &settings, |c| c.engine = e);
+        assert_eq!(ws.info.config.engine, lemmata_project::Engine::Tectonic);
+        assert_eq!(
+            ws.info.config.bib,
+            lemmata_project::Bib::Biber,
+            "BUG-081: selecting Tectonic must not mutate Config.bib"
         );
     }
 }

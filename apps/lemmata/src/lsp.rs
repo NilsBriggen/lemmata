@@ -23,6 +23,8 @@ pub struct CompletionItem {
     pub insert_text: Option<String>,
     pub filter_text: Option<String>,
     pub kind: Option<u64>,
+    /// True when LSP `insertTextFormat == 2` (Snippet, `ED-4`).
+    pub is_snippet: bool,
 }
 
 /// A live diagnostic from texlab: 1-based line, optional 0-based UTF-16 column span, severity, message.
@@ -84,6 +86,7 @@ pub enum Answer {
         path: String,
         head: usize,
         from: usize,
+        is_incomplete: bool,
         items: Vec<CompletionItem>,
     },
     Hover {
@@ -121,6 +124,10 @@ pub struct Lsp {
     pub generation: Option<u64>,
     next_id: i64,
     pending: HashMap<i64, (Pending, std::time::Instant)>,
+    /// In-flight completion request id, cancelled via `$/cancelRequest` if superseded (`ED-4`).
+    active_complete: Option<i64>,
+    /// In-flight hover request id, cancelled via `$/cancelRequest` if superseded (`ED-4`).
+    active_hover: Option<i64>,
     /// Open documents and the editor version texlab last saw.
     opened: HashMap<String, (i64, u64)>,
     root: String,
@@ -304,6 +311,8 @@ impl Lsp {
             generation: None,
             next_id: 1,
             pending: HashMap::new(),
+            active_complete: None,
+            active_hover: None,
             opened: HashMap::new(),
             root: root.to_owned(),
             incremental: false,
@@ -332,7 +341,15 @@ impl Lsp {
             .collect();
         stale
             .into_iter()
-            .filter_map(|id| self.pending.remove(&id).map(|(what, _)| what))
+            .filter_map(|id| {
+                if self.active_complete == Some(id) {
+                    self.active_complete = None;
+                }
+                if self.active_hover == Some(id) {
+                    self.active_hover = None;
+                }
+                self.pending.remove(&id).map(|(what, _)| what)
+            })
             .collect()
     }
 
@@ -342,6 +359,8 @@ impl Lsp {
         self.opened.clear();
         self.diagnostics.clear();
         self.pending.clear();
+        self.active_complete = None;
+        self.active_hover = None;
         self.incremental = false;
         let root = to_uri(&self.root, "");
         let root = root.trim_end_matches('/').to_owned();
@@ -354,7 +373,7 @@ impl Lsp {
                 "capabilities": {
                     "textDocument": {
                         "synchronization": { "didSave": false },
-                        "completion": { "completionItem": { "snippetSupport": false, "documentationFormat": ["plaintext", "markdown"] } },
+                        "completion": { "completionItem": { "snippetSupport": true, "documentationFormat": ["plaintext", "markdown"] } },
                         "hover": { "contentFormat": ["plaintext", "markdown"] },
                         "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix"] } } },
                         "definition": {},
@@ -441,19 +460,29 @@ impl Lsp {
         utf16: usize,
         head: usize,
         from: usize,
-    ) -> Option<String> {
-        (self.state == State::Ready && self.opened.contains_key(path)).then(|| {
-            let p = self.position(path, line, utf16);
-            self.request(
-                "textDocument/completion",
-                p,
-                Pending::Complete {
-                    path: path.into(),
-                    head,
-                    from,
-                },
-            )
-        })
+    ) -> Vec<String> {
+        if self.state != State::Ready || !self.opened.contains_key(path) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(old_id) = self.active_complete.take()
+            && self.pending.remove(&old_id).is_some()
+        {
+            out.push(Self::notify("$/cancelRequest", json!({ "id": old_id })));
+        }
+        let id = self.next_id;
+        let p = self.position(path, line, utf16);
+        out.push(self.request(
+            "textDocument/completion",
+            p,
+            Pending::Complete {
+                path: path.into(),
+                head,
+                from,
+            },
+        ));
+        self.active_complete = Some(id);
+        out
     }
 
     pub fn hover(
@@ -463,20 +492,30 @@ impl Lsp {
         line: usize,
         utf16: usize,
         col: usize,
-    ) -> Option<String> {
-        (self.state == State::Ready && self.opened.contains_key(path)).then(|| {
-            let p = self.position(path, line, utf16);
-            self.request(
-                "textDocument/hover",
-                p,
-                Pending::Hover {
-                    path: path.into(),
-                    version,
-                    line,
-                    col,
-                },
-            )
-        })
+    ) -> Vec<String> {
+        if self.state != State::Ready || !self.opened.contains_key(path) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(old_id) = self.active_hover.take()
+            && self.pending.remove(&old_id).is_some()
+        {
+            out.push(Self::notify("$/cancelRequest", json!({ "id": old_id })));
+        }
+        let id = self.next_id;
+        let p = self.position(path, line, utf16);
+        out.push(self.request(
+            "textDocument/hover",
+            p,
+            Pending::Hover {
+                path: path.into(),
+                version,
+                line,
+                col,
+            },
+        ));
+        self.active_hover = Some(id);
+        out
     }
 
     pub fn code_actions(
@@ -607,6 +646,12 @@ impl Lsp {
         let Some((what, _)) = self.pending.remove(&id) else {
             return (None, Vec::new());
         };
+        if self.active_complete == Some(id) {
+            self.active_complete = None;
+        }
+        if self.active_hover == Some(id) {
+            self.active_hover = None;
+        }
         let result = &msg["result"];
         match what {
             Pending::Initialize => {
@@ -624,6 +669,10 @@ impl Lsp {
                 )
             }
             Pending::Complete { path, head, from } => {
+                let is_incomplete = result
+                    .get("isIncomplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let list = result.get("items").unwrap_or(result);
                 let items = list
                     .as_array()
@@ -658,6 +707,7 @@ impl Lsp {
                                     .map(str::to_owned);
                                 let filter_text = i["filterText"].as_str().map(str::to_owned);
                                 let kind = i["kind"].as_u64();
+                                let is_snippet = i["insertTextFormat"].as_u64() == Some(2);
                                 Some(CompletionItem {
                                     label,
                                     detail,
@@ -665,6 +715,7 @@ impl Lsp {
                                     insert_text,
                                     filter_text,
                                     kind,
+                                    is_snippet,
                                 })
                             })
                             .collect()
@@ -675,6 +726,7 @@ impl Lsp {
                         path,
                         head,
                         from,
+                        is_incomplete,
                         items,
                     }),
                     Vec::new(),
@@ -999,18 +1051,28 @@ mod tests {
     #[test]
     fn reads_completions_and_locations() {
         let mut l = Lsp::new("/p");
-        l.initialize();
+        let init = l.initialize();
+        assert!(init.contains("\"snippetSupport\":true"));
         l.on_message(r#"{"id":1,"result":{}}"#);
         let text = || "\\sec".to_string();
         l.sync(&[("main.tex".into(), 1, &text, None)]);
-        l.complete("main.tex", 0, 4, 4, 1).unwrap();
-        let (a, _) = l.on_message(r#"{"id":2,"result":{"isIncomplete":true,"items":[{"label":"section","detail":"built-in"},{"label":"sectionmark"}]}}"#);
-        let Some(Answer::Completion { items, from, .. }) = a else {
+        assert_eq!(l.complete("main.tex", 0, 4, 4, 1).len(), 1);
+        let (a, _) = l.on_message(r#"{"id":2,"result":{"isIncomplete":true,"items":[{"label":"section","detail":"built-in","insertText":"section{${1:title}}","insertTextFormat":2},{"label":"sectionmark"}]}}"#);
+        let Some(Answer::Completion {
+            items,
+            from,
+            is_incomplete,
+            ..
+        }) = a
+        else {
             panic!()
         };
         assert_eq!(from, 1);
+        assert!(is_incomplete);
         assert_eq!(items[0].label, "section");
         assert_eq!(items[0].detail.as_deref(), Some("built-in"));
+        assert!(items[0].is_snippet);
+        assert!(!items[1].is_snippet);
         l.definition("main.tex", 0, 1).unwrap();
         let (a, _) = l.on_message(r#"{"id":3,"result":[{"uri":"file:///p/refs.bib","range":{"start":{"line":4,"character":2},"end":{"line":4,"character":5}}}]}"#);
         assert_eq!(
@@ -1025,6 +1087,61 @@ mod tests {
             r#"{"id":"x","method":"workspace/configuration","params":{"items":[{},{}]}}"#,
         );
         assert!(out[0].contains("[null,null]"));
+    }
+
+    #[test]
+    fn superseded_complete_and_hover_emit_cancel_request() {
+        // ED-4: replacing an in-flight completion or hover emits `$/cancelRequest` for the old id
+        // and drops late responses to the cancelled id.
+        let mut l = Lsp::new("/p");
+        l.initialize();
+        l.on_message(r#"{"id":1,"result":{}}"#);
+        let text = || "\\sec".to_string();
+        l.sync(&[("main.tex".into(), 1, &text, None)]);
+
+        let first = l.complete("main.tex", 0, 3, 3, 1);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("\"id\":2"));
+
+        let second = l.complete("main.tex", 0, 4, 4, 1);
+        assert_eq!(second.len(), 2);
+        assert!(second[0].contains("\"method\":\"$/cancelRequest\""));
+        assert!(second[0].contains("\"id\":2"));
+        assert!(second[1].contains("\"method\":\"textDocument/completion\""));
+        assert!(second[1].contains("\"id\":3"));
+        // Late reply to cancelled id 2 is ignored.
+        assert_eq!(
+            l.on_message(r#"{"id":2,"result":{"items":[{"label":"stale"}]}}"#)
+                .0,
+            None
+        );
+        // Reply to active id 3 succeeds, and a subsequent completion emits no spurious cancel.
+        assert!(
+            l.on_message(r#"{"id":3,"result":{"items":[{"label":"fresh"}]}}"#)
+                .0
+                .is_some()
+        );
+        let third = l.complete("main.tex", 0, 4, 4, 1);
+        assert_eq!(third.len(), 1);
+
+        // Hover cancellation behaves symmetrically.
+        let h1 = l.hover("main.tex", 1, 0, 2, 2);
+        assert_eq!(h1.len(), 1);
+        let h2 = l.hover("main.tex", 1, 0, 3, 3);
+        assert_eq!(h2.len(), 2);
+        assert!(h2[0].contains("\"method\":\"$/cancelRequest\""));
+        assert!(h2[1].contains("\"method\":\"textDocument/hover\""));
+        // Late reply to cancelled hover is ignored.
+        let h1_id: i64 = serde_json::from_str::<Value>(&h1[0]).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            l.on_message(&format!(
+                r#"{{"id":{h1_id},"result":{{"contents":"old"}}}}"#
+            ))
+            .0,
+            None
+        );
     }
 
     #[test]

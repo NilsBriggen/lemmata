@@ -89,6 +89,16 @@ pub fn target_at(line: &str, offset: usize) -> Option<Target> {
     let text = &all[..end];
     let s: String = text.iter().collect();
     for m in COMMAND.captures_iter(&s) {
+        let whole = m.get(0).unwrap();
+        // Odd preceding backslashes means `\\` line break + literal text (e.g. `\\ref{a}`, `BUG-109`).
+        let bs_before = s.as_bytes()[..whole.start()]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if bs_before % 2 == 1 {
+            continue;
+        }
         let cmd = &m[1];
         let kind = if REF.is_match(cmd) && !matches!(cmd, "hyperref" | "href") {
             Kind::Ref
@@ -690,6 +700,10 @@ mod tests {
             assert_eq!(at(s), None, "{s}");
         }
         assert_eq!(name(at("50\\% \\ref{a|}")), Some("a".into()));
+        // BUG-109: `\\ref{a}` is a line break followed by literal `ref{a}`, not `\ref{a}`;
+        // `\\\ref{a}` is a line break followed by a real `\ref{a}`.
+        assert_eq!(at("\\\\ref{a|}"), None);
+        assert_eq!(name(at("\\\\\\ref{a|}")), Some("a".into()));
     }
 
     #[test]

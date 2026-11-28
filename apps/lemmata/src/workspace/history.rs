@@ -11,7 +11,7 @@ use crate::widgets::{self, Button, Kind, Size};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Rect, Stroke, Ui, pos2, vec2};
 use lemmata_history::{Change, Snapshot};
 use lemmata_shell::history::HistoryStatus;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// While the user edits, a snapshot every ten minutes.
@@ -28,6 +28,40 @@ pub struct ReviewFile {
 
 type DiffRows = Vec<(Option<usize>, String, u8)>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffCacheKey {
+    id: String,
+    path: String,
+    other: Option<String>,
+    then_len: usize,
+    then_hash: u64,
+    now_len: usize,
+    now_hash: u64,
+}
+
+fn text_fingerprint(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    (text.len(), h.finish())
+}
+
+enum UnopenedOp {
+    Reject {
+        path: String,
+        old: String,
+        keys: HashSet<String>,
+        auto_compile: bool,
+        autosave_ms: f64,
+    },
+    Write {
+        path: String,
+        text: String,
+        auto_compile: bool,
+        autosave_ms: f64,
+    },
+}
+
 pub struct History {
     pub status: Option<HistoryStatus>,
     pub snapshots: Vec<Snapshot>,
@@ -40,7 +74,9 @@ pub struct History {
     compared: Vec<Change>,
     /// A file's diff: snapshot id, path, the other snapshot (None: the current text), the texts.
     diff: Option<(String, String, Option<String>, String, String)>,
-    diff_cache: Option<(String, String, Option<String>, DiffRows)>,
+    diff_cache: Option<(DiffCacheKey, DiffRows)>,
+    /// Open editor `doc.version` last synced into `diff` when comparing against current text.
+    diff_editor_version: Option<u64>,
     #[cfg(test)]
     diff_computes: usize,
     confirm_restore: bool,
@@ -53,6 +89,9 @@ pub struct History {
     pub(crate) since: String,
     review: Option<(Snapshot, Vec<ReviewFile>)>,
     accepted: HashSet<String>,
+    /// Serialized queue of unopened-file hunk rejects / writes so rapid clicks never race (`BUG-079`).
+    unopened_ops: VecDeque<UnopenedOp>,
+    unopened_in_flight: bool,
     pub busy: Option<&'static str>,
     pdf: Option<(String, String)>,
     /// The "Save a snapshot" dialog's name, while it's open.
@@ -78,6 +117,7 @@ impl Default for History {
             compared: Vec::new(),
             diff: None,
             diff_cache: None,
+            diff_editor_version: None,
             #[cfg(test)]
             diff_computes: 0,
             confirm_restore: false,
@@ -88,6 +128,8 @@ impl Default for History {
             since: String::new(),
             review: None,
             accepted: HashSet::new(),
+            unopened_ops: VecDeque::new(),
+            unopened_in_flight: false,
             busy: None,
             pdf: None,
             label: None,
@@ -149,6 +191,8 @@ impl History {
 
     pub fn clear_viewer(&mut self) {
         self.diff = None;
+        self.diff_cache = None;
+        self.diff_editor_version = None;
         self.review = None;
     }
 
@@ -157,12 +201,19 @@ impl History {
         if let Some((_, p, _, _, _)) = &mut self.diff {
             *p = moved(p);
         }
-        if let Some((_, p, _, _)) = &mut self.diff_cache {
-            *p = moved(p);
+        if let Some((key, _)) = &mut self.diff_cache {
+            key.path = moved(&key.path);
         }
         if let Some((_, files)) = &mut self.review {
             for f in files {
                 f.path = moved(&f.path);
+            }
+        }
+        for op in &mut self.unopened_ops {
+            match op {
+                UnopenedOp::Reject { path, .. } | UnopenedOp::Write { path, .. } => {
+                    *path = moved(path);
+                }
             }
         }
     }
@@ -172,19 +223,27 @@ impl History {
             static EMPTY: DiffRows = Vec::new();
             return &EMPTY;
         };
-        let changed = self
-            .diff_cache
-            .as_ref()
-            .is_none_or(|(i, p, o, _)| i != id || p != path || o != other);
+        let (then_len, then_hash) = text_fingerprint(then);
+        let (now_len, now_hash) = text_fingerprint(now);
+        let key = DiffCacheKey {
+            id: id.clone(),
+            path: path.clone(),
+            other: other.clone(),
+            then_len,
+            then_hash,
+            now_len,
+            now_hash,
+        };
+        let changed = self.diff_cache.as_ref().is_none_or(|(k, _)| *k != key);
         if changed {
             let rows = diff_rows(then, now);
-            self.diff_cache = Some((id.clone(), path.clone(), other.clone(), rows));
+            self.diff_cache = Some((key, rows));
             #[cfg(test)]
             {
                 self.diff_computes += 1;
             }
         }
-        &self.diff_cache.as_ref().unwrap().3
+        &self.diff_cache.as_ref().unwrap().1
     }
 }
 
@@ -369,11 +428,18 @@ impl Workspace {
 
     /// Reads a file again from disk after a restore, a replace or a rename changed it. Edits made
     /// since stay unsaved, so the disk text then asks which version to keep instead of replacing them.
-    /// If the restored snapshot removed the file from disk, closes its open tab cleanly instead of
-    /// emitting a spurious read-error toast; open image/PDF viewer tabs are refreshed too.
+    /// If the restored snapshot removed the file from disk, closes clean/viewer tabs cleanly instead
+    /// of emitting a spurious read-error toast, while dirty open editors become deleted-file
+    /// conflicts so unsaved edits are never silently destroyed (`BUG-077`); open image/PDF viewer
+    /// tabs are refreshed too.
     pub(crate) fn reload(&mut self, backend: &Backend, path: &str) {
         if !self.info.root.join(path).exists() {
-            if self.editors.contains_key(path) || self.viewers.contains_key(path) {
+            if self.editors.contains_key(path) && self.buffers.is_dirty(path) {
+                self.reloading.remove(path);
+                self.buffers.conflict(path);
+                self.deleted_conflicts.insert(path.to_owned());
+                self.conflict_deferred.remove(path);
+            } else if self.editors.contains_key(path) || self.viewers.contains_key(path) {
                 self.reloading.remove(path);
                 self.deleted_conflicts.remove(path);
                 self.drop_tab(backend, path);
@@ -1046,6 +1112,7 @@ impl Workspace {
                     ws.history.diff = Some(d);
                     ws.history.restore_removes = removes;
                     ws.history.diff_cache = None;
+                    ws.history.diff_editor_version = None;
                     ws.history.confirm_restore = false;
                 },
             );
@@ -1133,6 +1200,8 @@ impl Workspace {
             });
         if back {
             self.history.diff = None;
+            self.history.diff_cache = None;
+            self.history.diff_editor_version = None;
             return;
         }
         if restore {
@@ -1145,6 +1214,8 @@ impl Workspace {
                         Ok(path) => {
                             ws.reload(b, &path);
                             ws.history.diff = None;
+                            ws.history.diff_cache = None;
+                            ws.history.diff_editor_version = None;
                             ws.history.confirm_restore = false;
                             ws.load_history(b);
                         }
@@ -1163,6 +1234,16 @@ impl Workspace {
                     .color(p.muted),
             );
             return;
+        }
+        // Keep the diff live against open-editor edits when comparing to the current version.
+        if other.is_none()
+            && let Some(ed) = self.editors.get(&path)
+            && self.history.diff_editor_version != Some(ed.doc.version)
+        {
+            if let Some((_, _, _, _, now)) = &mut self.history.diff {
+                *now = ed.doc.text();
+            }
+            self.history.diff_editor_version = Some(ed.doc.version);
         }
         let rows = self.history.diff_rows_cached();
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest));
@@ -1627,30 +1708,193 @@ impl Workspace {
                 self.history.accepted.insert(format!("{path}\0{}", h.key));
             }
         }
-        let mut files = files;
-        for (path, hs) in reject {
-            // Through the editor, so it's undoable and saved like an edit; read again first.
-            let Some(now) = self.current_text(&path) else {
-                continue;
-            };
-            let Some(f) = files.iter_mut().find(|f| f.path == path) else {
-                continue;
-            };
-            let keys: HashSet<String> = hs.iter().map(|h| h.key.clone()).collect();
-            let fresh: Vec<hunks::Hunk> = hunks::compute(&f.old, &now)
-                .into_iter()
-                .filter(|h| keys.contains(&h.key))
-                .collect();
-            let after = hunks::reject(&now, &fresh);
-            self.apply_text(backend, settings, &path, &after);
-            f.hunks = hunks::compute(&f.old, &after);
-        }
         if back {
             return;
         }
         self.history.review = Some((base, files));
+        for (path, hs) in reject {
+            self.reject_review_hunks(backend, settings, &path, &hs);
+        }
         if mark {
             self.mark_reviewed(backend, settings);
+        }
+    }
+
+    /// Rejects `hs` in `path`: through the open editor (undoable) or serialized off-thread for
+    /// unopened files so rapid clicks never read stale disk text or clobber each other (`BUG-079`).
+    fn reject_review_hunks(
+        &mut self,
+        backend: &Backend,
+        settings: &crate::store::Settings,
+        path: &str,
+        hs: &[hunks::Hunk],
+    ) {
+        let Some(old) = self
+            .history
+            .review
+            .as_ref()
+            .and_then(|(_, files)| files.iter().find(|f| f.path == path))
+            .map(|f| f.old.clone())
+        else {
+            return;
+        };
+        let keys: HashSet<String> = hs.iter().map(|h| h.key.clone()).collect();
+        if keys.is_empty() {
+            return;
+        }
+        if self.editors.contains_key(path) {
+            self.reject_in_open_editor(backend, settings, path, &old, &keys);
+            return;
+        }
+        self.history.unopened_ops.push_back(UnopenedOp::Reject {
+            path: path.to_owned(),
+            old,
+            keys,
+            auto_compile: settings.auto_compile,
+            autosave_ms: settings.autosave_ms,
+        });
+        self.pump_unopened_ops(backend);
+    }
+
+    fn reject_in_open_editor(
+        &mut self,
+        backend: &Backend,
+        settings: &crate::store::Settings,
+        path: &str,
+        old: &str,
+        keys: &HashSet<String>,
+    ) {
+        let Some(now) = self.editors.get(path).map(|e| e.doc.text()) else {
+            return;
+        };
+        let fresh: Vec<hunks::Hunk> = hunks::compute(old, &now)
+            .into_iter()
+            .filter(|h| keys.contains(&h.key))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        match hunks::try_reject(&now, &fresh) {
+            Ok(after) => {
+                self.apply_text(backend, settings, path, &after);
+                if let Some((_, files)) = &mut self.history.review
+                    && let Some(f) = files.iter_mut().find(|f| f.path == path)
+                {
+                    f.hunks = hunks::compute(&f.old, &after);
+                }
+            }
+            Err(e) => self.notice(
+                format!("Could not reject change in {path}: {e}"),
+                Tone::Error,
+            ),
+        }
+    }
+
+    fn pump_unopened_ops(&mut self, backend: &Backend) {
+        while !self.history.unopened_in_flight {
+            let Some(op) = self.history.unopened_ops.pop_front() else {
+                if self.history.busy == Some("reject") {
+                    self.history.busy = None;
+                }
+                return;
+            };
+            match op {
+                UnopenedOp::Reject {
+                    path,
+                    old,
+                    keys,
+                    auto_compile,
+                    autosave_ms,
+                } => {
+                    if self.editors.contains_key(&path) {
+                        let s = crate::store::Settings {
+                            auto_compile,
+                            autosave_ms,
+                            ..crate::store::Settings::default()
+                        };
+                        self.reject_in_open_editor(backend, &s, &path, &old, &keys);
+                        continue;
+                    }
+                    self.history.unopened_in_flight = true;
+                    self.history.busy = Some("reject");
+                    let root = self.info.root.clone();
+                    Self::job(
+                        backend,
+                        move |shell| {
+                            let now = shell.read_text(path.clone())?;
+                            let fresh: Vec<hunks::Hunk> = hunks::compute(&old, &now)
+                                .into_iter()
+                                .filter(|h| keys.contains(&h.key))
+                                .collect();
+                            if fresh.is_empty() {
+                                return Ok((path, now, false));
+                            }
+                            let after = hunks::try_reject(&now, &fresh).map_err(str::to_owned)?;
+                            let expected = lemmata_shell::files::content_hash(now.as_bytes());
+                            shell.write_text(&root, path.clone(), after.clone(), Some(expected))?;
+                            Ok::<_, String>((path, after, true))
+                        },
+                        move |ws, b, r| {
+                            ws.history.unopened_in_flight = false;
+                            match r {
+                                Ok((path, after, wrote)) => {
+                                    if let Some((_, files)) = &mut ws.history.review
+                                        && let Some(f) = files.iter_mut().find(|f| f.path == path)
+                                    {
+                                        f.hunks = hunks::compute(&f.old, &after);
+                                    }
+                                    if wrote {
+                                        ws.refresh_analysis(b);
+                                        ws.refresh_git_status(b);
+                                        if auto_compile {
+                                            ws.build_soon(false, false);
+                                        }
+                                    }
+                                }
+                                Err(e) => ws.notice(e, Tone::Error),
+                            }
+                            ws.pump_unopened_ops(b);
+                        },
+                    );
+                }
+                UnopenedOp::Write {
+                    path,
+                    text,
+                    auto_compile,
+                    autosave_ms,
+                } => {
+                    if self.editors.contains_key(&path) {
+                        let s = crate::store::Settings {
+                            auto_compile,
+                            autosave_ms,
+                            ..crate::store::Settings::default()
+                        };
+                        self.apply_text(backend, &s, &path, &text);
+                        continue;
+                    }
+                    self.history.unopened_in_flight = true;
+                    self.history.busy = Some("reject");
+                    let root = self.info.root.clone();
+                    Self::job(
+                        backend,
+                        move |shell| shell.write_text(&root, path, text, None),
+                        move |ws, b, r| {
+                            ws.history.unopened_in_flight = false;
+                            match r {
+                                Ok(()) => {
+                                    ws.refresh_analysis(b);
+                                    ws.refresh_git_status(b);
+                                    if auto_compile {
+                                        ws.build_soon(false, false);
+                                    }
+                                }
+                                Err(e) => ws.notice(e, Tone::Error),
+                            }
+                            ws.pump_unopened_ops(b);
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -1666,26 +1910,18 @@ impl Workspace {
             Some(ed) => {
                 ed.doc.replace_all(text);
                 ed.doc.break_group();
+                ed.mark_reported();
                 self.buffers.edit(path, Instant::now(), 0);
                 self.write(backend, path, settings);
             }
             None => {
-                let (p, t, root) = (path.to_owned(), text.to_owned(), self.info.root.clone());
-                let auto = settings.auto_compile;
-                Self::job(
-                    backend,
-                    move |shell| shell.write_text(&root, p, t, None),
-                    move |ws, b, r| match r {
-                        Ok(()) => {
-                            ws.refresh_analysis(b);
-                            ws.refresh_git_status(b);
-                            if auto {
-                                ws.build_soon(false, false);
-                            }
-                        }
-                        Err(e) => ws.notice(e, Tone::Error),
-                    },
-                );
+                self.history.unopened_ops.push_back(UnopenedOp::Write {
+                    path: path.to_owned(),
+                    text: text.to_owned(),
+                    auto_compile: settings.auto_compile,
+                    autosave_ms: settings.autosave_ms,
+                });
+                self.pump_unopened_ops(backend);
             }
         }
     }
@@ -1713,6 +1949,99 @@ mod tests {
         history.diff.as_mut().unwrap().0 = "b".into();
         assert_eq!(history.diff_rows_cached().len(), 2);
         assert_eq!(history.diff_computes, 2);
+
+        // BUG-079: mutating `now` or `then` with the same (id, path, other) must invalidate the cache.
+        history.diff.as_mut().unwrap().4 = "old\nNEW\n".into();
+        let rows = history.diff_rows_cached().clone();
+        assert_eq!(history.diff_computes, 3);
+        assert!(
+            rows.iter()
+                .any(|(_, line, kind)| line == "NEW" && *kind == 2)
+        );
+
+        history.diff.as_mut().unwrap().3 = "OLD\n".into();
+        let rows = history.diff_rows_cached().clone();
+        assert_eq!(history.diff_computes, 4);
+        assert!(
+            rows.iter()
+                .any(|(_, line, kind)| line == "OLD" && *kind == 1)
+        );
+    }
+
+    #[test]
+    fn rapid_unopened_hunk_rejects_serialize_without_losing_either_change() {
+        // BUG-079: two back-to-back hunk rejections on an unopened file must serialize so the
+        // second reads the disk text written by the first instead of clobbering it.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let old = "one\ntwo\nthree\nfour\nfive\n";
+        let now = "ONE\ntwo\nthree\nfour\nFIVE\n";
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("chap.tex"), now).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+        assert!(!ws.editors.contains_key("chap.tex"));
+
+        let hs = hunks::compute(old, now);
+        assert_eq!(hs.len(), 2);
+        let snap = Snapshot {
+            id: "abc1234".into(),
+            label: "Before".into(),
+            time: 0,
+            changes: Vec::new(),
+        };
+        ws.history.review = Some((
+            snap,
+            vec![ReviewFile {
+                path: "chap.tex".into(),
+                old: old.into(),
+                hunks: hs.clone(),
+            }],
+        ));
+
+        // Fire both rejections synchronously before draining any backend message.
+        ws.reject_review_hunks(&backend, &settings, "chap.tex", &hs[..1]);
+        ws.reject_review_hunks(&backend, &settings, "chap.tex", &hs[1..]);
+        assert_eq!(ws.history.busy, Some("reject"));
+        assert!(ws.history.unopened_in_flight);
+        assert_eq!(ws.history.unopened_ops.len(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.history.unopened_in_flight || !ws.history.unopened_ops.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out draining unopened rejects"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(ws.history.busy, None);
+        assert_eq!(std::fs::read_to_string(proj.join("chap.tex")).unwrap(), old);
+        assert!(
+            ws.history.review.as_ref().unwrap().1[0].hunks.is_empty(),
+            "both hunks should be cleared from the review model"
+        );
     }
 
     #[test]
@@ -1767,5 +2096,120 @@ mod tests {
             !proj.join(lemmata_history::STORE).exists(),
             "BUG-093: desktop ensure_history must never create .lemmata/history inside an untrusted git repo"
         );
+    }
+
+    #[test]
+    fn reload_on_deleted_dirty_editor_marks_conflict_instead_of_dropping_tab() {
+        // BUG-077: `reload` on a file removed from disk must keep a dirty editor open as a
+        // deleted-file conflict rather than silently calling `drop_tab`, while still dropping
+        // clean editors.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("dirty.tex"), "disk").unwrap();
+        std::fs::write(proj.join("clean.tex"), "disk").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        let mut dirty_ed = crate::workspace::Editor::new("unsaved edits", true);
+        dirty_ed.path = "dirty.tex".into();
+        ws.buffers.loaded("dirty.tex", "disk");
+        ws.buffers.edit("dirty.tex", Instant::now(), 1000);
+        ws.editors.insert("dirty.tex".into(), dirty_ed);
+        ws.tabs.push("dirty.tex".into());
+        ws.reloading.insert("dirty.tex".into());
+        ws.conflict_deferred.insert("dirty.tex".into());
+
+        let mut clean_ed = crate::workspace::Editor::new("disk", true);
+        clean_ed.path = "clean.tex".into();
+        ws.buffers.loaded("clean.tex", "disk");
+        ws.editors.insert("clean.tex".into(), clean_ed);
+        ws.tabs.push("clean.tex".into());
+
+        std::fs::remove_file(proj.join("dirty.tex")).unwrap();
+        std::fs::remove_file(proj.join("clean.tex")).unwrap();
+
+        ws.reload(&backend, "dirty.tex");
+        assert!(ws.editors.contains_key("dirty.tex"));
+        assert!(ws.tabs.iter().any(|t| t == "dirty.tex"));
+        assert_eq!(ws.editors["dirty.tex"].doc.text(), "unsaved edits");
+        assert!(ws.deleted_conflicts.contains("dirty.tex"));
+        assert!(ws.buffers.conflicts.iter().any(|p| p == "dirty.tex"));
+        assert!(!ws.reloading.contains("dirty.tex"));
+        assert!(!ws.conflict_deferred.contains("dirty.tex"));
+
+        ws.reload(&backend, "clean.tex");
+        assert!(!ws.editors.contains_key("clean.tex"));
+        assert!(!ws.tabs.iter().any(|t| t == "clean.tex"));
+        assert!(!ws.deleted_conflicts.contains("clean.tex"));
+    }
+
+    #[test]
+    fn unopened_write_routes_through_editor_when_opened_before_dequeue() {
+        // BUG-079: if a file is opened into `ws.editors` while an `UnopenedOp::Write` is waiting
+        // in the queue, dequeueing must route through `apply_text` on the open editor instead of
+        // overwriting disk behind the editor's back with `expected = None`.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("chap.tex"), "original").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+
+        // Simulate an earlier unopened op in flight so `apply_text` queues `UnopenedOp::Write`.
+        ws.history.unopened_in_flight = true;
+        ws.apply_text(&backend, &settings, "chap.tex", "restored");
+        assert_eq!(ws.history.unopened_ops.len(), 1);
+
+        // User opens `chap.tex` before the queued write dequeues.
+        let mut ed = crate::workspace::Editor::new("original", true);
+        ed.path = "chap.tex".into();
+        ws.buffers.loaded("chap.tex", "original");
+        ws.editors.insert("chap.tex".into(), ed);
+
+        // Previous op finishes and pumps the queue.
+        ws.history.unopened_in_flight = false;
+        ws.pump_unopened_ops(&backend);
+
+        assert!(!ws.history.unopened_in_flight);
+        assert!(ws.history.unopened_ops.is_empty());
+        assert_eq!(ws.editors["chap.tex"].doc.text(), "restored");
+        assert!(ws.editors.get_mut("chap.tex").unwrap().doc.undo());
+        assert_eq!(ws.editors["chap.tex"].doc.text(), "original");
     }
 }
