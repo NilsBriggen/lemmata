@@ -1322,7 +1322,9 @@ mod tests {
         ));
         assert!(local.join("extra.tex").is_file());
         assert_eq!(
-            std::fs::read_to_string(local.join("notes.tex")).unwrap(),
+            std::fs::read_to_string(local.join("notes.tex"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "wip local edit\n"
         );
         run_git(&local, &["checkout", "--", "notes.tex"]);
@@ -1396,7 +1398,9 @@ mod tests {
         );
         assert!(local.join("remote_update.tex").is_file());
         assert_eq!(
-            std::fs::read_to_string(local.join("untracked_wip.tex")).unwrap(),
+            std::fs::read_to_string(local.join("untracked_wip.tex"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "local untracked draft\n"
         );
         let status = require_repo_status(&local).unwrap();

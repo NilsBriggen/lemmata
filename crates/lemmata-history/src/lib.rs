@@ -1600,7 +1600,12 @@ mod tests {
             changed >= 2,
             "expected at least 2 restored/removed files, got {changed}"
         );
-        assert_eq!(fs::read_to_string(root.join("main.tex")).unwrap(), "v1\n");
+        assert_eq!(
+            fs::read_to_string(root.join("main.tex"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v1\n"
+        );
         assert!(!root.join("extra.tex").exists());
         assert_eq!(
             fs::read_to_string(d.path().join("unrelated.txt")).unwrap(),

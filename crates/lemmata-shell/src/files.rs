@@ -2169,8 +2169,13 @@ mod tests {
         let other = d.path().join("other.tex");
         std::fs::write(&upper, "a").unwrap();
 
-        // Simulate a case-insensitive FS returning the same inode for `Übung.tex` and `übung.tex`.
-        std::fs::hard_link(&upper, &lower).unwrap();
+        // On case-sensitive filesystems, simulate a case-insensitive FS via hard link; on
+        // case-insensitive filesystems (macOS APFS), `lower` already refers to `upper`.
+        let case_insensitive = match std::fs::hard_link(&upper, &lower) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(e) => panic!("hard_link upper -> lower failed: {e}"),
+        };
         std::fs::hard_link(&upper, &other).unwrap();
         assert!(
             is_same_file(&upper, &lower),
@@ -2182,9 +2187,11 @@ mod tests {
         );
 
         // Two distinct files on a case-sensitive FS differing only by Unicode case are NOT the same file.
-        std::fs::remove_file(&lower).unwrap();
-        std::fs::write(&lower, "b").unwrap();
-        assert!(!is_same_file(&upper, &lower));
+        if !case_insensitive {
+            std::fs::remove_file(&lower).unwrap();
+            std::fs::write(&lower, "b").unwrap();
+            assert!(!is_same_file(&upper, &lower));
+        }
     }
 
     #[test]

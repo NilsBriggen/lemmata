@@ -1810,11 +1810,15 @@ mod security_tests {
 
         stash_pop(root).unwrap();
         assert_eq!(
-            std::fs::read_to_string(root.join("a.tex")).unwrap(),
+            std::fs::read_to_string(root.join("a.tex"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "modified tracked\n"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("notes.tex")).unwrap(),
+            std::fs::read_to_string(root.join("notes.tex"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "new untracked\n"
         );
     }
