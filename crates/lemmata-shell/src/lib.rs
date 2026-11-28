@@ -1232,19 +1232,26 @@ impl Shell {
     }
 }
 
+fn thumbnail_key(canonical_root: &str) -> String {
+    use std::fmt::Write;
+    let digest = ring::digest::digest(&ring::digest::SHA256, canonical_root.as_bytes());
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 fn thumbnail_file_for(state: &Shell, root: &str) -> PathBuf {
-    use std::hash::{Hash, Hasher};
     // The library asks with the path as it was opened, the project saves with its canonical root:
     // on Windows a short name (RUNNER~1) or another case would otherwise miss the thumbnail.
     let root = lemmata_project::canonical(Path::new(root))
         .map_or_else(|_| root.to_owned(), |p| p.to_string_lossy().into_owned());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    root.hash(&mut h);
     state
         .dirs
         .cache
         .join("thumbnails")
-        .join(format!("{:016x}.png", h.finish()))
+        .join(format!("{}.png", thumbnail_key(&root)))
 }
 
 fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
@@ -2691,5 +2698,22 @@ Hi
             lemmata_project::Engine::Xelatex
         );
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn thumbnail_key_is_deterministic_sha256() {
+        // Known SHA-256 test vector for "abc" confirms deterministic, Rust-version-independent hashing (`BUG-193`).
+        assert_eq!(
+            super::thumbnail_key("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            super::thumbnail_key("/tmp/project"),
+            super::thumbnail_key("/tmp/project")
+        );
+        assert_ne!(
+            super::thumbnail_key("/tmp/project-a"),
+            super::thumbnail_key("/tmp/project-b")
+        );
     }
 }

@@ -168,7 +168,7 @@ pub fn parse_status(z: &str) -> Status {
             _ => continue,
         };
         let f: Vec<&str> = e.splitn(fields, ' ').collect();
-        let (Some(xy), Some(path)) = (f.get(1), f.last()) else {
+        let (Some(xy), Some(path)) = (f.get(1), f.get(fields - 1)) else {
             continue;
         };
         let from = (kind == '2').then(|| parts.next().unwrap_or("").to_string());
@@ -298,7 +298,6 @@ fn exec_with_opts<S: AsRef<OsStr>>(
         if let Some(d) = dir {
             own.arg("-C").arg(d);
         }
-        lemmata_env::host(&mut own);
         no_window(&mut own);
         let own = own.args(["config", "core.sshCommand"]).output();
         if own.is_ok_and(|o| o.stdout.is_empty()) {

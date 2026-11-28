@@ -29,12 +29,12 @@ pub struct Search {
 
 impl Search {
     /// Mod-f: opens (or refocuses) search; a one-line selection becomes the query.
-    pub fn open(previous: Option<Search>, selected: &str, _regexp: bool) -> Self {
+    pub fn open(previous: Option<Search>, selected: &str, regexp: bool) -> Self {
         let mut s = previous.unwrap_or_else(|| Self {
             query: String::new(),
             replace: String::new(),
             case_sensitive: false,
-            regexp: false,
+            regexp,
             whole_word: false,
             goto: None,
             matches: Vec::new(),
@@ -672,8 +672,9 @@ mod tests {
     fn regexp_replacements_expand_groups() {
         let mut ed = Editor::new("see \\ref{a} and \\ref{b}", true);
         let mut s = Search::open(None, "", true);
+        assert!(s.regexp, "BUG-186: Search::open must wire regexp parameter");
+        assert!(!Search::open(None, "", false).regexp);
         s.query = r"\\ref\{(\w+)\}".into();
-        s.regexp = true;
         s.replace = r"\autoref{$1}".into();
         ed.search = Some(s);
         replace_all(&mut ed);
@@ -754,7 +755,6 @@ mod tests {
         let doc = Doc::new("foo\n\nbar\nbaz");
         let mut s = Search::open(None, "", true);
         s.query = r"foo\n\nbar".into();
-        s.regexp = true;
         s.refresh(&doc);
         assert_eq!(s.matches, vec![(0, 8)]);
         // Line 0: "foo" (0..3)

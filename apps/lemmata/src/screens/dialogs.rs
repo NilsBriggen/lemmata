@@ -1149,47 +1149,49 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
         540.0,
         |ui| {
             widgets::field(ui, p, "Repository URL", |ui| {
-                let r = ui
-                    .add_enabled_ui(!busy, |ui| {
-                        widgets::text_input(
-                            ui,
-                            p,
-                            &mut st.url,
-                            "https://github.com/you/thesis.git",
-                            true,
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let r = ui
+                        .add_enabled_ui(!busy, |ui| {
+                            widgets::text_input(
+                                ui,
+                                p,
+                                &mut st.url,
+                                "https://github.com/you/thesis.git",
+                                true,
+                            )
+                        })
+                        .inner;
+                    if !st.focused {
+                        r.request_focus();
+                        st.focused = true;
+                    }
+                    if r.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && st.can_submit()
+                    {
+                        body_action = Some(Action::Submit);
+                    }
+                    widgets::Rich::new()
+                        .add(
+                            "https or ssh, such as ",
+                            FontId::proportional(12.0),
+                            p.muted,
                         )
-                    })
-                    .inner;
-                if !st.focused {
-                    r.request_focus();
-                    st.focused = true;
-                }
-                if r.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && st.can_submit()
-                {
-                    body_action = Some(Action::Submit);
-                }
-                ui.add_space(4.0 - 5.0);
-                widgets::Rich::new()
-                    .add(
-                        "https or ssh, such as ",
-                        FontId::proportional(12.0),
-                        p.muted,
-                    )
-                    .add(
-                        "git@github.com:you/thesis.git",
-                        FontId::monospace(12.0),
-                        p.muted,
-                    )
-                    .add(
-                        ". Lemmata uses the system git and its saved credentials.",
-                        FontId::proportional(12.0),
-                        p.muted,
-                    )
-                    .line_height(12.0 * 1.45)
-                    .wrap(ui.available_width())
-                    .show(ui);
+                        .add(
+                            "git@github.com:you/thesis.git",
+                            FontId::monospace(12.0),
+                            p.muted,
+                        )
+                        .add(
+                            ". Lemmata uses the system git and its saved credentials.",
+                            FontId::proportional(12.0),
+                            p.muted,
+                        )
+                        .line_height(12.0 * 1.45)
+                        .wrap(ui.available_width())
+                        .show(ui);
+                });
             });
             if let Some(norm_res) = &overleaf_norm {
                 egui::Frame::new()

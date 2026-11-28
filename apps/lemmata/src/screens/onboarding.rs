@@ -171,16 +171,18 @@ fn body(
         &inst.recommended
     };
     if !command.starts_with("Install ") {
-        if command_box(ui, p, command, &mut st.copied) {
-            *action = Some(Action::OpenTerminal {
-                platform: st.platform.clone(),
-                full: st.full,
-            });
-        }
-        if let Some(e) = &st.terminal_error {
-            ui.add_space(-10.0);
-            ui.label(egui::RichText::new(e).size(12.0).color(p.error));
-        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            if command_box(ui, p, command, &mut st.copied) {
+                *action = Some(Action::OpenTerminal {
+                    platform: st.platform.clone(),
+                    full: st.full,
+                });
+            }
+            if let Some(e) = &st.terminal_error {
+                ui.label(egui::RichText::new(e).size(12.0).color(p.error));
+            }
+        });
     } else {
         note(ui, p, command);
     }

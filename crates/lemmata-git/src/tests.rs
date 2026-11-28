@@ -455,3 +455,66 @@ fn the_panel_s_view_runs_nothing_the_repository_names() {
     assert!(log(d.path()).unwrap().is_empty());
     assert!(!mark.exists(), "the repository's config ran a program");
 }
+
+#[test]
+fn parse_status_rejects_truncated_porcelain_records() {
+    let z = concat!(
+        "# branch.oid abc\0# branch.head main\0",
+        // Truncated '1' record (only 4 fields instead of 9).
+        "1 M. N... 100644\0",
+        // Truncated '2' record (only 5 fields instead of 10).
+        "2 R. N... 100644 100644\0",
+        // Truncated 'u' record (only 6 fields instead of 11).
+        "u UU N... 1 2 3\0",
+        // Valid record immediately following must still parse cleanly.
+        "1 .M N... 100644 100644 100644 a b valid.tex\0",
+    );
+    let s = parse_status(z);
+    assert!(s.staged.is_empty(), "{:?}", s.staged);
+    assert!(s.conflicted.is_empty(), "{:?}", s.conflicted);
+    assert_eq!(s.unstaged.len(), 1);
+    assert_eq!(s.unstaged[0].path, "valid.tex");
+}
+
+#[test]
+fn init_is_idempotent_on_info_exclude_and_avoids_duplicate_lines() {
+    let d = repo();
+    write(d.path(), "main.tex", "hi\n");
+    write(d.path(), ".gitignore", "*.aux\n");
+
+    // Calling init() twice must not append duplicate `.lemmata/*` or `!.lemmata/comments/` lines.
+    init(d.path()).unwrap();
+    let exclude_path = d.path().join(".git/info/exclude");
+    let after_first = std::fs::read_to_string(&exclude_path).unwrap();
+    assert_eq!(
+        after_first
+            .lines()
+            .filter(|l| l.trim() == ".lemmata/*")
+            .count(),
+        1,
+        "{after_first}"
+    );
+    assert_eq!(
+        after_first
+            .lines()
+            .filter(|l| l.trim() == "!.lemmata/comments/")
+            .count(),
+        1,
+        "{after_first}"
+    );
+
+    init(d.path()).unwrap();
+    let after_second = std::fs::read_to_string(&exclude_path).unwrap();
+    assert_eq!(after_second, after_first);
+
+    // Pre-existing legacy `.lemmata/` line is rewritten cleanly without duplicates.
+    std::fs::write(&exclude_path, "*.tmp\n.lemmata/\n").unwrap();
+    init(d.path()).unwrap();
+    let after_legacy = std::fs::read_to_string(&exclude_path).unwrap();
+    assert_eq!(after_legacy, "*.tmp\n.lemmata/*\n!.lemmata/comments/\n");
+    init(d.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&exclude_path).unwrap(),
+        after_legacy
+    );
+}

@@ -190,12 +190,24 @@ impl Pane {
         self.view.clear_search();
     }
 
+    fn step_search(&mut self, dir: isize) {
+        if self.query_at.take().is_some() {
+            let q = self.query.clone();
+            self.view.search(&q, true);
+        } else {
+            self.view.search_step(dir);
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, p: &Palette, b: &Build) -> Vec<Action> {
         let mut out = Vec::new();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.pdf_ground);
         let ctx = ui.ctx().clone();
         let has_pdf = self.has_pdf();
+        if b.raw_log_open || !has_pdf {
+            self.menu = None;
+        }
         self.last_drawn_frame = Some(ctx.cumulative_frame_nr());
         self.last_rect = (!b.raw_log_open && has_pdf).then_some(rect);
 
@@ -234,12 +246,7 @@ impl Pane {
                 }
             });
             if let Some(dir) = f3 {
-                if self.query_at.take().is_some() {
-                    let q = self.query.clone();
-                    self.view.search(&q, true);
-                } else {
-                    self.view.search_step(dir);
-                }
+                self.step_search(dir);
             }
         }
 
@@ -731,19 +738,20 @@ impl Pane {
                 self.close_search();
                 return;
             }
+            let can_step = count > 0 || (self.query_at.is_some() && !self.query.trim().is_empty());
             if ghost(ui, p, icons::CHEVRON_DOWN, "Next match", 15.0)
-                .enabled(count > 0)
+                .enabled(can_step)
                 .show_icon(ui, p)
                 .clicked()
             {
-                self.view.search_step(1);
+                self.step_search(1);
             }
             if ghost(ui, p, icons::CHEVRON_UP, "Previous match", 15.0)
-                .enabled(count > 0)
+                .enabled(can_step)
                 .show_icon(ui, p)
                 .clicked()
             {
-                self.view.search_step(-1);
+                self.step_search(-1);
             }
             let searching = self.query_at.is_some() || self.view.is_searching();
             let text = if self.query.trim().is_empty() {
@@ -812,12 +820,7 @@ impl Pane {
                     if esc {
                         self.close_search();
                     } else if enter {
-                        if self.query_at.take().is_some() {
-                            let q = self.query.clone();
-                            self.view.search(&q, true);
-                        } else {
-                            self.view.search_step(if shift { -1 } else { 1 });
-                        }
+                        self.step_search(if shift { -1 } else { 1 });
                         r.request_focus();
                     }
                 }
@@ -1873,5 +1876,120 @@ mod tests {
         h.get_all_by_label("Collapse").next().unwrap().click();
         h.run();
         assert_eq!(h.state().outline_rows.len(), 1_496);
+    }
+
+    #[test]
+    fn bug211_raw_log_or_missing_pdf_clears_menu_and_search_buttons_flush_debounce() {
+        use egui_kittest::kittest::Queryable;
+
+        struct PaneState {
+            pane: Option<Pane>,
+            raw_log_open: bool,
+        }
+
+        let mut h = crate::testing::cpu_harness_state(
+            [680.0, 420.0],
+            crate::theme::LIGHT,
+            |ui, st: &mut PaneState| {
+                let pane = st.pane.get_or_insert_with(|| {
+                    let mut pn = Pane::new(ui.ctx());
+                    pn.view.seed_loaded_for_test(2);
+                    pn.view.deliver_test_decoration(0, "alpha beta");
+                    pn.view.deliver_test_decoration(1, "beta gamma");
+                    pn
+                });
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: None,
+                    pdf_freshness: PdfFreshness::Fresh,
+                    id: 0,
+                    problems_open: false,
+                    raw_log_open: st.raw_log_open,
+                    source: &|_, _, _| Vec::new(),
+                };
+                pane.show(ui, &crate::theme::LIGHT, &b);
+            },
+            PaneState {
+                pane: None,
+                raw_log_open: false,
+            },
+        );
+        h.run_steps(2);
+
+        // 1. Opening the Zoom menu and switching to Raw Log must clear the menu immediately.
+        h.get_by_label("Zoom level").click();
+        h.run_steps(2);
+        assert!(h.state().pane.as_ref().unwrap().menu.is_some());
+        assert!(h.query_by_label("Fit width").is_some());
+
+        h.state_mut().raw_log_open = true;
+        h.run_steps(2);
+        assert!(
+            h.state().pane.as_ref().unwrap().menu.is_none(),
+            "BUG-211: raw_log_open must clear open dropdown menu"
+        );
+        assert!(h.query_by_label("Fit width").is_none());
+
+        // 2. Switching back to PDF and losing the PDF (`!has_pdf`) also clears any open menu.
+        h.state_mut().raw_log_open = false;
+        h.run_steps(2);
+        h.get_by_label("Zoom level").click();
+        h.run_steps(2);
+        assert!(h.state().pane.as_ref().unwrap().menu.is_some());
+        h.state_mut().pane.as_mut().unwrap().view.pages.clear();
+        h.run_steps(2);
+        assert!(
+            h.state().pane.as_ref().unwrap().menu.is_none(),
+            "BUG-211: !has_pdf must clear open dropdown menu"
+        );
+
+        // 3. Clicking Next/Prev while a debounced query is pending must flush `query_at` right away.
+        {
+            let pane = h.state_mut().pane.as_mut().unwrap();
+            pane.view.seed_loaded_for_test(2);
+            pane.view.deliver_test_decoration(0, "alpha beta");
+            pane.view.deliver_test_decoration(1, "beta gamma");
+            pane.open_search();
+        }
+        h.run_steps(2);
+        {
+            let now = h.ctx.input(|i| i.time);
+            let pane = h.state_mut().pane.as_mut().unwrap();
+            pane.query = "beta".into();
+            pane.query_at = Some(now);
+        }
+        h.step();
+        h.get_by_label("Next match").click();
+        h.step();
+        {
+            let pane = h.state().pane.as_ref().unwrap();
+            assert!(
+                pane.query_at.is_none(),
+                "BUG-211: Next match click must flush debounced query_at"
+            );
+            assert_eq!(pane.view.match_count(), 2);
+        }
+
+        // Same for Previous match when changing the query within the debounce window.
+        {
+            let now = h.ctx.input(|i| i.time);
+            let pane = h.state_mut().pane.as_mut().unwrap();
+            pane.query = "gamma".into();
+            pane.query_at = Some(now);
+        }
+        h.step();
+        h.get_by_label("Previous match").click();
+        h.step();
+        {
+            let pane = h.state().pane.as_ref().unwrap();
+            assert!(
+                pane.query_at.is_none(),
+                "BUG-211: Previous match click must flush debounced query_at"
+            );
+            assert_eq!(pane.view.match_count(), 1);
+        }
     }
 }

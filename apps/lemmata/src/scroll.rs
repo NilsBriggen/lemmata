@@ -102,6 +102,7 @@ impl Momentum {
                         }
                         TouchPhase::Move => {
                             let d = delta * SPEED;
+                            self.recent.retain(|(t, _)| now - t <= WINDOW);
                             self.recent.push((now, d));
                             out.push(Event::MouseWheel {
                                 unit: MouseWheelUnit::Point,
@@ -352,6 +353,30 @@ mod tests {
         };
         let out = frame(&mut m, &ctx, 1.064, vec![pt_zoom.clone()]);
         assert_eq!(out, vec![pt_zoom]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn bug188_continuous_trackpad_drag_prunes_recent_window() {
+        let (mut m, ctx) = (Momentum::default(), egui::Context::default());
+        frame(&mut m, &ctx, 0.0, vec![finger(0.0, TouchPhase::Start)]);
+        let mut t = 0.0;
+        let mut max_len = 0usize;
+        for _ in 0..1_000 {
+            t += 1.0 / 60.0;
+            frame(&mut m, &ctx, t, vec![finger(-8.0, TouchPhase::Move)]);
+            max_len = max_len.max(m.recent.len());
+        }
+        assert!(
+            max_len <= 8,
+            "BUG-188: Momentum::recent must stay bounded to WINDOW samples during continuous drags, peaked at {max_len}"
+        );
+        t += 1.0 / 60.0;
+        frame(&mut m, &ctx, t, vec![finger(0.0, TouchPhase::End)]);
+        assert!(
+            m.coast.is_some(),
+            "lift-off after continuous drag should still coast"
+        );
     }
 
     #[test]

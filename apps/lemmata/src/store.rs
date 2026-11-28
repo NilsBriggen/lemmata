@@ -597,7 +597,15 @@ impl Groups {
         if self.name_problem(name, None).is_some() {
             return None;
         }
-        let id = id.unwrap_or_else(new_id);
+        let id = match id {
+            Some(id) => {
+                if self.groups.iter().any(|g| g.id == id) {
+                    return None;
+                }
+                id
+            }
+            None => self.unique_id_with(new_id),
+        };
         self.groups.push(Group {
             id: id.clone(),
             name: name.trim().into(),
@@ -605,13 +613,25 @@ impl Groups {
         Some(id)
     }
 
+    /// Generates an unused group ID via `next` so 32-bit hash collisions never duplicate or
+    /// overwrite an existing group (`BUG-203`).
+    fn unique_id_with(&self, mut next: impl FnMut() -> String) -> String {
+        loop {
+            let candidate = next();
+            if !self.groups.iter().any(|g| g.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
     pub fn rename(&mut self, id: &str, name: &str) -> bool {
         if self.name_problem(name, Some(id)).is_some() {
             return false;
         }
-        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
-            g.name = name.trim().into();
-        }
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == id) else {
+            return false;
+        };
+        g.name = name.trim().into();
         true
     }
 
@@ -1146,5 +1166,33 @@ mod tests {
         assert_eq!(s.zotero_link(&link_str), Some(&entry));
         assert_eq!(s.remove_zotero_link(&real_str), Some(entry));
         assert!(s.zotero_link(&link_str).is_none());
+    }
+
+    #[test]
+    fn bug203_rename_missing_group_returns_false_and_create_avoids_id_collisions() {
+        let mut g = Groups::default();
+        assert_eq!(
+            g.create("Papers", Some("deadbeef".into())),
+            Some("deadbeef".into())
+        );
+        // Renaming a nonexistent group ID must return false without mutating existing groups.
+        assert!(!g.rename("missing", "Valid Name"));
+        assert_eq!(g.groups.len(), 1);
+        assert_eq!(g.groups[0].name, "Papers");
+
+        // Explicit duplicate ID is rejected.
+        assert_eq!(g.create("Other", Some("deadbeef".into())), None);
+
+        // Collision loop skips existing IDs until a fresh ID is produced.
+        let mut seq = ["deadbeef", "deadbeef", "cafebabe"].into_iter();
+        let next = g.unique_id_with(|| seq.next().unwrap().to_owned());
+        assert_eq!(next, "cafebabe");
+
+        // Auto-generated IDs remain unique across many creations.
+        let mut ids = std::collections::HashSet::from(["deadbeef".to_owned()]);
+        for i in 0..32 {
+            let id = g.create(&format!("Folder {i}"), None).unwrap();
+            assert!(ids.insert(id), "generated duplicate group ID");
+        }
     }
 }

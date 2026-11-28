@@ -550,15 +550,16 @@ fn identify(pdflatex: &Path) -> Distribution {
 }
 
 pub fn parse_version(text: &str) -> Distribution {
+    static MIKTEX_VERSION: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\(MiKTeX ([\d.]+)\)").unwrap());
+    static TEXLIVE_YEAR: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"TeX Live (\d{4})").unwrap());
     let first = text.lines().next().unwrap_or("");
     if first.contains("MiKTeX") {
-        let version = Regex::new(r"\(MiKTeX ([\d.]+)\)")
-            .unwrap()
-            .captures(first)
-            .map(|c| c[1].to_string());
+        let version = MIKTEX_VERSION.captures(first).map(|c| c[1].to_string());
         return Distribution::Miktex { version };
     }
-    if let Some(c) = Regex::new(r"TeX Live (\d{4})").unwrap().captures(first) {
+    if let Some(c) = TEXLIVE_YEAR.captures(first) {
         return Distribution::TexLive {
             year: c[1].parse().ok(),
         };

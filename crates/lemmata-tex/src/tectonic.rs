@@ -694,12 +694,13 @@ pub(crate) fn diagnostics_from_stderr(text: &str, tex_errors: bool) -> Vec<Diagn
         return out;
     }
 
-    let located = Regex::new(r"^error: (.+?):(\d+): (.*)$").unwrap();
+    static LOCATED: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^error: (.+?):(\d+): (.*)$").unwrap());
     for l in &lines {
         let Some(msg) = l.strip_prefix("error: ") else {
             continue;
         };
-        if let Some(c) = located.captures(l) {
+        if let Some(c) = LOCATED.captures(l) {
             if tex_errors {
                 let mut d = err(c[3].trim().trim_start_matches("! ").to_string(), None);
                 d.file = Some(c[1].to_string());

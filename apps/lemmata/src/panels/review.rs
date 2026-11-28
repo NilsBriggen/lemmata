@@ -992,6 +992,7 @@ impl Review {
                                                 .clicked()
                                             {
                                                 self.confirm_delete = None;
+                                                self.replies.remove(&t.id);
                                                 out.push(Action::Delete(t.id.clone()));
                                             }
                                             if Button::new("Cancel")
@@ -1018,7 +1019,11 @@ impl Review {
                                         .show(ui, p)
                                         .clicked()
                                         {
-                                            out.push(Action::Resolve(t.id.clone(), !t.resolved));
+                                            let next = !t.resolved;
+                                            if next {
+                                                self.replies.remove(&t.id);
+                                            }
+                                            out.push(Action::Resolve(t.id.clone(), next));
                                         }
                                     },
                                 );
@@ -1365,5 +1370,77 @@ mod tests {
         h.get_by_label("Share comments in Git").click();
         h.run_steps(2);
         assert_eq!(h.state().1, vec!["copy", "share"]);
+    }
+
+    #[test]
+    fn bug206_resolve_and_delete_clear_draft_reply_entries() {
+        use egui_kittest::kittest::Queryable;
+
+        struct ReviewState {
+            review: Review,
+            threads: Vec<Thread>,
+            active: Option<String>,
+            events: Vec<String>,
+        }
+
+        let mut review = Review::default();
+        review.replies.insert("t1".into(), "draft for t1".into());
+        review.replies.insert("t2".into(), "draft for t2".into());
+        let threads = vec![
+            thread("t1", "main.tex", 1, "First", 1.0),
+            thread("t2", "main.tex", 2, "Second", 2.0),
+        ];
+
+        let mut h = crate::testing::cpu_harness_state(
+            [320.0, 560.0],
+            crate::theme::LIGHT,
+            |ui, st: &mut ReviewState| {
+                let actions = st.review.show(
+                    ui,
+                    &crate::theme::LIGHT,
+                    &st.threads,
+                    st.active.as_deref(),
+                    None,
+                );
+                for a in actions {
+                    match a {
+                        Action::Resolve(id, resolved) => {
+                            set_resolved(&mut st.threads, &id, resolved);
+                            st.events.push(format!("resolve:{id}:{resolved}"));
+                        }
+                        Action::Delete(id) => {
+                            remove_thread(&mut st.threads, &id);
+                            st.events.push(format!("delete:{id}"));
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            ReviewState {
+                review,
+                threads,
+                active: Some("t1".into()),
+                events: Vec::new(),
+            },
+        );
+        h.run_steps(2);
+        assert!(h.state().review.replies.contains_key("t1"));
+        assert!(h.state().review.replies.contains_key("t2"));
+
+        // Resolving t1 removes its reply draft while preserving t2's draft.
+        h.get_all_by_label("Resolve").next().unwrap().click();
+        h.run_steps(2);
+        assert_eq!(h.state().events, vec!["resolve:t1:true"]);
+        assert!(!h.state().review.replies.contains_key("t1"));
+        assert!(h.state().review.replies.contains_key("t2"));
+
+        // Deleting t2 removes its reply draft too.
+        h.get_by_label("Delete").click();
+        h.run_steps(2);
+        h.get_by_label("Delete for good").click();
+        h.run_steps(2);
+        assert_eq!(h.state().events, vec!["resolve:t1:true", "delete:t2"]);
+        assert!(!h.state().review.replies.contains_key("t2"));
+        assert!(h.state().review.replies.is_empty());
     }
 }

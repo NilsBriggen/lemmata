@@ -174,7 +174,7 @@ impl Workspace {
             }
             Msg::Dictionary(d) => {
                 let size = (d.size_kb / 1024).max(1);
-                self.notices.push(
+                self.push_notice(
                     Notice::new(
                         format!(
                             "Spell check in {} needs its dictionary (downloads {size} MB).",
@@ -358,5 +358,49 @@ mod tests {
             "asked set must be cleared so a later edit can retry"
         );
         assert_eq!(ws.notices.len(), 1);
+    }
+
+    #[test]
+    fn bug210_dictionary_notice_routes_through_push_notice_for_log_and_cap() {
+        let (_tmp, _proj, _dirs, backend, mut ws) = test_workspace();
+        ws.notices.clear();
+        ws.notice_log.clear();
+        ws.unread_notices = 0;
+
+        for i in 0..8 {
+            ws.push_notice(Notice::new(format!("Existing notice {i}"), Tone::Info));
+        }
+        assert_eq!(ws.notices.len(), 8);
+        let unread_before = ws.unread_notices;
+
+        ws.on_check_msg(
+            &backend,
+            Msg::Dictionary(lemmata_spell::Available {
+                code: "de".into(),
+                label: "German".into(),
+                installed: false,
+                bundled: false,
+                size_kb: 2048,
+            }),
+        );
+
+        assert_eq!(
+            ws.notices.len(),
+            8,
+            "BUG-210: dictionary notice must respect push_notice 8-toast cap"
+        );
+        assert!(
+            ws.notices
+                .last()
+                .is_some_and(|n| n.text.contains("German") && n.text.contains("2 MB")),
+            "expected German dictionary notice in active toasts"
+        );
+        assert!(
+            ws.notice_log
+                .first()
+                .is_some_and(|e| e.text.contains("German")),
+            "BUG-210: dictionary notice must be recorded in notice_log"
+        );
+        assert_eq!(ws.unread_notices, unread_before + 1);
     }
 }

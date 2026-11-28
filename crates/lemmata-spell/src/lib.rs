@@ -316,6 +316,8 @@ impl std::fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 /// What a language picker needs to know about one dictionary.
 #[derive(Debug, serde::Serialize)]
 pub struct Available {
@@ -535,8 +537,7 @@ impl Speller {
             if self.swiss
                 && lower.contains("ss")
                 && sharp_s_variants(&lower)
-                    .iter()
-                    .any(|v| self.contains_personal_exact(v) || self.dict.check(v))
+                    .any(|v| self.contains_personal_exact(&v) || self.dict.check(&v))
             {
                 return true;
             }
@@ -544,9 +545,7 @@ impl Speller {
         // Swiss spelling: try ß for each "ss" (Strasse → Straße, Grösse → Größe).
         self.swiss
             && word.contains("ss")
-            && sharp_s_variants(word)
-                .iter()
-                .any(|v| self.in_personal(v) || self.dict.check(v))
+            && sharp_s_variants(word).any(|v| self.in_personal(&v) || self.dict.check(&v))
     }
 
     pub fn check(&self, word: &str) -> bool {
@@ -604,29 +603,38 @@ impl Speller {
     }
 }
 
-/// Every way of turning one or more "ss" in `word` into "ß".
-fn sharp_s_variants(word: &str) -> Vec<String> {
-    // Overlapping, so "sss" (Grossstadt) yields both Großstadt and Grosßtadt.
+/// Lazily yields every unique way of turning one or more non-overlapping "ss" in `word` into "ß".
+fn sharp_s_variants(word: &str) -> impl Iterator<Item = String> + '_ {
+    // Include overlapping positions so "sss" (Grossstadt) yields both Großstadt and Grosßtadt,
+    // while skipping masks that pick overlapping positions (`p < last`) to avoid duplicates.
+    // Cap combinations to keep this cheap; real German compounds have at most a handful.
     let positions: Vec<usize> = (0..word.len().saturating_sub(1))
         .filter(|&i| word.is_char_boundary(i) && word[i..].starts_with("ss"))
+        .take(8)
         .collect();
-    let mut out = Vec::new();
-    // Cap combinations to keep this cheap; real German compounds have at most a handful.
-    let n = positions.len().min(8);
-    for mask in 1u32..(1 << n) {
+    let limit = 1u32 << positions.len();
+    (1u32..limit).filter_map(move |mask| {
+        let mut last = 0;
+        for (bit, &p) in positions.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                if p < last {
+                    return None;
+                }
+                last = p + 2;
+            }
+        }
         let mut s = String::with_capacity(word.len());
         let mut last = 0;
-        for (bit, &p) in positions.iter().take(n).enumerate() {
-            if mask & (1 << bit) != 0 && p >= last {
+        for (bit, &p) in positions.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
                 s.push_str(&word[last..p]);
                 s.push('ß');
                 last = p + 2;
             }
         }
         s.push_str(&word[last..]);
-        out.push(s);
-    }
-    out
+        Some(s)
+    })
 }
 
 #[cfg(test)]
@@ -922,8 +930,44 @@ mod tests {
     }
 
     #[test]
-    fn variants() {
-        assert_eq!(sharp_s_variants("Strasse"), ["Straße"]);
-        assert!(sharp_s_variants("Grossstadt").contains(&"Großstadt".to_string()));
+    fn error_implements_std_error() {
+        fn into_boxed() -> Result<(), Box<dyn std::error::Error>> {
+            Err(Error("missing dict".into()))?;
+            Ok(())
+        }
+        let err = into_boxed().unwrap_err();
+        assert_eq!(err.to_string(), "missing dict");
+        let _: Box<dyn std::error::Error + Send + Sync> = Box::new(Error("ok".into()));
+    }
+
+    #[test]
+    fn variants_deduplicate_overlapping_ss_and_evaluate_lazily() {
+        let single: Vec<String> = sharp_s_variants("Strasse").collect();
+        assert_eq!(single, ["Straße"]);
+
+        // "sss" has overlapping "ss" at indices 3 and 4; must emit each variant exactly once.
+        let sss: Vec<String> = sharp_s_variants("Grossstadt").collect();
+        assert_eq!(sss, ["Großstadt", "Grosßtadt"]);
+
+        // "ssss" has overlapping positions 0, 1, 2; valid non-overlapping masks yield 4 unique items.
+        let ssss: Vec<String> = sharp_s_variants("ssss").collect();
+        assert_eq!(ssss, ["ßss", "sßs", "ssß", "ßß"]);
+
+        // Multi-"ss" compound yields all 2^n - 1 non-overlapping combinations without duplicates.
+        let multi: Vec<String> = sharp_s_variants("Strassenmass").collect();
+        assert_eq!(multi, ["Straßenmass", "Strassenmaß", "Straßenmaß"]);
+
+        // Lazy evaluation stops on the first match instead of generating all 255 combinations.
+        let many_ss = "assbssassbssassbssassbss"; // 8 non-overlapping "ss" -> 255 possible variants
+        let mut evaluated = 0usize;
+        let hit = sharp_s_variants(many_ss)
+            .inspect(|_| evaluated += 1)
+            .any(|v| v.starts_with("aßb"));
+        assert!(hit);
+        assert_eq!(evaluated, 1);
+
+        // Swiss German spell checking still accepts compounds with "sss" and multiple "ss".
+        let ch = Speller::load(&[&dir()], "de-CH").unwrap();
+        assert!(ch.check("Grossstadt"));
     }
 }

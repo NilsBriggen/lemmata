@@ -274,6 +274,7 @@ impl Index {
         limit: u64,
     ) -> Result<Index, ParseError> {
         let (mut unit, mut mag, mut xoff, mut yoff) = (1.0f64, 1000.0f64, 0.0f64, 0.0f64);
+        let (mut f, mut ox, mut oy) = (0.0f64, 0.0f64, 0.0f64);
         let mut inputs = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut sheets = Vec::new();
@@ -344,6 +345,9 @@ impl Index {
                         .and_then(|v| v.trim().parse::<f64>().ok())
                 };
                 if raw == "Content:" {
+                    f = unit * mag / 1000.0 / SP_PER_BP;
+                    ox = xoff / SP_PER_BP;
+                    oy = yoff / SP_PER_BP;
                     in_content = true;
                 } else if let Some(v) = num("Magnification:") {
                     mag = v;
@@ -356,8 +360,6 @@ impl Index {
                 }
                 continue;
             }
-            let f = unit * mag / 1000.0 / SP_PER_BP;
-            let (ox, oy) = (xoff / SP_PER_BP, yoff / SP_PER_BP);
             match c {
                 '{' => {
                     if let Some(prev) = sheets

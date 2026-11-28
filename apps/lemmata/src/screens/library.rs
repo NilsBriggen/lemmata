@@ -186,9 +186,15 @@ fn home(path: &str) -> String {
         }
     }
     let b = path.as_bytes();
-    if b.len() > 9 && b[0].is_ascii_uppercase() && &b[1..9] == b":\\Users\\" {
+    if b.len() > 9
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+        && b[3..8].eq_ignore_ascii_case(b"Users")
+        && matches!(b[8], b'\\' | b'/')
+    {
         let rest = &path[9..];
-        return match rest.find('\\') {
+        return match rest.find(['\\', '/']) {
             Some(i) => format!("~{}", &rest[i..]),
             None => "~".into(),
         };
@@ -1882,15 +1888,43 @@ fn overlays(
         *action = Some(Action::Groups);
     }
     if let Some((path, anchor)) = st.project_menu.clone() {
-        let items = [
-            MenuItem::new(icons::EXTERNAL_LINK, "Open"),
-            MenuItem::new(icons::FOLDER_SEARCH, "Show in file manager"),
-            MenuItem::new(icons::LAYOUT_TEMPLATE, "Save as template…"),
-            MenuItem::new(icons::FOLDER, "Move to folder…"),
-            MenuItem::Separator,
-            MenuItem::new(icons::X, "Remove from list").hint("keeps files"),
-            MenuItem::new(icons::TRASH, "Delete project…").danger(),
+        #[derive(Clone, Copy)]
+        enum ProjectMenuAction {
+            Open,
+            Reveal,
+            SaveTemplate,
+            Move,
+            Forget,
+            Delete,
+        }
+        let entries = [
+            (
+                MenuItem::new(icons::EXTERNAL_LINK, "Open"),
+                Some(ProjectMenuAction::Open),
+            ),
+            (
+                MenuItem::new(icons::FOLDER_SEARCH, "Show in file manager"),
+                Some(ProjectMenuAction::Reveal),
+            ),
+            (
+                MenuItem::new(icons::LAYOUT_TEMPLATE, "Save as template…"),
+                Some(ProjectMenuAction::SaveTemplate),
+            ),
+            (
+                MenuItem::new(icons::FOLDER, "Move to folder…"),
+                Some(ProjectMenuAction::Move),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::new(icons::X, "Remove from list").hint("keeps files"),
+                Some(ProjectMenuAction::Forget),
+            ),
+            (
+                MenuItem::new(icons::TRASH, "Delete project…").danger(),
+                Some(ProjectMenuAction::Delete),
+            ),
         ];
+        let items = entries.each_ref().map(|(item, _)| item.clone());
         match widgets::drop_menu(
             ctx,
             p,
@@ -1903,24 +1937,27 @@ fn overlays(
             MenuResult::Closed => st.project_menu = None,
             MenuResult::Clicked(i) => {
                 st.project_menu = None;
-                match i {
-                    0 => *action = Some(Action::Open(path)),
-                    1 => *action = Some(Action::Reveal(path)),
-                    2 => *action = Some(Action::SaveTemplate(path)),
-                    3 => st.moving = Some(path),
-                    5 => {
+                match entries.get(i).and_then(|(_, act)| *act) {
+                    Some(ProjectMenuAction::Open) => *action = Some(Action::Open(path)),
+                    Some(ProjectMenuAction::Reveal) => *action = Some(Action::Reveal(path)),
+                    Some(ProjectMenuAction::SaveTemplate) => {
+                        *action = Some(Action::SaveTemplate(path))
+                    }
+                    Some(ProjectMenuAction::Move) => st.moving = Some(path),
+                    Some(ProjectMenuAction::Forget) => {
                         // Removing a project from the list also takes it out of its folder.
                         c.groups.forget(&path);
                         st.undo = None;
                         *action = Some(Action::Forget(path));
                     }
-                    _ => {
+                    Some(ProjectMenuAction::Delete) => {
                         st.deleting = Some(Deleting {
                             path,
                             busy: false,
                             error: None,
                         })
                     }
+                    None => {}
                 }
             }
         }
@@ -2401,6 +2438,12 @@ mod tests {
         assert_eq!(home("/home/you/Documents/uni"), "~/Documents/uni");
         assert_eq!(home("/Users/you/Documents"), "~/Documents");
         assert_eq!(home(r"C:\Users\you\Documents"), r"~\Documents");
+        assert_eq!(home(r"c:\Users\alice\paper"), r"~\paper");
+        assert_eq!(home("C:/Users/alice/paper"), "~/paper");
+        assert_eq!(home("c:/Users/alice/paper"), "~/paper");
+        assert_eq!(home(r"d:\users\bob"), "~");
+        assert_eq!(home("D:/Users/bob"), "~");
+        assert_eq!(home(r"C:\Users\"), r"C:\Users\");
         assert_eq!(home("/opt/tex"), "/opt/tex");
     }
 

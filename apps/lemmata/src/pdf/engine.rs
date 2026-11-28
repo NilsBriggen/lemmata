@@ -546,13 +546,23 @@ const MAX_SIDE: f32 = 8192.0;
 /// declared absurdly large is drawn tiny, never allocated at full size. None when the page's
 /// size is no size at all (zero, not finite) or comes out under a pixel.
 fn fit(w: f32, h: f32, scale: f32) -> Option<f32> {
+    if !(w.is_finite() && h.is_finite() && scale.is_finite() && w > 0.0 && h > 0.0 && scale > 0.0) {
+        return None;
+    }
     let k = (MAX_PIXELS / (w * h * scale * scale))
         .sqrt()
         .min(MAX_SIDE / (w * scale))
         .min(MAX_SIDE / (h * scale))
         .min(1.0);
-    let s = scale * k;
-    (s.is_finite() && w * s >= 1.0 && h * s >= 1.0).then_some(s)
+    let mut s = scale * k;
+    if !s.is_finite() {
+        return None;
+    }
+    // Step down by ULPs if f32 rounding nudged `w * s` or `h * s` past `MAX_SIDE` (`BUG-212`).
+    while s > 0.0 && ((w * s).ceil() > MAX_SIDE || (h * s).ceil() > MAX_SIDE) {
+        s = s.next_down();
+    }
+    (s > 0.0 && w * s >= 1.0 && h * s >= 1.0).then_some(s)
 }
 
 fn draw<'a>(
@@ -1446,5 +1456,44 @@ mod tests {
             1,
             "BUG-175: all 50 stale-epoch decorate jobs must be skipped"
         );
+    }
+
+    #[test]
+    fn bug212_fit_never_exceeds_max_side_after_ceil_rounding() {
+        // Sweep aspect ratios and scales where `scale * (MAX_SIDE / (side * scale))` rounds up by
+        // 1 ULP in f32 so `(side * naive_s).ceil() == 8193.0`, and confirm `fit` keeps both ceiled
+        // sides strictly within `MAX_SIDE` (8192).
+        let mut saw_naive_overflow = 0usize;
+        for side_int in 1..=2_000 {
+            let side = side_int as f32 + 0.37;
+            for scale in [15.0_f32, 37.3, 100.0, 250.7] {
+                for (w, h) in [(side, 10.0_f32), (10.0_f32, side)] {
+                    let naive_k = (MAX_PIXELS / (w * h * scale * scale))
+                        .sqrt()
+                        .min(MAX_SIDE / (w * scale))
+                        .min(MAX_SIDE / (h * scale))
+                        .min(1.0);
+                    let naive_s = scale * naive_k;
+                    if (w * naive_s).ceil() > MAX_SIDE || (h * naive_s).ceil() > MAX_SIDE {
+                        saw_naive_overflow += 1;
+                    }
+                    if let Some(s) = fit(w, h, scale) {
+                        assert!(
+                            (w * s).ceil() <= MAX_SIDE && (h * s).ceil() <= MAX_SIDE,
+                            "BUG-212: fit({w}, {h}, {scale}) = {s} ceils to ({}, {}) > {MAX_SIDE}",
+                            (w * s).ceil(),
+                            (h * s).ceil()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_naive_overflow > 0,
+            "test sweep must exercise inputs whose naive f32 scale ceils to 8193"
+        );
+        assert_eq!(fit(0.0, 100.0, 1.0), None);
+        assert_eq!(fit(100.0, -5.0, 1.0), None);
+        assert_eq!(fit(f32::NAN, 100.0, 1.0), None);
     }
 }

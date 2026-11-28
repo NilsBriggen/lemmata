@@ -216,6 +216,21 @@ impl FileDialog {
             _ => false,
         }
     }
+
+    fn can_submit(&self) -> bool {
+        !self.is_busy()
+            && match self {
+                FileDialog::Unused { files, picked } => {
+                    files.as_ref().is_some_and(|f| !f.is_empty()) && !picked.is_empty()
+                }
+                FileDialog::New { name, .. } => !name.trim().is_empty(),
+                FileDialog::Rename { path, name, .. } => {
+                    let trimmed = name.trim();
+                    !trimmed.is_empty() && trimmed != base_name(path)
+                }
+                _ => true,
+            }
+    }
 }
 
 #[derive(Default)]
@@ -1377,16 +1392,7 @@ impl Workspace {
             _ => "Delete",
         };
         let danger = matches!(dialog, FileDialog::Trash { .. } | FileDialog::Unused { .. });
-        let can_submit = !dialog.is_busy()
-            && match &dialog {
-                FileDialog::Unused { files, picked } => {
-                    files.as_ref().is_some_and(|f| !f.is_empty()) && !picked.is_empty()
-                }
-                FileDialog::New { name, .. } | FileDialog::Rename { name, .. } => {
-                    !name.trim().is_empty()
-                }
-                _ => true,
-            };
+        let can_submit = dialog.can_submit();
         let shows_submit = match &dialog {
             FileDialog::Unused { files, .. } => files.as_ref().is_some_and(|f| !f.is_empty()),
             FileDialog::Deleted(_) => false,
@@ -2137,5 +2143,23 @@ mod tests {
             toml.contains("slides.tex"),
             "expected target in lemmata.toml: {toml}"
         );
+    }
+
+    #[test]
+    fn bug207_file_rename_dialog_disables_noop_blank_and_busy_submit() {
+        let mk = |path: &str, name: &str, busy: bool| FileDialog::Rename {
+            path: path.into(),
+            name: name.into(),
+            refs: Vec::new(),
+            update: true,
+            busy,
+        };
+        assert!(!mk("chapters/intro.tex", "intro.tex", false).can_submit());
+        assert!(!mk("chapters/intro.tex", "  intro.tex  ", false).can_submit());
+        assert!(!mk("chapters/intro.tex", "", false).can_submit());
+        assert!(!mk("chapters/intro.tex", "   ", false).can_submit());
+        assert!(!mk("chapters/intro.tex", "overview.tex", true).can_submit());
+        assert!(mk("chapters/intro.tex", "overview.tex", false).can_submit());
+        assert!(mk("chapters/intro.tex", " overview.tex ", false).can_submit());
     }
 }

@@ -95,7 +95,7 @@ fn files_with(entries: &[Entry], ext: &str, out: &mut Vec<String>) {
 
 /// Names inside one braced argument, split at commas (`\cref{a,b}`), with
 /// their byte offsets in the line.
-fn names_in(line: &str, group: regex::Match) -> Vec<(String, usize, usize)> {
+fn names_in(group: regex::Match) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut at = group.start();
     for part in group.as_str().split(',') {
@@ -107,7 +107,6 @@ fn names_in(line: &str, group: regex::Match) -> Vec<(String, usize, usize)> {
         }
         at += part.len() + 1;
     }
-    let _ = line;
     out
 }
 
@@ -152,7 +151,7 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
                 continue;
             }
             if let Some(g) = c.get(1) {
-                for (n, s, e) in names_in(code, g) {
+                for (n, s, e) in names_in(g) {
                     out.push(make(Kind::Label, Role::Def, n, s, e));
                 }
             }
@@ -166,7 +165,7 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
                 continue;
             }
             if let Some(g) = c.get(2) {
-                for (n, s, e) in names_in(code, g) {
+                for (n, s, e) in names_in(g) {
                     out.push(make(Kind::Label, Role::Use, n, s, e));
                 }
             }
@@ -176,7 +175,7 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
                 continue;
             }
             if let Some(g) = c.get(1) {
-                for (n, s, e) in names_in(code, g) {
+                for (n, s, e) in names_in(g) {
                     out.push(make(Kind::Label, Role::Use, n, s, e));
                 }
             }
@@ -189,7 +188,7 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
                 continue;
             }
             if let Some(g) = c.get(2) {
-                for (n, s, e) in names_in(code, g) {
+                for (n, s, e) in names_in(g) {
                     out.push(make(Kind::Cite, Role::Use, n, s, e));
                 }
             }

@@ -1096,4 +1096,55 @@ mod tests {
         let unclosed = "@misc{a, title={A}}\n@misc{b, title={B}\n";
         assert!(remove_entries(unclosed, &[("a", 1), ("b", 2)]).is_err());
     }
+
+    #[test]
+    fn remove_entry_and_remove_entries_preserve_clean_crlf_separators() {
+        let crlf = concat!(
+            "% my refs\r\n",
+            "\r\n",
+            "@article{a,\r\n",
+            "  title = {First}\r\n",
+            "}\r\n",
+            "\r\n",
+            "@book{b, title={Second}}\r\n",
+            "\r\n",
+            "@misc{c,\r\n",
+            "  title = {Third}\r\n",
+            "}\r\n",
+        );
+
+        // Removing the last entry strips the trailing blank CRLF line (no leftover `\r\n\r\n`).
+        let no_last = remove_entry(crlf, "c", 9).unwrap();
+        assert_eq!(
+            no_last,
+            "% my refs\r\n\r\n@article{a,\r\n  title = {First}\r\n}\r\n\r\n@book{b, title={Second}}\r\n"
+        );
+        assert!(!no_last.ends_with("\r\n\r\n"));
+
+        // Removing the middle entry collapses the duplicate blank line cleanly.
+        let no_mid = remove_entry(crlf, "b", 7).unwrap();
+        assert_eq!(
+            no_mid,
+            "% my refs\r\n\r\n@article{a,\r\n  title = {First}\r\n}\r\n\r\n@misc{c,\r\n  title = {Third}\r\n}\r\n"
+        );
+        assert!(!no_mid.contains("\r\n\r\n\r\n"));
+
+        // Removing first and last via `remove_entries` keeps a single CRLF blank line after the header.
+        let only_mid = remove_entries(crlf, &[("a", 3), ("c", 9)]).unwrap();
+        assert_eq!(only_mid, "% my refs\r\n\r\n@book{b, title={Second}}\r\n");
+
+        // Removing the first entry with no header strips the leading blank CRLF line.
+        let no_header = "@misc{a, title={A}}\r\n\r\n@misc{b, title={B}}\r\n";
+        assert_eq!(
+            remove_entry(no_header, "a", 1).unwrap(),
+            "@misc{b, title={B}}\r\n"
+        );
+
+        // Removing the last entry when the file itself had a trailing blank CRLF line.
+        let trailing_blank = "@misc{a, title={A}}\r\n\r\n@misc{b, title={B}}\r\n\r\n";
+        assert_eq!(
+            remove_entry(trailing_blank, "b", 3).unwrap(),
+            "@misc{a, title={A}}\r\n"
+        );
+    }
 }

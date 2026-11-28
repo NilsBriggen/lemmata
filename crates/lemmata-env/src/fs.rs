@@ -10,6 +10,18 @@ pub const TEXT_LIMIT: u64 = 64 << 20;
 /// The most of any other project file (a PDF, an image) that is read.
 pub const FILE_LIMIT: u64 = 1 << 30;
 
+fn format_size_limit(limit: u64) -> String {
+    if limit >= 1 << 20 {
+        format!("{} MB", limit >> 20)
+    } else if limit >= 1 << 10 {
+        format!("{} KB", limit >> 10)
+    } else if limit == 1 {
+        "1 byte".to_string()
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
 /// The bytes of `path`, a file a project may have planted, at most `limit` of them. Only a
 /// regular file is read: a link to /dev/zero never ends and one to a named pipe never answers.
 pub fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -31,7 +43,7 @@ pub fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     if meta.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {limit} bytes"),
+            format!("file exceeds maximum size of {}", format_size_limit(limit)),
         ));
     }
     let mut bytes = Vec::new();
@@ -39,7 +51,7 @@ pub fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     if bytes.len() as u64 > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {limit} bytes"),
+            format!("file exceeds maximum size of {}", format_size_limit(limit)),
         ));
     }
     Ok(bytes)
@@ -1190,5 +1202,34 @@ mod tests {
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         res.unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "updated");
+    }
+
+    #[test]
+    fn read_limited_handles_u64_max_and_formats_sub_mib_limits_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("sample.tex");
+        std::fs::write(&f, vec![b'a'; 3000]).unwrap();
+
+        // `u64::MAX` must not overflow `limit + 1`.
+        assert_eq!(read_limited(&f, u64::MAX).unwrap().len(), 3000);
+
+        // Sub-KiB limit formats as bytes, never "0 MB".
+        let err_bytes = read_limited(&f, 512).unwrap_err();
+        assert_eq!(err_bytes.kind(), std::io::ErrorKind::InvalidData);
+        let msg_bytes = err_bytes.to_string();
+        assert!(msg_bytes.contains("512 bytes"), "{msg_bytes}");
+        assert!(!msg_bytes.contains("0 MB"), "{msg_bytes}");
+
+        // KiB-range limit formats as KB, never "0 MB".
+        let err_kb = read_limited(&f, 2048).unwrap_err();
+        assert_eq!(err_kb.kind(), std::io::ErrorKind::InvalidData);
+        let msg_kb = err_kb.to_string();
+        assert!(msg_kb.contains("2 KB"), "{msg_kb}");
+        assert!(!msg_kb.contains("0 MB"), "{msg_kb}");
+
+        // MiB-range and singular limits format cleanly too.
+        assert_eq!(format_size_limit(1), "1 byte");
+        assert_eq!(format_size_limit(0), "0 bytes");
+        assert_eq!(format_size_limit(64 << 20), "64 MB");
     }
 }

@@ -1255,10 +1255,11 @@ pub fn unused_in(files: &[String], sources: &[String], main: &str) -> Vec<String
         let stem = strip_ext(name);
         stem.rsplit('/').next().unwrap_or(&stem).to_string()
     };
+    static BRACE_GROUP: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\{([^{}]*)\}").unwrap());
     let mut names = std::collections::HashSet::new();
-    let re = Regex::new(r"\{([^{}]*)\}").unwrap();
     for src in sources {
-        for c in re.captures_iter(src) {
+        for c in BRACE_GROUP.captures_iter(src) {
             for part in c[1].split(',') {
                 let part = part.trim();
                 if !part.is_empty() {

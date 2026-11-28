@@ -81,6 +81,13 @@ fn linux_flags_for(term: &str) -> Vec<&'static str> {
         .map_or_else(|| vec!["-e"], |(_, flags)| flags.to_vec())
 }
 
+#[cfg(unix)]
+fn reap_in_background(mut child: std::process::Child) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    })
+}
+
 pub fn open_with_command(command: &str) -> Result<(), String> {
     validate_command(command)?;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -101,11 +108,12 @@ pub fn open_with_command(command: &str) -> Result<(), String> {
             let Ok(path) = which::which(&term) else {
                 continue;
             };
-            let spawned = lemmata_env::host(&mut Command::new(path))
+            if let Ok(child) = lemmata_env::host(&mut Command::new(path))
                 .args(flags)
                 .args(["bash", "-c", CONFIRM_SCRIPT, "lemmata", command])
-                .spawn();
-            if spawned.is_ok() {
+                .spawn()
+            {
+                let _ = reap_in_background(child);
                 return Ok(());
             }
         }
@@ -115,11 +123,12 @@ pub fn open_with_command(command: &str) -> Result<(), String> {
     {
         // Terminal.app runs `do script` text in a new window.
         let apple = macos_applescript(command)?;
-        Command::new("osascript")
+        let child = Command::new("osascript")
             .args(["-e", &apple])
             .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not open Terminal: {e}"))
+            .map_err(|e| format!("Could not open Terminal: {e}"))?;
+        let _ = reap_in_background(child);
+        Ok(())
     }
     #[cfg(windows)]
     {
@@ -145,6 +154,13 @@ pub fn open_with_command(command: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reaps_spawned_child_in_background() {
+        let child = Command::new("true").spawn().unwrap();
+        reap_in_background(child).join().unwrap();
+    }
 
     #[test]
     fn rejects_newlines_nul_and_control_characters() {

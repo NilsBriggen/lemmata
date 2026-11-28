@@ -1613,17 +1613,28 @@ pub(crate) fn time_limit(project: &Project) -> Duration {
 /// gigabytes, and errors sit near the start or the end.
 pub(crate) const LOG_CAP: u64 = 32 << 20;
 
+/// Opens `path` and validates on the opened descriptor that it is a regular file (preventing
+/// pre-open `stat` TOCTOU races and rejecting FIFOs/devices without blocking on Unix).
+fn open_regular_file(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    meta.is_file().then_some((f, meta))
+}
+
 /// A file, or only its first and last `cap / 2` bytes when it is bigger than `cap`.
 pub fn read_capped(path: &Path, cap: u64) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
-    // A regular file only: a planted link to /dev/zero reports no length and never ends.
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return Vec::new();
-    }
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Some((mut f, meta)) = open_regular_file(path) else {
         return Vec::new();
     };
-    let len = f.metadata().map_or(0, |m| m.len());
+    let len = meta.len();
     let mut out = Vec::new();
     if len <= cap {
         let _ = f.take(cap).read_to_end(&mut out);
@@ -1641,13 +1652,10 @@ pub fn read_capped(path: &Path, cap: u64) -> Vec<u8> {
 /// The last `n` bytes of a file.
 pub(crate) fn read_tail(path: &Path, n: u64) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return Vec::new();
-    }
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Some((mut f, meta)) = open_regular_file(path) else {
         return Vec::new();
     };
-    let len = f.metadata().map_or(0, |m| m.len());
+    let len = meta.len();
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(n)));
     let mut out = Vec::new();
     let _ = f.take(n).read_to_end(&mut out);
@@ -1962,11 +1970,84 @@ fn is_binary_asset(path: &str) -> bool {
     )
 }
 
+/// Deterministic, Rust-version-independent SHA-256 hasher for cache keys persisted to disk (`BUG-193`).
+pub(crate) struct StableHasher(ring::digest::Context);
+
+impl StableHasher {
+    pub(crate) fn new() -> Self {
+        Self(ring::digest::Context::new(&ring::digest::SHA256))
+    }
+
+    pub(crate) fn update_u8(&mut self, v: u8) {
+        self.0.update(&[v]);
+    }
+
+    pub(crate) fn update_bool(&mut self, v: bool) {
+        self.update_u8(u8::from(v));
+    }
+
+    pub(crate) fn update_u64(&mut self, v: u64) {
+        self.0.update(&v.to_le_bytes());
+    }
+
+    pub(crate) fn update_bytes(&mut self, bytes: &[u8]) {
+        self.update_u64(bytes.len() as u64);
+        self.0.update(bytes);
+    }
+
+    pub(crate) fn update_str(&mut self, s: &str) {
+        self.update_bytes(s.as_bytes());
+    }
+
+    pub(crate) fn update_path(&mut self, p: &Path) {
+        self.update_bytes(p.as_os_str().as_encoded_bytes());
+    }
+
+    pub(crate) fn update_system_time(&mut self, t: Option<SystemTime>) {
+        match t {
+            Some(st) => match st.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => {
+                    self.update_u8(1);
+                    self.update_u64(d.as_secs());
+                    self.0.update(&d.subsec_nanos().to_le_bytes());
+                }
+                Err(e) => {
+                    let d = e.duration();
+                    self.update_u8(2);
+                    self.update_u64(d.as_secs());
+                    self.0.update(&d.subsec_nanos().to_le_bytes());
+                }
+            },
+            None => self.update_u8(0),
+        }
+    }
+
+    pub(crate) fn update_stat(&mut self, stat: Option<(u64, Option<SystemTime>)>) {
+        match stat {
+            Some((len, mtime)) => {
+                self.update_u8(1);
+                self.update_u64(len);
+                self.update_system_time(mtime);
+            }
+            None => self.update_u8(0),
+        }
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        use std::fmt::Write;
+        let digest = self.0.finish();
+        let mut out = String::with_capacity(digest.as_ref().len() * 2);
+        for b in digest.as_ref() {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+}
+
 pub(crate) fn files_hash_with_tree(
     project: &Project,
     entries: &[lemmata_project::Entry],
 ) -> String {
-    use std::hash::{Hash, Hasher};
     use std::io::Read;
     // Figures and data files aren't edited in the app: their size and time (to the
     // nanosecond) stand for their content. Sources, which an autosave rewrites right before a
@@ -1976,10 +2057,13 @@ pub(crate) fn files_hash_with_tree(
         root: &Path,
         entries: &[lemmata_project::Entry],
         buf: &mut Vec<u8>,
-        h: &mut impl Hasher,
+        h: &mut StableHasher,
     ) {
+        h.update_u64(entries.len() as u64);
         for e in entries {
-            (&e.path, e.is_dir, e.size).hash(h);
+            h.update_str(&e.path);
+            h.update_bool(e.is_dir);
+            h.update_u64(e.size);
             if e.is_dir {
                 walk(root, &e.children, buf, h);
                 continue;
@@ -1990,19 +2074,31 @@ pub(crate) fn files_hash_with_tree(
                 Ok(m) if m.is_file() && m.len() <= BIG && !is_binary_asset(&e.path) => {
                     buf.clear();
                     match std::fs::File::open(&path).and_then(|mut f| f.read_to_end(buf)) {
-                        Ok(_) => buf.as_slice().hash(h),
-                        Err(e) => e.to_string().hash(h),
+                        Ok(_) => {
+                            h.update_u8(1);
+                            h.update_bytes(buf);
+                        }
+                        Err(e) => {
+                            h.update_u8(2);
+                            h.update_str(&e.to_string());
+                        }
                     }
                 }
-                Ok(m) => (m.len(), m.modified().ok()).hash(h),
-                Err(e) => e.to_string().hash(h),
+                Ok(m) => {
+                    h.update_u8(3);
+                    h.update_stat(Some((m.len(), m.modified().ok())));
+                }
+                Err(e) => {
+                    h.update_u8(4);
+                    h.update_str(&e.to_string());
+                }
             }
         }
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = StableHasher::new();
     let mut buf = Vec::with_capacity(64 * 1024);
     walk(&project.root, entries, &mut buf, &mut h);
-    format!("{:x}", h.finish())
+    h.finish_hex()
 }
 
 fn main_stem(project: &Project) -> String {
@@ -2567,21 +2663,26 @@ fn toc_state(project: &Project) -> Vec<Vec<u8>> {
 }
 
 fn file_hash_prefixed(prefix: &str, paths: &[PathBuf], extra: &str) -> Option<String> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = StableHasher::new();
     let mut any = false;
     for p in paths {
         if let Ok(bytes) = lemmata_env::fs::read(p) {
             any = true;
-            p.file_name().hash(&mut h);
-            bytes.hash(&mut h);
+            match p.file_name() {
+                Some(name) => {
+                    h.update_u8(1);
+                    h.update_bytes(name.as_encoded_bytes());
+                }
+                None => h.update_u8(0),
+            }
+            h.update_bytes(&bytes);
         }
     }
     if !any {
         return None;
     }
-    extra.hash(&mut h);
-    Some(format!("{prefix}:{:x}", h.finish()))
+    h.update_str(extra);
+    Some(format!("{prefix}:{}", h.finish_hex()))
 }
 
 fn glossary_fingerprint(project: &Project) -> Option<String> {
@@ -2947,12 +3048,13 @@ fn bib_fingerprint_with_tree(
     biber: bool,
     tree: &[lemmata_project::Entry],
 ) -> Option<String> {
-    use std::hash::{Hash, Hasher};
     let mirror = |ext: &str| out_file(project, ext);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = StableHasher::new();
     if biber {
-        std::fs::read(mirror("bcf")).ok()?.hash(&mut h);
+        h.update_u8(1);
+        h.update_bytes(&std::fs::read(mirror("bcf")).ok()?);
     } else {
+        h.update_u8(0);
         let aux = read_aux_with_chapters(project)?;
         if !aux.contains("\\bibdata{") {
             return None;
@@ -2960,14 +3062,19 @@ fn bib_fingerprint_with_tree(
         for line in aux.lines().filter(|l| {
             l.starts_with("\\citation") || l.starts_with("\\bibstyle") || l.starts_with("\\bibdata")
         }) {
-            line.hash(&mut h);
+            h.update_u8(1);
+            h.update_str(line);
         }
+        h.update_u8(0);
     }
     let bibs: Vec<String> = bib_files_with_tree(tree)
         .iter()
         .map(|e| format!("{}:{}:{}", e.path, e.size, e.modified))
         .collect();
-    bibs.hash(&mut h);
+    h.update_u64(bibs.len() as u64);
+    for b in &bibs {
+        h.update_str(b);
+    }
     // The sources the tool read last time, as its log names them: a .bib outside the project
     // (`\addbibresource{~/library.bib}`) is not among the project's files.
     let blg = std::fs::read_to_string(mirror("blg")).unwrap_or_default();
@@ -2988,11 +3095,14 @@ fn bib_fingerprint_with_tree(
             let stat = path
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| (m.len(), m.modified().ok()));
-            (p, stat).hash(&mut h);
+            h.update_u8(1);
+            h.update_str(p);
+            h.update_stat(stat);
         }
     }
+    h.update_u8(0);
     let tag = if biber { "biber" } else { "bibtex" };
-    Some(format!("{tag}:{:x}", h.finish()))
+    Some(format!("{tag}:{}", h.finish_hex()))
 }
 
 /// The project's .bib files, extracted from an existing project tree.
@@ -7042,5 +7152,65 @@ mod tests {
                 "{label}: clean() must preserve clean PDF in .last-good.pdf before dropping OK_STAMP"
             );
         }
+    }
+
+    #[test]
+    fn stable_hasher_and_persisted_fingerprints_are_deterministic_sha256() {
+        // Known SHA-256 of empty stream confirms deterministic hashing independent of Rust stdlib (`BUG-193`).
+        assert_eq!(
+            StableHasher::new().finish_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Domain separation: ("a", "bc") != ("ab", "c").
+        let mut h1 = StableHasher::new();
+        h1.update_str("a");
+        h1.update_str("bc");
+        let mut h2 = StableHasher::new();
+        h2.update_str("ab");
+        h2.update_str("c");
+        assert_ne!(h1.finish_hex(), h2.finish_hex());
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let p = Project::open(d.path()).unwrap();
+        let fh = files_hash(&p);
+        assert_eq!(fh.len(), 64);
+        assert!(fh.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(fh, files_hash(&p));
+
+        let outdir = p.outdir_abs();
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::write(outdir.join("main.aux"), "\\citation{a}\n\\bibdata{refs}\n").unwrap();
+        let fp = bib_fingerprint(&p, false).unwrap();
+        let hex = fp.strip_prefix("bibtex:").unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(fp, bib_fingerprint(&p, false).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_and_read_tail_reject_non_regular_files_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("dir");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(read_capped(&sub, 1024).is_empty());
+        assert!(read_tail(&sub, 1024).is_empty());
+
+        let zero = d.path().join("zero");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(read_capped(&zero, 1024).is_empty());
+        assert!(read_tail(&zero, 1024).is_empty());
+
+        let fifo = d.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_capped(&fifo, 1024).is_empty());
+        assert!(read_tail(&fifo, 1024).is_empty());
     }
 }

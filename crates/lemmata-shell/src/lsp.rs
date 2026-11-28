@@ -318,8 +318,10 @@ async fn read_message<R: tokio::io::AsyncBufRead + Unpin>(
         if line.is_empty() {
             break;
         }
-        if let Some(v) = line.strip_prefix("Content-Length:") {
-            length = v.trim().parse().ok();
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok();
         }
     }
     let Some(len) = length else {
@@ -434,6 +436,16 @@ mod tests {
         // A wrong length is an error, not a huge allocation.
         let mut r = BufReader::new(&b"Content-Length: 99999999999999\r\n\r\n{}"[..]);
         assert!(read_message(&mut r).await.is_err());
+
+        // Header names are matched ASCII case-insensitively (`BUG-195`).
+        let mixed = b"content-length: 7\r\n\r\n{\"a\":1}CONTENT-LENGTH: 2\r\n\r\n{}";
+        let mut r = BufReader::new(&mixed[..]);
+        assert_eq!(
+            read_message(&mut r).await.unwrap().as_deref(),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(read_message(&mut r).await.unwrap().as_deref(), Some("{}"));
+        assert_eq!(read_message(&mut r).await.unwrap(), None);
     }
 
     /// BUG-049: `latexmk_stub` writes atomically under concurrency and `texlab_path` works with

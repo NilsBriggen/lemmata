@@ -630,6 +630,8 @@ impl std::fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 /// Maximum HTTP response body size for bibliography metadata / BibTeX lookups (10 MiB).
 pub(crate) const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -896,15 +898,30 @@ pub fn append(path: &Path, entry: &str) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
+    let crlf = bytes.windows(2).any(|w| w == b"\r\n");
     let sep: &[u8] = match bytes.as_slice() {
-        [] => b"",
-        [.., b'\n', b'\n'] => b"",
+        [] | [.., b'\r', b'\n', b'\r', b'\n'] | [.., b'\n', b'\r', b'\n'] | [.., b'\n', b'\n'] => {
+            b""
+        }
+        [.., b'\r', b'\n'] => b"\r\n",
         [.., b'\n'] => b"\n",
+        _ if crlf => b"\r\n\r\n",
         _ => b"\n\n",
     };
     bytes.extend_from_slice(sep);
-    bytes.extend_from_slice(entry.trim_end().as_bytes());
-    bytes.push(b'\n');
+    let trimmed = entry.trim_end();
+    if crlf {
+        for (i, line) in trimmed.split('\n').enumerate() {
+            if i > 0 {
+                bytes.extend_from_slice(b"\r\n");
+            }
+            bytes.extend_from_slice(line.strip_suffix('\r').unwrap_or(line).as_bytes());
+        }
+        bytes.extend_from_slice(b"\r\n");
+    } else {
+        bytes.extend_from_slice(trimmed.as_bytes());
+        bytes.push(b'\n');
+    }
     manage::write_atomic(path, bytes)
 }
 
@@ -1479,5 +1496,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.line, 0);
+    }
+
+    #[test]
+    fn error_implements_std_error() {
+        fn into_boxed() -> Result<(), Box<dyn std::error::Error>> {
+            Err(Error("bad bib".into()))?;
+            Ok(())
+        }
+        let err = into_boxed().unwrap_err();
+        assert_eq!(err.to_string(), "bad bib");
+        let _: Box<dyn std::error::Error + Send + Sync> = Box::new(Error("ok".into()));
+    }
+
+    #[test]
+    fn append_handles_crlf_without_extra_blank_lines() {
+        let d = tempfile::tempdir().unwrap();
+
+        // Already ending in `\r\n\r\n`: no extra blank line inserted.
+        let p1 = d.path().join("blank.bib");
+        std::fs::write(&p1, "@misc{a, title={A}}\r\n\r\n").unwrap();
+        append(&p1, "@misc{b,\n  title={B}\n}").unwrap();
+        assert_eq!(
+            std::fs::read(&p1).unwrap(),
+            b"@misc{a, title={A}}\r\n\r\n@misc{b,\r\n  title={B}\r\n}\r\n"
+        );
+
+        // Ending in single `\r\n`: adds one `\r\n` separator.
+        let p2 = d.path().join("single.bib");
+        std::fs::write(&p2, "@misc{a, title={A}}\r\n").unwrap();
+        append(&p2, "@misc{b, title={B}}").unwrap();
+        assert_eq!(
+            std::fs::read(&p2).unwrap(),
+            b"@misc{a, title={A}}\r\n\r\n@misc{b, title={B}}\r\n"
+        );
+
+        // CRLF file without trailing newline: adds `\r\n\r\n` separator.
+        let p3 = d.path().join("notrail.bib");
+        std::fs::write(&p3, "@misc{a,\r\n  title={A}}").unwrap();
+        append(&p3, "@misc{b, title={B}}").unwrap();
+        assert_eq!(
+            std::fs::read(&p3).unwrap(),
+            b"@misc{a,\r\n  title={A}}\r\n\r\n@misc{b, title={B}}\r\n"
+        );
     }
 }

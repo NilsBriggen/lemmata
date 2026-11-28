@@ -479,23 +479,30 @@ pub(super) fn step_heading(ui: &mut Ui, p: &Palette, eyebrow: &str, title: &str,
             ..Default::default()
         },
     );
-    ui.label(ej);
-    ui.add_space(-8.0);
-    ui.label(
-        egui::RichText::new(title)
-            .font(FontId::new(28.0, theme::font::display()))
-            .color(p.ink)
-            .line_height(Some(36.0)),
-    );
-    ui.add_space(-4.0);
-    widgets::paragraph(
-        ui,
-        lede,
-        FontId::proportional(14.0),
-        p.muted,
-        1.5,
-        ui.available_width().min(540.0),
-    );
+    let parent_y = ui.spacing().item_spacing.y;
+    let gap1 = (parent_y - 8.0).max(0.0);
+    let gap2 = (parent_y - 4.0).max(0.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = gap1;
+        ui.label(ej);
+        ui.label(
+            egui::RichText::new(title)
+                .font(FontId::new(28.0, theme::font::display()))
+                .color(p.ink)
+                .line_height(Some(36.0)),
+        );
+        if gap2 > gap1 {
+            ui.add_space(gap2 - gap1);
+        }
+        widgets::paragraph(
+            ui,
+            lede,
+            FontId::proportional(14.0),
+            p.muted,
+            1.5,
+            ui.available_width().min(540.0),
+        );
+    });
     ui.add_space(2.0);
 }
 

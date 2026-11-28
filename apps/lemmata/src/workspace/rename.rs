@@ -247,7 +247,8 @@ impl Workspace {
             f.dedup();
             f.len()
         };
-        let ok = can_rename(&d.old, &d.new, !d.uses.is_empty(), d.busy);
+        let busy = d.busy;
+        let ok = can_rename(&d.old, &d.new, !d.uses.is_empty(), busy);
         let (mut apply, mut enter, mut cancel) = (false, false, false);
         let subtitle = if history_on {
             "Changes every use in the project. A snapshot is saved first."
@@ -348,13 +349,15 @@ impl Workspace {
                 {
                     apply = true;
                 }
-                if Button::new("Cancel").show(ui, p).clicked() {
+                if Button::new("Cancel").enabled(!busy).show(ui, p).clicked() {
                     cancel = true;
                 }
             }),
         );
         if r.closed || cancel {
-            self.rename = None;
+            if !busy {
+                self.rename = None;
+            }
         } else if (apply || enter) && ok {
             self.apply_rename(backend, settings);
         }
@@ -483,5 +486,72 @@ mod tests {
         assert!(is_bib_path("bib/Refs.Bib"));
         assert!(is_bib_path("refs.bib"));
         assert!(!is_bib_path("main.tex"));
+    }
+
+    #[test]
+    fn bug207_rename_symbol_dialog_ignores_close_while_busy() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\label{sec:a}\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.rename = Some(RenameSymbol {
+            kind: SymbolKind::Label,
+            old: "sec:a".into(),
+            new: "sec:b".into(),
+            uses: Vec::new(),
+            looked_up: Some((SymbolKind::Label, "sec:a".into())),
+            known: Vec::new(),
+            error: None,
+            busy: true,
+            focus: false,
+        });
+
+        let mut h = crate::testing::cpu_harness_state(
+            [700.0, 560.0],
+            crate::theme::LIGHT,
+            |ui, (ws, backend, settings): &mut (Workspace, Backend, Settings)| {
+                ws.rename_dialog(ui.ctx(), &crate::theme::LIGHT, backend, settings);
+            },
+            (ws, backend, Settings::default()),
+        );
+        h.run_steps(2);
+        assert!(
+            h.get_by_label("Cancel").accesskit_node().is_disabled(),
+            "Cancel button must be disabled while rename is in flight"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(
+            h.state().0.rename.is_some(),
+            "BUG-207: busy rename_dialog must not close on Escape"
+        );
+
+        h.state_mut().0.rename.as_mut().unwrap().busy = false;
+        h.run_steps(2);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(
+            h.state().0.rename.is_none(),
+            "rename_dialog should close once no longer busy"
+        );
     }
 }

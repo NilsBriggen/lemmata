@@ -2,10 +2,9 @@
 //! pdflatex rebuild doesn't load every package again. A format is made in the background after a
 //! good build, and used only once one run with it gave byte for byte the output of one without it.
 
-use crate::build::{Status, pass_args, run_step, texformats};
+use crate::build::{StableHasher, Status, pass_args, run_step, texformats};
 use lemmata_project::{Engine, Project};
 use std::ffi::OsString;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -286,7 +285,7 @@ fn key_with_tree(
     inputs: &[String],
     tree: &[lemmata_project::Entry],
 ) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = StableHasher::new();
     let stat = |p: &Path| {
         std::fs::metadata(p)
             .ok()
@@ -296,31 +295,40 @@ fn key_with_tree(
     let day = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() / 86_400);
-    (
-        SHIM,
-        project.config.draft,
-        preamble,
-        &project.main,
-        stat(engine),
-        day,
-    )
-        .hash(&mut h);
+    h.update_str(SHIM);
+    h.update_bool(project.config.draft);
+    h.update_str(preamble);
+    h.update_path(&project.main);
+    h.update_stat(stat(engine));
+    h.update_u64(day);
+    h.update_u64(inputs.len() as u64);
     for i in inputs {
         let path = project.root.join(i);
+        h.update_str(i);
         // The project's own files by content: on FAT/exFAT a same-size edit can keep its time.
         match Path::new(i)
             .is_relative()
             .then(|| lemmata_env::fs::read(&path))
         {
-            Some(Ok(bytes)) => (i, bytes).hash(&mut h),
-            _ => (i, stat(&path)).hash(&mut h),
+            Some(Ok(bytes)) => {
+                h.update_u8(1);
+                h.update_bytes(&bytes);
+            }
+            _ => {
+                h.update_u8(0);
+                h.update_stat(stat(&path));
+            }
         }
     }
     // Style/class/config files that the preamble looks for but didn't find yet leave no trace in
     // the .fls. Body `.tex` files are intentionally excluded here because preamble `.tex` inputs
     // are already content-hashed via `inputs` above (`BD-4`).
-    tex_files(tree).hash(&mut h);
-    format!("{:016x}", h.finish())
+    let style_files = tex_files(tree);
+    h.update_u64(style_files.len() as u64);
+    for f in style_files {
+        h.update_str(f);
+    }
+    h.finish_hex()
 }
 
 fn tex_files(entries: &[lemmata_project::Entry]) -> Vec<&str> {
@@ -1095,5 +1103,18 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         make(&p, &fake, None, Duration::from_secs(10), &rx).await;
         assert_eq!(recorded(&p, &fake), Some(false));
+    }
+
+    #[test]
+    fn key_is_deterministic_sha256_hex() {
+        let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
+        let engine = d.path().join("pdflatex");
+        std::fs::write(&engine, "bin").unwrap();
+        let pre = "\\documentclass{article}\n";
+        let k1 = key(&p, &engine, pre, &[]);
+        let k2 = key(&p, &engine, pre, &[]);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+        assert!(k1.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

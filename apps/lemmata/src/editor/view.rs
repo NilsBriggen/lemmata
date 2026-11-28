@@ -1447,7 +1447,7 @@ pub fn show(
         }
     }
     let now_t = ui.input(|i| i.time);
-    let mut popup_anchor: Option<Pos2> = None;
+    let layout_doc_version = ed.doc.version;
     let scrolled = scroll.show_viewport(&mut child, |ui, viewport| {
         ui.set_min_size(vec2(content_w, total));
         let origin = ui.min_rect().min;
@@ -2216,17 +2216,6 @@ pub fn show(
                         );
                     }
                 }
-            }
-        }
-
-        // Where the completion list hangs: under the start of the word being completed.
-        if let Some(c) = &ed.completion
-            && let Some((it, _)) = c.items.first()
-        {
-            let n = ed.doc.line_of(it.from);
-            if let Some(l) = geo.layouts.get(&n) {
-                let pt = col_pos(l, it.from - ed.doc.line_start(n), cw, tab).0;
-                popup_anchor = Some(screen(text_x, tops[n]) + pt.to_vec2());
             }
         }
 
@@ -3399,17 +3388,19 @@ pub fn show(
             rect: Rect::NOTHING,
         });
     }
-    if popup_anchor.is_none()
-        && let Some(c) = &ed.completion
-        && let Some((it, _)) = c.items.first()
-    {
+    // Always compute `popup_anchor` after `ed.completion` is finalized (`BUG-190`) so switching
+    // completion contexts (e.g. accepting `\begin` into `\begin{|}`) never lags by one frame.
+    let popup_anchor = ed.completion.as_ref().and_then(|c| {
+        let (it, _) = c.items.first()?;
         let n = ed.doc.line_of(it.from.min(ed.doc.len()));
-        if let Some(&line_top) = tops.get(n) {
-            let col = it.from.saturating_sub(ed.doc.line_start(n));
-            let pt = col_pos(geo.line(ui, &ed.doc, n), col, cw, tab).0;
-            popup_anchor = Some(scroll_origin + vec2(text_x, line_top) + pt.to_vec2());
+        let &line_top = tops.get(n)?;
+        if ed.doc.version != layout_doc_version {
+            geo.layouts.remove(&n);
         }
-    }
+        let col = it.from.saturating_sub(ed.doc.line_start(n));
+        let pt = col_pos(geo.line(ui, &ed.doc, n), col, cw, tab).0;
+        Some(scroll_origin + vec2(text_x, line_top) + pt.to_vec2())
+    });
     if let (Some(anchor), Some(c)) = (popup_anchor, &mut ed.completion) {
         // A small rendered glyph beside each maths item (.cm-math-glyph, KaTeX's 1.21 em).
         let mut glyph =
@@ -3897,6 +3888,50 @@ fn cmd_key(m: &Modifiers) -> bool {
     if MAC { m.mac_cmd } else { m.ctrl }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteScope {
+    Char,
+    Word,
+    Line,
+}
+
+/// Resolves the deletion unit for `Backspace`/`Delete` (`BUG-191`):
+/// - macOS: `Cmd` deletes to line start/end, `Option` (`Alt`) deletes one word/group.
+/// - Non-macOS: `Ctrl` deletes one word/group.
+fn delete_scope(mac: bool, m: Modifiers) -> DeleteScope {
+    if mac {
+        if m.mac_cmd {
+            DeleteScope::Line
+        } else if m.alt {
+            DeleteScope::Word
+        } else {
+            DeleteScope::Char
+        }
+    } else if m.ctrl {
+        DeleteScope::Word
+    } else {
+        DeleteScope::Char
+    }
+}
+
+fn apply_delete(
+    doc: &mut Doc,
+    forward: bool,
+    mac: bool,
+    m: Modifiers,
+    indent: Indent,
+    auto_close_pairs: bool,
+) {
+    match (forward, delete_scope(mac, m)) {
+        (false, DeleteScope::Line) => cmd::delete_to_line_start(doc),
+        (true, DeleteScope::Line) => cmd::delete_to_line_end(doc),
+        (false, DeleteScope::Word) => cmd::delete_group_backward(doc),
+        (true, DeleteScope::Word) => cmd::delete_group_forward(doc),
+        (false, DeleteScope::Char) => cmd::delete_char_backward(doc, indent, auto_close_pairs),
+        (true, DeleteScope::Char) => cmd::delete_char_forward(doc),
+    }
+}
+
 /// One input event; true when it did something.
 fn handle_event(
     ui: &Ui,
@@ -4350,19 +4385,18 @@ fn key_press(
             reveal(ed)
         }
         Key::Backspace => {
-            if modk || (MAC && m.alt) {
-                cmd::delete_group_backward(&mut ed.doc);
-            } else {
-                cmd::delete_char_backward(&mut ed.doc, indent, style.auto_close && ed.tex);
-            }
+            apply_delete(
+                &mut ed.doc,
+                false,
+                MAC,
+                m,
+                indent,
+                style.auto_close && ed.tex,
+            );
             reveal(ed)
         }
         Key::Delete => {
-            if modk || (MAC && m.alt) {
-                cmd::delete_group_forward(&mut ed.doc);
-            } else {
-                cmd::delete_char_forward(&mut ed.doc);
-            }
+            apply_delete(&mut ed.doc, true, MAC, m, indent, false);
             reveal(ed)
         }
         Key::A if modk && !shift && !m.alt => {
@@ -8030,5 +8064,109 @@ mod tests {
             "unbalanced conflict markers must disable one-click resolution buttons"
         );
         assert_eq!(h_bad.state().doc.text(), broken);
+    }
+
+    #[test]
+    fn bug191_macos_and_non_macos_delete_modifiers() {
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+
+        // macOS: Cmd -> Line, Option/Alt -> Word, plain -> Char.
+        assert_eq!(delete_scope(true, mac_cmd), DeleteScope::Line);
+        assert_eq!(delete_scope(true, alt), DeleteScope::Word);
+        assert_eq!(delete_scope(true, Modifiers::NONE), DeleteScope::Char);
+        assert_eq!(delete_scope(true, ctrl), DeleteScope::Char);
+
+        // Non-macOS: Ctrl -> Word, Alt/plain -> Char.
+        assert_eq!(delete_scope(false, ctrl), DeleteScope::Word);
+        assert_eq!(delete_scope(false, alt), DeleteScope::Char);
+        assert_eq!(delete_scope(false, Modifiers::NONE), DeleteScope::Char);
+
+        let indent = Indent::Spaces(2);
+
+        // macOS Cmd+Backspace deletes to line start without eating the previous newline.
+        let mut doc = Doc::new("first\nhello world again\nlast");
+        let pos = "first\nhello world".chars().count();
+        doc.selection = Selection::cursor(pos);
+        apply_delete(&mut doc, false, true, mac_cmd, indent, false);
+        assert_eq!(doc.text(), "first\n again\nlast");
+        // Pressing Cmd+Backspace again at column 0 is a no-op (does not join previous line).
+        let ver = doc.version;
+        apply_delete(&mut doc, false, true, mac_cmd, indent, false);
+        assert_eq!(doc.text(), "first\n again\nlast");
+        assert_eq!(doc.version, ver);
+
+        // macOS Cmd+Delete deletes to line end without eating the trailing newline.
+        let mut doc = Doc::new("first\nhello world again\nlast");
+        doc.selection = Selection::cursor("first\nhello".chars().count());
+        apply_delete(&mut doc, true, true, mac_cmd, indent, false);
+        assert_eq!(doc.text(), "first\nhello\nlast");
+        let ver = doc.version;
+        apply_delete(&mut doc, true, true, mac_cmd, indent, false);
+        assert_eq!(doc.text(), "first\nhello\nlast");
+        assert_eq!(doc.version, ver);
+
+        // macOS Option+Backspace / Option+Delete still delete by word.
+        let mut doc = Doc::new("hello world again");
+        doc.selection = Selection::cursor("hello world".chars().count());
+        apply_delete(&mut doc, false, true, alt, indent, false);
+        assert_eq!(doc.text(), "hello  again");
+        apply_delete(&mut doc, true, true, alt, indent, false);
+        assert_eq!(doc.text(), "hello ");
+
+        // Non-macOS Ctrl+Backspace / Ctrl+Delete delete by word.
+        let mut doc = Doc::new("hello world again");
+        doc.selection = Selection::cursor("hello world".chars().count());
+        apply_delete(&mut doc, false, false, ctrl, indent, false);
+        assert_eq!(doc.text(), "hello  again");
+        apply_delete(&mut doc, true, false, ctrl, indent, false);
+        assert_eq!(doc.text(), "hello ");
+    }
+
+    #[test]
+    fn bug190_completion_popup_anchor_updates_immediately_on_context_switch() {
+        let mut h = editor_harness_with_lookups(r"\beg", 4, Lookups::default());
+        h.state_mut().complete_wanted = Some(true);
+        h.run_steps(2);
+        let before_rect = {
+            let c = h
+                .state()
+                .completion
+                .as_ref()
+                .expect("expected initial \\begin completion");
+            assert_eq!(c.items[0].0.label, r"\begin");
+            c.rect
+        };
+        assert!(before_rect.width() > 0.0);
+
+        // Press Enter to accept `\begin`, which inserts `\begin{` and opens environment completions
+        // starting at column 7 (after `\begin{`) on the very same frame.
+        h.key_press(Key::Enter);
+        h.step();
+        assert_eq!(h.state().doc.text(), r"\begin{");
+        let after_rect = h
+            .state()
+            .completion
+            .as_ref()
+            .expect("expected immediate environment completion after \\begin{")
+            .rect;
+        assert!(
+            after_rect.left() > before_rect.left() + 20.0,
+            "BUG-190: popup anchor must jump immediately from \\beg ({}) to \\begin{{ ({}) without 1-frame lag",
+            before_rect.left(),
+            after_rect.left()
+        );
     }
 }

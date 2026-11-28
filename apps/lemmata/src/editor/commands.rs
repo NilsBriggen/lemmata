@@ -628,6 +628,46 @@ pub fn delete_group_forward(d: &mut Doc) {
     d.apply(c, s, EditKind::Delete);
 }
 
+/// Deletes from the cursor to the start of its line (macOS `Cmd+Backspace`, `BUG-191`),
+/// or deletes the selection when non-empty.
+pub fn delete_to_line_start(d: &mut Doc) {
+    let (c, s) = d.change_by_range(|d, r| {
+        if !r.is_empty() {
+            return (
+                vec![Change::delete(r.from(), r.to())],
+                Range::cursor(r.from()),
+            );
+        }
+        let start = d.line_start(d.line_of(r.head));
+        if r.head > start {
+            (vec![Change::delete(start, r.head)], Range::cursor(start))
+        } else {
+            (Vec::new(), r)
+        }
+    });
+    d.apply(c, s, EditKind::Delete);
+}
+
+/// Deletes from the cursor to the end of its line (macOS `Cmd+Delete`, `BUG-191`),
+/// or deletes the selection when non-empty.
+pub fn delete_to_line_end(d: &mut Doc) {
+    let (c, s) = d.change_by_range(|d, r| {
+        if !r.is_empty() {
+            return (
+                vec![Change::delete(r.from(), r.to())],
+                Range::cursor(r.from()),
+            );
+        }
+        let end = d.line_end(d.line_of(r.head));
+        if r.head < end {
+            (vec![Change::delete(r.head, end)], Range::cursor(r.head))
+        } else {
+            (Vec::new(), r)
+        }
+    });
+    d.apply(c, s, EditKind::Delete);
+}
+
 /// The last line a range covers: one ending at a line's start doesn't include that line.
 fn last_line(d: &Doc, r: &Range) -> usize {
     let (first, last) = (d.line_of(r.from()), d.line_of(r.to()));
