@@ -1150,8 +1150,9 @@ mod tests {
         // BD-11 Part A: escaping `.sty` macro wrappers via (1) parent box walk, (2) nearest
         // project-file leaf within 24pt, and (3) falling back to `.sty` beyond 24pt.
         let dir = tempfile::tempdir().unwrap();
+        let texmf = tempfile::tempdir().unwrap();
         let slides = dir.path().join("slides.tex");
-        let beamer_sty = PathBuf::from("/usr/share/texmf/tex/latex/beamer/beamerbaseframe.sty");
+        let beamer_sty = texmf.path().join("beamerbaseframe.sty");
         let text = format!(
             "SyncTeX Version:1\n\
              Input:1:{s}\n\
