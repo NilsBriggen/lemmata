@@ -105,6 +105,7 @@ fn static_checks(project: &Project, build: &[Diagnostic]) -> Vec<Diagnostic> {
             message,
             hint: Some(hint.into()),
             fix: None,
+            secondary: false,
         });
     }
     out
@@ -135,6 +136,7 @@ mod tests {
             message: String::new(),
             hint: None,
             fix: None,
+            secondary: false,
         };
         let got = static_checks(&p, &[built]);
         assert_eq!(got.len(), 1);

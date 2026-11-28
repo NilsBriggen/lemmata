@@ -796,6 +796,18 @@ mod tests {
         copy_atomic(&src, &long_dst).unwrap();
         assert_eq!(std::fs::read(&long_dst).unwrap(), b"updated-bytes");
 
+        // `stage()` directly on a 250-byte filename keeps temp component well below 255 bytes.
+        let very_long = format!("{}.tex", "b".repeat(246));
+        let very_long_dst = d.path().join(&very_long);
+        let staged = stage(&very_long_dst, b"staged-ok").unwrap();
+        let tmp_name_len = staged.temp_path().file_name().unwrap().len();
+        assert!(
+            tmp_name_len <= 128,
+            "temp filename too long: {tmp_name_len}"
+        );
+        staged.commit().unwrap();
+        assert_eq!(std::fs::read(&very_long_dst).unwrap(), b"staged-ok");
+
         let long_utf8 = format!("{}.tex", "ü".repeat(100)); // 200 UTF-8 bytes
         let utf8_dst = d.path().join(&long_utf8);
         write_atomic(&utf8_dst, b"ok").unwrap();

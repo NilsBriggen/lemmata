@@ -695,15 +695,14 @@ fn used_files_without_fls(p: &Project) -> BTreeSet<PathBuf> {
             if all.contains(&target) {
                 return Some(target);
             }
-            if target.extension().is_none() {
-                for ext in exts {
-                    let mut cand = target.clone().into_os_string();
-                    cand.push(".");
-                    cand.push(ext);
-                    let cand = PathBuf::from(cand);
-                    if all.contains(&cand) {
-                        return Some(cand);
-                    }
+            // Allow dotted filenames (`sec2.1` -> `sec2.1.tex`, `fig.v2` -> `fig.v2.pdf`, `BUG-142`).
+            for ext in exts {
+                let mut cand = target.clone().into_os_string();
+                cand.push(".");
+                cand.push(ext);
+                let cand = PathBuf::from(cand);
+                if all.contains(&cand) {
+                    return Some(cand);
                 }
             }
             None
@@ -1475,5 +1474,30 @@ mod tests {
                 .map(|n| n.unwrap().into_owned())
                 .collect();
         assert!(arxiv_names_t.iter().any(|n| n == "main.bbl"));
+    }
+
+    #[test]
+    fn used_files_without_fls_resolves_dotted_tex_image_and_bib_names() {
+        // BUG-142: dotted stems (`ch1.intro` -> `ch1.intro.tex`, `fig.v2` -> `fig.v2.pdf`,
+        // `refs.2024` -> `refs.2024.bib`) must resolve in static dependency discovery.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("figures")).unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\input{ch1.intro}\n\\includegraphics{fig.v2}\n\\bibliography{refs.2024}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("ch1.intro.tex"), "Hello.\n").unwrap();
+        std::fs::write(d.path().join("figures/fig.v2.pdf"), "%PDF-1.7\n").unwrap();
+        std::fs::write(d.path().join("refs.2024.bib"), "@misc{a, title={A}}\n").unwrap();
+        let p = Project::open(d.path()).unwrap();
+        let used = used_files_without_fls(&p);
+        assert!(used.contains(&PathBuf::from("main.tex")), "{used:?}");
+        assert!(used.contains(&PathBuf::from("ch1.intro.tex")), "{used:?}");
+        assert!(
+            used.contains(&PathBuf::from("figures/fig.v2.pdf")),
+            "{used:?}"
+        );
+        assert!(used.contains(&PathBuf::from("refs.2024.bib")), "{used:?}");
     }
 }

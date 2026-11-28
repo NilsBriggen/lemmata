@@ -49,10 +49,39 @@ static REF: LazyLock<Regex> =
 static HYPERREF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\hyperref\s*\[([^\]]*)\]").unwrap());
 static CITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\[a-zA-Z]*cite[a-zA-Z]*\*?(?:\[[^\]]*\]){0,2}\s*\{([^{}]*)\}").unwrap()
+    Regex::new(r"\\([a-zA-Z]*[Cc]ite[a-zA-Z]*)\*?(?:\[[^\]]*\]){0,2}\s*\{([^{}]*)\}").unwrap()
 });
 static BIB_ENTRY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*@[A-Za-z]+\s*[{(]\s*([^,\s{}()]+)\s*,").unwrap());
+    LazyLock::new(|| Regex::new(r"^\s*@([A-Za-z]+)\s*[{(]\s*([^,\s{}()]+)\s*,").unwrap());
+
+/// True when the `\` at `backslash_pos` starts a real LaTeX command (an odd number of consecutive
+/// backslashes ending at `backslash_pos`), so `\\label{x}` after a line break is ignored (`BUG-143`).
+fn is_real_command(line: &str, backslash_pos: usize) -> bool {
+    let preceding = line.as_bytes()[..backslash_pos]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    preceding % 2 == 0
+}
+
+/// Non-citation macros whose name contains `cite` (`BUG-143`).
+fn is_non_cite_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "citecolor"
+            | "citebordercolor"
+            | "citesetup"
+            | "citestyle"
+            | "setcitestyle"
+            | "citetext"
+            | "citepunct"
+            | "citemid"
+            | "citeleft"
+            | "citeright"
+            | "citeform"
+    ) || name.starts_with("Declare")
+}
 
 fn files_with(entries: &[Entry], ext: &str, out: &mut Vec<String>) {
     for e in entries {
@@ -99,7 +128,13 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
             byte_end: end,
         };
         if is_bib {
-            if let Some(g) = BIB_ENTRY.captures(raw).and_then(|c| c.get(1)) {
+            if let Some(caps) = BIB_ENTRY.captures(raw)
+                && let (Some(kind), Some(g)) = (caps.get(1), caps.get(2))
+                && !matches!(
+                    kind.as_str().to_ascii_lowercase().as_str(),
+                    "comment" | "preamble" | "string"
+                )
+            {
                 out.push(make(
                     Kind::Cite,
                     Role::Def,
@@ -113,6 +148,9 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
         let masked = scanner.mask_line(raw);
         let code = masked.as_ref();
         for c in LABEL.captures_iter(code) {
+            if !is_real_command(code, c.get(0).unwrap().start()) {
+                continue;
+            }
             if let Some(g) = c.get(1) {
                 for (n, s, e) in names_in(code, g) {
                     out.push(make(Kind::Label, Role::Def, n, s, e));
@@ -120,6 +158,9 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
             }
         }
         for c in REF.captures_iter(code) {
+            if !is_real_command(code, c.get(0).unwrap().start()) {
+                continue;
+            }
             // \href{url}{text} and \hyperref take links and text, not labels.
             if matches!(c.get(1).map(|m| m.as_str()), Some("href" | "hyperref")) {
                 continue;
@@ -131,6 +172,9 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
             }
         }
         for c in HYPERREF.captures_iter(code) {
+            if !is_real_command(code, c.get(0).unwrap().start()) {
+                continue;
+            }
             if let Some(g) = c.get(1) {
                 for (n, s, e) in names_in(code, g) {
                     out.push(make(Kind::Label, Role::Use, n, s, e));
@@ -138,7 +182,13 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
             }
         }
         for c in CITE.captures_iter(code) {
-            if let Some(g) = c.get(1) {
+            if !is_real_command(code, c.get(0).unwrap().start()) {
+                continue;
+            }
+            if c.get(1).is_some_and(|m| is_non_cite_macro(m.as_str())) {
+                continue;
+            }
+            if let Some(g) = c.get(2) {
                 for (n, s, e) in names_in(code, g) {
                     out.push(make(Kind::Cite, Role::Use, n, s, e));
                 }
@@ -331,5 +381,40 @@ mod tests {
         let occ_trusted = scan(&p);
         assert!(occ_trusted.iter().any(|o| o.name == "sec:secret"));
         assert!(occ_trusted.iter().any(|o| o.name == "secretKey"));
+    }
+
+    #[test]
+    fn scan_text_excludes_escaped_commands_bib_directives_and_cite_config_macros() {
+        // BUG-143: `\\label` / `\\ref` / `\\cite` (even backslashes) are line breaks + text,
+        // while `\\\label` (odd backslashes) is a real command.
+        let tex = concat!(
+            "line1 \\\\label{fake_l} \\\\ref{fake_r} \\\\cite{fake_c} \\\\hyperref[fake_h]{t}\n",
+            "line2 \\\\\\label{real_l} \\\\\\ref{real_r} \\\\\\cite{real_c}\n",
+            "\\citecolor{blue} \\citesetup{x} \\citestyle{authoryear} \\setcitestyle{round}\n",
+            "\\DeclareCiteCommand{custom}{a}{b}{c}{d} \\Textcite{knuth84}\n",
+            "\\href{https://example.com/a%20b}{text}\\label{sec:after_url}\n",
+        );
+        let got = scan_text("a.tex", tex, false);
+        assert_eq!(
+            names(&got),
+            [
+                (Kind::Label, Role::Def, "real_l"),
+                (Kind::Label, Role::Use, "real_r"),
+                (Kind::Cite, Role::Use, "real_c"),
+                (Kind::Cite, Role::Use, "knuth84"),
+                (Kind::Label, Role::Def, "sec:after_url"),
+            ]
+        );
+
+        // `@comment`, `@preamble`, `@string` (case-insensitive) must not be indexed as cite keys.
+        let bib = concat!(
+            "@comment{note, extra}\n",
+            "@COMMENT{note2, extra}\n",
+            "@Preamble{foo, bar}\n",
+            "@STRING{jfm, extra}\n",
+            "@article{realkey, title={Real}}\n",
+        );
+        let got_bib = scan_text("r.bib", bib, true);
+        assert_eq!(names(&got_bib), [(Kind::Cite, Role::Def, "realkey")]);
     }
 }

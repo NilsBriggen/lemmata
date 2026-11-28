@@ -207,7 +207,11 @@ impl Shell {
         let (text, missing) = if wanted.is_empty() {
             (String::new(), Vec::new())
         } else {
-            lemmata_bib::zotero::export_for(&wanted, p.config.bib)
+            let bib = match lemmata_project::detect_bib_style(&p) {
+                lemmata_project::BibStyle::Biblatex => lemmata_project::Bib::Biber,
+                lemmata_project::BibStyle::Bibtex => lemmata_project::Bib::Bibtex,
+            };
+            lemmata_bib::zotero::export_for(&wanted, bib)
                 .await
                 .map_err(crate::err)?
         };
@@ -281,9 +285,10 @@ fn writable(p: &lemmata_project::Project, path: &std::path::Path) -> CmdResult<(
 fn find_live(text: &str, command: &str) -> Option<usize> {
     text.match_indices(command).map(|(i, _)| i).find(|&i| {
         let line = &text[text[..i].rfind('\n').map_or(0, |n| n + 1)..i];
-        !line
-            .char_indices()
-            .any(|(k, c)| c == '%' && !line[..k].ends_with('\\'))
+        let bytes = line.as_bytes();
+        !line.char_indices().any(|(k, c)| {
+            c == '%' && bytes[..k].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0
+        })
     })
 }
 
@@ -330,6 +335,12 @@ mod link_tests {
             "\\addbibresource{refs.bib}\n\\addbibresource{zotero.bib}\nText"
         );
         assert!(link_zotero("% \\addbibresource{x.bib}").is_err());
+        // BUG-047: `\\` before `%` starts a real comment, so `\bibliography{old}` is commented.
+        let t = "line1\\\\% \\bibliography{old}\n\\bibliography{refs}\n";
+        assert_eq!(
+            link_zotero(t).unwrap(),
+            "line1\\\\% \\bibliography{old}\n\\bibliography{refs,zotero}\n"
+        );
     }
 }
 

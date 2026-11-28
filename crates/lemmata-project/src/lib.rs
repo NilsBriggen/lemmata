@@ -73,7 +73,22 @@ impl Engine {
 #[serde(rename_all = "lowercase")]
 pub enum Bib {
     #[default]
+    Auto,
     Biber,
+    Bibtex,
+}
+
+impl Bib {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Bib::Auto)
+    }
+}
+
+/// Bibliography style detected for a project, resolving `Bib::Auto` for callers such as Zotero
+/// export (`BD-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BibStyle {
+    Biblatex,
     Bibtex,
 }
 
@@ -93,6 +108,7 @@ pub struct Target {
 pub struct Config {
     pub main: Option<String>,
     pub engine: Engine,
+    #[serde(skip_serializing_if = "Bib::is_auto")]
     pub bib: Bib,
     /// Lets the document run shell commands. Off by default because opening
     /// someone else's project must never run their code.
@@ -294,21 +310,15 @@ impl Project {
                 m
             }
             None => {
-                let picked =
-                    pick_main(&main_candidates).ok_or_else(|| Error::NoMainFile(root.clone()))?;
+                let picked = pick_main(&root, &main_candidates)
+                    .ok_or_else(|| Error::NoMainFile(root.clone()))?;
                 // "% !TeX root = ../thesis.tex" in the picked file names the real main file.
-                magic(&root.join(&picked), "root")
-                    .map(|r| {
-                        let dir = picked.parent().unwrap_or(Path::new(""));
-                        normalize(&dir.join(r))
-                    })
-                    .filter(|r| main_inside(&root, r))
-                    .unwrap_or(picked)
+                resolve_root_for(&root, &picked).unwrap_or(picked)
             }
         };
         // "% !TeX program = xelatex" sets the engine when lemmata.toml doesn't.
         if !sets_key(&root, "engine")
-            && let Some(engine) = magic(&root.join(&main), "program").and_then(|p| engine_named(&p))
+            && let Some(engine) = magic_engine(&root.join(&main))
         {
             config.engine = engine;
         }
@@ -464,7 +474,6 @@ fn is_outdir(root: &Path, path: &Path, outdir: &str) -> bool {
 
 fn find_main_candidates(root: &Path, entries: &[Entry]) -> Vec<PathBuf> {
     fn visit(root: &Path, entries: &[Entry], found: &mut Vec<PathBuf>) {
-        use std::io::BufRead;
         for entry in entries {
             if entry.is_dir {
                 visit(root, &entry.children, found);
@@ -480,12 +489,7 @@ fn find_main_candidates(root: &Path, entries: &[Entry]) -> Vec<PathBuf> {
             if !fs::metadata(&full).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            if fs::File::open(&full).is_ok_and(|file| {
-                std::io::BufReader::new(std::io::Read::take(file, lemmata_env::fs::TEXT_LIMIT))
-                    .lines()
-                    .map_while(std::io::Result::ok)
-                    .any(|line| has_documentclass(&line))
-            }) {
+            if file_has_documentclass(&full) {
                 found.push(path);
             }
         }
@@ -496,16 +500,113 @@ fn find_main_candidates(root: &Path, entries: &[Entry]) -> Vec<PathBuf> {
     found
 }
 
-fn has_documentclass(text: &str) -> bool {
-    text.lines().any(|l| {
-        let code = l.split('%').next().unwrap_or("");
-        code.contains("\\documentclass")
-    })
+/// Byte index of an unescaped `\documentclass` command in a `CodeScanner`-masked line.
+fn find_documentclass_pos(code: &str) -> Option<usize> {
+    let needle = "\\documentclass";
+    let bytes = code.as_bytes();
+    let mut at = 0;
+    while let Some(rel) = code[at..].find(needle) {
+        let pos = at + rel;
+        let preceding = bytes[..pos]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        let after = pos + needle.len();
+        let next_alpha = code[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        if preceding % 2 == 0 && !next_alpha {
+            return Some(pos);
+        }
+        at = after;
+    }
+    None
 }
 
-/// Prefers `main.tex`, then the shallowest candidate.
-/// A `% !TeX <key> = value` comment (also `TS-program`) near the top of a file, as TeXShop, TeXstudio and VS Code read them.
-fn magic(file: &Path, key: &str) -> Option<String> {
+/// Reads `full` line-by-line with lossy UTF-8 decoding (tolerating Windows-1252 / Latin-1 `.tex`
+/// files, `BUG-060`) to check whether it contains an uncommented `\documentclass`.
+fn file_has_documentclass(full: &Path) -> bool {
+    use std::io::{BufRead, Read};
+    let Ok(file) = fs::File::open(full) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut reader = std::io::BufReader::new(file.take(lemmata_env::fs::TEXT_LIMIT));
+    let mut buf = Vec::new();
+    let mut scanner = CodeScanner::default();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => return false,
+            Ok(_) => {
+                let raw = String::from_utf8_lossy(&buf);
+                let line = raw.trim_end_matches(['\r', '\n']);
+                let masked = scanner.mask_line(line);
+                if find_documentclass_pos(masked.as_ref()).is_some() {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Extracts the class name from masked text starting at `\documentclass...`.
+fn extract_documentclass_name(from_cmd: &str) -> Option<String> {
+    let after = from_cmd.strip_prefix("\\documentclass")?;
+    let rest = skip_optional(after);
+    braced(rest).map(|s| s.trim().to_string())
+}
+
+/// Reads the class name of the first uncommented `\documentclass[...]{class}` in `full`,
+/// tolerating Windows-1252 / Latin-1 files and multi-line optional arguments.
+fn file_documentclass_name(full: &Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let file = fs::File::open(full).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = std::io::BufReader::new(file.take(lemmata_env::fs::TEXT_LIMIT));
+    let mut buf = Vec::new();
+    let mut scanner = CodeScanner::default();
+    let mut pending: Option<String> = None;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => return None,
+            Ok(_) => {
+                let raw = String::from_utf8_lossy(&buf);
+                let line = raw.trim_end_matches(['\r', '\n']);
+                let masked = scanner.mask_line(line);
+                if let Some(acc) = pending.as_mut() {
+                    acc.push('\n');
+                    acc.push_str(masked.as_ref());
+                    if let Some(name) = extract_documentclass_name(acc) {
+                        return Some(name);
+                    }
+                    if acc.len() > 8192 {
+                        return None;
+                    }
+                } else if let Some(pos) = find_documentclass_pos(masked.as_ref()) {
+                    let tail = &masked.as_ref()[pos..];
+                    if let Some(name) = extract_documentclass_name(tail) {
+                        return Some(name);
+                    }
+                    pending = Some(tail.to_string());
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A `% !<prefix> <key> = value` comment (also `TS-<key>`) near the top of a file,
+/// as TeXShop, TeXstudio and VS Code read them.
+fn magic_directive(file: &Path, prefix: &str, key: &str) -> Option<String> {
     let text = lemmata_env::fs::read_text(file).ok()?;
     text.lines().take(40).find_map(|line| {
         let rest = line
@@ -515,15 +616,23 @@ fn magic(file: &Path, key: &str) -> Option<String> {
             .strip_prefix('!')?
             .trim_start();
         let rest = rest
-            .get(..3)
-            .filter(|t| t.eq_ignore_ascii_case("tex"))
-            .map(|_| &rest[3..])?;
+            .get(..prefix.len())
+            .filter(|t| t.eq_ignore_ascii_case(prefix))
+            .map(|_| &rest[prefix.len()..])?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
         let (name, value) = rest.trim_start().split_once('=')?;
         let name = name.trim().to_ascii_lowercase();
         (name == key || name == format!("ts-{key}"))
             .then(|| value.trim().to_string())
             .filter(|v| !v.is_empty())
     })
+}
+
+/// A `% !TeX <key> = value` comment (also `TS-<key>`) near the top of `file`.
+fn magic(file: &Path, key: &str) -> Option<String> {
+    magic_directive(file, "tex", key)
 }
 
 fn engine_named(program: &str) -> Option<Engine> {
@@ -534,6 +643,30 @@ fn engine_named(program: &str) -> Option<Engine> {
         "tectonic" => Some(Engine::Tectonic),
         _ => None,
     }
+}
+
+/// Parses a bibliography engine name from a `% !BIB program` / `% !BIB TS-program` directive.
+pub fn bib_named(program: &str) -> Option<Bib> {
+    match program.trim().to_ascii_lowercase().as_str() {
+        "biber" => Some(Bib::Biber),
+        "bibtex" | "bibtex8" | "bibtexu" => Some(Bib::Bibtex),
+        _ => None,
+    }
+}
+
+/// Reads a `% !TeX program = ...` / `% !TeX TS-program = ...` directive near the top of `file`.
+pub fn magic_engine(file: &Path) -> Option<Engine> {
+    magic(file, "program").and_then(|p| engine_named(&p))
+}
+
+/// Reads a `% !BIB program = ...` / `% !BIB TS-program = ...` directive near the top of `file`.
+pub fn magic_bib(file: &Path) -> Option<Bib> {
+    magic_directive(file, "bib", "program").and_then(|p| bib_named(&p))
+}
+
+/// Whether `lemmata.toml` in `root` explicitly sets `key`.
+pub fn config_sets_key(root: &Path, key: &str) -> bool {
+    sets_key(root, key)
 }
 
 /// Whether lemmata.toml sets `key` itself (rather than leaving the default).
@@ -561,12 +694,360 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-fn pick_main(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates
+/// Resolves a `% !TeX root = ...` chain starting from `active_file` (relative to `root`, or an
+/// absolute path inside `root`), enforcing a depth cap of 8 hops, cycle safety, and
+/// `inside_rel` / `main_inside` containment (`BD-5`).
+///
+/// Returns `None` when `active_file` declares no valid in-project `% !TeX root`, escapes `root`,
+/// forms a cycle, or exceeds 8 hops.
+pub fn resolve_root_for(root: &Path, active_file: &Path) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 8;
+    let root_canon = canonical(root).ok()?;
+    let start = if active_file.is_absolute() {
+        let rel = active_file
+            .strip_prefix(root)
+            .or_else(|_| active_file.strip_prefix(&root_canon))
+            .ok()?;
+        normalize(rel)
+    } else {
+        normalize(active_file)
+    };
+    let start_str = start.to_string_lossy().replace('\\', "/");
+    let start = lemmata_env::fs::inside_rel(&start_str)?;
+    if !main_inside(&root_canon, &start) {
+        return None;
+    }
+
+    let resolve_step = |cur: &Path, raw: &str| -> Option<PathBuf> {
+        let raw_norm = raw.replace('\\', "/");
+        let dir = cur.parent().unwrap_or(Path::new(""));
+        let next = normalize(&dir.join(&raw_norm));
+        let next_str = next.to_string_lossy().replace('\\', "/");
+        if let Some(rel) = lemmata_env::fs::inside_rel(&next_str)
+            && main_inside(&root_canon, &rel)
+        {
+            return Some(rel);
+        }
+        if next.extension().is_none() {
+            let mut with_tex = next.into_os_string();
+            with_tex.push(".tex");
+            let with_tex = PathBuf::from(with_tex);
+            let with_tex_str = with_tex.to_string_lossy().replace('\\', "/");
+            if let Some(rel) = lemmata_env::fs::inside_rel(&with_tex_str)
+                && main_inside(&root_canon, &rel)
+            {
+                return Some(rel);
+            }
+        }
+        None
+    };
+
+    let mut cur = start;
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(cur.clone());
+    let mut followed = false;
+
+    for _ in 0..MAX_DEPTH {
+        let Some(raw) = magic(&root_canon.join(&cur), "root") else {
+            return followed.then_some(cur);
+        };
+        let Some(next) = resolve_step(&cur, &raw) else {
+            return followed.then_some(cur);
+        };
+        if next == cur {
+            return Some(cur);
+        }
+        if !seen.insert(next.clone()) {
+            return None;
+        }
+        cur = next;
+        followed = true;
+    }
+
+    // At MAX_DEPTH hops, accept if `cur` is terminal (no directive, invalid directive, or self-root),
+    // otherwise reject chains deeper than MAX_DEPTH.
+    match magic(&root_canon.join(&cur), "root") {
+        None => Some(cur),
+        Some(raw) => match resolve_step(&cur, &raw) {
+            None => Some(cur),
+            Some(next) if next == cur => Some(cur),
+            Some(_) => None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateRole {
+    Root,
+    Subfile,
+}
+
+fn candidate_role(root: &Path, candidate: &Path) -> CandidateRole {
+    if file_documentclass_name(&root.join(candidate))
+        .is_some_and(|c| matches!(c.as_str(), "subfiles" | "standalone"))
+    {
+        return CandidateRole::Subfile;
+    }
+    if resolve_root_for(root, candidate).is_some_and(|resolved| resolved != candidate) {
+        return CandidateRole::Subfile;
+    }
+    CandidateRole::Root
+}
+
+/// Prefers non-subfile/standalone root documents (`BD-5`), then `main.tex`, then the shallowest
+/// candidate.
+fn pick_main(root: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
+    let pick_among = |list: &[&PathBuf]| -> Option<PathBuf> {
+        list.iter()
+            .find(|p| p.file_name().is_some_and(|n| n == "main.tex"))
+            .or_else(|| list.first())
+            .map(|p| (*p).clone())
+    };
+    let roots: Vec<&PathBuf> = candidates
         .iter()
-        .find(|p| p.file_name().is_some_and(|n| n == "main.tex"))
-        .or_else(|| candidates.first())
-        .cloned()
+        .filter(|p| candidate_role(root, p) == CandidateRole::Root)
+        .collect();
+    if !roots.is_empty() {
+        return pick_among(&roots);
+    }
+    let all: Vec<&PathBuf> = candidates.iter().collect();
+    pick_among(&all)
+}
+
+/// Detects whether `project` uses BibLaTeX or classic BibTeX (`BD-1`).
+///
+/// Honors explicit `project.config.bib` first; under `Bib::Auto`, checks `% !BIB program` /
+/// `% !BIB TS-program`, preamble `\usepackage...{biblatex}` / `\RequirePackage...{biblatex}` /
+/// `\addbibresource` (following local `\input` / `\usepackage` files inside the preamble), and
+/// `<outdir>/<stem>.bcf` presence.
+pub fn detect_bib_style(project: &Project) -> BibStyle {
+    match project.config.bib {
+        Bib::Biber => return BibStyle::Biblatex,
+        Bib::Bibtex => return BibStyle::Bibtex,
+        Bib::Auto => {}
+    }
+    if let Some(bib) = magic_bib(&project.main_abs()) {
+        return match bib {
+            Bib::Biber => BibStyle::Biblatex,
+            Bib::Bibtex => BibStyle::Bibtex,
+            Bib::Auto => BibStyle::Bibtex,
+        };
+    }
+    if preamble_uses_biblatex(project) {
+        return BibStyle::Biblatex;
+    }
+    let mut bcf_name = project.main.file_stem().unwrap_or_default().to_os_string();
+    bcf_name.push(".bcf");
+    if project.outdir_abs().join(bcf_name).is_file() {
+        return BibStyle::Biblatex;
+    }
+    BibStyle::Bibtex
+}
+
+fn mask_lines(text: &str) -> String {
+    let mut scanner = CodeScanner::default();
+    text.lines()
+        .map(|l| scanner.mask_line(l).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The preamble of `text` before the first uncommented `\begin{document}`, or all of `text` if no
+/// `\begin{document}` is present yet.
+fn preamble_or_all(text: &str) -> &str {
+    let mut offset = 0;
+    let mut scanner = CodeScanner::default();
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let code = scanner.mask_line(line);
+        if let Some(pos) = code.find("\\begin{document}") {
+            return &text[..offset + pos];
+        }
+        offset += raw.len();
+    }
+    text
+}
+
+fn has_biblatex_command(masked: &str) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = masked[i..].find('\\') {
+        let bs = i + rel;
+        let preceding = bytes[..bs]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if preceding % 2 == 1 {
+            i = bs + 1;
+            continue;
+        }
+        let rest = &masked[bs + 1..];
+        let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        let name = &rest[..name_len];
+        let after = &rest[name_len..];
+        match name {
+            "addbibresource" => return true,
+            "usepackage" | "RequirePackage" => {
+                if let Some(pkgs) = braced(skip_optional(after))
+                    && pkgs.split(',').any(|p| p.trim() == "biblatex")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i = bs + 1 + name_len;
+    }
+    false
+}
+
+fn preamble_uses_biblatex(project: &Project) -> bool {
+    let Ok(main_text) = lemmata_env::fs::read_project_text(
+        &project.root,
+        project.trusted,
+        &project.main,
+        lemmata_env::fs::TEXT_LIMIT,
+    ) else {
+        return false;
+    };
+    let main_dir = project
+        .main
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(project.main.clone());
+
+    fn scan_preamble_file(
+        project: &Project,
+        text: &str,
+        base: &Path,
+        main_dir: &Path,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let masked = mask_lines(text);
+        if has_biblatex_command(&masked) {
+            return true;
+        }
+        let clean_rel = |p: PathBuf| -> PathBuf {
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect()
+        };
+        let append_ext = |p: &Path, ext: &str| -> PathBuf {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".");
+            s.push(ext);
+            PathBuf::from(s)
+        };
+        let read_if_file = |rel: &Path| -> Option<String> {
+            lemmata_env::fs::read_project_text(
+                &project.root,
+                project.trusted,
+                rel,
+                lemmata_env::fs::TEXT_LIMIT,
+            )
+            .ok()
+        };
+        let bytes = masked.as_bytes();
+        let mut i = 0;
+        while let Some(rel_pos) = masked[i..].find('\\') {
+            let bs = i + rel_pos;
+            let preceding = bytes[..bs]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if preceding % 2 == 1 {
+                i = bs + 1;
+                continue;
+            }
+            let rest = &masked[bs + 1..];
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            let name = &rest[..name_len];
+            let after = rest[name_len..].trim_start_matches('*');
+            i = bs + 1 + name_len;
+            if name == "usepackage" || name == "RequirePackage" {
+                if let Some(pkgs) = braced(skip_optional(after)) {
+                    for pkg in pkgs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let raw = Path::new(pkg);
+                        let found = [main_dir.join(raw), raw.to_path_buf()]
+                            .into_iter()
+                            .map(clean_rel)
+                            .find_map(|p| {
+                                let mut cands = Vec::with_capacity(2);
+                                if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty")) {
+                                    cands.push(append_ext(&p, "sty"));
+                                }
+                                cands.push(p);
+                                cands
+                                    .into_iter()
+                                    .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                            });
+                        if let Some((child, body)) = found
+                            && seen.insert(child.clone())
+                        {
+                            let next_base =
+                                child.parent().map(Path::to_path_buf).unwrap_or_default();
+                            if scan_preamble_file(
+                                project,
+                                &body,
+                                &next_base,
+                                main_dir,
+                                seen,
+                                depth + 1,
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(target) = include_target(name, after) {
+                let raw = Path::new(target.trim());
+                let bases: [&Path; 3] = if name == "subimport" {
+                    [base, main_dir, Path::new("")]
+                } else {
+                    [main_dir, Path::new(""), base]
+                };
+                let found = bases
+                    .into_iter()
+                    .map(|b| clean_rel(b.join(raw)))
+                    .find_map(|p| {
+                        let mut cands = Vec::with_capacity(2);
+                        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex")) {
+                            cands.push(append_ext(&p, "tex"));
+                        }
+                        cands.push(p);
+                        cands
+                            .into_iter()
+                            .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                    });
+                if let Some((child, body)) = found
+                    && seen.insert(child.clone())
+                {
+                    let next_base = child.parent().map(Path::to_path_buf).unwrap_or_default();
+                    if scan_preamble_file(project, &body, &next_base, main_dir, seen, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    scan_preamble_file(
+        project,
+        preamble_or_all(&main_text),
+        &main_dir,
+        &main_dir,
+        &mut seen,
+        0,
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -819,21 +1300,35 @@ fn macro_text(project: &Project, sources: &Sources) -> String {
                     .take_while(|c| c.is_ascii_alphabetic())
                     .collect();
                 let after = rest[name.len()..].trim_start_matches('*');
+                let clean_rel = |p: PathBuf| -> PathBuf {
+                    p.components()
+                        .filter(|c| !matches!(c, std::path::Component::CurDir))
+                        .collect()
+                };
+                let append_ext = |p: &Path, ext: &str| -> PathBuf {
+                    let mut s = p.as_os_str().to_os_string();
+                    s.push(".");
+                    s.push(ext);
+                    PathBuf::from(s)
+                };
                 if name == "usepackage" || name == "RequirePackage" {
                     if let Some(pkgs) = braced(skip_optional(after)) {
                         for pkg in pkgs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            let mut cand = PathBuf::from(pkg);
-                            if cand.extension().is_none() {
-                                cand.set_extension("sty");
-                            }
-                            let resolved = [main_dir.join(&cand), cand]
+                            let raw = Path::new(pkg);
+                            // Allow dotted package names (`my.macros` -> `my.macros.sty`, `BUG-142`).
+                            let resolved = [main_dir.join(raw), raw.to_path_buf()]
                                 .into_iter()
-                                .map(|p| {
-                                    p.components()
-                                        .filter(|c| !matches!(c, std::path::Component::CurDir))
-                                        .collect::<PathBuf>()
-                                })
-                                .find(|p| sources.contains_key(p));
+                                .map(clean_rel)
+                                .find_map(|p| {
+                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty"))
+                                    {
+                                        let with_sty = append_ext(&p, "sty");
+                                        if sources.contains_key(&with_sty) {
+                                            return Some(with_sty);
+                                        }
+                                    }
+                                    sources.contains_key(&p).then_some(p)
+                                });
                             if let Some(child) = resolved
                                 && seen.insert(child.clone())
                                 && let Some(body) = sources.get(&child)
@@ -859,29 +1354,25 @@ fn macro_text(project: &Project, sources: &Sources) -> String {
                 if let Some(target) = include_target(&name, after) {
                     let target = target.trim();
                     let raw = Path::new(target);
-                    let with_tex = |p: PathBuf| {
-                        let mut p = p;
-                        if p.extension().is_none() {
-                            p.set_extension("tex");
-                        }
-                        p
-                    };
                     let bases: Vec<&Path> = if name == "subimport" {
                         vec![base, main_dir, Path::new("")]
                     } else {
                         vec![main_dir, Path::new(""), base]
                     };
-                    let resolved = bases
-                        .into_iter()
-                        .map(|b| {
-                            with_tex(
-                                b.join(raw)
-                                    .components()
-                                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                                    .collect(),
-                            )
-                        })
-                        .find(|p| sources.contains_key(p));
+                    // Allow dotted filenames (`macros.v2` -> `macros.v2.tex`, `BUG-142`).
+                    let resolved =
+                        bases
+                            .into_iter()
+                            .map(|b| clean_rel(b.join(raw)))
+                            .find_map(|p| {
+                                if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex")) {
+                                    let with_tex = append_ext(&p, "tex");
+                                    if sources.contains_key(&with_tex) {
+                                        return Some(with_tex);
+                                    }
+                                }
+                                sources.contains_key(&p).then_some(p)
+                            });
                     if let Some(child) = resolved
                         && seen.insert(child.clone())
                         && let Some(body) = sources.get(&child)
@@ -988,15 +1479,31 @@ impl Walk<'_> {
             });
         let Some(text) = text else { return };
         let file = rel.to_string_lossy().replace('\\', "/");
-        let mut in_body = !is_main || !text.contains("\\begin{document}");
+        // Ignore commented/verbatim `\begin{document}` and scan the tail after `\begin{document}`
+        // on the same line (`BUG-061`).
+        let has_begin_document = is_main && {
+            let mut probe = CodeScanner::default();
+            text.lines()
+                .any(|raw| probe.mask_line(raw).as_ref().contains("\\begin{document}"))
+        };
+        let mut in_body = !has_begin_document;
         let mut scanner = CodeScanner::default();
         for (i, raw) in text.lines().enumerate() {
             let masked = scanner.mask_line(raw);
-            if !in_body {
-                in_body = masked.contains("\\begin{document}");
-                continue;
-            }
-            self.line(root, &file, i, raw, masked.as_ref(), depth);
+            let code = masked.as_ref();
+            let (raw_body, code_body) = if !in_body {
+                if let Some(pos) = code.find("\\begin{document}") {
+                    in_body = true;
+                    let after = pos + "\\begin{document}".len();
+                    let raw_after = raw.get(after..).unwrap_or("");
+                    (raw_after, &code[after..])
+                } else {
+                    continue;
+                }
+            } else {
+                (raw, code)
+            };
+            self.line(root, &file, i, raw_body, code_body, depth);
         }
     }
 
@@ -1235,6 +1742,45 @@ impl CodeScanner {
                         body.find(d).map_or(body.len(), |k| k + d.len_utf8())
                     };
                     let next = rest_start(body) + end;
+                    masked_ranges.push(i..next);
+                    i = next;
+                    continue;
+                }
+            }
+            // Skip/mask `\url{...}` / `\url|...|` / `\nolinkurl{...}` and `\href[...]{url}` so
+            // percent-encoded URLs never truncate the rest of the line as a comment (`BUG-062`).
+            if let Some(r) = ["url", "nolinkurl"]
+                .iter()
+                .find_map(|c| after.strip_prefix(c))
+                && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            {
+                let r_trim = r.trim_start();
+                if let Some(body) = r_trim.strip_prefix('{') {
+                    let next = rest_start(body) + scanner_braced_len(body);
+                    masked_ranges.push(i..next);
+                    i = next;
+                    continue;
+                } else if let Some(d) = r.chars().next()
+                    && !d.is_whitespace()
+                    && !d.is_ascii_alphabetic()
+                {
+                    let body = &r[d.len_utf8()..];
+                    let end = body.find(d).map_or(body.len(), |k| k + d.len_utf8());
+                    let next = rest_start(body) + end;
+                    masked_ranges.push(i..next);
+                    i = next;
+                    continue;
+                }
+            }
+            if let Some(r) = after.strip_prefix("href")
+                && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            {
+                let mut r = r.trim_start();
+                if let Some(o) = r.strip_prefix('[') {
+                    r = o.find(']').map_or("", |k| &o[k + 1..]).trim_start();
+                }
+                if let Some(body) = r.strip_prefix('{') {
+                    let next = rest_start(body) + scanner_braced_len(body);
                     masked_ranges.push(i..next);
                     i = next;
                     continue;
@@ -2081,5 +2627,283 @@ mod tests {
         assert!(snap_trusted.contains_key(Path::new("chapters/leak.tex")));
         let titles_trusted: Vec<_> = outline(&p).headings.into_iter().map(|h| h.title).collect();
         assert_eq!(titles_trusted, ["Local", "Secret"]);
+    }
+
+    #[test]
+    fn bib_auto_default_skips_serialization_and_detects_style() {
+        // BD-1: `Bib::Auto` is the default and omitted from `lemmata.toml` for v4.2.x safety.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        let mut p = Project::open(d.path()).unwrap();
+        assert_eq!(p.config.bib, Bib::Auto);
+        assert!(p.config.bib.is_auto());
+        p.save_config().unwrap();
+        let toml = fs::read_to_string(d.path().join(CONFIG_FILE)).unwrap();
+        assert!(!toml.contains("bib"), "Auto must not serialize: {toml}");
+
+        // Explicit `bib = "bibtex"` serializes; resetting to `Auto` removes the key.
+        p.config.bib = Bib::Bibtex;
+        p.save_config().unwrap();
+        assert!(
+            fs::read_to_string(d.path().join(CONFIG_FILE))
+                .unwrap()
+                .contains("bib = \"bibtex\"")
+        );
+        p.config.bib = Bib::Auto;
+        p.save_config().unwrap();
+        assert!(
+            !fs::read_to_string(d.path().join(CONFIG_FILE))
+                .unwrap()
+                .contains("bib")
+        );
+
+        // Plain article without biblatex or `.bcf` -> Bibtex.
+        assert_eq!(detect_bib_style(&p), BibStyle::Bibtex);
+
+        // Commented `% \usepackage{biblatex}` stays Bibtex.
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n% \\usepackage{biblatex}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        assert_eq!(detect_bib_style(&p), BibStyle::Bibtex);
+
+        // `\usepackage[backend=biber]{biblatex}` -> Biblatex.
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        assert_eq!(detect_bib_style(&p), BibStyle::Biblatex);
+
+        // Explicit `Bib::Bibtex` overrides preamble `biblatex`.
+        p.config.bib = Bib::Bibtex;
+        assert_eq!(detect_bib_style(&p), BibStyle::Bibtex);
+        p.config.bib = Bib::Auto;
+
+        // `\addbibresource` in an `\input`-ted preamble file -> Biblatex.
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\input{preamble.v1}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        write(d.path(), "preamble.v1.tex", "\\addbibresource{refs.bib}\n");
+        assert_eq!(detect_bib_style(&p), BibStyle::Biblatex);
+
+        // Custom class without biblatex in preamble, but `<stem>.bcf` present -> Biblatex.
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{customclass}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        assert_eq!(detect_bib_style(&p), BibStyle::Bibtex);
+        fs::create_dir_all(p.outdir_abs()).unwrap();
+        fs::write(p.outdir_abs().join("main.bcf"), "<bcf/>").unwrap();
+        assert_eq!(detect_bib_style(&p), BibStyle::Biblatex);
+        fs::remove_file(p.outdir_abs().join("main.bcf")).unwrap();
+
+        // `% !BIB TS-program` / `% !BIB program` directives.
+        write(
+            d.path(),
+            "main.tex",
+            "% !BIB TS-program = biber\n\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        assert_eq!(magic_bib(&p.main_abs()), Some(Bib::Biber));
+        assert_eq!(detect_bib_style(&p), BibStyle::Biblatex);
+
+        write(
+            d.path(),
+            "main.tex",
+            "% !BIB program = bibtex8\n\\documentclass{article}\n\\usepackage{biblatex}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        assert_eq!(magic_bib(&p.main_abs()), Some(Bib::Bibtex));
+        assert_eq!(detect_bib_style(&p), BibStyle::Bibtex);
+    }
+
+    #[test]
+    fn pick_main_deprioritizes_subfiles_and_standalone_and_resolve_root_for_handles_chains() {
+        // BD-5: `subfiles` and `standalone` candidates rank below regular roots even if named
+        // earlier alphabetically or named `main.tex`.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "a_sub.tex",
+            "\\documentclass[thesis.tex]{subfiles}\n\\begin{document}\nSub\n\\end{document}\n",
+        );
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass[tikz]{standalone}\n\\begin{document}\nFig\n\\end{document}\n",
+        );
+        write(
+            d.path(),
+            "thesis.tex",
+            "\\documentclass{book}\n\\begin{document}\nBook\n\\end{document}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+        assert_eq!(p.main, PathBuf::from("thesis.tex"));
+
+        // A project containing ONLY a `standalone` file still opens cleanly.
+        let solo = tempfile::tempdir().unwrap();
+        write(
+            solo.path(),
+            "fig.tex",
+            "\\documentclass{standalone}\n\\begin{document}\nTikZ\n\\end{document}\n",
+        );
+        assert_eq!(
+            Project::open(solo.path()).unwrap().main,
+            PathBuf::from("fig.tex")
+        );
+
+        // `resolve_root_for`: multi-hop chain, self-root, no-directive, cycle, outside escape,
+        // and depth cap 8.
+        let r = tempfile::tempdir().unwrap();
+        write(r.path(), "root.tex", "\\documentclass{book}\n");
+        write(r.path(), "mid.tex", "% !TeX root = root.tex\n");
+        write(r.path(), "chapters/ch1.tex", "% !TeX root = ../mid.tex\n");
+        write(r.path(), "self.tex", "% !TeX root = self.tex\n");
+        write(r.path(), "cyc_a.tex", "% !TeX root = cyc_b.tex\n");
+        write(r.path(), "cyc_b.tex", "% !TeX root = cyc_a.tex\n");
+        write(r.path(), "escape.tex", "% !TeX root = ../outside.tex\n");
+
+        assert_eq!(
+            resolve_root_for(r.path(), Path::new("chapters/ch1.tex")),
+            Some(PathBuf::from("root.tex"))
+        );
+        assert_eq!(
+            resolve_root_for(r.path(), &r.path().join("chapters/ch1.tex")),
+            Some(PathBuf::from("root.tex"))
+        );
+        assert_eq!(resolve_root_for(r.path(), Path::new("root.tex")), None);
+        assert_eq!(
+            resolve_root_for(r.path(), Path::new("self.tex")),
+            Some(PathBuf::from("self.tex"))
+        );
+        assert_eq!(resolve_root_for(r.path(), Path::new("cyc_a.tex")), None);
+        assert_eq!(resolve_root_for(r.path(), Path::new("escape.tex")), None);
+        assert_eq!(
+            resolve_root_for(r.path(), Path::new("../outside.tex")),
+            None
+        );
+
+        // Exact depth 8 succeeds; depth 9 is rejected.
+        write(r.path(), "d8.tex", "\\documentclass{article}\n");
+        for i in (0..8).rev() {
+            write(
+                r.path(),
+                &format!("d{i}.tex"),
+                &format!("% !TeX root = d{}.tex\n", i + 1),
+            );
+        }
+        assert_eq!(
+            resolve_root_for(r.path(), Path::new("d0.tex")),
+            Some(PathBuf::from("d8.tex"))
+        );
+        write(r.path(), "d9.tex", "\\documentclass{article}\n");
+        write(r.path(), "d8.tex", "% !TeX root = d9.tex\n");
+        assert_eq!(resolve_root_for(r.path(), Path::new("d0.tex")), None);
+    }
+
+    #[test]
+    fn find_main_candidates_opens_windows_1252_tex_projects() {
+        // BUG-060: Latin-1 / Windows-1252 bytes before `\documentclass` must not cause
+        // `find_main_candidates` to abort reading the file.
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("main.tex"),
+            b"% Autor: M\xfcller (\x80)\n\\documentclass{article}\n\\begin{document}\nHallo\n\\end{document}\n",
+        )
+        .unwrap();
+        let p = Project::open(d.path()).unwrap();
+        assert_eq!(p.main, PathBuf::from("main.tex"));
+    }
+
+    #[test]
+    fn outline_ignores_commented_begin_document_and_scans_begin_document_tail() {
+        // BUG-061: commented/verbatim `\begin{document}` must not blank out a body-less document,
+        // and headings/words on the `\begin{document}` line itself must not be dropped.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n% \\begin{document}\n\\begin{verbatim}\n\\begin{document}\n\\end{verbatim}\n\\section{Still Found}\nTwo words.\n",
+        );
+        let o1 = outline(&Project::open(d.path()).unwrap());
+        let titles1: Vec<&str> = o1.headings.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles1, ["Still Found"]);
+        assert!(o1.total_words >= 4, "got {}", o1.total_words);
+
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\\section{Inline Intro} Hello world.\n\\end{document}\n",
+        );
+        let o2 = outline(&Project::open(d.path()).unwrap());
+        let titles2: Vec<&str> = o2.headings.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles2, ["Inline Intro"]);
+        assert_eq!(o2.total_words, 4);
+    }
+
+    #[test]
+    fn code_scanner_skips_url_and_href_percent_encoding() {
+        // BUG-062: `%` inside `\url{...}` or `\href{...}{...}` must not start a comment.
+        let mut sc = CodeScanner::default();
+        let line = "\\href{https://example.com/a%20b}{click}\\label{sec:link} % real comment";
+        let (masked, comment_at) = sc.scan_line(line);
+        assert_eq!(comment_at, line.rfind('%'));
+        assert!(masked.contains("\\label{sec:link}"), "masked={masked:?}");
+        assert!(masked.contains("{click}"), "masked={masked:?}");
+        assert!(!masked.contains("real comment"));
+        // Byte offsets of `\label{sec:link}` match the original line verbatim.
+        assert_eq!(
+            masked.find("\\label{sec:link}"),
+            line.find("\\label{sec:link}")
+        );
+
+        let url_line = "See \\url{https://example.com/x%20y} and \\cite{knuth84} % trailing";
+        let (masked_url, url_comment) = sc.scan_line(url_line);
+        assert_eq!(url_comment, url_line.rfind('%'));
+        assert!(
+            masked_url.contains("\\cite{knuth84}"),
+            "masked={masked_url:?}"
+        );
+        assert_eq!(
+            masked_url.find("\\cite{knuth84}"),
+            url_line.find("\\cite{knuth84}")
+        );
+
+        let delim_url = "See \\url|https://example.com/x%20y| \\label{sec:delim}";
+        let (masked_delim, delim_comment) = sc.scan_line(delim_url);
+        assert_eq!(delim_comment, None);
+        assert!(masked_delim.contains("\\label{sec:delim}"));
+    }
+
+    #[test]
+    fn macro_text_follows_dotted_tex_and_sty_filenames() {
+        // BUG-142: `\input{macros.v2}` and `\usepackage{my.macros}` must resolve dotted filenames.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\usepackage{my.macros}\n\\input{defs.v2}\n\\begin{document}\nHi\n\\end{document}\n",
+        );
+        write(d.path(), "my.macros.sty", "\\newcommand{\\StyCmd}{S}\n");
+        write(d.path(), "defs.v2.tex", "\\newcommand{\\TexCmd}{T}\n");
+        let p = Project::open(d.path()).unwrap();
+        let a = analyze(&p, &tree(&p.root, &p.config.outdir));
+        assert!(
+            a.macro_text.contains("\\StyCmd"),
+            "missing dotted .sty macro: {}",
+            a.macro_text
+        );
+        assert!(
+            a.macro_text.contains("\\TexCmd"),
+            "missing dotted .tex macro: {}",
+            a.macro_text
+        );
     }
 }

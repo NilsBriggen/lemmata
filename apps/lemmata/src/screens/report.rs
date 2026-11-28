@@ -314,6 +314,7 @@ mod tests {
             message: message.into(),
             hint: None,
             fix: None,
+            secondary: false,
         };
         let s = error_summary(&[
             d(

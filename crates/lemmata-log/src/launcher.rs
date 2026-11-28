@@ -2,23 +2,54 @@
 //! start, or its wrapper refused to run. Its own output is all there is.
 
 use crate::{Diagnostic, Fix, Kind, Severity};
+use regex::Regex;
+use std::sync::LazyLock;
 
 const PERL_COMMAND: &str = "winget install StrawberryPerl.StrawberryPerl";
 
+static MISSING_PERL_MODULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Can't locate (\S+?)(?:\s+in\s+@INC|\s|$)").unwrap());
+
 /// `output` is the tail of latexmk's stdout and stderr.
 pub fn launcher_failure(output: &str) -> Diagnostic {
+    launcher_failure_for(output, cfg!(windows))
+}
+
+fn launcher_failure_for(output: &str, is_windows: bool) -> Diagnostic {
     let text = output.trim();
     let lower = text.to_ascii_lowercase();
-    let (message, hint, fix) = if mentions_perl(&lower) {
+    let (message, hint, fix) = if let Some(c) = MISSING_PERL_MODULE.captures(text) {
+        let file = &c[1];
+        let module = file
+            .strip_suffix(".pm")
+            .map(|m| m.replace('/', "::"))
+            .unwrap_or_else(|| file.to_string());
         (
-            "latexmk needs Perl, and Perl was not found.".to_string(),
-            Some("MiKTeX does not include Perl. Install it, then restart Lemmata so it picks up the new PATH.".to_string()),
-            Some(Fix {
-                explanation: "Install Perl (latexmk is a Perl script).".into(),
-                command: Some(PERL_COMMAND.into()),
-                package: None,
-            }),
+            format!("latexmk needs the Perl module {module} ({file}), which was not found."),
+            Some(format!(
+                "Perl is installed, but the {module} module is missing from @INC. Install it via your system package manager or CPAN (for example `cpanm {module}`), then compile again."
+            )),
+            None,
         )
+    } else if mentions_perl(&lower) {
+        if is_windows {
+            (
+                "latexmk needs Perl, and Perl was not found.".to_string(),
+                Some("MiKTeX does not include Perl. Install it, then restart Lemmata so it picks up the new PATH.".to_string()),
+                Some(Fix {
+                    explanation: "Install Perl (latexmk is a Perl script).".into(),
+                    command: Some(PERL_COMMAND.into()),
+                    package: None,
+                    action: None,
+                }),
+            )
+        } else {
+            (
+                "latexmk needs Perl, and Perl was not found.".to_string(),
+                Some("Install Perl using your system package manager, make sure it is on your PATH, and restart Lemmata.".to_string()),
+                None,
+            )
+        }
     } else if mentions_app_control(&lower) {
         (
             "Windows blocked a program that latexmk needs.".to_string(),
@@ -40,6 +71,7 @@ pub fn launcher_failure(output: &str) -> Diagnostic {
                 explanation: "Turn on unattended package installation.".into(),
                 command: Some("initexmf --set-config-value [MPM]AutoInstall=1".into()),
                 package: None,
+                action: None,
             }),
         )
     } else if mentions_miktex_updates(&lower) {
@@ -50,6 +82,7 @@ pub fn launcher_failure(output: &str) -> Diagnostic {
                 explanation: "Refresh MiKTeX's package database from a terminal (the same as Check for updates in MiKTeX Console).".into(),
                 command: Some("miktex packages update-package-database".into()),
                 package: None,
+                action: None,
             }),
         )
     } else if text.is_empty() {
@@ -73,6 +106,7 @@ pub fn launcher_failure(output: &str) -> Diagnostic {
         message,
         hint,
         fix,
+        secondary: false,
     }
 }
 
@@ -103,7 +137,6 @@ fn mentions_perl(lower: &str) -> bool {
             || lower.contains("no such file")
             || lower.contains("not installed"))
         || lower.contains("script engine")
-        || lower.contains("can't locate")
 }
 
 #[cfg(test)]
@@ -111,16 +144,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_perl_gets_the_winget_command() {
-        let d = launcher_failure("MiKTeX: The perl script engine could not be found.\n");
-        assert!(d.message.contains("Perl"));
-        assert_eq!(d.fix.unwrap().command.as_deref(), Some(PERL_COMMAND));
+    fn missing_perl_gets_the_winget_command_on_windows_only() {
+        let win =
+            launcher_failure_for("MiKTeX: The perl script engine could not be found.\n", true);
+        assert!(win.message.contains("Perl"));
+        assert!(win.hint.as_deref().unwrap().contains("MiKTeX"));
+        assert_eq!(win.fix.unwrap().command.as_deref(), Some(PERL_COMMAND));
+
+        let unix = launcher_failure_for("env: 'perl': No such file or directory\n", false);
+        assert!(unix.message.contains("Perl"));
+        assert!(!unix.hint.as_deref().unwrap().contains("MiKTeX"));
+        assert!(!unix.hint.as_deref().unwrap().contains("winget"));
+        assert!(unix.fix.is_none());
     }
 
     #[test]
-    fn perl_module_errors_count() {
-        let d = launcher_failure("Can't locate Foo.pm in @INC");
-        assert!(d.message.contains("Perl"));
+    fn perl_module_errors_get_dedicated_diagnostic_without_winget() {
+        for is_windows in [false, true] {
+            let d = launcher_failure_for(
+                "Can't locate File/HomeDir.pm in @INC (you may need to install the File::HomeDir module)",
+                is_windows,
+            );
+            assert!(d.message.contains("Perl"), "{}", d.message);
+            assert!(d.message.contains("File::HomeDir"), "{}", d.message);
+            assert!(d.message.contains("File/HomeDir.pm"), "{}", d.message);
+            assert!(d.fix.is_none(), "{d:?}");
+            let h = d.hint.as_deref().unwrap();
+            assert!(!h.contains("winget"), "{h}");
+            assert!(!h.contains("MiKTeX"), "{h}");
+        }
+
+        let simple = launcher_failure("Can't locate Foo.pm in @INC");
+        assert!(simple.message.contains("Perl"));
+        assert!(simple.message.contains("Foo"));
+        assert!(simple.fix.is_none());
     }
 
     #[test]

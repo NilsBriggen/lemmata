@@ -73,10 +73,12 @@ pub fn bib_files_with_sources(
                 if p.extension().is_none() {
                     p.set_extension("bib");
                 }
-                let p = p.to_string_lossy().replace('\\', "/");
+                let raw = p.to_string_lossy().replace('\\', "/");
+                // Strip leading `./` before deduplicating so `./refs.bib` and `refs.bib` match (`BUG-054`).
+                let p = raw.trim_start_matches("./").to_string();
                 // Outside the project only for a trusted one: on Windows a network path makes
                 // the computer contact that server, and an untrusted symlink must not escape root.
-                let inside = lemmata_env::fs::inside_rel(p.trim_start_matches("./")).is_some();
+                let inside = lemmata_env::fs::inside_rel(&p).is_some();
                 let full = project.root.join(&p);
                 if (inside || project.trusted)
                     && lemmata_env::fs::may_read(&project.root, project.trusted, &full)
@@ -655,11 +657,60 @@ pub(crate) fn http_client() -> Result<&'static reqwest::Client, Error> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-/// Fetches BibTeX for a DOI from doi.org (content negotiation).
-pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
-    let client = http_client()?;
+/// Percent-encodes one `/`-separated segment of a DOI for a `https://doi.org/...` path so
+/// characters such as `#`, `?`, `%`, whitespace, and angle brackets are never interpreted as URL
+/// syntax (`BUG-056`).
+fn encode_doi_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'('
+                    | b')'
+                    | b':'
+                    | b';'
+                    | b'+'
+                    | b','
+                    | b'='
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+            );
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn doi_url(base: &str, doi: &str) -> Result<reqwest::Url, Error> {
+    let trimmed = doi.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(|seg| matches!(seg, "." | "..")) {
+        return Err(Error(format!("Invalid DOI: {doi}")));
+    }
+    let encoded = trimmed
+        .split('/')
+        .map(encode_doi_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let raw = format!("{}/{encoded}", base.trim_end_matches('/'));
+    reqwest::Url::parse(&raw).map_err(|e| Error(format!("Invalid DOI {doi}: {e}")))
+}
+
+async fn fetch_bibtex_at(client: &reqwest::Client, base: &str, doi: &str) -> Result<String, Error> {
+    let url = doi_url(base, doi)?;
     let res = client
-        .get(format!("https://doi.org/{doi}"))
+        .get(url)
         .timeout(Duration::from_secs(15))
         .header("Accept", "application/x-bibtex; charset=utf-8")
         .send()
@@ -680,6 +731,11 @@ pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
             BodyError::Transport(err) => Error(err.to_string()),
         })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Fetches BibTeX for a DOI from doi.org (content negotiation).
+pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
+    fetch_bibtex_at(http_client()?, "https://doi.org", doi).await
 }
 
 /// Renames the fetched entry to a readable key (`schulman2017proximal`),
@@ -1279,5 +1335,88 @@ mod tests {
         let keys = cited_keys(&p);
         assert!(keys.contains(&"localcite".to_string()));
         assert!(keys.contains(&"secretcite".to_string()));
+    }
+
+    #[test]
+    fn bib_files_deduplicates_leading_dot_slash() {
+        // BUG-054: `./refs.bib`, `././refs.bib`, and `refs.bib` must collapse to one `"refs.bib"`.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\addbibresource{./refs.bib}\n\\addbibresource{././refs.bib}\n\\input{ch1}\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("ch1.tex"), "\\addbibresource{refs.bib}\n").unwrap();
+        std::fs::write(d.path().join("refs.bib"), "@misc{k, title={T}}\n").unwrap();
+        let p = lemmata_project::Project::open(d.path()).unwrap();
+        let files = bib_files(&p);
+        assert_eq!(files, ["refs.bib"]);
+        let ents = entries(&p.root, p.trusted, &files);
+        assert_eq!(ents.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_bibtex_percent_encodes_special_doi_characters() {
+        // BUG-056: `#`, `?`, `%`, spaces, and angle brackets in DOIs must be percent-encoded.
+        let url = doi_url("https://doi.org", "10.1002/(SICI)1097-4571#1?x=1%20a b").unwrap();
+        assert!(url.fragment().is_none(), "fragment leaked: {url}");
+        assert!(url.query().is_none(), "query leaked: {url}");
+        assert_eq!(
+            url.as_str(),
+            "https://doi.org/10.1002/(SICI)1097-4571%231%3Fx=1%2520a%20b"
+        );
+        // Dot segments are rejected so a DOI cannot traverse URL paths.
+        assert!(doi_url("https://doi.org", "10.1000/../x").is_err());
+        assert!(doi_url("https://doi.org", "10.1000/./x").is_err());
+        assert!(doi_url("https://doi.org", "").is_err());
+        // Angle brackets in SICI DOIs are percent-encoded too.
+        assert_eq!(
+            doi_url(
+                "https://doi.org",
+                "10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-O"
+            )
+            .unwrap()
+            .as_str(),
+            "https://doi.org/10.1002/(SICI)1097-4571(199806)49:8%3C693::AID-ASI4%3E3.0.CO;2-O"
+        );
+        // Normal DOIs with multiple slashes keep `/` as separators.
+        assert_eq!(
+            doi_url("https://doi.org", "10.48550/arXiv.hep-th/9901001")
+                .unwrap()
+                .as_str(),
+            "https://doi.org/10.48550/arXiv.hep-th/9901001"
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let req_path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+            let _ = tx.send(req_path);
+            let body = "@article{k, title={Encoded}}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        });
+
+        let client = crate::client_builder().no_proxy().build().unwrap();
+        let got = fetch_bibtex_at(
+            &client,
+            &format!("http://{addr}"),
+            "10.1002/(SICI)1097-4571#1?v=2%50 ok",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "@article{k, title={Encoded}}");
+        assert_eq!(
+            rx.recv().unwrap(),
+            "/10.1002/(SICI)1097-4571%231%3Fv=2%2550%20ok"
+        );
     }
 }

@@ -351,18 +351,22 @@ mod tests {
 
     #[test]
     fn appdir_prefix_matching_respects_slash_boundary() {
-        // BUG-067: `/tmp/app` must strip `/tmp/app` and `/tmp/app/usr/bin`, not `/tmp/app-tools/bin`.
-        let got = changes(
-            Some(OsStr::new("/tmp/app")),
-            vars(&[(
-                "PATH",
-                "/tmp/app/usr/bin:/tmp/app-tools/bin:/tmp/app:/usr/bin",
-            )]),
-        );
-        assert_eq!(
-            got,
-            vec![("PATH".into(), Some("/tmp/app-tools/bin:/usr/bin".into()))]
-        );
+        // BUG-067: `/tmp/app` (with or without trailing slash) must strip `/tmp/app` and
+        // `/tmp/app/usr/bin`, not `/tmp/app-tools/bin`.
+        for appdir in ["/tmp/app", "/tmp/app/"] {
+            let got = changes(
+                Some(OsStr::new(appdir)),
+                vars(&[(
+                    "PATH",
+                    "/tmp/app/usr/bin:/tmp/app-tools/bin:/tmp/app:/tmp/app/:/usr/bin",
+                )]),
+            );
+            assert_eq!(
+                got,
+                vec![("PATH".into(), Some("/tmp/app-tools/bin:/usr/bin".into()))],
+                "appdir={appdir:?}"
+            );
+        }
     }
 
     #[test]

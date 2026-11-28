@@ -2487,6 +2487,7 @@ pub(crate) mod tests {
             message: message.into(),
             hint: None,
             fix: None,
+            secondary: false,
         };
         let ws = h.state_mut().project.as_mut().unwrap();
         ws.build.diagnostics = vec![
@@ -3463,6 +3464,9 @@ pub(crate) mod tests {
             status: lemmata_tex::Status::Failed,
             duration_ms: 0,
             pdf: None,
+            pdf_freshness: lemmata_tex::PdfFreshness::None,
+            last_good_pdf: None,
+            last_good_synctex: None,
             diagnostics: vec![],
             latexmk_failed: false,
         });
@@ -4868,6 +4872,9 @@ pub(crate) mod tests {
                 status: lemmata_tex::Status::Failed,
                 duration_ms: 0,
                 pdf: None,
+                pdf_freshness: lemmata_tex::PdfFreshness::None,
+                last_good_pdf: None,
+                last_good_synctex: None,
                 diagnostics: vec![],
                 latexmk_failed: false,
             }),
@@ -4875,6 +4882,9 @@ pub(crate) mod tests {
                 status: lemmata_tex::Status::Cancelled,
                 duration_ms: 0,
                 pdf: None,
+                pdf_freshness: lemmata_tex::PdfFreshness::None,
+                last_good_pdf: None,
+                last_good_synctex: None,
                 diagnostics: vec![],
                 latexmk_failed: false,
             }),
@@ -5696,6 +5706,9 @@ pub(crate) mod tests {
                         status: lemmata_tex::Status::Success,
                         duration_ms: 0,
                         pdf: None,
+                        pdf_freshness: lemmata_tex::PdfFreshness::Fresh,
+                        last_good_pdf: None,
+                        last_good_synctex: None,
                         diagnostics: vec![lemmata_log::Diagnostic {
                             severity: lemmata_log::Severity::Error,
                             kind: lemmata_log::Kind::Other,
@@ -5704,6 +5717,7 @@ pub(crate) mod tests {
                             message: "from A".into(),
                             hint: None,
                             fix: None,
+                            secondary: false,
                         }],
                         latexmk_failed: false,
                     }),

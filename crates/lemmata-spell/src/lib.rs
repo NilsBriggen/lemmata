@@ -50,12 +50,15 @@ fn has_dict(dir: &Path) -> bool {
 /// `Speller::load` searches.
 pub fn available(bundled: &Path, downloaded: &Path) -> Vec<Available> {
     let has = |root: &Path, code: &str| has_dict(&root.join(code));
-    let builtin = LANGUAGES.iter().map(|&code| Available {
-        code: code.into(),
-        label: builtin_label(code).into(),
-        installed: true,
-        bundled: true,
-        size_kb: 0,
+    let builtin = LANGUAGES.iter().map(|&code| {
+        let dict_code = if code == "de-CH" { "de" } else { code };
+        Available {
+            code: code.into(),
+            label: builtin_label(code).into(),
+            installed: has(bundled, dict_code) || has(downloaded, dict_code),
+            bundled: true,
+            size_kb: 0,
+        }
     });
     let remote = REMOTE.iter().map(|r| {
         let bundled = has(bundled, r.code);
@@ -265,14 +268,56 @@ mod tests {
         };
         assert!(es(a.path()).bundled && es(a.path()).installed);
         let none = tempfile::tempdir().unwrap();
-        assert!(
+        assert_eq!(
             available(none.path(), none.path())
                 .iter()
                 .filter(|l| !l.installed)
-                .count()
-                == REMOTE.len()
+                .count(),
+            LANGUAGES.len() + REMOTE.len()
+        );
+        assert_eq!(
+            available(&dir(), none.path())
+                .iter()
+                .filter(|l| !l.installed)
+                .count(),
+            REMOTE.len()
         );
         assert!(Speller::load(&[a.path()], "zz").is_err());
+    }
+
+    #[test]
+    fn available_checks_bundled_dictionaries_on_disk() {
+        // BUG-136: bundled languages are only `installed: true` when present on disk, and
+        // `de-CH` shares the `de` dictionary.
+        let bundled = tempfile::tempdir().unwrap();
+        let downloaded = tempfile::tempdir().unwrap();
+
+        let empty = available(bundled.path(), downloaded.path());
+        assert!(
+            empty
+                .iter()
+                .filter(|l| LANGUAGES.contains(&l.code.as_str()))
+                .all(|l| l.bundled && !l.installed)
+        );
+
+        let de_dir = bundled.path().join("de");
+        std::fs::create_dir_all(&de_dir).unwrap();
+        std::fs::write(de_dir.join("index.dic"), "1\nHallo\n").unwrap();
+
+        let partial = available(bundled.path(), downloaded.path());
+        let is_installed = |code: &str| partial.iter().find(|l| l.code == code).unwrap().installed;
+        assert!(is_installed("de"));
+        assert!(is_installed("de-CH"));
+        assert!(!is_installed("en"));
+        assert!(!is_installed("en-GB"));
+        assert!(!is_installed("fr"));
+
+        // Real bundled data folder reports all 5 builtin languages installed.
+        let real = available(&dir(), downloaded.path());
+        for &code in LANGUAGES {
+            let item = real.iter().find(|l| l.code == code).unwrap();
+            assert!(item.bundled && item.installed, "{code}");
+        }
     }
 
     #[test]

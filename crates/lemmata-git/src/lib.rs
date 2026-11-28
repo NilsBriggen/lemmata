@@ -157,11 +157,23 @@ pub fn parse_status(z: &str) -> Status {
     s
 }
 
+/// Caches only `Some(path)` in `cache` so a missing `git` binary is never latched forever (`BUG-137`).
+fn probe_git_with(
+    cache: &std::sync::OnceLock<PathBuf>,
+    finder: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(git) = cache.get() {
+        return Some(git.clone());
+    }
+    let git = finder()?;
+    Some(cache.get_or_init(|| git).clone())
+}
+
 /// The git program, if there is a usable one. On macOS, /usr/bin/git is a stub
 /// that opens an install dialog when the Command Line Tools are missing.
 fn find_git() -> Option<PathBuf> {
-    static GIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    GIT.get_or_init(|| {
+    static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    probe_git_with(&GIT, || {
         let git = which::which("git").ok()?;
         if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
             let tools = Command::new("xcode-select").arg("-p").output();
@@ -169,7 +181,6 @@ fn find_git() -> Option<PathBuf> {
         }
         Some(git)
     })
-    .clone()
 }
 
 /// No console window flashes up on Windows, and git runs with the user's
@@ -1212,6 +1223,24 @@ mod security_tests {
         assert!(
             !marker2.exists(),
             "included config filter ran because Repo::open cached [include]"
+        );
+    }
+
+    #[test]
+    fn find_git_cache_does_not_latch_none() {
+        // BUG-137: a `None` result must not be cached permanently, while `Some(path)` is cached.
+        let cache = std::sync::OnceLock::new();
+        assert_eq!(probe_git_with(&cache, || None), None);
+        assert_eq!(probe_git_with(&cache, || None), None);
+        let found = PathBuf::from("/usr/bin/git");
+        assert_eq!(
+            probe_git_with(&cache, || Some(found.clone())),
+            Some(found.clone())
+        );
+        // Once cached, subsequent calls return the cached path without calling the finder.
+        assert_eq!(
+            probe_git_with(&cache, || Some(PathBuf::from("/other/git"))),
+            Some(found)
         );
     }
 }

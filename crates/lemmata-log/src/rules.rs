@@ -10,7 +10,7 @@
 //! rest of that line. `$1`, `$2` ... in message, hint and fix refer to
 //! capture groups.
 
-use crate::{Fix, Kind};
+use crate::{Fix, FixAction, Kind};
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
@@ -64,10 +64,26 @@ pub enum Source {
     Blg,
 }
 
+#[derive(Clone, Copy)]
+enum RuleAction {
+    SwitchEngine(&'static str),
+    EnableShellEscape,
+}
+
+impl RuleAction {
+    fn to_fix_action(self) -> FixAction {
+        match self {
+            RuleAction::SwitchEngine(engine) => FixAction::SwitchEngine(engine.to_string()),
+            RuleAction::EnableShellEscape => FixAction::EnableShellEscape,
+        }
+    }
+}
+
 struct RuleFix {
     explanation: &'static str,
     command: Option<&'static str>,
     package: Option<&'static str>,
+    action: Option<RuleAction>,
 }
 
 pub struct Explained {
@@ -96,6 +112,16 @@ fn missing_file(c: &Captures) -> Kind {
     Kind::MissingFile {
         name: c[1].to_string(),
     }
+}
+
+fn missing_tfm(c: &Captures) -> Kind {
+    let font = &c[2];
+    let name = if font.to_ascii_lowercase().ends_with(".tfm") {
+        font.to_string()
+    } else {
+        format!("{font}.tfm")
+    };
+    Kind::MissingFile { name }
 }
 
 fn undefined_cs(_: &Captures) -> Kind {
@@ -128,6 +154,16 @@ impl Rule {
             explanation,
             command,
             package,
+            action: None,
+        });
+        self
+    }
+    const fn fix_action(mut self, explanation: &'static str, action: RuleAction) -> Rule {
+        self.fix = Some(RuleFix {
+            explanation,
+            command: None,
+            package: None,
+            action: Some(action),
         });
         self
     }
@@ -144,7 +180,7 @@ impl Rule {
 static RULES: &[Rule] = &[
     // Missing files.
     Rule::new(
-        r"^[^\n]*File [`']([^'\n]+\.(?:sty|cls))' not found",
+        r"^[^\n]*File [`']([^'\n]+\.(?i:sty|cls|code\.tex|def|ldf|fd|cfg|bst|tfm))' not found",
         "The package file $1 was not found.",
         "$1 isn't installed. Install the TeX package that provides it.",
     )
@@ -166,6 +202,13 @@ static RULES: &[Rule] = &[
         r"^I couldn't open database file (\S+)",
         "Bibliography file '$1' was not found.",
         r"Check the name in \bibliography{}, and that the file is in the project.",
+    )
+    .kind(missing_file)
+    .blg(),
+    Rule::new(
+        r"^I couldn't open style file (\S+)",
+        "Bibliography style '$1' was not found.",
+        r"$1 isn't installed, or check the name in \bibliographystyle{}.",
     )
     .kind(missing_file)
     .blg(),
@@ -220,6 +263,28 @@ static RULES: &[Rule] = &[
         r"^(?:Fatal )?Package fontspec Error: The fontspec package requires either XeTeX or LuaTeX",
         "fontspec needs the XeLaTeX or LuaLaTeX engine.",
         "This document uses fontspec (system fonts), which pdfLaTeX can't run. Switch the engine to XeLaTeX or LuaLaTeX in Project settings.",
+    )
+    .fix_action(
+        "Switch the engine to XeLaTeX.",
+        RuleAction::SwitchEngine("xelatex"),
+    ),
+    Rule::new(
+        r"^(?:Fatal )?Package (unicode-math|polyglossia) Error:[^\n]*(?:XeTeX or LuaTeX|Cannot be run with pdfTeX)",
+        "$1 needs the XeLaTeX or LuaLaTeX engine.",
+        "This document uses $1, which pdfLaTeX can't run. Switch the engine to XeLaTeX or LuaLaTeX in Project settings.",
+    )
+    .fix_action(
+        "Switch the engine to XeLaTeX.",
+        RuleAction::SwitchEngine("xelatex"),
+    ),
+    Rule::new(
+        r"^(?:Fatal )?Package (\S+) Error:[^\n]*requires LuaTeX",
+        "$1 needs the LuaLaTeX engine.",
+        "This document uses $1, which requires LuaLaTeX. Switch the engine to LuaLaTeX in Project settings.",
+    )
+    .fix_action(
+        "Switch the engine to LuaLaTeX.",
+        RuleAction::SwitchEngine("lualatex"),
     ),
     Rule::new(
         r#"^Package fontspec Error: The font "([^"\n]+)" cannot be found"#,
@@ -232,10 +297,11 @@ static RULES: &[Rule] = &[
         "Check the font name exactly as your system lists it, or install the font. XeLaTeX and LuaLaTeX only find fonts installed on this computer.",
     ),
     Rule::new(
-        r"^Font (\S+?)=(\S+) not loadable: Metric \(TFM\) file not found",
+        r"^Font (\S+?)=(\S+?)(?:\s+(?:at|scaled)\s+[^\n]+)? not loadable: Metric \(TFM\) file not found",
         "The font $2 could not be found.",
         "Check the font name, or install the TeX package that provides it. To use fonts installed on your computer, switch to XeLaTeX or LuaLaTeX and load them with fontspec.",
-    ),
+    )
+    .kind(missing_tfm),
     Rule::new(
         r"^Font (\S+) not loadable",
         "The font $1 could not be loaded.",
@@ -246,7 +312,7 @@ static RULES: &[Rule] = &[
         "Package $1 is loaded twice with different options.",
         r"Load $1 once, with all its options in one \usepackage[...]{$1}. Another package or the class may load it already: pass options early with \PassOptionsToPackage{...}{$1} before \documentclass.",
     ),
-    // minted.
+    // minted & shell escape.
     Rule::new(
         r"^Package minted Error: minted v3\+ executable is not installed",
         "minted can't find its helper program, latexminted.",
@@ -256,11 +322,28 @@ static RULES: &[Rule] = &[
         r"^Package minted Error: [^\n]*minted executable is unavailable or disabled",
         "minted can't run its highlighter.",
         "minted runs a helper program, which needs shell escape. Turn on shell escape in Project settings, then compile again.",
+    )
+    .fix_action(
+        "Enable shell escape in Project settings.",
+        RuleAction::EnableShellEscape,
     ),
     Rule::new(
         r"^Package minted Error: You must invoke LaTeX with the -shell-escape flag",
         "minted needs shell escape, which is turned off.",
         "minted runs a helper program, which needs shell escape. Turn on shell escape in Project settings, then compile again.",
+    )
+    .fix_action(
+        "Enable shell escape in Project settings.",
+        RuleAction::EnableShellEscape,
+    ),
+    Rule::new(
+        r"^Package svg Error:[^\n]*shell[- ]escape",
+        "svg needs shell escape, which is turned off.",
+        "svg runs Inkscape to convert SVG files, which needs shell escape. Turn on shell escape in Project settings, then compile again.",
+    )
+    .fix_action(
+        "Enable shell escape in Project settings.",
+        RuleAction::EnableShellEscape,
     ),
     Rule::new(
         r"^Package minted Error: You must have .pygmentize. installed",
@@ -318,6 +401,12 @@ static RULES: &[Rule] = &[
         "This table row has more cells than the table has columns.",
         r"Add a column to the column specification (like {lll}), remove the extra &, or write \& for a literal ampersand.",
     ),
+    Rule::new(
+        r"^I can't find file [`']([^'\n]+\.(?i:sty|cls|code\.tex|def|ldf|fd|cfg|bst|tfm))'",
+        "The file $1 was not found.",
+        "$1 isn't installed. Install the TeX package that provides it.",
+    )
+    .kind(missing_file),
     Rule::new(
         r"^I can't find file .([^'\n]+)'",
         "The file $1 could not be read.",
@@ -421,6 +510,7 @@ pub fn explain(text: &str, engine: &Engine, source: Source) -> Option<Explained>
                     explanation: expand(f.explanation, &c),
                     command: f.command.map(|s| expand(s, &c)),
                     package: f.package.map(|s| expand(s, &c)),
+                    action: f.action.map(RuleAction::to_fix_action),
                 }),
             };
             if let Some(refine) = r.refine {
@@ -435,6 +525,7 @@ fn package_fix(what: String, package: &str) -> Fix {
         explanation: format!("{what} comes from the {package} package."),
         command: None,
         package: Some(package.to_string()),
+        action: None,
     }
 }
 
@@ -512,6 +603,7 @@ fn unicode_hint(c: &Captures, engine: &Engine, e: &mut Explained) {
                         explanation: format!("{with} needs the {p} package."),
                         command: None,
                         package: Some(p.to_string()),
+                        action: None,
                     });
                 }
                 format!("pdfLaTeX doesn't know {shown}. Write {with} instead (or switch to XeLaTeX or LuaLaTeX, which accept any character).")

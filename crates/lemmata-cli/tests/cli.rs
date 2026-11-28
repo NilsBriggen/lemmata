@@ -482,12 +482,12 @@ fn watch_ignores_its_visible_build_folder() {
         "\\documentclass{article}\n\\begin{document}\nOne\n\\end{document}\n",
     )
     .unwrap();
-    let script = "#!/bin/sh\nmkdir -p build\nprintf '%PDF-1.4\\n' > build/main.pdf\nprintf 'Output written on main.pdf.\\n' > build/main.log\n";
+    let script = "#!/bin/sh\nmkdir -p build\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > build/main.pdf\nprintf 'Output written on main.pdf.\\n' > build/main.log\n";
     for (name, body) in [
         ("latexmk", script),
         (
             "pdflatex",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nmkdir -p build\nprintf '%PDF-1.4\\n' > build/main.pdf\nprintf 'Output written on main.pdf.\\n' > build/main.log\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nmkdir -p build\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > build/main.pdf\nprintf 'Output written on main.pdf.\\n' > build/main.log\n",
         ),
     ] {
         let tool = bin.join(name);
@@ -549,4 +549,189 @@ fn watch_ignores_its_visible_build_folder() {
     }
     std::thread::sleep(std::time::Duration::from_millis(1100));
     assert_eq!(changes(), 1, "a source edit should rebuild exactly once");
+}
+
+/// BUG-093: CLI configures history store registry at startup so snapshot -> list works across
+/// invocations without `--trust`, and refuses to shadow an untrusted `.git` repo.
+#[test]
+fn history_cli_persists_registry_and_does_not_shadow_untrusted_git_repo() {
+    if !tool_runs("git") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("xdg-data");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Plain project without `--trust`: snapshot registers store, second process `list` succeeds.
+    let plain = tmp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(
+        plain.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .args(args)
+            .env("XDG_DATA_HOME", &data)
+            .env("HOME", &home)
+            .env("APPDATA", &data)
+            .output()
+            .expect("runs lemmata")
+    };
+    let snap = run(&["history", arg(&plain), "snapshot", "v1"]);
+    assert_eq!(
+        code(&snap),
+        0,
+        "snapshot failed: {}{}",
+        stdout(&snap),
+        String::from_utf8_lossy(&snap.stderr)
+    );
+    let listed = run(&["history", arg(&plain), "--json", "list"]);
+    assert_eq!(
+        code(&listed),
+        0,
+        "list failed after snapshot: {}{}",
+        stdout(&listed),
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let items = json(&listed);
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["label"], "v1");
+
+    // 2. Existing git repository without `--trust`: must NOT create shadow `.lemmata/history`.
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(
+        repo.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+    )
+    .unwrap();
+    let refused = run(&["history", arg(&repo), "snapshot", "v1"]);
+    assert_ne!(code(&refused), 0, "must refuse untrusted git repo");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--trust"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !repo.join(".lemmata/history").exists(),
+        "must not create shadow .lemmata/history inside an untrusted git repo"
+    );
+}
+
+/// BUG-095: `--trust` is honored by `lemmata bib` and `lemmata export` via `open(dir)`.
+#[cfg(unix)]
+#[test]
+fn trust_flag_is_honored_by_bib_and_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("shared.bib"),
+        "@misc{shared2025, title={Shared Entry}, year={2025}}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.join("shared.bib"), proj.join("refs.bib")).unwrap();
+    fs::write(
+        proj.join("main.tex"),
+        "\\documentclass{article}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\cite{shared2025}\n\\end{document}\n",
+    )
+    .unwrap();
+
+    // Without `--trust`, external symlink `refs.bib` is blocked -> `shared2025` is missing.
+    let untrusted = lemmata(&["bib", arg(&proj), "--missing", "--json"]);
+    assert_eq!(code(&untrusted), 1);
+    assert_eq!(json(&untrusted), json!(["shared2025"]));
+
+    // With `--trust`, external symlink `refs.bib` is readable -> no missing keys.
+    let trusted = lemmata(&["--trust", "bib", arg(&proj), "--missing", "--json"]);
+    assert_eq!(
+        code(&trusted),
+        0,
+        "{}{}",
+        stdout(&trusted),
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    assert_eq!(json(&trusted), json!([]));
+
+    // Same for `lemmata export --zip`: untrusted skips external symlink, `--trust` includes it.
+    let zip_untrusted = tmp.path().join("untrusted.zip");
+    let o = lemmata(&["export", arg(&proj), "--zip", arg(&zip_untrusted)]);
+    assert_eq!(code(&o), 0);
+    assert!(!contains(&fs::read(&zip_untrusted).unwrap(), b"refs.bib"));
+
+    let zip_trusted = tmp.path().join("trusted.zip");
+    let o = lemmata(&["--trust", "export", arg(&proj), "--zip", arg(&zip_trusted)]);
+    assert_eq!(code(&o), 0);
+    assert!(contains(&fs::read(&zip_trusted).unwrap(), b"refs.bib"));
+    if let Some(bib) = unzipped(&zip_trusted, "refs.bib") {
+        assert!(bib.contains("shared2025"), "{bib}");
+    }
+}
+
+/// BUG-096: `lemmata format --file ./main.tex` strips leading `./` and rejects invalid UTF-8
+/// output without corrupting the source file.
+#[cfg(unix)]
+#[test]
+fn format_cli_accepts_dot_slash_and_rejects_non_utf8_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let original = "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n";
+    fs::write(proj.join("main.tex"), original).unwrap();
+
+    // 1. Formatter emitting invalid UTF-8 must fail and leave `main.tex` intact.
+    let bad_fmt = bin.join("tex-fmt");
+    fs::write(&bad_fmt, "#!/bin/sh\nprintf '\\377\\376\\n'\n").unwrap();
+    fs::set_permissions(&bad_fmt, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let bad = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args(["format", arg(&proj), "--file", "./main.tex"])
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert_ne!(code(&bad), 0, "invalid UTF-8 formatter output must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("UTF-8"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert_eq!(fs::read_to_string(proj.join("main.tex")).unwrap(), original);
+
+    // 2. Valid UTF-8 formatter with `--file ./main.tex` succeeds and updates `main.tex`.
+    let formatted = "\\documentclass{article}\n\\begin{document}\nFormatted\n\\end{document}\n";
+    fs::write(
+        &bad_fmt,
+        format!("#!/bin/sh\nprintf '%s' '{}'\n", formatted),
+    )
+    .unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args(["format", arg(&proj), "--file", "./main.tex"])
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        code(&ok),
+        0,
+        "{}{}",
+        stdout(&ok),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(proj.join("main.tex")).unwrap(),
+        formatted
+    );
 }

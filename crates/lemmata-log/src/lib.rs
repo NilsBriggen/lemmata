@@ -12,6 +12,7 @@ mod rules;
 use regex::Regex;
 use rules::{Engine, Source};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -35,6 +36,13 @@ pub enum Kind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "type", content = "value", rename_all = "kebab-case")]
+pub enum FixAction {
+    SwitchEngine(String),
+    EnableShellEscape,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub kind: Kind,
@@ -46,6 +54,9 @@ pub struct Diagnostic {
     /// How to fix it on this system, filled in by the build for missing files.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<Fix>,
+    /// True when this diagnostic is a follow-on cascade of an earlier primary error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secondary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -56,6 +67,9 @@ pub struct Fix {
     /// A LaTeX package the document should load (`\usepackage{…}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// A 1-click project-level action that resolves the issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<FixAction>,
 }
 
 /// TeX hard-wraps log lines at this many bytes (`max_print_line`); some engines count characters.
@@ -99,9 +113,22 @@ const NOISE: &[&str] = &[
 ];
 
 pub fn parse(log: &str) -> Vec<Diagnostic> {
+    parse_with_inputs(log, None, None)
+}
+
+/// Parses a TeX `.log` file using optional `.fls` `INPUT` paths (to validate
+/// pushed file stack entries) and optional build `outdir` (to prefer real
+/// source files over generated `.aux`/`.bbl`/`.out` artifacts in `outdir`).
+pub fn parse_with_inputs(
+    log: &str,
+    known_inputs: Option<&HashSet<String>>,
+    outdir: Option<&str>,
+) -> Vec<Diagnostic> {
     let lines = unwrap_lines(log);
     let mut out: Vec<Diagnostic> = Vec::new();
-    let mut files = FileStack::default();
+    let normalized_inputs: Option<HashSet<String>> =
+        known_inputs.map(|set| set.iter().map(|p| normalize_path(p)).collect());
+    let mut files = FileStack::new(normalized_inputs.as_ref());
     let engine = Engine::detect(&lines);
     let mut i = 0;
     // From an error or an over/underfull box to the blank line after it: what is printed there
@@ -110,7 +137,19 @@ pub fn parse(log: &str) -> Vec<Diagnostic> {
 
     while i < lines.len() {
         let line = lines[i].as_str();
-        if line.trim().is_empty() {
+        // An error's context ("l.12 the text" and its second half below) is the document's
+        // text: its parentheses don't open or close files.
+        let context = CONTEXT_LINE.is_match(line)
+            || i > 0 && CONTEXT_LINE.is_match(&lines[i - 1]) && line.starts_with(' ');
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || line.starts_with(')')
+            || (!context
+                && (trimmed.starts_with("(./")
+                    || trimmed.starts_with("(.\\")
+                    || trimmed.starts_with("(/")))
+            || (line.starts_with('[') && line.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()))
+        {
             quoting = false;
         }
 
@@ -146,7 +185,13 @@ pub fn parse(log: &str) -> Vec<Diagnostic> {
                     .take(20)
                     .take_while(|l| !l.starts_with("! "))
                     .find_map(|l| CONTEXT_LINE.captures(l).and_then(|c| c[1].parse().ok()));
-                out.push(error(files.top(), line_no, &msg, &lines[i + 1..], &engine));
+                out.push(error(
+                    files.top_source(outdir),
+                    line_no,
+                    &msg,
+                    &lines[i + 1..],
+                    &engine,
+                ));
             }
             i += 1;
             continue;
@@ -162,7 +207,14 @@ pub fn parse(log: &str) -> Vec<Diagnostic> {
                 if let Some(pc) = PACKAGE_CONT.captures(next) {
                     text.push(' ');
                     text.push_str(pc[1].trim());
-                } else if starts_new_message(next) {
+                } else if starts_new_message(next)
+                    || next.starts_with(')')
+                    || (next.starts_with('[')
+                        && next.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()))
+                    || next.trim_start().starts_with("(./")
+                    || next.trim_start().starts_with("(.\\")
+                    || next.trim_start().starts_with("(/")
+                {
                     break;
                 } else if next.starts_with(' ') || !next.contains(':') && !next.starts_with('(') {
                     text.push(' ');
@@ -172,14 +224,14 @@ pub fn parse(log: &str) -> Vec<Diagnostic> {
                 }
                 j += 1;
             }
-            out.push(warning(files.top(), text));
+            out.push(warning(files.top_source(outdir), text));
             i = j;
             continue;
         }
 
         if let Some(c) = MISSING_CHAR.captures(line) {
             out.push(warning(
-                files.top(),
+                files.top_source(outdir),
                 format!("There is no {} in font {}.", &c[1], &c[2]),
             ));
         }
@@ -189,18 +241,15 @@ pub fn parse(log: &str) -> Vec<Diagnostic> {
             out.push(Diagnostic {
                 severity: Severity::Info,
                 kind: Kind::BadBox,
-                file: files.top(),
+                file: files.top_source(outdir),
                 line: c.get(2).and_then(|m| m.as_str().parse().ok()),
                 message: c[1].to_string(),
                 hint: None,
                 fix: None,
+                secondary: false,
             });
         }
 
-        // An error's context ("l.12 the text" and its second half below) is the document's
-        // text: its parentheses don't open or close files.
-        let context = CONTEXT_LINE.is_match(line)
-            || i > 0 && CONTEXT_LINE.is_match(&lines[i - 1]) && line.starts_with(' ');
         if !context && !quoting {
             files.scan(line);
         }
@@ -221,7 +270,9 @@ pub fn parse(log: &str) -> Vec<Diagnostic> {
     for d in &mut out {
         soften_shell_escape(d);
     }
-    dedupe(out)
+    let mut out = dedupe(out);
+    mark_cascades(&mut out);
+    out
 }
 
 /// MiKTeX (and TeX Live's epstopdf) mention shell escape on documents that
@@ -311,6 +362,7 @@ fn error(
         message,
         hint,
         fix,
+        secondary: false,
     }
 }
 
@@ -363,6 +415,7 @@ fn warning(file: Option<String>, text: String) -> Diagnostic {
         message,
         hint,
         fix: None,
+        secondary: false,
     }
 }
 
@@ -380,7 +433,12 @@ fn starts_new_message(line: &str) -> bool {
         || FILE_LINE_ERROR.is_match(line)
 }
 
-/// Re-joins lines TeX wrapped at [`WRAP`] characters.
+/// Re-joins lines TeX wrapped at [`WRAP`] bytes/characters.
+///
+/// Multi-byte UTF-8 lines may wrap 1–3 bytes early (`76..=78` bytes) when a
+/// UTF-8 codepoint would otherwise straddle byte 79. That heuristic is gated
+/// on `raw.len() != raw.chars().count()` so plain ASCII lines only join at
+/// exact [`WRAP`] bytes.
 fn unwrap_lines(log: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut continuing = false;
@@ -390,18 +448,162 @@ fn unwrap_lines(log: &str) -> Vec<String> {
         } else {
             out.push(raw.to_string());
         }
-        continuing = !raw.is_empty() && (raw.len() == WRAP || raw.chars().count() == WRAP);
+        let bytes = raw.len();
+        let chars = raw.chars().count();
+        continuing = !raw.is_empty()
+            && (bytes == WRAP
+                || chars == WRAP
+                || (bytes != chars && (WRAP - 3..WRAP).contains(&bytes)));
     }
     out
 }
 
+fn normalize_path(path: &str) -> String {
+    let mut s = path.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("//") {
+        let mut collapsed = rest.to_string();
+        while collapsed.contains("//") {
+            collapsed = collapsed.replace("//", "/");
+        }
+        format!("//{collapsed}")
+    } else {
+        while s.contains("//") {
+            s = s.replace("//", "/");
+        }
+        s
+    }
+}
+
+fn is_tex_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".tex")
+}
+
+fn is_generated_artifact(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".aux", ".bbl", ".out", ".toc", ".lof", ".lot", ".nav", ".snm", ".vrb", ".idx", ".ind",
+        ".glo", ".gls", ".acn", ".acr", ".bcf",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_in_outdir(path: &str, outdir: Option<&str>) -> bool {
+    let Some(od) = outdir.map(normalize_path) else {
+        return false;
+    };
+    let od = od.trim_end_matches('/');
+    if od.is_empty() || od == "." {
+        return false;
+    }
+    let norm = normalize_path(path);
+    norm == od || norm.strip_prefix(od).is_some_and(|r| r.starts_with('/'))
+}
+
+fn has_source_ext(n: &str) -> bool {
+    Path::new(n).extension().is_some_and(|e| {
+        let low = e.to_string_lossy().to_ascii_lowercase();
+        [
+            "tex", "sty", "cls", "bbl", "ltx", "def", "cfg", "clo", "fd", "aux", "toc", "ldf",
+        ]
+        .contains(&low.as_str())
+    })
+}
+
+fn looks_like_path_prefix(s: &str) -> bool {
+    s.starts_with("./")
+        || s.starts_with(".\\")
+        || s.starts_with('/')
+        || s.contains('/')
+        || s.contains('\\')
+        || (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+}
+
+/// Finds the end byte offset of the earliest known source extension in `haystack`
+/// (case-insensitively) that is followed by whitespace or the end of `haystack`.
+/// Requiring a trailing delimiter prevents dotted folder names like
+/// `./my.tex.dir/chapter.tex` from truncating at `./my.tex`.
+fn find_ext_end(haystack: &str) -> Option<usize> {
+    const EXTS: &[&str] = &[
+        ".tex", ".sty", ".cls", ".bbl", ".ltx", ".def", ".cfg", ".clo", ".fd", ".aux", ".toc",
+        ".ldf",
+    ];
+    let lower = haystack.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for ext in EXTS {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(ext) {
+            let end = search_from + rel + ext.len();
+            let at_boundary =
+                end == haystack.len() || haystack[end..].starts_with(|c: char| c.is_whitespace());
+            if at_boundary {
+                best = Some(best.map_or(end, |prev| prev.min(end)));
+                break;
+            }
+            search_from = search_from + rel + 1;
+        }
+    }
+    best
+}
+
+/// Finds the shortest prefix of `haystack` ending at whitespace or EOL whose
+/// normalized path is listed in `known`.
+fn find_known_input_end(haystack: &str, known: &HashSet<String>) -> Option<usize> {
+    let mut idx = 0;
+    for (i, ch) in haystack.char_indices() {
+        if ch.is_whitespace() {
+            if i > idx && known.contains(&normalize_path(&haystack[..i])) {
+                return Some(i);
+            }
+            idx = i + ch.len_utf8();
+        }
+    }
+    if !haystack.is_empty() && known.contains(&normalize_path(haystack)) {
+        return Some(haystack.len());
+    }
+    None
+}
+
 /// Tracks which file TeX is reading from the `(./file.tex ... )` markers.
 #[derive(Default)]
-struct FileStack(Vec<Option<String>>);
+struct FileStack<'a> {
+    stack: Vec<Option<String>>,
+    known_inputs: Option<&'a HashSet<String>>,
+}
 
-impl FileStack {
+impl<'a> FileStack<'a> {
+    fn new(known_inputs: Option<&'a HashSet<String>>) -> Self {
+        Self {
+            stack: Vec::new(),
+            known_inputs,
+        }
+    }
+
+    #[cfg(test)]
     fn top(&self) -> Option<String> {
-        self.0.iter().rev().find_map(|f| f.clone())
+        self.stack.iter().rev().find_map(|f| f.clone())
+    }
+
+    /// Topmost open source file, preferring real source files over `.aux`/`.bbl`/`.out`
+    /// artifacts and skipping files inside `outdir`.
+    fn top_source(&self, outdir: Option<&str>) -> Option<String> {
+        self.stack
+            .iter()
+            .rev()
+            .filter_map(|f| f.as_deref())
+            .find(|p| !is_in_outdir(p, outdir) && !is_generated_artifact(p))
+            .map(str::to_string)
+            .or_else(|| {
+                self.stack
+                    .iter()
+                    .rev()
+                    .filter_map(|f| f.as_deref())
+                    .find(|p| !is_in_outdir(p, outdir))
+                    .map(str::to_string)
+            })
     }
 
     fn scan(&mut self, line: &str) {
@@ -409,67 +611,62 @@ impl FileStack {
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
+                b'<' => {
+                    // Skip `<...>` font/image spans (e.g. `<plot (v2).pdf>`, `<./fig (1).png>`)
+                    // so parentheses inside figure/font names do not corrupt the stack.
+                    if let Some(close) = line[i + 1..].find('>') {
+                        i += 1 + close + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
                 b'(' => {
                     let rest = &line[i + 1..];
                     // Strip optional quotes TeX wraps around paths with spaces (`("./my file.tex"`).
-                    let quoted = rest.starts_with('"');
-                    let rest_unq = if quoted { &rest[1..] } else { rest };
-                    let mut end = if quoted {
-                        rest_unq.find('"').unwrap_or(rest_unq.len())
-                    } else {
-                        rest_unq
-                            .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                            .unwrap_or(rest_unq.len())
-                    };
-                    // A path with a space (`./chapters/my chapter.tex`, `/home/me/my doc/a.tex`,
-                    // `C:\Users\Me\my doc\a.tex`, or `chapters/my chapter.tex`): up to the first
-                    // source extension, when the part before the space doesn't end in one itself.
-                    let has_ext = |n: &str| {
-                        Path::new(n).extension().is_some_and(|e| {
-                            let low = e.to_string_lossy().to_ascii_lowercase();
-                            [
-                                "tex", "sty", "cls", "bbl", "ltx", "def", "cfg", "clo", "fd",
-                                "aux", "toc",
-                            ]
-                            .contains(&low.as_str())
-                        })
-                    };
-                    let looks_like_path_prefix = |s: &str| {
-                        s.starts_with("./")
-                            || s.starts_with(".\\")
-                            || s.starts_with('/')
-                            || s.contains('/')
-                            || s.contains('\\')
-                            || (s.len() >= 2
-                                && s.as_bytes()[0].is_ascii_alphabetic()
-                                && s.as_bytes()[1] == b':')
-                    };
-                    if !quoted
-                        && looks_like_path_prefix(&rest_unq[..end])
-                        && !has_ext(&rest_unq[..end])
+                    let (quoted, rest_unq, mut end) = if let Some(after_q) = rest.strip_prefix('"')
+                        && let Some(close_q) = after_q.find('"')
                     {
-                        let upto = rest_unq.find(['(', ')']).unwrap_or(rest_unq.len());
-                        if let Some(n) = [".tex", ".sty", ".cls", ".bbl", ".ltx", ".def", ".cfg"]
-                            .iter()
-                            .filter_map(|x| rest_unq[..upto].find(x).map(|at| at + x.len()))
-                            .min()
+                        (true, after_q, close_q)
+                    } else {
+                        let e = rest
+                            .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<'))
+                            .unwrap_or(rest.len());
+                        (false, rest, e)
+                    };
+                    if !quoted {
+                        let upto = rest_unq.find(['(', ')', '<']).unwrap_or(rest_unq.len());
+                        if let Some(known) = self.known_inputs {
+                            if !known.contains(&normalize_path(&rest_unq[..end]))
+                                && let Some(n) = find_known_input_end(&rest_unq[..upto], known)
+                            {
+                                end = n;
+                            }
+                        } else if looks_like_path_prefix(&rest_unq[..end])
+                            && !has_source_ext(&rest_unq[..end])
+                            && let Some(n) = find_ext_end(&rest_unq[..upto])
                         {
                             end = n;
                         }
                     }
                     let name = &rest_unq[..end];
-                    let is_path = name.contains('.')
-                        && (looks_like_path_prefix(name)
-                            || name.ends_with(".tex")
-                            || name.ends_with(".TEX"));
-                    self.0.push(is_path.then(|| name.to_string()));
-                    i += 1
-                        + usize::from(quoted)
-                        + end
-                        + usize::from(quoted && rest_unq.as_bytes().get(end) == Some(&b'"'));
+                    let entry = if let Some(known) = self.known_inputs {
+                        (!name.is_empty() && known.contains(&normalize_path(name)))
+                            .then(|| name.to_string())
+                    } else {
+                        let is_path = name.contains('.')
+                            && (looks_like_path_prefix(name) || is_tex_path(name));
+                        is_path.then(|| name.to_string())
+                    };
+                    self.stack.push(entry);
+                    i += 1 + usize::from(quoted) + end + usize::from(quoted);
                 }
                 b')' => {
-                    self.0.pop();
+                    // Never pop the root `.tex` file off the bottom of the stack on stray `)`.
+                    let is_only_root_tex = matches!(self.stack.last(), Some(Some(p)) if is_tex_path(p))
+                        && self.stack.iter().filter(|e| e.is_some()).count() == 1;
+                    if !is_only_root_tex {
+                        self.stack.pop();
+                    }
                     i += 1;
                 }
                 _ => i += 1,
@@ -480,7 +677,8 @@ impl FileStack {
 
 static BIBER_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(ERROR|WARN) - (.*)$").unwrap());
 static BIBER_SYNTAX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"BibTeX subsystem: .*?([^/\\ ]+?\.bib)_\w+\.utf8, line (\d+), (.*)$").unwrap()
+    Regex::new(r"BibTeX subsystem:\s+(?:.*[/\\])?([^/\\]+?(?i:\.bib))_\w+\.utf8, line (\d+), (.*)$")
+        .unwrap()
 });
 static BIBER_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"didn't find a database entry for '([^']+)'").unwrap());
@@ -506,6 +704,7 @@ fn bib_diag(
         message,
         hint: Some(hint.into()),
         fix: None,
+        secondary: false,
     }
 }
 
@@ -518,6 +717,7 @@ fn blg_rule_diag(e: rules::Explained) -> Diagnostic {
         message: e.message,
         hint: Some(e.hint),
         fix: e.fix,
+        secondary: false,
     }
 }
 
@@ -613,9 +813,144 @@ pub fn parse_blg(blg: &str) -> Vec<Diagnostic> {
 }
 
 fn dedupe(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     diags.retain(|d| seen.insert(d.clone()));
     diags
+}
+
+fn is_fatal_stop(message: &str) -> bool {
+    message.contains("Emergency stop")
+        || message.contains("Fatal error occurred")
+        || message.contains("no output PDF file produced")
+        || message.contains("Interruption.")
+        || message.contains("job aborted")
+}
+
+fn is_minted_error(d: &Diagnostic) -> bool {
+    d.message.starts_with("minted ")
+        || d.message.contains("Package minted Error")
+        || d.message.contains("_minted")
+        || matches!(&d.kind, Kind::MissingFile { name } if name.contains("_minted"))
+}
+
+fn is_missing_aux(d: &Diagnostic) -> bool {
+    matches!(&d.kind, Kind::MissingFile { name } if name.to_ascii_lowercase().ends_with(".aux"))
+        || (d.message.to_ascii_lowercase().contains(".aux")
+            && (d.message.contains("could not be read")
+                || d.message.contains("can't find file")
+                || d.message.contains("not found")))
+}
+
+fn is_missing_begin_document(d: &Diagnostic) -> bool {
+    d.message.contains("starts before \\begin{document}")
+        || d.message.contains("Missing \\begin{document}")
+}
+
+fn is_fatal_root(d: &Diagnostic) -> bool {
+    if is_missing_begin_document(d) {
+        return true;
+    }
+    if d.fix
+        .as_ref()
+        .is_some_and(|f| matches!(f.action, Some(FixAction::SwitchEngine(_))))
+    {
+        return true;
+    }
+    if let Kind::MissingFile { name } = &d.kind {
+        let low = name.to_ascii_lowercase();
+        return [
+            ".sty",
+            ".cls",
+            ".code.tex",
+            ".def",
+            ".ldf",
+            ".fd",
+            ".cfg",
+            ".tfm",
+        ]
+        .iter()
+        .any(|ext| low.ends_with(ext));
+    }
+    false
+}
+
+/// Marks follow-on cascade errors (such as `Emergency stop`, `Fatal error occurred`,
+/// follow-up `minted` errors, post-error `.aux` failures, same-line follow-ups,
+/// repeated identical errors, and tight error bursts) with `secondary = true`.
+///
+/// Warnings and informational diagnostics are never marked secondary.
+/// This function is idempotent and is called automatically at the end of
+/// [`parse_with_inputs`].
+pub fn mark_cascades(diags: &mut [Diagnostic]) {
+    let mut seen_primary_error = false;
+    let mut seen_minted_error = false;
+    let mut seen_fatal_root = false;
+    let mut seen_file_lines: HashSet<(Option<String>, u32)> = HashSet::new();
+    let mut msg_history: HashMap<(Option<String>, String), (usize, Option<u32>)> = HashMap::new();
+    let mut file_burst: HashMap<Option<String>, (u32, usize)> = HashMap::new();
+
+    for d in diags.iter_mut() {
+        if d.severity != Severity::Error {
+            continue;
+        }
+
+        let mut secondary = d.secondary;
+
+        if !secondary && seen_primary_error && is_fatal_stop(&d.message) {
+            secondary = true;
+        }
+        if !secondary && seen_minted_error && is_minted_error(d) {
+            secondary = true;
+        }
+        if !secondary && seen_primary_error && is_missing_aux(d) {
+            secondary = true;
+        }
+        if !secondary
+            && let Some(line) = d.line
+            && seen_file_lines.contains(&(d.file.clone(), line))
+        {
+            secondary = true;
+        }
+
+        let msg_key = (d.file.clone(), d.message.clone());
+        let (prev_count, prev_line) = msg_history.get(&msg_key).copied().unwrap_or((0, None));
+        if !secondary && prev_count >= 1 {
+            let near_prev = match (prev_line, d.line) {
+                (Some(a), Some(b)) => b.abs_diff(a) <= 5,
+                _ => false,
+            };
+            if seen_fatal_root || prev_count >= 2 || near_prev {
+                secondary = true;
+            }
+        }
+
+        if let Some(line) = d.line {
+            let entry = file_burst.entry(d.file.clone()).or_insert((line, 0));
+            if entry.1 > 0 && line >= entry.0 && line - entry.0 <= 3 {
+                entry.0 = line;
+                entry.1 += 1;
+                if !secondary && entry.1 >= 3 {
+                    secondary = true;
+                }
+            } else {
+                *entry = (line, 1);
+            }
+            seen_file_lines.insert((d.file.clone(), line));
+        }
+
+        msg_history.insert(msg_key, (prev_count + 1, d.line.or(prev_line)));
+
+        d.secondary = secondary;
+        if !secondary {
+            seen_primary_error = true;
+            if is_minted_error(d) {
+                seen_minted_error = true;
+            }
+            if is_fatal_root(d) {
+                seen_fatal_root = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1236,5 +1571,381 @@ mod tests {
         let d = parse(log);
         assert_eq!(d[0].message, "Package foo Error: Something broke badly.");
         assert_eq!(d[0].line, Some(4));
+    }
+
+    #[test]
+    fn unwrap_lines_gates_early_utf8_wrap_on_multibyte_presence() {
+        // Multi-byte UTF-8 lines at 76, 77, and 78 bytes are treated as wrapped.
+        for target_bytes in [76usize, 77, 78] {
+            let line1 = format!("ü{}", "a".repeat(target_bytes - 2));
+            assert_eq!(line1.len(), target_bytes);
+            assert_ne!(line1.len(), line1.chars().count());
+            let joined = unwrap_lines(&format!("{line1}\nrest"));
+            assert_eq!(joined, vec![format!("{line1}rest")], "bytes={target_bytes}");
+        }
+
+        // Plain ASCII lines at 76, 77, and 78 bytes must NOT be joined.
+        for target_bytes in [76usize, 77, 78] {
+            let line1 = "a".repeat(target_bytes);
+            assert_eq!(line1.len(), target_bytes);
+            assert_eq!(line1.len(), line1.chars().count());
+            let kept = unwrap_lines(&format!("{line1}\nrest"));
+            assert_eq!(
+                kept,
+                vec![line1, "rest".to_string()],
+                "bytes={target_bytes}"
+            );
+        }
+
+        // Plain ASCII line at exact WRAP (79) bytes still joins.
+        let exact = "a".repeat(WRAP);
+        assert_eq!(
+            unwrap_lines(&format!("{exact}\nrest")),
+            vec![format!("{exact}rest")]
+        );
+
+        // Multi-byte UTF-8 line at 77 bytes still does NOT swallow a new message line.
+        let utf8_77 = format!("ü{}", "a".repeat(75));
+        assert_eq!(
+            unwrap_lines(&format!("{utf8_77}\n! Undefined control sequence.")),
+            vec![utf8_77, "! Undefined control sequence.".to_string()]
+        );
+    }
+
+    #[test]
+    fn file_stack_skips_angle_bracket_image_and_font_spans() {
+        let mut f = FileStack::default();
+        f.scan(
+            "(./main.tex (./chapters/intro.tex [1 <./figs/plot (v2).pdf, id=1> <./fig (1).png>]",
+        );
+        assert_eq!(f.top().as_deref(), Some("./chapters/intro.tex"));
+        // Even an unbalanced paren inside `<...>` must not corrupt the stack.
+        f.scan("<plot (unclosed.pdf> <<./nested (v3).pdf>>");
+        assert_eq!(f.top().as_deref(), Some("./chapters/intro.tex"));
+        f.scan(")");
+        assert_eq!(f.top().as_deref(), Some("./main.tex"));
+    }
+
+    #[test]
+    fn file_stack_never_pops_root_tex_file() {
+        let mut f = FileStack::default();
+        f.scan("This is pdfTeX (TeX Live 2026) (preloaded format=pdflatex)");
+        assert_eq!(f.top(), None);
+        f.scan("(./main.tex");
+        assert_eq!(f.top().as_deref(), Some("./main.tex"));
+        // Stray closing parens cannot pop the root `.tex` file.
+        f.scan(")))");
+        assert_eq!(f.top().as_deref(), Some("./main.tex"));
+        // Inner files still pop back to the root `.tex` file.
+        f.scan("(./chapters/ch1.tex");
+        assert_eq!(f.top().as_deref(), Some("./chapters/ch1.tex"));
+        f.scan("))");
+        assert_eq!(f.top().as_deref(), Some("./main.tex"));
+    }
+
+    #[test]
+    fn file_stack_validates_against_fls_known_inputs_and_prefers_source() {
+        let inputs: HashSet<String> = [
+            "main.tex".to_string(),
+            "chapters\\ch1.tex".to_string(),
+            ".lemmata/build/main.aux".to_string(),
+            ".lemmata/build/main.bbl".to_string(),
+            "build-notes/ch2.tex".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        // Fake `(./not-a-real-file.tex` is ignored when `known_inputs` is provided,
+        // and warnings while reading `.lemmata/build/main.bbl` attribute to `./chapters/ch1.tex`.
+        let log = "(./main.tex (./chapters/ch1.tex (./not-in-fls.tex) (./.lemmata/build/main.bbl\n\
+LaTeX Warning: Citation `smith2020' on page 1 undefined on input line 9.\n\
+) ) (./build-notes/ch2.tex\n\
+LaTeX Warning: Reference `sec:x' on page 2 undefined on input line 4.\n\
+)\n";
+        let diags = parse_with_inputs(log, Some(&inputs), Some(".lemmata/build"));
+        let cite = diags
+            .iter()
+            .find(|d| matches!(d.kind, Kind::UndefinedCitation { .. }))
+            .unwrap();
+        assert_eq!(
+            cite.file.as_deref(),
+            Some("./chapters/ch1.tex"),
+            "{diags:?}"
+        );
+
+        let r = diags
+            .iter()
+            .find(|d| matches!(d.kind, Kind::UndefinedReference { .. }))
+            .unwrap();
+        assert_eq!(
+            r.file.as_deref(),
+            Some("./build-notes/ch2.tex"),
+            "{diags:?}"
+        );
+
+        // Outdir prefix boundary: `outdir = "build"` must NOT skip `build-notes/ch2.tex`.
+        let mut fs = FileStack::default();
+        fs.scan("(./main.tex (./build-notes/ch2.tex");
+        assert_eq!(
+            fs.top_source(Some("build")).as_deref(),
+            Some("./build-notes/ch2.tex")
+        );
+        fs.scan("(./build/main.out");
+        assert_eq!(
+            fs.top_source(Some("build")).as_deref(),
+            Some("./build-notes/ch2.tex")
+        );
+    }
+
+    #[test]
+    fn quoting_clears_on_file_and_page_transitions_after_bad_box() {
+        // Without a blank line after an Overfull \hbox excerpt, `)(./chapters/ch2.tex`
+        // must clear `quoting` so ch1 closes and ch2 opens.
+        let log = "(./main.tex (./chapters/ch1.tex\n\
+Overfull \\hbox (3.0pt too wide) in paragraph at lines 5--6\n\
+[]\\OT1/cmr/m/n/10 see Smith (2020\n\
+)(./chapters/ch2.tex\n\
+! Undefined control sequence.\n\
+l.12 \\boom\n";
+        let e = parse(log)
+            .into_iter()
+            .find(|d| d.severity == Severity::Error)
+            .unwrap();
+        assert_eq!(e.file.as_deref(), Some("./chapters/ch2.tex"));
+
+        // Page shipout `[1]` after a box excerpt also clears `quoting`.
+        let log2 = "(./main.tex (./chapters/ch1.tex\n\
+Overfull \\hbox (2.0pt too wide) in paragraph at lines 1--2\n\
+[]\\OT1/cmr/m/n/10 text (unclosed\n\
+[1] ) (./chapters/ch3.tex\n\
+! Undefined control sequence.\n\
+l.4 \\oops\n";
+        let e2 = parse(log2)
+            .into_iter()
+            .find(|d| d.severity == Severity::Error)
+            .unwrap();
+        assert_eq!(e2.file.as_deref(), Some("./chapters/ch3.tex"));
+    }
+
+    #[test]
+    fn dotted_folder_names_and_biber_spaces_are_not_truncated() {
+        // BUG-147: dotted folder names containing `.tex` must not truncate at `./my.tex`.
+        let mut f = FileStack::default();
+        f.scan("(./my.tex.dir/chapter.tex");
+        assert_eq!(f.top().as_deref(), Some("./my.tex.dir/chapter.tex"));
+        f.scan(" (./my.tex.dir/my chapter.tex");
+        assert_eq!(f.top().as_deref(), Some("./my.tex.dir/my chapter.tex"));
+        f.scan(")(./my.tex.dir/my chapter.TEX");
+        assert_eq!(f.top().as_deref(), Some("./my.tex.dir/my chapter.TEX"));
+        f.scan(")");
+        assert_eq!(f.top().as_deref(), Some("./my.tex.dir/chapter.tex"));
+
+        // BUG-147: Biber syntax errors with spaces & dotted folders preserve full `.bib` filename.
+        let blg = "\
+[20] bibtex.pm:2> ERROR - BibTeX subsystem: /tmp/par-x/my.bib.dir/my refs.bib_Ab12.utf8, line 14, syntax error: expected a field name\n\
+[21] bibtex.pm:3> ERROR - BibTeX subsystem: C:\\Users\\My Name\\Temp\\other refs.bib_Cd34.utf8, line 22, syntax error: missing comma\n";
+        let d = parse_blg(blg);
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0].file.as_deref(), Some("my refs.bib"));
+        assert_eq!(d[0].line, Some(14));
+        assert_eq!(d[1].file.as_deref(), Some("other refs.bib"));
+        assert_eq!(d[1].line, Some(22));
+    }
+
+    #[test]
+    fn missing_file_kinds_cover_tex_support_extensions_and_tfm() {
+        for file in [
+            "foo.sty",
+            "bar.cls",
+            "tikzlibraryfoo.code.tex",
+            "pdftex.def",
+            "french.ldf",
+            "t1lmr.fd",
+            "color.cfg",
+            "plainnat.bst",
+            "ec-qtmr.tfm",
+        ] {
+            let log = format!("./main.tex:5: I can't find file `{file}'.\nl.5 \\input{{{file}}}\n");
+            let d = parse(&log);
+            assert_eq!(
+                d[0].kind,
+                Kind::MissingFile {
+                    name: file.to_string()
+                },
+                "file={file} diag={d:?}"
+            );
+        }
+
+        // `main.aux` must NOT become `Kind::MissingFile`.
+        let aux_log = "./main.tex:3: I can't find file `main.aux'.\nl.3 \\end{document}\n";
+        assert_eq!(parse(aux_log)[0].kind, Kind::Other);
+
+        // TFM font metric errors emit `Kind::MissingFile { name: "<font>.tfm" }`.
+        let tfm = error_like(fixture!("font-not-loadable.log"), "nonexistentfont");
+        assert_eq!(
+            tfm.kind,
+            Kind::MissingFile {
+                name: "nonexistentfont.tfm".into()
+            }
+        );
+
+        let sized_tfm = parse(
+            "./main.tex:4: Font T1/ptm/m/n/10=ec-qtmr at 10.0pt not loadable: Metric (TFM) file not found.\nl.4 x\n",
+        );
+        assert_eq!(
+            sized_tfm[0].kind,
+            Kind::MissingFile {
+                name: "ec-qtmr.tfm".into()
+            }
+        );
+
+        // BibTeX missing `.bst` style file emits `Kind::MissingFile`.
+        let bst = parse_blg("I couldn't open style file plainnat.bst\n");
+        assert_eq!(
+            bst[0].kind,
+            Kind::MissingFile {
+                name: "plainnat.bst".into()
+            }
+        );
+    }
+
+    #[test]
+    fn fix_actions_populated_for_engine_switch_and_shell_escape() {
+        let fontspec = error_like(fixture!("fontspec-needs-xetex.log"), "fontspec needs");
+        assert_eq!(
+            fontspec.fix.as_ref().and_then(|f| f.action.as_ref()),
+            Some(&FixAction::SwitchEngine("xelatex".into()))
+        );
+
+        let minted2 = error_like(
+            fixture!("minted-shell-escape.log"),
+            "minted needs shell escape",
+        );
+        assert_eq!(
+            minted2.fix.as_ref().and_then(|f| f.action.as_ref()),
+            Some(&FixAction::EnableShellEscape)
+        );
+
+        let minted3 = error_like(
+            fixture!("minted-executable-disabled.log"),
+            "can't run its highlighter",
+        );
+        assert_eq!(
+            minted3.fix.as_ref().and_then(|f| f.action.as_ref()),
+            Some(&FixAction::EnableShellEscape)
+        );
+
+        let luacode =
+            parse("./main.tex:2: Package luacode Error: This package requires LuaTeX.\nl.2 x\n");
+        assert_eq!(
+            luacode[0].fix.as_ref().and_then(|f| f.action.as_ref()),
+            Some(&FixAction::SwitchEngine("lualatex".into()))
+        );
+    }
+
+    #[test]
+    fn mark_cascades_collapses_followup_and_burst_errors() {
+        // Real fixture: `missing-begin-document.log` marks `.aux` error secondary.
+        let mbd = parse(fixture!("missing-begin-document.log"));
+        let mbd_errors: Vec<_> = mbd
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(mbd_errors.len(), 2, "{mbd_errors:#?}");
+        assert!(!mbd_errors[0].secondary);
+        assert!(mbd_errors[1].secondary);
+
+        // Real fixture: `minted-shell-escape.log` keeps only the shell-escape root error primary.
+        let mse = parse(fixture!("minted-shell-escape.log"));
+        let primary: Vec<_> = mse
+            .iter()
+            .filter(|d| d.severity == Severity::Error && !d.secondary)
+            .collect();
+        let secondary: Vec<_> = mse
+            .iter()
+            .filter(|d| d.severity == Severity::Error && d.secondary)
+            .collect();
+        assert_eq!(primary.len(), 1, "{primary:#?}");
+        assert!(primary[0].message.contains("shell escape"));
+        assert!(!secondary.is_empty(), "{mse:#?}");
+
+        // Direct `mark_cascades` call: Emergency stop, Fatal error, repeated errors after missing
+        // `.sty`, burst errors, and warnings staying non-secondary.
+        let make = |sev: Severity, kind: Kind, line: Option<u32>, msg: &str| Diagnostic {
+            severity: sev,
+            kind,
+            file: Some("./main.tex".into()),
+            line,
+            message: msg.into(),
+            hint: None,
+            fix: None,
+            secondary: false,
+        };
+        let mut diags = vec![
+            make(
+                Severity::Error,
+                Kind::MissingFile {
+                    name: "foo.sty".into(),
+                },
+                Some(2),
+                "The package file foo.sty was not found.",
+            ),
+            make(
+                Severity::Error,
+                Kind::UndefinedControlSequence,
+                Some(10),
+                "LaTeX doesn't know the command \\foo.",
+            ),
+            make(
+                Severity::Error,
+                Kind::UndefinedControlSequence,
+                Some(40),
+                "LaTeX doesn't know the command \\foo.",
+            ),
+            make(Severity::Error, Kind::Other, Some(50), "Emergency stop."),
+            make(
+                Severity::Error,
+                Kind::Other,
+                Some(51),
+                "==> Fatal error occurred, no output PDF file produced!",
+            ),
+            make(
+                Severity::Warning,
+                Kind::Other,
+                Some(52),
+                "LaTeX Warning: something.",
+            ),
+        ];
+        mark_cascades(&mut diags);
+        assert!(!diags[0].secondary);
+        assert!(!diags[1].secondary);
+        assert!(
+            diags[2].secondary,
+            "repeated identical error after missing sty"
+        );
+        assert!(diags[3].secondary, "Emergency stop");
+        assert!(diags[4].secondary, "Fatal error occurred");
+        assert!(!diags[5].secondary, "warnings are never marked secondary");
+
+        // Idempotency check.
+        let snapshot = diags.clone();
+        mark_cascades(&mut diags);
+        assert_eq!(diags, snapshot);
+
+        // Tight burst of distinct errors on consecutive lines collapses 3rd+, while a distant
+        // error starts a new primary cluster.
+        let mut burst = vec![
+            make(Severity::Error, Kind::Other, Some(10), "Error A"),
+            make(Severity::Error, Kind::Other, Some(11), "Error B"),
+            make(Severity::Error, Kind::Other, Some(12), "Error C"),
+            make(Severity::Error, Kind::Other, Some(13), "Error D"),
+            make(Severity::Error, Kind::Other, Some(60), "Error E"),
+        ];
+        mark_cascades(&mut burst);
+        assert!(!burst[0].secondary);
+        assert!(!burst[1].secondary);
+        assert!(burst[2].secondary);
+        assert!(burst[3].secondary);
+        assert!(!burst[4].secondary);
     }
 }

@@ -7,7 +7,10 @@
 //! if its version matches Tectonic's bundled biblatex (TeX Live 2022).
 
 use crate::build::{
-    Error, OK_STAMP, Outcome, Status, mark_ok, merge_blg, read_log, tail_of, written_since,
+    Error, Outcome, PdfFreshness, RunningGuard, Status, finalize_diagnostics, is_valid_pdf,
+    last_good_pdf, last_good_synctex, mark_ok_with_tree, merge_blg_with_tree,
+    preserve_last_good_copy, read_log, remove_stale_primary_outputs, set_helper_path, set_tex_env,
+    tail_of, unlink_if_symlink, write_build_file, written_since,
 };
 use lemmata_log::{Diagnostic, Kind, Severity};
 use lemmata_project::Project;
@@ -16,7 +19,8 @@ use ring::digest::{Context as Sha256Context, SHA256};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -183,7 +187,7 @@ fn write_pretex_wrapper(project: &Project) -> Option<(PathBuf, String)> {
     let rel = PathBuf::from(&project.config.outdir).join(format!("{wrapper_stem}.tex"));
     let main = project.main.to_string_lossy().replace('\\', "/");
     let body = format!("{pre}\n\\input{{{main}}}\n");
-    std::fs::write(project.root.join(&rel), body).ok()?;
+    write_build_file(&project.root.join(&rel), body).ok()?;
     Some((rel, wrapper_stem))
 }
 
@@ -202,6 +206,37 @@ fn cache_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".cache")))
             .map(|d| d.join("tectonic"))
+    }
+}
+
+/// Ensures Tectonic's cache directory exists before writing `FIRST_BUILD_DONE` (`BUG-050`).
+fn mark_first_build_done_in(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(FIRST_BUILD_DONE), "")
+}
+
+/// Effective time limit for a Tectonic build (`BUG-050`): trusted first builds get a 15-minute
+/// grace period to download the format and packages, while untrusted projects stay capped at
+/// `crate::build::time_limit(project)`.
+fn tectonic_time_limit(project: &Project, first_build_done: bool) -> Duration {
+    let limit = crate::build::time_limit(project);
+    if project.trusted && !first_build_done {
+        limit.max(Duration::from_secs(15 * 60))
+    } else {
+        limit
+    }
+}
+
+/// Renames outputs produced by a `__lemmata_pretex_<stem>` wrapper back to `<main_stem>.*`,
+/// including `.aux` and `.bcf` (`BUG-050`).
+fn rename_wrapper_outputs(outdir: &Path, wrapper_stem: &str, main_stem: &str) {
+    for ext in ["pdf", "log", "synctex.gz", "bbl", "blg", "aux", "bcf"] {
+        let from = outdir.join(format!("{wrapper_stem}.{ext}"));
+        let to = outdir.join(format!("{main_stem}.{ext}"));
+        if from.is_file() {
+            let _ = std::fs::remove_file(&to);
+            let _ = std::fs::rename(&from, &to);
+        }
     }
 }
 
@@ -270,9 +305,10 @@ pub async fn build(
     if !exe.exists() {
         return Err(Error::NoTectonic);
     }
-    crate::build::refuse_unsafe(project)?;
+    let had_shell_escape = !project.trusted && project.config.shell_escape;
     let restricted = crate::build::restrict(project);
     let project = restricted.as_ref().unwrap_or(project);
+    crate::build::refuse_unsafe(project)?;
     let started = Instant::now();
     let project_for_hash = project.clone();
     let (tree, files) = tokio::task::spawn_blocking(move || {
@@ -282,28 +318,40 @@ pub async fn build(
     })
     .await
     .map_err(|e| Error::SpawnTool("tectonic".into(), std::io::Error::other(e.to_string())))?;
-    if !force && let Some(o) = crate::build::cached_outcome_with(project, started, &tree, &files) {
+    if !force
+        && let Some(o) = crate::build::cached_outcome_with(
+            project,
+            started,
+            &tree,
+            &files,
+            None,
+            had_shell_escape,
+            true,
+        )
+    {
         return Ok(o);
     }
     let started_at = SystemTime::now();
     crate::build::prepare_outdir_with_tree(project, &tree);
     let outdir = project.outdir_abs();
     let _ = std::fs::remove_file(project.log_path());
-    let _ = std::fs::remove_file(outdir.join(OK_STAMP));
+    let running_guard = RunningGuard::enter(project);
+    if running_guard.prior_ok() {
+        preserve_last_good_copy(project);
+    } else {
+        remove_stale_primary_outputs(project);
+    }
 
     let output_path = outdir.join("tectonic-output.txt");
+    unlink_if_symlink(&output_path);
     // Its notes ("Running external tool biber") and errors share one file.
     let (stdout, stderr) =
         match std::fs::File::create(&output_path).and_then(|f| f.try_clone().map(|g| (f, g))) {
             Ok((f, g)) => (Stdio::from(f), Stdio::from(g)),
             Err(_) => (Stdio::null(), Stdio::null()),
         };
-    let mut limit = crate::build::time_limit(project);
-    // The first build downloads the format and packages, which a short limit would cut off.
-    // The format is made early, so a cancelled first build leaves it behind with the packages still to fetch.
-    if cache_dir().is_none_or(|c| !c.join(FIRST_BUILD_DONE).is_file()) {
-        limit = limit.max(Duration::from_secs(15 * 60));
-    }
+    let first_build_done = cache_dir().is_some_and(|c| c.join(FIRST_BUILD_DONE).is_file());
+    let limit = tectonic_time_limit(project, first_build_done);
     let wrapper = write_pretex_wrapper(project);
     let mut cmd = Command::new(exe);
     cmd.args(tectonic_args_for(
@@ -314,6 +362,8 @@ pub async fn build(
     .stdin(Stdio::null())
     .stdout(stdout)
     .stderr(stderr);
+    set_helper_path(&mut cmd);
+    set_tex_env(&mut cmd, project);
     let mut cancel = cancel;
     // Tectonic writes its notes straight into the output file, so reading it shows how far it is.
     let watch = async {
@@ -344,11 +394,20 @@ pub async fn build(
             }
         }
     };
-    let mut status = tokio::select! {
-        r = crate::build::run_step(cmd, limit, &mut cancel) => r?,
+    let step = tokio::select! {
+        r = crate::build::run_step(cmd, limit, &mut cancel) => r,
         () = watch => unreachable!(),
-    }
-    .unwrap_or(Status::Failed);
+    };
+    let mut status = match step {
+        Ok(s) => s.unwrap_or(Status::Failed),
+        Err(e) => {
+            if let Some((wrapper_rel, _)) = &wrapper {
+                let _ = std::fs::remove_file(project.root.join(wrapper_rel));
+            }
+            running_guard.finish_failed();
+            return Err(e);
+        }
+    };
     if let Some((wrapper_rel, wrapper_stem)) = wrapper {
         let _ = std::fs::remove_file(project.root.join(&wrapper_rel));
         let main_stem = project
@@ -356,27 +415,33 @@ pub async fn build(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "main".into());
-        for ext in ["pdf", "log", "synctex.gz", "bbl", "blg"] {
-            let from = outdir.join(format!("{wrapper_stem}.{ext}"));
-            let to = outdir.join(format!("{main_stem}.{ext}"));
-            if from.is_file() {
-                let _ = std::fs::remove_file(&to);
-                let _ = std::fs::rename(&from, &to);
-            }
-        }
+        rename_wrapper_outputs(&outdir, &wrapper_stem, &main_stem);
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
-    let outcome = |status, pdf, diagnostics| Outcome {
-        status,
-        duration_ms,
-        pdf,
-        diagnostics,
-        latexmk_failed: false,
-    };
     match status {
-        Status::Cancelled => return Ok(outcome(status, None, Vec::new())),
+        Status::Cancelled => {
+            running_guard.finish_cancelled();
+            let last_good = last_good_pdf(project);
+            let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
+            let freshness = if last_good.is_some() {
+                PdfFreshness::Stale
+            } else {
+                PdfFreshness::None
+            };
+            return Ok(Outcome {
+                status,
+                duration_ms,
+                pdf: None,
+                pdf_freshness: freshness,
+                last_good_pdf: last_good,
+                last_good_synctex: last_st,
+                diagnostics: Vec::new(),
+                latexmk_failed: false,
+            });
+        }
         Status::Timeout => {
+            running_guard.finish_failed();
             let mut d = read_log(project);
             d.insert(
                 0,
@@ -391,9 +456,27 @@ pub async fn build(
                     ),
                     hint: Some("The first Tectonic build downloads packages and can be slow on a poor connection; try again. Otherwise look for an endless loop in a macro. You can change the limit with timeout_secs in lemmata.toml.".into()),
                     fix: None,
+                    secondary: false,
                 },
             );
-            return Ok(outcome(status, None, d));
+            let last_good = last_good_pdf(project);
+            let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
+            let freshness = if last_good.is_some() {
+                remove_stale_primary_outputs(project);
+                PdfFreshness::Stale
+            } else {
+                PdfFreshness::None
+            };
+            return Ok(Outcome {
+                status,
+                duration_ms,
+                pdf: None,
+                pdf_freshness: freshness,
+                last_good_pdf: last_good,
+                last_good_synctex: last_st,
+                diagnostics: d,
+                latexmk_failed: false,
+            });
         }
         _ => {}
     }
@@ -404,22 +487,12 @@ pub async fn build(
     ))
     .into_owned();
     let mut diagnostics = read_log(project);
-    merge_blg(project, &mut diagnostics, started_at);
-    // Files in the build folder (.bbl, .aux) aren't something the user can edit.
-    let rel_outdir = project.config.outdir.trim_start_matches("./");
-    for d in &mut diagnostics {
-        if d.file
-            .as_deref()
-            .is_some_and(|f| Path::new(f.trim_start_matches("./")).starts_with(rel_outdir))
-        {
-            d.file = None;
-            d.line = None;
-        }
-    }
+    merge_blg_with_tree(project, &mut diagnostics, started_at, &tree);
     let has_error = |d: &[Diagnostic]| d.iter().any(|d| d.severity == Severity::Error);
     // Without a log (it never got to TeX), stderr is all there is, TeX errors included.
     let log_had_errors = has_error(&diagnostics);
     diagnostics.extend(diagnostics_from_stderr(&stderr_text, !log_had_errors));
+    finalize_diagnostics(project, &mut diagnostics, None, had_shell_escape, true);
     // continue-on-errors exits 0 after reporting errors.
     if status == Status::Success && has_error(&diagnostics) {
         status = Status::Failed;
@@ -435,19 +508,49 @@ pub async fn build(
                 message: "Tectonic stopped without saying why.".into(),
                 hint: Some(tail_of(stderr_text.trim(), 600)),
                 fix: None,
+                secondary: false,
             },
         );
     }
 
     let pdf = project.pdf_path();
     let fresh = written_since(&pdf, started_at);
-    if status == Status::Success && fresh {
-        mark_ok(project, started_at, &files);
+    let pdf_valid = is_valid_pdf(&pdf);
+    let (out_pdf, pdf_freshness) = if status == Status::Success && fresh && pdf_valid {
+        running_guard.finish_success();
+        preserve_last_good_copy(project);
+        mark_ok_with_tree(project, started_at, &files, &tree, false);
         if let Some(c) = cache_dir() {
-            let _ = std::fs::write(c.join(FIRST_BUILD_DONE), "");
+            let _ = mark_first_build_done_in(&c);
         }
-    }
-    Ok(outcome(status, fresh.then_some(pdf), diagnostics))
+        (Some(pdf), PdfFreshness::Fresh)
+    } else if status == Status::Failed && fresh && pdf_valid {
+        running_guard.finish_failed();
+        (Some(pdf), PdfFreshness::PartialWithErrors)
+    } else {
+        running_guard.finish_failed();
+        let freshness = if last_good_pdf(project).is_some() {
+            if status != Status::Success || !pdf_valid {
+                remove_stale_primary_outputs(project);
+            }
+            PdfFreshness::Stale
+        } else {
+            PdfFreshness::None
+        };
+        (None, freshness)
+    };
+    let last_good = last_good_pdf(project);
+    let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
+    Ok(Outcome {
+        status,
+        duration_ms,
+        pdf: out_pdf,
+        pdf_freshness,
+        last_good_pdf: last_good,
+        last_good_synctex: last_st,
+        diagnostics,
+        latexmk_failed: false,
+    })
 }
 
 /// Tectonic prefixes TeX errors twice ("! ! LaTeX Error: …") and doubles the final period.
@@ -470,6 +573,63 @@ pub(crate) fn normalize_log(log: &str) -> String {
 
 const BIBER_HINT: &str = "Tectonic can run BibTeX by itself, but biblatex with biber needs the separate biber program, and Tectonic's old biblatex only works with biber 2.17. Easiest fix: choose BibTeX under Bibliography in the project settings (natbib, or biblatex with backend=bibtex). Or install TeX Live and build with that.";
 
+const TECTONIC_BUNDLE_HINT: &str = "Tectonic bundles a fixed TeX Live 2022 snapshot, so packages requiring a newer LaTeX kernel or package release are not available in Tectonic. Switch to a local TeX Live installation (pdfLaTeX, XeLaTeX, or LuaLaTeX) in Project Settings.";
+
+fn has_package_extension(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    [
+        ".sty",
+        ".cls",
+        ".code.tex",
+        ".def",
+        ".ldf",
+        ".fd",
+        ".cfg",
+        ".bst",
+        ".tfm",
+    ]
+    .iter()
+    .any(|ext| low.ends_with(ext))
+}
+
+fn looks_like_outdated_bundle_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    (low.contains("you have requested") && (low.contains("available") || low.contains("but only")))
+        || low.contains("is too old")
+        || low.contains("too old!")
+        || (low.contains("requires") && (low.contains("newer") || low.contains("latex2e")))
+        || (low.contains("latex kernel") && low.contains("old"))
+}
+
+/// Refines Tectonic diagnostics with TeX Live 2022 bundle explanations when a missing or
+/// outdated package/kernel is encountered (`BD-8`). Preserves `suggest_similar` typo hints
+/// already attached by `finalize_diagnostics`.
+pub(crate) fn refine_tectonic_diagnostics(diagnostics: &mut [Diagnostic]) {
+    for d in diagnostics.iter_mut() {
+        if let Kind::MissingFile { name } = &d.kind {
+            if let Some(provider) = lemmata_pkgmap::lookup(name) {
+                d.hint = Some(format!(
+                    "'{name}' (TeX Live package '{}') is missing from or newer than Tectonic's fixed TeX Live 2022 bundle. Switch to a local TeX Live installation (pdfLaTeX, XeLaTeX, or LuaLaTeX) in Project Settings to use it.",
+                    provider.package
+                ));
+            } else if lemmata_pkgmap::suggest_similar(name).is_empty()
+                && has_package_extension(name)
+            {
+                d.hint = Some(format!(
+                    "'{name}' was not found in your project or in Tectonic's TeX Live 2022 bundle. Check the spelling, or switch to a local TeX Live installation (pdfLaTeX, XeLaTeX, or LuaLaTeX) if this is a newer CTAN package."
+                ));
+            }
+            continue;
+        }
+        if matches!(d.severity, Severity::Error | Severity::Warning)
+            && d.hint.as_deref() != Some(BIBER_HINT)
+            && looks_like_outdated_bundle_error(&d.message)
+        {
+            d.hint = Some(TECTONIC_BUNDLE_HINT.into());
+        }
+    }
+}
+
 /// Problems Tectonic reported on stderr that the TeX log does not show: a missing
 /// or incompatible biber, no network, a crash. With `tex_errors` the TeX errors
 /// it summarises there are included too (for when no log was written).
@@ -488,6 +648,7 @@ pub(crate) fn diagnostics_from_stderr(text: &str, tex_errors: bool) -> Vec<Diagn
         message,
         hint: hint.map(String::from),
         fix: None,
+        secondary: false,
     };
     let mut out = Vec::new();
 
@@ -647,6 +808,10 @@ pub fn run_tool(name: &str, args: &[&OsString]) -> Result<(), String> {
     }
 }
 
+/// Serializes concurrent `install()` calls so two downloads never race on staging or rename (`BUG-127`).
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Downloads the pinned release for this computer into `dir` and returns the binary's path.
 /// Blocking, and big: call it off the main thread.
 pub fn install(dir: &Path) -> Result<PathBuf, InstallError> {
@@ -661,8 +826,12 @@ pub fn install(dir: &Path) -> Result<PathBuf, InstallError> {
 }
 
 fn install_release(rel: &Release, url: &str, dir: &Path) -> Result<PathBuf, InstallError> {
+    let _guard = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     std::fs::create_dir_all(dir)?;
-    let work = dir.join(format!(".download-{}", std::process::id()));
+    let seq = INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let work = dir.join(format!(".download-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
     let result = (|| {
@@ -1097,5 +1266,415 @@ mod tests {
         std::fs::create_dir_all(ok.outdir_abs()).unwrap();
         ok.config.draft = true;
         assert!(write_pretex_wrapper(&ok).is_some());
+    }
+
+    #[test]
+    fn bug_050_first_build_marker_creates_missing_cache_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let nested = d.path().join("deep/cache/tectonic");
+        assert!(!nested.exists());
+        mark_first_build_done_in(&nested).unwrap();
+        assert!(nested.join(FIRST_BUILD_DONE).is_file());
+    }
+
+    #[test]
+    fn bug_050_untrusted_tectonic_timeout_never_gets_15_minute_override() {
+        let mut p = project();
+        p.trusted = false;
+        p.config.timeout_secs = 0;
+        let untrusted_first = tectonic_time_limit(&p, false);
+        assert_eq!(
+            untrusted_first,
+            Duration::from_secs(lemmata_project::DEFAULT_TIMEOUT_SECS)
+        );
+        p.config.timeout_secs = 45;
+        assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(45));
+
+        p.trusted = true;
+        assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(15 * 60));
+        assert_eq!(tectonic_time_limit(&p, true), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn bug_050_wrapper_renames_aux_and_bcf_outputs() {
+        let d = tempfile::tempdir().unwrap();
+        let outdir = d.path();
+        for ext in ["pdf", "log", "synctex.gz", "bbl", "blg", "aux", "bcf"] {
+            std::fs::write(
+                outdir.join(format!("__lemmata_pretex_paper.{ext}")),
+                format!("content-{ext}"),
+            )
+            .unwrap();
+        }
+        // Pre-existing stale target files must be cleanly replaced.
+        std::fs::write(outdir.join("paper.aux"), "stale").unwrap();
+        std::fs::write(outdir.join("paper.bcf"), "stale").unwrap();
+
+        rename_wrapper_outputs(outdir, "__lemmata_pretex_paper", "paper");
+
+        for ext in ["pdf", "log", "synctex.gz", "bbl", "blg", "aux", "bcf"] {
+            assert!(
+                !outdir
+                    .join(format!("__lemmata_pretex_paper.{ext}"))
+                    .exists()
+            );
+            assert_eq!(
+                std::fs::read_to_string(outdir.join(format!("paper.{ext}"))).unwrap(),
+                format!("content-{ext}")
+            );
+        }
+    }
+
+    #[test]
+    fn bug_127_concurrent_install_releases_are_serialized_without_clobbering() {
+        if !cfg!(unix) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        // Build a real tiny .tar.gz archive holding a fake executable `tectonic` script.
+        let stage = d.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let bin = stage.join("tectonic");
+        std::fs::write(&bin, "#!/bin/sh\necho 'Tectonic 0.17.0'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let archive = d.path().join("tectonic-fake.tar.gz");
+        let tar_ok = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .args(["-C"])
+            .arg(&stage)
+            .arg("tectonic")
+            .status()
+            .is_ok_and(|s| s.success());
+        if !tar_ok {
+            return;
+        }
+        let digest = sha256_hex(&archive).unwrap();
+        let digest_leaked: &'static str = Box::leak(digest.into_boxed_str());
+        let rel = Release {
+            target: "test",
+            sha256: digest_leaked,
+            size: std::fs::metadata(&archive).unwrap().len(),
+            archive: Archive::TarGz,
+        };
+        let dest = d.path().join("bin");
+        let url = format!("file://{}", archive.display());
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let rel = &rel;
+                    let url = url.as_str();
+                    let dest = dest.as_path();
+                    s.spawn(move || install_release(rel, url, dest))
+                })
+                .collect();
+            for h in handles {
+                let installed = h.join().unwrap().unwrap();
+                assert!(installed.is_file());
+                assert_eq!(version(&installed).as_deref(), Some("0.17.0"));
+            }
+        });
+        // Only the installed binary remains; no leaked `.download-*` temp dirs.
+        let entries: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["tectonic".to_string()]);
+    }
+
+    #[test]
+    fn bd_8_tectonic_bundle_hints_and_typo_suggestions() {
+        let p = project();
+        let mut diags = vec![
+            // Known pkgmap package: gets TeX Live 2022 bundle hint and no tlmgr fix.
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::MissingFile {
+                    name: "minted.sty".into(),
+                },
+                file: Some("main.tex".into()),
+                line: Some(2),
+                message: "File `minted.sty' not found.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            // Typo of a known package: keeps "Did you mean `amsmath.sty`?" hint.
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::MissingFile {
+                    name: "Amsmath.sty".into(),
+                },
+                file: Some("main.tex".into()),
+                line: Some(3),
+                message: "File `Amsmath.sty' not found.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            // Unknown package not in pkgmap or near any typo: gets Tectonic 2022 bundle hint.
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::MissingFile {
+                    name: "brandnew2025pkg.sty".into(),
+                },
+                file: Some("main.tex".into()),
+                line: Some(4),
+                message: "File `brandnew2025pkg.sty' not found.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            // Outdated LaTeX kernel error: gets Tectonic 2022 bundle hint.
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(5),
+                message: "You have requested release `2024-06-01' of LaTeX, but only version `2022-06-01' is available.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+        ];
+        finalize_diagnostics(&p, &mut diags, None, false, true);
+
+        assert!(
+            diags[0].hint.as_deref().unwrap().contains("TeX Live 2022"),
+            "{:?}",
+            diags[0]
+        );
+        assert!(diags[0].fix.is_none());
+
+        assert!(
+            diags[1].hint.as_deref().unwrap().contains("Did you mean"),
+            "{:?}",
+            diags[1]
+        );
+        assert!(
+            diags[1].hint.as_deref().unwrap().contains("amsmath.sty"),
+            "{:?}",
+            diags[1]
+        );
+
+        assert!(
+            diags[2].hint.as_deref().unwrap().contains("TeX Live 2022"),
+            "{:?}",
+            diags[2]
+        );
+        assert!(
+            diags[3].hint.as_deref().unwrap().contains("TeX Live 2022"),
+            "{:?}",
+            diags[3]
+        );
+    }
+
+    #[test]
+    fn bd_1_tectonic_uses_bibtex_for_bib_auto_without_mutating_config() {
+        let p = project();
+        assert_eq!(p.config.engine, lemmata_project::Engine::Tectonic);
+        assert_eq!(p.config.bib, lemmata_project::Bib::Auto);
+        assert_eq!(
+            crate::build::resolve_bib_backend(&p),
+            crate::build::ResolvedBib::Bibtex
+        );
+        // Config.bib stays Bib::Auto (not mutated).
+        assert_eq!(p.config.bib, lemmata_project::Bib::Auto);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_3_and_bd_9_tectonic_preserves_last_good_and_ok_stamp_on_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        p.config.engine = lemmata_project::Engine::Tectonic;
+        p.trusted = true;
+
+        // Fake tectonic binary whose mode is controlled via `mode.txt`.
+        let fake_exe = d.path().join("fake-tectonic.sh");
+        let mode_file = d.path().join("mode.txt");
+        let pdf_fixture = d.path().join("fixture.pdf");
+        std::fs::write(
+            &pdf_fixture,
+            format!("%PDF-1.4\n{}\n%%EOF\n", "0".repeat(80)),
+        )
+        .unwrap();
+        std::fs::write(
+            &fake_exe,
+            format!(
+                "#!/bin/sh\nMODE=$(cat '{}')\nOUT='{}'\nmkdir -p \"$OUT\"\ncase \"$MODE\" in\n  ok)\n    cp '{}' \"$OUT/main.pdf\"\n    printf 'synctex-v1' > \"$OUT/main.synctex.gz\"\n    printf '\\\\relax\\n' > \"$OUT/main.aux\"\n    printf 'This is XeTeX\\n' > \"$OUT/main.log\"\n    exit 0\n    ;;\n  truncate-fail)\n    : > \"$OUT/main.pdf\"\n    printf '! Undefined control sequence.\\nl.3 \\\\oops\\n' > \"$OUT/main.log\"\n    exit 1\n    ;;\n  sleep-cancel)\n    sleep 10\n    exit 0\n    ;;\nesac\n",
+                mode_file.display(),
+                p.outdir_abs().display(),
+                pdf_fixture.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Clean build succeeds, writes OK_STAMP and `.last-good.*`.
+        std::fs::write(&mode_file, "ok").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o1 = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o1.status, Status::Success);
+        assert_eq!(o1.pdf_freshness, PdfFreshness::Fresh);
+        assert_eq!(o1.pdf.as_deref(), Some(p.pdf_path().as_path()));
+        assert!(o1.last_good_pdf.as_ref().is_some_and(|f| is_valid_pdf(f)));
+        assert!(o1.last_good_synctex.is_some());
+        assert!(p.outdir_abs().join(crate::build::OK_STAMP).is_file());
+        assert!(!p.outdir_abs().join(crate::build::RUNNING_STAMP).exists());
+
+        // 2. Clean cancel preserves OK_STAMP when aux and PDF remain intact (`BD-3`).
+        std::fs::write(&mode_file, "sleep-cancel").unwrap();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(());
+        });
+        let o_cancel = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o_cancel.status, Status::Cancelled);
+        assert!(p.outdir_abs().join(crate::build::OK_STAMP).is_file());
+        assert!(!p.outdir_abs().join(crate::build::RUNNING_STAMP).exists());
+
+        // 3. Failing build that truncates main.pdf still leaves `.last-good.pdf` intact (`BD-9`).
+        std::fs::write(&mode_file, "truncate-fail").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o_fail = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o_fail.status, Status::Failed);
+        assert!(o_fail.pdf.is_none());
+        assert_eq!(o_fail.pdf_freshness, PdfFreshness::Stale);
+        assert!(
+            o_fail
+                .last_good_pdf
+                .as_ref()
+                .is_some_and(|f| is_valid_pdf(f))
+        );
+        assert!(o_fail.display_pdf().is_some());
+        assert!(!p.outdir_abs().join(crate::build::OK_STAMP).exists());
+        assert!(!p.outdir_abs().join(crate::build::RUNNING_STAMP).exists());
+    }
+
+    #[test]
+    fn bd_8_tectonic_bundle_hint_fires_on_real_latex_warning_log() {
+        // Real LaTeX emits kernel/package version mismatches as `LaTeX Warning:` (Severity::Warning).
+        let p = project();
+        let log = "This is XeTeX, Version 3.141592653\nLaTeX2e <2022-06-01>\n(./main.tex\nLaTeX Warning: You have requested release `2024-06-01' of LaTeX,\n               but only release `2022-06-01' is available.\n)\n";
+        let mut diags = lemmata_log::parse(log);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, Severity::Warning);
+        finalize_diagnostics(&p, &mut diags, None, false, true);
+        assert!(
+            diags[0]
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("TeX Live 2022")),
+            "expected TeX Live 2022 bundle hint on real LaTeX Warning: {:?}",
+            diags[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_9_tectonic_partial_then_fatal_non_truncating_falls_back_to_last_good() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let p = Project::open(d.path()).unwrap();
+
+        let mode_file = d.path().join("mode.txt");
+        let v1_bytes = format!("%PDF-1.4\n% tectonic-v1\n{}\n%%EOF\n", "1".repeat(80)).into_bytes();
+        let v2_bytes = format!(
+            "%PDF-1.4\n% tectonic-v2-broken\n{}\n%%EOF\n",
+            "2".repeat(80)
+        )
+        .into_bytes();
+        let v1_fixture = d.path().join("v1.pdf");
+        let v2_fixture = d.path().join("v2.pdf");
+        std::fs::write(&v1_fixture, &v1_bytes).unwrap();
+        std::fs::write(&v2_fixture, &v2_bytes).unwrap();
+
+        let fake_exe = d.path().join("fake-tectonic");
+        std::fs::write(
+            &fake_exe,
+            format!(
+                "#!/bin/sh\nMODE=$(cat '{}')\nOUT='{}'\nmkdir -p \"$OUT\"\ncase \"$MODE\" in\n  ok)\n    cp '{}' \"$OUT/main.pdf\"\n    printf 'synctex-v1' > \"$OUT/main.synctex.gz\"\n    printf 'This is XeTeX\\n' > \"$OUT/main.log\"\n    exit 0\n    ;;\n  partial)\n    cp '{}' \"$OUT/main.pdf\"\n    printf 'synctex-v2-broken' > \"$OUT/main.synctex.gz\"\n    printf '! Undefined control sequence.\\nl.2 \\\\oops\\n' > \"$OUT/main.log\"\n    exit 1\n    ;;\n  fatal-no-touch)\n    printf '! Emergency stop.\\n' > \"$OUT/main.log\"\n    exit 1\n    ;;\n  short-ok)\n    printf '%%PDF-1.4\\n' > \"$OUT/main.pdf\"\n    printf 'This is XeTeX\\n' > \"$OUT/main.log\"\n    exit 0\n    ;;\nesac\n",
+                mode_file.display(),
+                p.outdir_abs().display(),
+                v1_fixture.display(),
+                v2_fixture.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Clean v1 succeeds -> Fresh + `.last-good.*` populated.
+        std::fs::write(&mode_file, "ok").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o1 = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o1.status, Status::Success);
+        assert_eq!(o1.pdf_freshness, PdfFreshness::Fresh);
+        assert_eq!(
+            std::fs::read(crate::build::last_good_pdf_path(&p)).unwrap(),
+            v1_bytes
+        );
+
+        // 2. PartialWithErrors v2 writes broken PDF v2, preserving v1 in `.last-good.*`.
+        std::fs::write(&mode_file, "partial").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o2 = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o2.status, Status::Failed);
+        assert_eq!(o2.pdf_freshness, PdfFreshness::PartialWithErrors);
+        assert_eq!(
+            std::fs::read(crate::build::last_good_pdf_path(&p)).unwrap(),
+            v1_bytes
+        );
+
+        // 3. Fatal non-truncating Build 3 IMMEDIATELY (< 2s MTIME_SLACK): must return Stale and
+        // `usable_pdf()` / `usable_synctex()` MUST return clean v1, NEVER broken v2!
+        std::fs::write(&mode_file, "fatal-no-touch").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o3 = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o3.status, Status::Failed);
+        assert_eq!(o3.pdf_freshness, PdfFreshness::Stale);
+        assert!(o3.pdf.is_none());
+        assert_eq!(
+            crate::build::usable_pdf(&p),
+            Some(crate::build::last_good_pdf_path(&p))
+        );
+        assert_eq!(
+            std::fs::read(crate::build::usable_pdf(&p).unwrap()).unwrap(),
+            v1_bytes
+        );
+        assert_eq!(
+            crate::build::usable_synctex(&p),
+            Some(crate::build::last_good_synctex_path(&p))
+        );
+        assert_eq!(
+            std::fs::read(crate::build::usable_synctex(&p).unwrap()).unwrap(),
+            b"synctex-v1"
+        );
+
+        // 4. Status::Success with an invalid (< 64-byte) PDF must NOT report Fresh or clobber v1.
+        std::fs::write(&mode_file, "short-ok").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o4 = build(&p, &fake_exe, rx, true, &|_| {}).await.unwrap();
+        assert_eq!(o4.pdf_freshness, PdfFreshness::Stale);
+        assert!(o4.pdf.is_none());
+        assert_eq!(
+            std::fs::read(crate::build::usable_pdf(&p).unwrap()).unwrap(),
+            v1_bytes
+        );
     }
 }

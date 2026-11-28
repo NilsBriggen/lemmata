@@ -35,23 +35,29 @@ pub fn forward(dir: &Path, args: &[String], cwd: &Path) -> bool {
     }
     let claim = dir.join(STARTING);
     let _ = std::fs::create_dir_all(dir);
-    let fresh = |p: &Path| {
+    let try_claim = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&claim)
+            .is_ok()
+    };
+    let is_stale = |p: &Path| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(10)))
+            .is_ok_and(|t| t.elapsed().map_or(true, |e| e >= Duration::from_secs(10)))
     };
-    if std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&claim)
-        .is_ok()
-    {
+    if try_claim() {
         return false;
     }
-    if !fresh(&claim) {
-        // Left by a launch that never got to listen.
+    if is_stale(&claim) {
+        // Left by a launch that never got to listen. Remove it and atomically re-claim via
+        // `create_new(true)` so only one launch becomes first while any concurrent launch enters
+        // the wait loop (BUG-098).
         let _ = std::fs::remove_file(&claim);
-        return false;
+        if try_claim() {
+            return false;
+        }
     }
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(100));
@@ -308,5 +314,40 @@ mod tests {
         std::fs::write(file(dir.path()), format!("{port} {}", OWN.get().unwrap())).unwrap();
         release(dir.path());
         assert!(!file(dir.path()).exists());
+    }
+
+    #[test]
+    fn stale_starting_lockfile_is_atomically_reclaimed_for_concurrent_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = dir.path().join(STARTING);
+        let f = std::fs::File::create(&claim).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        drop(f);
+
+        // First launch removes the stale lockfile and atomically re-creates a fresh `instance.starting`.
+        assert!(
+            !forward(dir.path(), &["lemmata".into()], Path::new("/")),
+            "first launch should claim start after stale lockfile"
+        );
+        assert!(
+            claim.exists(),
+            "winner must hold a fresh instance.starting lockfile until listen()"
+        );
+
+        // A second launch arriving while the first is still starting must wait and forward,
+        // instead of launching a second competing window (BUG-098).
+        let (tx, rx) = mpsc::channel();
+        let d = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            listen(&d, move |args, _| tx.send(args).unwrap()).unwrap();
+        });
+        let args = vec!["lemmata".to_owned(), "second.tex".to_owned()];
+        assert!(
+            forward(dir.path(), &args, Path::new("/")),
+            "second launch should forward to the winner"
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), args);
     }
 }

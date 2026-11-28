@@ -202,7 +202,10 @@ impl Workspace {
                     // of their own, apart from the first edit. A no-op if nothing changed.
                     let _ = shell.history_snapshot("Automatic snapshot".into());
                 }
-                Ok::<_, String>(!matches!(s, HistoryStatus::NoGit { .. }))
+                Ok::<_, String>(!matches!(
+                    s,
+                    HistoryStatus::NoGit { .. } | HistoryStatus::UntrustedRepo
+                ))
             },
             |ws, b, r| match r {
                 Ok(on) => {
@@ -413,7 +416,7 @@ impl Workspace {
         let mut settings_changed = false;
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.app);
-        let can_snap = !matches!(self.history.status, Some(HistoryStatus::NotARepo) | None);
+        let can_snap = matches!(self.history.status, Some(HistoryStatus::On));
         let mut snap = false;
         let rest = super::panels::side_head(ui, p, "History", |ui| {
             if can_snap {
@@ -497,6 +500,25 @@ impl Workspace {
                             Err(e) => ws.history.error = Some(e),
                         },
                     );
+                }
+            }
+            Some(HistoryStatus::UntrustedRepo) => {
+                let mut open_settings = false;
+                intro(ui, &mut |ui| {
+                    muted(
+                        ui,
+                        "History is off for this restricted git repository: a repository can bring hooks and filters that run programs. Trust the project in its settings to use its git history.",
+                    );
+                    if Button::new("Project settings")
+                        .kind(Kind::Primary)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        open_settings = true;
+                    }
+                });
+                if open_settings {
+                    self.open_project_trust_settings();
                 }
             }
             Some(HistoryStatus::NoGit { message }) => intro(ui, &mut |ui| muted(ui, &message)),
@@ -1691,5 +1713,59 @@ mod tests {
         history.diff.as_mut().unwrap().0 = "b".into();
         assert_eq!(history.diff_rows_cached().len(), 2);
         assert_eq!(history.diff_computes, 2);
+    }
+
+    #[test]
+    fn ensure_history_does_not_create_shadow_store_in_untrusted_git_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("cloned-repo");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, false);
+        let settings = crate::store::Settings::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ws.history.ready || ws.history.status.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for ensure_history"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !ws.history.on,
+            "history must stay off for an untrusted git repo"
+        );
+        assert!(
+            matches!(
+                ws.history.status,
+                Some(HistoryStatus::UntrustedRepo) | Some(HistoryStatus::NoGit { .. })
+            ),
+            "unexpected status: {:?}",
+            ws.history.status
+        );
+        assert!(
+            !proj.join(lemmata_history::STORE).exists(),
+            "BUG-093: desktop ensure_history must never create .lemmata/history inside an untrusted git repo"
+        );
     }
 }

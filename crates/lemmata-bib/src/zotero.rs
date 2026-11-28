@@ -33,23 +33,27 @@ pub enum Status {
 }
 
 pub async fn status() -> Status {
+    status_at(BASE).await
+}
+
+async fn status_at(base: &str) -> Status {
     let Ok(c) = client() else {
         return Status::Unavailable;
     };
     match c
-        .get(format!("{BASE}/cayw?probe=true"))
+        .get(format!("{base}/cayw?probe=true"))
         .timeout(Duration::from_secs(2))
         .send()
         .await
     {
-        Ok(r) => match read_body_limited(r, MAX_RESPONSE_BYTES).await {
+        Ok(r) if r.status().is_success() => match read_body_limited(r, MAX_RESPONSE_BYTES).await {
             Ok(bytes) => match String::from_utf8_lossy(&bytes).trim() {
                 "ready" => Status::Ready,
                 _ => Status::Starting,
             },
             Err(_) => Status::Unavailable,
         },
-        Err(_) => Status::Unavailable,
+        Ok(_) | Err(_) => Status::Unavailable,
     }
 }
 
@@ -58,12 +62,22 @@ static CITE_KEYS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([^}]*)\}").
 /// Opens Zotero's citation picker and waits for the user's choice.
 /// Returns the chosen citation keys (empty if they cancelled).
 pub async fn pick() -> Result<Vec<String>, Error> {
+    pick_at(BASE).await
+}
+
+async fn pick_at(base: &str) -> Result<Vec<String>, Error> {
     let res = client()?
-        .get(format!("{BASE}/cayw?format=latex&command=cite"))
+        .get(format!("{base}/cayw?format=latex&command=cite"))
         .timeout(Duration::from_secs(600))
         .send()
         .await
         .map_err(|_| Error("Zotero isn't running, or Better BibTeX isn't installed.".into()))?;
+    if !res.status().is_success() {
+        return Err(Error(format!(
+            "Zotero answered {} — make sure Better BibTeX is installed and running.",
+            res.status()
+        )));
+    }
     let bytes = read_body_limited(res, MAX_RESPONSE_BYTES)
         .await
         .map_err(|e| match e {
@@ -94,15 +108,17 @@ pub async fn export(keys: &[String]) -> Result<(String, Vec<String>), Error> {
     export_for(keys, lemmata_project::Bib::Biber).await
 }
 
-/// Exports the given keys from Zotero using Better BibLaTeX (for `Bib::Biber`) or Better BibTeX
-/// (for `Bib::Bibtex`). Keys Zotero doesn't know are returned in the second list.
+/// Exports the given keys from Zotero using Better BibLaTeX (for `Bib::Biber` or `Bib::Auto`) or
+/// Better BibTeX (for `Bib::Bibtex`). Callers with a [`lemmata_project::Project`] can resolve
+/// `Bib::Auto` via [`lemmata_project::detect_bib_style`] first. Keys Zotero doesn't know are
+/// returned in the second list.
 pub async fn export_for(
     keys: &[String],
     bib: lemmata_project::Bib,
 ) -> Result<(String, Vec<String>), Error> {
     let translator = match bib {
         lemmata_project::Bib::Bibtex => "Better BibTeX",
-        lemmata_project::Bib::Biber => "Better BibLaTeX",
+        lemmata_project::Bib::Biber | lemmata_project::Bib::Auto => "Better BibLaTeX",
     };
     let c = client()?;
     let offline = || Error("Zotero isn't running, or Better BibTeX isn't installed.".into());
@@ -131,6 +147,9 @@ pub async fn export_for(
                     Fail::Offline
                 }
             })?;
+        if !raw.status().is_success() {
+            return Err(Fail::Answered);
+        }
         let bytes = read_body_limited(raw, MAX_RESPONSE_BYTES)
             .await
             .map_err(|e| match e {
@@ -193,5 +212,47 @@ mod tests {
             ["knuth1984", "lamport1994"]
         );
         assert!(super::parse_keys("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_and_pick_check_http_2xx() {
+        // BUG-055: non-2xx responses (e.g. Zotero without Better BibTeX returning 404) must report
+        // `Status::Unavailable` in `status` and `Err` in `pick` rather than parsing error bodies.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = [
+            ("200 OK", "ready"),
+            ("200 OK", "starting"),
+            ("404 Not Found", "No endpoint for /better-bibtex/cayw"),
+            ("500 Internal Server Error", "boom"),
+            ("200 OK", "\\cite{knuth1984, lamport1994}"),
+            ("404 Not Found", "error {not_a_key}"),
+            ("503 Service Unavailable", "loading {still_not_a_key}"),
+        ];
+        std::thread::spawn(move || {
+            for (code, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}/better-bibtex");
+        assert_eq!(super::status_at(&base).await, super::Status::Ready);
+        assert_eq!(super::status_at(&base).await, super::Status::Starting);
+        assert_eq!(super::status_at(&base).await, super::Status::Unavailable);
+        assert_eq!(super::status_at(&base).await, super::Status::Unavailable);
+
+        assert_eq!(
+            super::pick_at(&base).await.unwrap(),
+            ["knuth1984", "lamport1994"]
+        );
+        assert!(super::pick_at(&base).await.is_err());
+        assert!(super::pick_at(&base).await.is_err());
     }
 }

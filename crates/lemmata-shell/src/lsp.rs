@@ -148,6 +148,8 @@ pub fn install_texlab(data: &Path) -> Result<PathBuf, String> {
 /// trusted: texlab runs latexmk to read a latexmkrc it finds, and a latexmkrc is a Perl program.
 /// On Windows it is the app itself under that name; `main` exits at once when started so.
 pub fn latexmk_stub(data: &Path) -> std::io::Result<PathBuf> {
+    static STUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = STUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = data.join("latexmk-stub");
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -155,10 +157,15 @@ pub fn latexmk_stub(data: &Path) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let stub = dir.join("latexmk");
         let body = "#!/bin/sh\nexit 1\n";
-        if lemmata_env::fs::read_to_string(&stub).ok().as_deref() != Some(body) {
-            std::fs::write(&stub, body)?;
+        let ok = lemmata_env::fs::read_to_string(&stub).ok().as_deref() == Some(body)
+            && std::fs::metadata(&stub).is_ok_and(|m| (m.permissions().mode() & 0o777) == 0o755);
+        if !ok {
+            // Stage with 0o755 before atomic rename so concurrent `lsp_start` calls and running
+            // texlab instances never hit ETXTBSY or partial stub files (`BUG-049`).
+            let mut staged = lemmata_env::fs::stage(&stub, body.as_bytes())?;
+            staged.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            staged.commit()?;
         }
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(windows)]
     {
@@ -173,8 +180,7 @@ pub fn latexmk_stub(data: &Path) -> std::io::Result<PathBuf> {
                         == lemmata_tex::tectonic::sha256_hex(&exe).ok()
             });
         if !same_content {
-            let _ = std::fs::remove_file(&stub);
-            std::fs::hard_link(&exe, &stub).or_else(|_| std::fs::copy(&exe, &stub).map(|_| ()))?;
+            lemmata_env::fs::copy_atomic(&exe, &stub)?;
         }
     }
     Ok(dir)
@@ -243,11 +249,8 @@ pub async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(path) = texlab_path(
-        stub.as_deref(),
-        tex_bin,
-        std::env::var_os("PATH").as_deref(),
-    ) {
+    let host_path = lemmata_env::host_path();
+    if let Some(path) = texlab_path(stub.as_deref(), tex_bin, host_path.as_deref()) {
         cmd.env("PATH", path);
     }
     #[cfg(windows)]
@@ -431,5 +434,66 @@ mod tests {
         // A wrong length is an error, not a huge allocation.
         let mut r = BufReader::new(&b"Content-Length: 99999999999999\r\n\r\n{}"[..]);
         assert!(read_message(&mut r).await.is_err());
+    }
+
+    /// BUG-049: `latexmk_stub` writes atomically under concurrency and `texlab_path` works with
+    /// cleaned `lemmata_env::host_path()` entries.
+    #[test]
+    fn latexmk_stub_is_atomic_under_concurrency_and_texlab_path_preserves_order() {
+        let d = tempfile::tempdir().unwrap();
+        let data = std::sync::Arc::new(d.path().to_path_buf());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let data = data.clone();
+                std::thread::spawn(move || latexmk_stub(&data).unwrap())
+            })
+            .collect();
+        let stub_dir = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .next()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stub = stub_dir.join("latexmk");
+            assert_eq!(
+                std::fs::read_to_string(&stub).unwrap(),
+                "#!/bin/sh\nexit 1\n"
+            );
+            assert_eq!(
+                std::fs::metadata(&stub).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        // No leftover temp files beside the stub.
+        let leftover: Vec<_> = std::fs::read_dir(&stub_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".lemmata-tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "{leftover:?}");
+
+        // `texlab_path` prepends stub and tex_bin before the cleaned inherited host PATH.
+        let fake_tex = d.path().join("texbin");
+        let cleaned = lemmata_env::changes(
+            Some(std::ffi::OsStr::new("/tmp/app")),
+            [(
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/tmp/app/usr/bin:/usr/local/bin:/usr/bin"),
+            )],
+        )
+        .into_iter()
+        .find(|(k, _)| k == "PATH")
+        .and_then(|(_, v)| v);
+        let joined = texlab_path(Some(&stub_dir), Some(&fake_tex), cleaned.as_deref()).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts[0], stub_dir);
+        assert_eq!(parts[1], fake_tex);
+        assert!(
+            !parts
+                .iter()
+                .any(|p| p.to_string_lossy().contains("/tmp/app"))
+        );
     }
 }

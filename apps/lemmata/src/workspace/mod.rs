@@ -681,10 +681,16 @@ impl Workspace {
 
     fn apply_analysis(&mut self, analysis: lemmata_shell::ProjectAnalysis, build: bool) {
         // The settings stay: an analysis started before a Compile menu change would put the old
-        // ones back. Settings come from the opening analysis, settings writes and on_info.
+        // ones back. Settings come from the opening analysis, settings writes and on_info, except
+        // `% !TeX program` engine updates when `lemmata.toml` does not pin `engine` (`BD-5`).
         let config = std::mem::take(&mut self.info.config);
+        let magic_engine = analysis.info.config.engine;
+        let root = analysis.info.root.clone();
         self.info = analysis.info;
         self.info.config = config;
+        if !lemmata_project::config_sets_key(&root, "engine") {
+            self.apply_magic_engine(magic_engine);
+        }
         self.headings = analysis.outline.headings;
         self.total_words = analysis.outline.total_words;
         self.lookups.labels = analysis.labels;
@@ -765,9 +771,6 @@ impl Workspace {
             c.main = Some(main);
             if let Some(e) = engine {
                 c.engine = e;
-                if e == lemmata_project::Engine::Tectonic {
-                    c.bib = lemmata_project::Bib::Bibtex;
-                }
             }
         });
         if tree::is_text_file(&target.main) {
@@ -1127,6 +1130,9 @@ impl Workspace {
                         }
                         if path == self.info.main {
                             self.detected = crate::writing::spell::detect_language(&written);
+                            if let Some(engine) = backend.shell.sync_magic_engine() {
+                                self.apply_magic_engine(engine);
+                            }
                         }
                         if self.closing_after_save.contains(&path) {
                             if self.buffers.is_dirty(&path) {
@@ -1173,6 +1179,11 @@ impl Workspace {
                     ed.mark_reported();
                     self.buffers.loaded(&path, &disk);
                     self.buffers.dirty.remove(&path);
+                    if path == self.info.main
+                        && let Some(engine) = backend.shell.sync_magic_engine()
+                    {
+                        self.apply_magic_engine(engine);
+                    }
                 }
             }
             Msg::DiskText(path, Err(e)) => {

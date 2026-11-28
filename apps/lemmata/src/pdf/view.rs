@@ -73,6 +73,36 @@ const PAD_X: f32 = 24.0;
 const PAD_BOTTOM: f32 = 40.0;
 /// Thumbnail width (PdfThumbnails.svelte).
 pub const THUMB_W: f32 = 168.0;
+/// How long a SyncTeX highlight stays visible after its page texture is ready.
+const HIGHLIGHT_VISIBLE_SECS: f64 = 1.8;
+/// Hard lifetime cap for a SyncTeX highlight if the page texture never arrives.
+const HIGHLIGHT_MAX_SECS: f64 = 4.0;
+
+#[derive(Clone, Copy, Debug)]
+struct HighlightTimer {
+    /// When the SyncTeX highlight was requested (`ctx.input(|i| i.time)`).
+    requested_at: f64,
+    /// Latched when the target page's texture for `self.shown` actually arrives, so slow
+    /// rasterization does not consume the visible fade window.
+    rendered_at: Option<f64>,
+}
+
+enum Anchor {
+    /// Exact PDF-point anchor used for zoom (`set_fit`), keeping `(page, local)` at `viewport`.
+    Point {
+        page: usize,
+        local: egui::Pos2,
+        viewport: egui::Pos2,
+    },
+    /// Page + fractional offset captured before reload (`Done::Loaded`), clamped if page count
+    /// or dimensions change.
+    Reload {
+        page: usize,
+        frac_x: f32,
+        frac_y: f32,
+        viewport: egui::Pos2,
+    },
+}
 
 struct Tex {
     handle: TextureHandle,
@@ -157,12 +187,12 @@ pub struct PdfView {
     client: Vec2,
     scroll_x: f32,
     scroll_y: f32,
-    /// Document point `(page, local_pt, viewport_pos)` to keep stationary across a `set_fit` change.
-    pending_anchor: Option<(usize, egui::Pos2, egui::Pos2)>,
-    /// Applied on the next frame: an exact offset, or a smooth vertical scroll.
+    /// Document anchor to keep stationary across a `set_fit` change or PDF reload.
+    pending_anchor: Option<Anchor>,
+    /// Applied on the next frame: an exact offset, or a smooth 2D scroll.
     jump: Option<Jump>,
-    /// Active smooth vertical scroll `(start_time, duration, from_y, to_y)`.
-    smooth_scroll: Option<(f64, f64, f32, f32)>,
+    /// Active smooth 2D scroll `(start_time, duration, from, to)`.
+    smooth_scroll: Option<(f64, f64, Vec2, Vec2)>,
     /// Time of the most recent continuous zoom (`Ctrl+wheel` or pinch), to defer high-res re-renders briefly.
     last_zoom_at: Option<f64>,
     /// A scroll ratio `(rx, ry)` to restore once a PDF is laid out.
@@ -170,7 +200,7 @@ pub struct PdfView {
     /// A page to keep in view after a layout change, and a SyncTeX box to scroll to once laid out.
     pending_page: Option<usize>,
     pending_box: bool,
-    highlight: Option<(usize, Rect, f64)>,
+    highlight: Option<(usize, Vec<Rect>, HighlightTimer)>,
     query: String,
     hits: Vec<Hit>,
     /// 1-based, 0 when there is none.
@@ -191,8 +221,8 @@ pub struct PdfView {
 
 enum Jump {
     Offset(Vec2),
-    /// Scroll so this content y sits this far from the top.
-    Smooth(f32),
+    /// Smoothly scroll to this 2D content offset.
+    Smooth(Vec2),
 }
 
 impl PdfView {
@@ -343,12 +373,65 @@ impl PdfView {
                     }
                     match result {
                         Ok((pages, outline)) => {
+                            let old_len = self.pages.len();
+                            // Capture visual anchor BEFORE replacing `self.pages` so rebuilds
+                            // keep the reader's exact vertical position (`BD-13`).
+                            if old_len > 0
+                                && !pages.is_empty()
+                                && self.pending_anchor.is_none()
+                                && self.pending_ratio.is_none()
+                                && self.pending_page.is_none()
+                                && !self.pending_box
+                                && self.client.x > 0.0
+                                && self.client.y > 0.0
+                            {
+                                let viewport = (self.client * 0.5).to_pos2();
+                                let base_offset = match self.jump {
+                                    Some(Jump::Offset(o)) => o,
+                                    _ => vec2(self.scroll_x, self.scroll_y),
+                                };
+                                if let Some((page, local, viewport)) =
+                                    self.anchor_at(viewport, base_offset)
+                                    && let Some(size) = self.pages.get(page)
+                                {
+                                    let frac_x = if size.x > 0.0 {
+                                        (local.x / size.x).clamp(0.0, 1.0)
+                                    } else {
+                                        0.5
+                                    };
+                                    let frac_y = if size.y > 0.0 {
+                                        (local.y / size.y).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    self.pending_anchor = Some(Anchor::Reload {
+                                        page,
+                                        frac_x,
+                                        frac_y,
+                                        viewport,
+                                    });
+                                }
+                            }
                             self.shown = doc;
                             self.error = None;
                             self.pages = pages;
                             self.outline = outline;
-                            self.tex.retain(|&n, _| n < self.pages.len());
-                            self.thumbs.retain(|&n, _| n < self.pages.len());
+                            if self.pages.len() != old_len {
+                                // Page count changed: avoid flashing wrong-page cached textures.
+                                self.tex.clear();
+                                self.thumbs.clear();
+                            } else {
+                                self.tex.retain(|&n, _| n < self.pages.len());
+                                self.thumbs.retain(|&n, _| n < self.pages.len());
+                            }
+                            // BUG-092: drop any highlight targeting a removed page immediately.
+                            if self
+                                .highlight
+                                .as_ref()
+                                .is_some_and(|(p, _, _)| *p >= self.pages.len())
+                            {
+                                self.highlight = None;
+                            }
                             self.asked.clear();
                             self.deco.clear();
                             self.search_text.clear();
@@ -395,6 +478,13 @@ impl PdfView {
                         self.thumbs.insert(page, t);
                     } else {
                         self.tex.insert(page, t);
+                        // Latch highlight render time as soon as the target page texture arrives.
+                        if let Some((hl_page, _, timer)) = &mut self.highlight
+                            && *hl_page == page
+                            && timer.rendered_at.is_none()
+                        {
+                            timer.rendered_at = Some(ctx.input(|i| i.time));
+                        }
                         page_uploads += 1;
                     }
                     self.bound_textures();
@@ -599,12 +689,16 @@ impl PdfView {
         self.last_zoom_at = None;
         if self.client.x > 0.0
             && self.client.y > 0.0
-            && let Some(anchor) = self.anchor_at(
+            && let Some((page, local, viewport)) = self.anchor_at(
                 (self.client * 0.5).to_pos2(),
                 vec2(self.scroll_x, self.scroll_y),
             )
         {
-            self.pending_anchor = Some(anchor);
+            self.pending_anchor = Some(Anchor::Point {
+                page,
+                local,
+                viewport,
+            });
             self.pending_ratio = None;
         } else {
             let ratio = (
@@ -643,7 +737,7 @@ impl PdfView {
 
     pub fn goto_page(&mut self, n: usize) {
         if let Some(r) = self.rects.get(n.clamp(1, self.pages.len().max(1)) - 1) {
-            self.jump = Some(Jump::Smooth(r.top() - 12.0));
+            self.jump = Some(Jump::Smooth(vec2(self.scroll_x, r.top() - 12.0)));
         }
     }
 
@@ -653,7 +747,10 @@ impl PdfView {
                 let (Some(r), Some(s)) = (self.rects.get(*index), self.scales.get(*index)) else {
                     return None;
                 };
-                self.jump = Some(Jump::Smooth(r.top() + top.unwrap_or(0.0) * s - 16.0));
+                self.jump = Some(Jump::Smooth(vec2(
+                    self.scroll_x,
+                    r.top() + top.unwrap_or(0.0) * s - 16.0,
+                )));
                 None
             }
             Target::Url(u) => Some(u.clone()),
@@ -674,7 +771,84 @@ impl PdfView {
         }
     }
 
-    /// The SyncTeX boxes for a line: shows the first, scrolled a third down, fading out.
+    /// Computes a 2D smooth scroll target for `rects` on `page` (top rect positioned a third down;
+    /// horizontal scroll centered only when the span lies outside the visible horizontal margin,
+    /// guaranteeing zero horizontal drift under `Fit::Width`).
+    fn sync_scroll_target(&self, page: usize, rects: &[Rect]) -> Option<Vec2> {
+        let (pr, &s) = (self.rects.get(page)?, self.scales.get(page)?);
+        let first = rects.first()?;
+        let target_y = pr.top() + first.top() * s - 3.0 - self.client.y / 3.0;
+        let max_x = (self.content.x - self.client.x).max(0.0);
+        let target_x = if max_x <= 0.5 {
+            0.0
+        } else {
+            let span_min_x = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+            let span_max_x = rects
+                .iter()
+                .map(|r| r.right())
+                .fold(f32::NEG_INFINITY, f32::max);
+            let hl_left = pr.left() + span_min_x * s;
+            let hl_right = pr.left() + span_max_x * s;
+            let margin = (self.client.x * 0.1).min(40.0);
+            let vis_left = self.scroll_x + margin;
+            let vis_right = self.scroll_x + self.client.x - margin;
+            if hl_left < vis_left || hl_right > vis_right {
+                ((hl_left + hl_right) * 0.5 - self.client.x * 0.5).clamp(0.0, max_x)
+            } else {
+                self.scroll_x
+            }
+        };
+        Some(vec2(target_x, target_y))
+    }
+
+    /// The SyncTeX boxes for a line on `page` (1-based): merges same-baseline fragments
+    /// (`|v1 - v2| < 2.0` pt), highlights every matched line box, and scrolls to the top box.
+    pub fn show_boxes(&mut self, ctx: &egui::Context, page: usize, boxes: &[(f32, f32, f32, f32)]) {
+        if boxes.is_empty() {
+            return;
+        }
+        let page_idx = page.saturating_sub(1);
+        let mut merged: Vec<(f32, Rect)> = Vec::new();
+        for &(h, v, width, height) in boxes {
+            let hh = height.max(10.0);
+            let r = Rect::from_min_size(pos2(h, v - hh), vec2(width.max(40.0), hh));
+            if let Some((_, existing)) = merged.iter_mut().find(|(bv, _)| (*bv - v).abs() < 2.0) {
+                *existing = existing.union(r);
+            } else {
+                merged.push((v, r));
+            }
+        }
+        merged.sort_by(|a, b| {
+            a.1.min
+                .y
+                .total_cmp(&b.1.min.y)
+                .then_with(|| a.1.min.x.total_cmp(&b.1.min.x))
+        });
+        let rects: Vec<Rect> = merged.into_iter().map(|(_, r)| r).collect();
+        let now = ctx.input(|i| i.time);
+        let rendered_at = (self.shown > 0
+            && self.tex.get(&page_idx).is_some_and(|t| t.doc == self.shown))
+        .then_some(now);
+        let target = self.sync_scroll_target(page_idx, &rects);
+        self.highlight = Some((
+            page_idx,
+            rects,
+            HighlightTimer {
+                requested_at: now,
+                rendered_at,
+            },
+        ));
+        if let Some(target) = target {
+            self.jump = Some(Jump::Smooth(target));
+            self.pending_box = false;
+        } else {
+            self.pending_box =
+                self.pages.is_empty() || (self.rects.is_empty() && page_idx < self.pages.len());
+        }
+    }
+
+    /// The SyncTeX box for a line: shows it, scrolled a third down, fading out.
+    #[cfg(test)]
     pub fn show_box(
         &mut self,
         ctx: &egui::Context,
@@ -684,19 +858,7 @@ impl PdfView {
         width: f32,
         height: f32,
     ) {
-        let height = height.max(10.0);
-        let r = Rect::from_min_size(pos2(h, v - height), vec2(width.max(40.0), height));
-        self.highlight = Some((page.saturating_sub(1), r, ctx.input(|i| i.time)));
-        if let (Some(pr), Some(s)) = (
-            self.rects.get(page.saturating_sub(1)),
-            self.scales.get(page.saturating_sub(1)),
-        ) {
-            self.jump = Some(Jump::Smooth(
-                pr.top() + r.top() * s - 3.0 - self.client.y / 3.0,
-            ));
-        } else {
-            self.pending_box = true;
-        }
+        self.show_boxes(ctx, page, &[(h, v, width, height)]);
     }
 
     // ---- Search ---------------------------------------------------------
@@ -818,10 +980,20 @@ impl PdfView {
         self.drawn_at + 1 < frame || self.error.is_some() || self.rendered()
     }
 
-    /// The SyncTeX box on screen: page index and rect in points.
+    /// The first SyncTeX box on screen: page index and rect in points.
     #[cfg(test)]
     pub fn highlighted(&self) -> Option<(usize, Rect)> {
-        self.highlight.map(|(p, r, _)| (p, r))
+        self.highlight
+            .as_ref()
+            .and_then(|(p, rs, _)| rs.first().map(|&r| (*p, r)))
+    }
+
+    /// All SyncTeX boxes on screen: page index and rects in points.
+    #[cfg(test)]
+    pub fn highlighted_rects(&self) -> Option<(usize, &[Rect])> {
+        self.highlight
+            .as_ref()
+            .map(|(p, rs, _)| (*p, rs.as_slice()))
     }
 
     pub fn match_count(&self) -> usize {
@@ -835,10 +1007,8 @@ impl PdfView {
         let i = index % self.hits.len();
         self.match_index = i + 1;
         let h = &self.hits[i];
-        if let (Some(r), Some(s)) = (self.rects.get(h.page), self.scales.get(h.page)) {
-            self.jump = Some(Jump::Smooth(
-                r.top() + h.rects[0].top() * s - self.client.y / 3.0,
-            ));
+        if let Some(target) = self.sync_scroll_target(h.page, &h.rects) {
+            self.jump = Some(Jump::Smooth(target));
         }
     }
 
@@ -954,19 +1124,43 @@ impl PdfView {
             self.smooth_scroll = None;
             self.jump = Some(Jump::Offset(vec2(rx * self.content.x, ry * self.content.y)));
         }
-        if let Some((page, local, viewport)) = self.pending_anchor.take()
-            && let (Some(rect), Some(scale)) = (self.rects.get(page), self.scales.get(page))
-        {
-            self.smooth_scroll = None;
-            self.jump = Some(Jump::Offset(rect.min + local.to_vec2() * *scale - viewport));
+        if let Some(anchor) = self.pending_anchor.take() {
+            match anchor {
+                Anchor::Point {
+                    page,
+                    local,
+                    viewport,
+                } => {
+                    if let (Some(rect), Some(scale)) = (self.rects.get(page), self.scales.get(page))
+                    {
+                        self.smooth_scroll = None;
+                        self.jump =
+                            Some(Jump::Offset(rect.min + local.to_vec2() * *scale - viewport));
+                    }
+                }
+                Anchor::Reload {
+                    page,
+                    frac_x,
+                    frac_y,
+                    viewport,
+                } => {
+                    if !self.rects.is_empty() {
+                        let page = page.min(self.rects.len() - 1);
+                        let rect = self.rects[page];
+                        let scale = self.scales[page];
+                        let size = self.pages[page];
+                        let local = vec2(frac_x * size.x, frac_y * size.y);
+                        self.smooth_scroll = None;
+                        self.jump = Some(Jump::Offset(rect.min + local * scale - viewport));
+                    }
+                }
+            }
         }
         if std::mem::take(&mut self.pending_box)
-            && let Some((page, r, _)) = self.highlight
-            && let (Some(pr), Some(s)) = (self.rects.get(page), self.scales.get(page))
+            && let Some((page, rects, _)) = &self.highlight
+            && let Some(target) = self.sync_scroll_target(*page, rects)
         {
-            self.jump = Some(Jump::Smooth(
-                pr.top() + r.top() * s - 3.0 - self.client.y / 3.0,
-            ));
+            self.jump = Some(Jump::Smooth(target));
         }
 
         // Ctrl+wheel and pinch zoom applied on the SAME frame before ScrollArea lays out or
@@ -1032,26 +1226,27 @@ impl PdfView {
         let mut epoch = self.engine().epoch.load(Ordering::Relaxed);
 
         let mut exact: Option<Vec2> = None;
-        let mut smooth_y: Option<f32> = None;
+        let mut smooth_pos: Option<Vec2> = None;
         match self.jump.take() {
             Some(Jump::Offset(o)) => {
                 self.smooth_scroll = None;
                 exact = Some(o.max(Vec2::ZERO));
             }
-            Some(Jump::Smooth(y)) => {
-                let max_y = (self.content.y - self.client.y).max(0.0);
-                let to_y = y.clamp(0.0, max_y);
-                if crate::theme::reduced_motion() || (to_y - self.scroll_y).abs() < 1.0 {
+            Some(Jump::Smooth(target)) => {
+                let max = (self.content - self.client).max(Vec2::ZERO);
+                let to = vec2(target.x.clamp(0.0, max.x), target.y.clamp(0.0, max.y));
+                let from = vec2(self.scroll_x, self.scroll_y);
+                if crate::theme::reduced_motion() || (to - from).length() < 1.0 {
                     self.smooth_scroll = None;
-                    exact = Some(vec2(self.scroll_x, to_y));
+                    exact = Some(to);
                 } else {
-                    self.smooth_scroll = Some((now_time, 0.3, self.scroll_y, to_y));
+                    self.smooth_scroll = Some((now_time, 0.3, from, to));
                 }
             }
             None => {}
         }
         if exact.is_none()
-            && let Some((t0, dur, from_y, to_y)) = self.smooth_scroll
+            && let Some((t0, dur, from, to)) = self.smooth_scroll
         {
             let user_scrolled = ui.input(|i| i.smooth_scroll_delta() != Vec2::ZERO)
                 || ui.ctx().dragged_id().is_some();
@@ -1063,8 +1258,12 @@ impl PdfView {
                 } else {
                     1.0
                 };
-                let y = egui::lerp(from_y..=to_y, egui::emath::ease_in_ease_out(t));
-                smooth_y = Some(y);
+                let eased = egui::emath::ease_in_ease_out(t);
+                let pos = vec2(
+                    egui::lerp(from.x..=to.x, eased),
+                    egui::lerp(from.y..=to.y, eased),
+                );
+                smooth_pos = Some(pos);
                 if t >= 1.0 {
                     self.smooth_scroll = None;
                 } else {
@@ -1079,8 +1278,8 @@ impl PdfView {
             .animated(false);
         if let Some(o) = exact {
             scroll = scroll.scroll_offset(o);
-        } else if let Some(y) = smooth_y {
-            scroll = scroll.vertical_scroll_offset(y);
+        } else if let Some(pos) = smooth_pos {
+            scroll = scroll.scroll_offset(pos);
         }
         if zoomed {
             scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
@@ -1088,7 +1287,7 @@ impl PdfView {
                 ..Default::default()
             });
         }
-        let suppress_physics = exact.is_some() || smooth_y.is_some();
+        let suppress_physics = exact.is_some() || smooth_pos.is_some();
         let saved_kinetic = ui.spacing().scroll.kinetic;
         if suppress_physics {
             // Avoid stale-bounds rubber-band springs and residual kinetic velocity fighting an
@@ -1203,8 +1402,8 @@ impl PdfView {
             ui.spacing_mut().scroll.kinetic = saved_kinetic;
         }
         let offset = out.state.clamped_offset();
-        if let Some(y) = smooth_y
-            && (offset.y - y).abs() > 1.0
+        if let Some(pos) = smooth_pos
+            && ((offset.x - pos.x).abs() > 1.0 || (offset.y - pos.y).abs() > 1.0)
         {
             self.smooth_scroll = None;
         }
@@ -1419,27 +1618,52 @@ impl PdfView {
             }
         }
 
-        // The SyncTeX box: 1.8 s, fading over the last 40 %.
-        if let Some((page, r, t0)) = self.highlight
-            && page < self.rects.len()
-        {
-            let t = (ui.input(|i| i.time) - t0) as f32;
-            if t > 1.8 {
-                self.highlight = None;
+        // The SyncTeX boxes: 1.8 s once the target page texture is ready (fading over the last
+        // 40 %), with a 4.0 s hard cap from request time (`BD-10`, `BD-13`). Expire out-of-range
+        // pages BEFORE bounds-gating so an invalid page never spins at 33 FPS forever (`BUG-092`).
+        if let Some((page, rects, mut timer)) = self.highlight.take() {
+            let now = ui.input(|i| i.time);
+            let total_elapsed = (now - timer.requested_at).max(0.0);
+            if page >= self.pages.len()
+                || page >= self.rects.len()
+                || rects.is_empty()
+                || total_elapsed > HIGHLIGHT_MAX_SECS
+            {
+                // Expired or out-of-range: leave cleared.
             } else {
-                let o = if t < 1.08 {
-                    1.0
-                } else {
-                    1.0 - (t - 1.08) / 0.72
-                };
-                let sr = screen(page, r, &self.rects, &self.scales).expand2(vec2(4.0, 3.0));
-                painter.rect(
-                    sr,
-                    CornerRadius::same(3),
-                    accent.gamma_multiply(0.22 * o),
-                    Stroke::new(1.5, accent.gamma_multiply(o)),
-                    StrokeKind::Outside,
-                );
+                if timer.rendered_at.is_none()
+                    && self.shown > 0
+                    && self.tex.get(&page).is_some_and(|t| t.doc == self.shown)
+                {
+                    timer.rendered_at = Some(now);
+                }
+                let expired = timer
+                    .rendered_at
+                    .is_some_and(|r| (now - r).max(0.0) > HIGHLIGHT_VISIBLE_SECS);
+                if !expired {
+                    let o = match timer.rendered_at {
+                        Some(r) => {
+                            let t = (now - r).max(0.0) as f32;
+                            if t < 1.08 {
+                                1.0
+                            } else {
+                                (1.0 - (t - 1.08) / 0.72).clamp(0.0, 1.0)
+                            }
+                        }
+                        None => 1.0,
+                    };
+                    for &r in &rects {
+                        let sr = screen(page, r, &self.rects, &self.scales).expand2(vec2(4.0, 3.0));
+                        painter.rect(
+                            sr,
+                            CornerRadius::same(3),
+                            accent.gamma_multiply(0.22 * o),
+                            Stroke::new(1.5, accent.gamma_multiply(o)),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    self.highlight = Some((page, rects, timer));
+                }
             }
         }
 
@@ -2381,5 +2605,316 @@ mod tests {
             (now - ratio).abs() * h.state().content.y < 50.0,
             "moved from {ratio} to {now}"
         );
+    }
+
+    #[test]
+    fn multi_box_highlight_merges_same_baseline_and_preserves_wrapped_lines() {
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("multi-box"));
+        view.pages = vec![vec2(600.0, 800.0)];
+        view.shown = 1;
+        view.client = vec2(800.0, 600.0);
+        view.relayout();
+
+        // Three fragments: two on baseline y=200 (within 2pt) and one wrapped to baseline y=220.
+        view.show_boxes(
+            &ctx,
+            1,
+            &[
+                (160.0, 200.5, 80.0, 12.0),
+                (72.0, 200.0, 70.0, 12.0),
+                (72.0, 220.0, 110.0, 12.0),
+            ],
+        );
+
+        let (page, rects) = view.highlighted_rects().expect("highlight present");
+        assert_eq!(page, 0);
+        assert_eq!(
+            rects.len(),
+            2,
+            "same-baseline fragments merge while distinct lines remain separate: {rects:?}"
+        );
+        // Top merged line covers x = 72..240, second line covers x = 72..182.
+        assert!((rects[0].left() - 72.0).abs() < 1e-3);
+        assert!((rects[0].right() - 240.0).abs() < 1e-3);
+        assert!(rects[0].top() < rects[1].top());
+        assert!((rects[1].left() - 72.0).abs() < 1e-3);
+        assert!((rects[1].right() - 182.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn out_of_range_highlight_expires_immediately_without_repaint_spin() {
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("bug-092"));
+        view.engine = Some(Engine::new(ctx.clone()));
+        view.pages = vec![vec2(600.0, 800.0); 3];
+        view.shown = 1;
+        view.sent = 1;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([800.0, 600.0])
+            .build_ui_state(
+                |ui, view: &mut PdfView| {
+                    view.show(ui, &crate::theme::LIGHT);
+                },
+                view,
+            );
+        h.run();
+
+        // Stale SyncTeX pointing at page 9 of a 3-page PDF must be cleared immediately on draw.
+        let hctx = h.ctx.clone();
+        h.state_mut().show_box(&hctx, 9, 72.0, 200.0, 100.0, 12.0);
+        assert!(h.state().highlighted().is_some());
+        h.step();
+        assert!(
+            h.state().highlighted().is_none(),
+            "BUG-092: out-of-range highlight must clear instead of spinning forever"
+        );
+        // Confirm no 30 ms highlight repaint loop remains scheduled.
+        assert!(
+            !h.ctx.has_requested_repaint(),
+            "BUG-092: cleared highlight must not keep requesting repaints"
+        );
+
+        // Also verify shrinking the PDF in Done::Loaded clears an active highlight on a removed page.
+        h.state_mut().show_box(&hctx, 3, 72.0, 200.0, 100.0, 12.0);
+        assert_eq!(h.state().highlighted().map(|(p, _)| p), Some(2));
+        h.state_mut().sent = 2;
+        h.state()
+            .engine
+            .as_ref()
+            .unwrap()
+            .done_sender()
+            .send(Done::Loaded {
+                doc: 2,
+                result: Ok((vec![vec2(600.0, 800.0); 2], Vec::new())),
+            })
+            .unwrap();
+        h.state_mut().receive(&hctx);
+        assert!(
+            h.state().highlighted().is_none(),
+            "BUG-092: highlight on removed page must clear on Done::Loaded"
+        );
+    }
+
+    #[test]
+    fn reload_preserves_visual_anchor_and_clears_textures_when_page_count_changes() {
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("bd-13-anchor"));
+        view.engine = Some(Engine::new(ctx.clone()));
+        view.pages = vec![vec2(600.0, 800.0); 5];
+        view.shown = 1;
+        view.sent = 1;
+        view.fit = Fit::Zoom(1.0);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([800.0, 600.0])
+            .build_ui_state(
+                |ui, view: &mut PdfView| {
+                    view.show(ui, &crate::theme::LIGHT);
+                },
+                view,
+            );
+        h.run();
+
+        // Scroll to the middle of page 3 (index 2) and attach a cached texture.
+        let target_y = h.state().rects[2].top() + 250.0;
+        h.state_mut().jump = Some(Jump::Offset(vec2(0.0, target_y)));
+        h.step();
+        let before_y = h.state().scroll_y;
+        assert!((before_y - target_y).abs() < 1.0);
+
+        let hctx = h.ctx.clone();
+        let insert_dummy_tex = |v: &mut PdfView, page: usize, doc: u64| {
+            v.tex.insert(
+                page,
+                Tex {
+                    handle: hctx.load_texture(
+                        format!("anchor-tex-{doc}-{page}"),
+                        egui::ColorImage::filled([2, 2], Color32::WHITE),
+                        egui::TextureOptions::LINEAR,
+                    ),
+                    scale: 1.0,
+                    dark: false,
+                    doc,
+                },
+            );
+        };
+        insert_dummy_tex(h.state_mut(), 2, 1);
+
+        // Reload with SAME page count (5 pages): retains textures and preserves scroll anchor.
+        h.state_mut().sent = 2;
+        h.state()
+            .engine
+            .as_ref()
+            .unwrap()
+            .done_sender()
+            .send(Done::Loaded {
+                doc: 2,
+                result: Ok((vec![vec2(600.0, 800.0); 5], Vec::new())),
+            })
+            .unwrap();
+        h.step();
+        assert!(
+            h.state().tex.contains_key(&2),
+            "same page count should retain cached textures for flicker-free swap"
+        );
+        assert!(
+            (h.state().scroll_y - before_y).abs() < 0.5,
+            "same-count reload drifted vertically: {before_y} -> {}",
+            h.state().scroll_y
+        );
+
+        // Reload with DIFFERENT page count (8 pages): clears stale textures and STILL preserves
+        // exact visual anchor on page 3 without jumping!
+        h.state_mut().sent = 3;
+        h.state()
+            .engine
+            .as_ref()
+            .unwrap()
+            .done_sender()
+            .send(Done::Loaded {
+                doc: 3,
+                result: Ok((vec![vec2(600.0, 800.0); 8], Vec::new())),
+            })
+            .unwrap();
+        h.step();
+        assert!(
+            h.state().tex.is_empty(),
+            "BD-13: page-count change must clear self.tex to avoid wrong-page flashes"
+        );
+        assert!(
+            (h.state().scroll_y - before_y).abs() < 0.5,
+            "BD-13: reload with extra pages must keep page 3 anchored: {before_y} -> {}",
+            h.state().scroll_y
+        );
+    }
+
+    #[test]
+    fn highlight_timer_latches_rendered_at_on_texture_arrival_with_hard_cap() {
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("bd-13-latch"));
+        view.engine = Some(Engine::new(ctx.clone()));
+        view.pages = vec![vec2(600.0, 800.0)];
+        view.shown = 1;
+        view.sent = 1;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([800.0, 600.0])
+            .build_ui_state(
+                |ui, view: &mut PdfView| {
+                    view.show(ui, &crate::theme::LIGHT);
+                },
+                view,
+            );
+        h.input_mut().time = Some(10.0);
+        h.step();
+
+        // Request highlight at t = 10.0 before page 0 texture has arrived.
+        let hctx = h.ctx.clone();
+        h.state_mut().show_box(&hctx, 1, 72.0, 200.0, 120.0, 14.0);
+        assert!(
+            h.state()
+                .highlight
+                .as_ref()
+                .unwrap()
+                .2
+                .rendered_at
+                .is_none()
+        );
+
+        // At t = 11.9 (1.9s later, still no texture): highlight must NOT have expired yet.
+        h.input_mut().time = Some(11.9);
+        h.step();
+        assert!(
+            h.state().highlighted().is_some(),
+            "highlight should wait for page texture before starting 1.8s fade"
+        );
+        assert!(
+            h.state()
+                .highlight
+                .as_ref()
+                .unwrap()
+                .2
+                .rendered_at
+                .is_none()
+        );
+
+        // Texture arrives at t = 12.0 -> latches rendered_at = Some(12.0).
+        h.input_mut().time = Some(12.0);
+        h.state()
+            .engine
+            .as_ref()
+            .unwrap()
+            .done_sender()
+            .send(Done::Rendered {
+                doc: 1,
+                page: 0,
+                scale: 1.0,
+                dark: false,
+                thumb: false,
+                image: egui::ColorImage::filled([4, 4], Color32::WHITE),
+            })
+            .unwrap();
+        h.step();
+        assert_eq!(
+            h.state().highlight.as_ref().unwrap().2.rendered_at,
+            Some(12.0)
+        );
+
+        // At t = 13.5 (1.5s after texture arrived, 3.5s total): still visible!
+        h.input_mut().time = Some(13.5);
+        h.step();
+        assert!(h.state().highlighted().is_some());
+
+        // At t = 13.9 (1.9s after texture arrived): faded out cleanly.
+        h.input_mut().time = Some(13.9);
+        h.step();
+        assert!(h.state().highlighted().is_none());
+
+        // Now verify the 4.0s hard cap when texture never arrives (e.g. broken render).
+        h.state_mut().tex.clear();
+        h.input_mut().time = Some(20.0);
+        h.step();
+        h.state_mut().show_box(&hctx, 1, 72.0, 200.0, 120.0, 14.0);
+        h.input_mut().time = Some(23.5);
+        h.step();
+        assert!(h.state().highlighted().is_some());
+        h.input_mut().time = Some(24.1);
+        h.step();
+        assert!(
+            h.state().highlighted().is_none(),
+            "highlight must expire at 4.0s hard cap even if texture never arrives"
+        );
+    }
+
+    #[test]
+    fn smooth_scroll_2d_centers_offscreen_horizontal_highlight_without_fit_width_drift() {
+        // Fit::Width: zero horizontal drift.
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("bd-13-2d-fit"));
+        view.pages = vec![vec2(600.0, 800.0)];
+        view.shown = 1;
+        view.fit = Fit::Width;
+        view.client = vec2(600.0, 400.0);
+        view.relayout();
+        view.show_box(&ctx, 1, 450.0, 300.0, 80.0, 12.0);
+        match view.jump {
+            Some(Jump::Smooth(target)) => {
+                assert_eq!(target.x, 0.0, "Fit::Width must not scroll horizontally")
+            }
+            _ => panic!("expected Jump::Smooth"),
+        }
+
+        // Zoomed in (horizontally scrollable): off-screen right-column box centers horizontally.
+        view.fit = Fit::Zoom(2.0);
+        view.layout_key = None;
+        view.relayout();
+        view.scroll_x = 0.0;
+        view.show_box(&ctx, 1, 450.0, 300.0, 80.0, 12.0);
+        match view.jump {
+            Some(Jump::Smooth(target)) => assert!(
+                target.x > 100.0,
+                "zoomed off-screen horizontal box should scroll right, got {target:?}"
+            ),
+            _ => panic!("expected Jump::Smooth"),
+        }
     }
 }

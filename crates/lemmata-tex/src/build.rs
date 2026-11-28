@@ -4,6 +4,7 @@ use crate::format;
 use lemmata_log::Diagnostic;
 use lemmata_project::Project;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,18 +37,296 @@ pub enum Status {
     Timeout,
 }
 
+/// Freshness of the PDF available to the viewer after a build (`BD-9`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdfFreshness {
+    /// The build succeeded and produced an up-to-date PDF.
+    Fresh,
+    /// The build reported errors, but nonstop mode still produced a valid partial PDF.
+    PartialWithErrors,
+    /// This build did not produce a valid PDF; a prior `.last-good.pdf` backup survives.
+    Stale,
+    /// No valid PDF is available.
+    #[default]
+    None,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
     pub status: Status,
     pub duration_ms: u64,
-    /// The PDF, if this build wrote one. A failed build in nonstop mode
-    /// often still produces a usable PDF.
+    /// The PDF written by this build, when valid (or fresh on a successful build).
+    /// `None` on failed builds that truncated or left an invalid PDF; see [`Self::last_good_pdf`].
     pub pdf: Option<PathBuf>,
+    /// Freshness of the PDF available after this build (`BD-9`).
+    pub pdf_freshness: PdfFreshness,
+    /// Surviving stem-keyed `<stem>.last-good.pdf` backup when present and valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_good_pdf: Option<PathBuf>,
+    /// Surviving stem-keyed `<stem>.last-good.synctex.gz` backup when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_good_synctex: Option<PathBuf>,
     pub diagnostics: Vec<Diagnostic>,
     /// latexmk could not run and the engine was run directly. Callers can pass
     /// `skip_latexmk` to `build_with` next time to avoid the failed start.
     #[serde(skip)]
     pub latexmk_failed: bool,
+}
+
+impl Outcome {
+    /// The best PDF path to show after this build: the freshly written (or partial) PDF when one
+    /// was produced, the surviving `.last-good.pdf` backup when the build is stale, or `None` when
+    /// no new PDF needs loading (e.g. a cached up-to-date build) or no valid PDF exists.
+    pub fn display_pdf(&self) -> Option<&Path> {
+        match self.pdf_freshness {
+            PdfFreshness::Fresh | PdfFreshness::PartialWithErrors => self.pdf.as_deref(),
+            PdfFreshness::Stale => self.last_good_pdf.as_deref(),
+            PdfFreshness::None => None,
+        }
+    }
+}
+
+/// Validates that `path` is a regular file of at least 64 bytes starting with `%PDF-` and
+/// containing `%%EOF` within its final 1024 bytes (`BD-9`).
+pub fn is_valid_pdf(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if !meta.is_file() || len < 64 {
+        return false;
+    }
+    let mut header = [0u8; 5];
+    if f.read_exact(&mut header).is_err() || &header != b"%PDF-" {
+        return false;
+    }
+    let tail_len = len.min(1024);
+    if f.seek(SeekFrom::Start(len - tail_len)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::with_capacity(tail_len as usize);
+    if f.take(tail_len).read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    tail.windows(5).any(|w| w == b"%%EOF")
+}
+
+/// Stem-keyed backup path `<outdir>/<stem>.last-good.pdf` (`BD-9`, Contract 2).
+pub fn last_good_pdf_path(project: &Project) -> PathBuf {
+    out_file(project, "last-good.pdf")
+}
+
+/// Stem-keyed backup path `<outdir>/<stem>.last-good.synctex.gz` (`BD-9`, Contract 2).
+pub fn last_good_synctex_path(project: &Project) -> PathBuf {
+    out_file(project, "last-good.synctex.gz")
+}
+
+/// Returns the surviving `<stem>.last-good.pdf` backup if it exists and passes [`is_valid_pdf`].
+pub fn last_good_pdf(project: &Project) -> Option<PathBuf> {
+    let p = last_good_pdf_path(project);
+    is_valid_pdf(&p).then_some(p)
+}
+
+/// Returns the surviving `<stem>.last-good.synctex.gz` backup if it exists as a regular file.
+pub fn last_good_synctex(project: &Project) -> Option<PathBuf> {
+    let p = last_good_synctex_path(project);
+    std::fs::metadata(&p)
+        .is_ok_and(|m| m.is_file())
+        .then_some(p)
+}
+
+/// Returns the primary `<stem>.pdf` if valid, otherwise falls back to `<stem>.last-good.pdf`.
+pub fn usable_pdf(project: &Project) -> Option<PathBuf> {
+    let primary = project.pdf_path();
+    if is_valid_pdf(&primary) {
+        Some(primary)
+    } else {
+        last_good_pdf(project)
+    }
+}
+
+/// Returns the SyncTeX file matching [`usable_pdf`]: `<stem>.synctex.gz` when the primary PDF
+/// is valid, otherwise `<stem>.last-good.synctex.gz` when `<stem>.last-good.pdf` is valid.
+pub fn usable_synctex(project: &Project) -> Option<PathBuf> {
+    let primary_pdf = project.pdf_path();
+    if is_valid_pdf(&primary_pdf) {
+        let st = out_file(project, "synctex.gz");
+        std::fs::metadata(&st)
+            .is_ok_and(|m| m.is_file())
+            .then_some(st)
+    } else {
+        last_good_pdf(project).and_then(|_| last_good_synctex(project))
+    }
+}
+
+/// Removes `path` if it is a symbolic link so writing Lemmata's own build-folder artifacts can
+/// never follow a symlink planted by an untrusted project.
+pub(crate) fn unlink_if_symlink(path: &Path) {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub(crate) fn write_build_file(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    unlink_if_symlink(path);
+    std::fs::write(path, bytes)
+}
+
+/// Copies a regular file `src` to `dst` using OS copy-on-write reflink when available (`FICLONE`
+/// on Linux, `clonefile` on macOS), falling back to `lemmata_env::fs::copy_atomic`. Never uses
+/// `hard_link`, so truncating `src` (`O_TRUNC`) can never damage `dst` (`BD-9`).
+pub(crate) fn copy_reflink_or_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if try_reflink_linux(src, dst).is_ok() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if try_reflink_macos(src, dst).is_ok() {
+        return Ok(());
+    }
+    lemmata_env::fs::copy_atomic(src, dst)
+}
+
+#[cfg(target_os = "linux")]
+fn try_reflink_linux(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Linux FICLONE ioctl (`_IOW(0x94, 9, int)`).
+    const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+    if !std::fs::metadata(src)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let src_file = std::fs::File::open(src)?;
+    if !src_file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let (staged, dst_file) = lemmata_env::fs::stage_file(dst)?;
+    // SAFETY: Both descriptors are open regular files; `FICLONE` clones extents CoW-safely
+    // into `dst_file` without sharing an inode.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    drop(dst_file);
+    drop(src_file);
+    if rc == 0 {
+        staged.commit()?;
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_reflink_macos(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if !std::fs::metadata(src)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let dir = dst.parent().unwrap_or(Path::new("."));
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".last-good.{}-{stamp:x}-{n}.lemmata-clone",
+        std::process::id()
+    ));
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let c_tmp = CString::new(tmp.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: `c_src` and `c_tmp` are valid NUL-terminated paths; `clonefile` fails with EEXIST
+    // if `c_tmp` exists and creates a distinct CoW inode otherwise.
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Zero-copy backup before `direct_build` spawns TeX: renames a valid `<stem>.pdf` (and matching
+/// `<stem>.synctex.gz`) to `<stem>.last-good.*`, falling back to `copy_atomic` if locked on Windows.
+pub(crate) fn preserve_last_good_rename(project: &Project) {
+    let pdf = project.pdf_path();
+    if !is_valid_pdf(&pdf) {
+        return;
+    }
+    let dst_pdf = last_good_pdf_path(project);
+    unlink_if_symlink(&dst_pdf);
+    let moved_pdf = std::fs::rename(&pdf, &dst_pdf)
+        .or_else(|_| lemmata_env::fs::copy_atomic(&pdf, &dst_pdf))
+        .is_ok();
+    if !moved_pdf {
+        return;
+    }
+    let st = out_file(project, "synctex.gz");
+    let dst_st = last_good_synctex_path(project);
+    unlink_if_symlink(&dst_st);
+    if std::fs::metadata(&st).is_ok_and(|m| m.is_file()) {
+        let _ =
+            std::fs::rename(&st, &dst_st).or_else(|_| lemmata_env::fs::copy_atomic(&st, &dst_st));
+    } else {
+        let _ = std::fs::remove_file(&dst_st);
+    }
+}
+
+/// Non-destructive backup for `latexmk` and `tectonic` (keeping `<stem>.pdf` mtime intact):
+/// clones via OS reflink when available, else `lemmata_env::fs::copy_atomic`.
+pub(crate) fn preserve_last_good_copy(project: &Project) {
+    let pdf = project.pdf_path();
+    if !is_valid_pdf(&pdf) {
+        return;
+    }
+    let dst_pdf = last_good_pdf_path(project);
+    unlink_if_symlink(&dst_pdf);
+    if copy_reflink_or_atomic(&pdf, &dst_pdf).is_err() {
+        return;
+    }
+    let st = out_file(project, "synctex.gz");
+    let dst_st = last_good_synctex_path(project);
+    unlink_if_symlink(&dst_st);
+    if std::fs::metadata(&st).is_ok_and(|m| m.is_file()) {
+        let _ = copy_reflink_or_atomic(&st, &dst_st);
+    } else {
+        let _ = std::fs::remove_file(&dst_st);
+    }
+}
+
+/// Removes `<stem>.pdf` and `<stem>.synctex.gz` when prior primary outputs came from a failed
+/// build or when entering `PdfFreshness::Stale`, so stale/partial outputs cannot falsely satisfy
+/// `written_since` within `MTIME_SLACK` or override `<stem>.last-good.*` in `usable_pdf()` /
+/// `usable_synctex()` (`BD-9`).
+pub(crate) fn remove_stale_primary_outputs(project: &Project) {
+    let _ = std::fs::remove_file(project.pdf_path());
+    let _ = std::fs::remove_file(out_file(project, "synctex.gz"));
 }
 
 pub struct BuildOptions<'a> {
@@ -56,11 +335,20 @@ pub struct BuildOptions<'a> {
     pub bin_dir: Option<&'a Path>,
     /// Used to suggest install commands for missing packages.
     pub installer: Option<lemmata_pkgmap::Installer<'a>>,
-    /// MiKTeX can't ask before installing a package without a window, so it
-    /// is told to install them unattended.
+    /// True when the detected TeX distribution is MiKTeX (which ignores Kpathsea env vars and
+    /// needs explicit CLI flags for installer mode, line length, and output directory).
     pub miktex: bool,
     /// Folder holding `perl`, when it isn't on the PATH Lemmata started with.
     pub perl_dir: Option<&'a Path>,
+}
+
+/// Applies TeX Live environment variables for wrap-free logs (`BD-7`) and output-directory
+/// discovery by helper packages like `minted` v3 (`BD-6`).
+pub(crate) fn set_tex_env(cmd: &mut Command, project: &Project) {
+    cmd.env("TEXMF_OUTPUT_DIRECTORY", &project.config.outdir)
+        .env("max_print_line", "10000")
+        .env("error_line", "254")
+        .env("half_error_line", "230");
 }
 
 /// The latexmk arguments for a project.
@@ -87,7 +375,10 @@ pub fn latexmk_args(project: &Project, miktex: bool) -> Vec<OsString> {
         .into(),
         format!("-outdir={}", c.outdir).into(),
     ];
-    if c.bib == lemmata_project::Bib::Bibtex {
+    if matches!(
+        c.bib,
+        lemmata_project::Bib::Auto | lemmata_project::Bib::Bibtex
+    ) {
         args.push("-bibtex".into());
     }
     if miktex {
@@ -98,7 +389,15 @@ pub fn latexmk_args(project: &Project, miktex: bool) -> Vec<OsString> {
             // Tectonic builds never come here (see tectonic::build).
             lemmata_project::Engine::Tectonic => ("-xelatex", "xelatex"),
         };
-        args.push(format!("{flag}={bin} --enable-installer %O %S").into());
+        // MiKTeX ignores `max_print_line` env var (`EGM-B2`) and can hang on interactive package
+        // prompts without an explicit installer mode: disable auto-install on untrusted projects,
+        // allow unattended auto-install on trusted projects.
+        let installer_flag = if project.trusted {
+            "--enable-installer"
+        } else {
+            "--disable-installer"
+        };
+        args.push(format!("{flag}={bin} {installer_flag} --max-print-line=10000 %O %S").into());
     }
     let pretex = pretex(project);
     if !pretex.is_empty() && !main_has_tex_active_chars(&project.main) {
@@ -117,18 +416,344 @@ pub fn latexmk_args(project: &Project, miktex: bool) -> Vec<OsString> {
     args
 }
 
-/// TeX code that runs before the main file: draft mode and the chapters to build (`\includeonly`).
+/// TeX code that runs before the main file: draft mode, `minted` `outputdir` (when `shell_escape`
+/// is on and no `outputdir=` is set across the `\input`-traversed preamble), and `\includeonly`.
 pub(crate) fn pretex(project: &Project) -> String {
     let c = &project.config;
     let mut pre = String::new();
     if c.draft {
         pre.push_str("\\PassOptionsToPackage{draft}{graphicx}");
     }
+    if c.shell_escape
+        && let Some(outdir_opt) = minted_outputdir_option(project)
+    {
+        pre.push_str(&format!(
+            "\\PassOptionsToPackage{{outputdir={outdir_opt}}}{{minted}}"
+        ));
+    }
     let names = c.include_only_names();
     if !names.is_empty() {
         pre.push_str(&format!("\\includeonly{{{}}}", names.join(",")));
     }
     pre
+}
+
+fn minted_outputdir_option(project: &Project) -> Option<String> {
+    // Avoid injecting pretex (which wraps `\input{<main>}`) when `main` holds TeX-active chars;
+    // `TEXMF_OUTPUT_DIRECTORY` still covers minted v3 without refusing the build.
+    if main_has_tex_active_chars(&project.main) {
+        return None;
+    }
+    let outdir_fwd = project.config.outdir.replace('\\', "/");
+    let trimmed = outdir_fwd.trim_end_matches('/');
+    let safe_ascii = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "._-/".contains(ch));
+    if !safe_ascii {
+        return None;
+    }
+    let state = scan_minted_preamble(project);
+    (state.loads_minted && !state.has_outputdir).then(|| trimmed.to_string())
+}
+
+#[derive(Default)]
+struct MintedPreamble {
+    loads_minted: bool,
+    has_outputdir: bool,
+}
+
+fn options_have_outputdir(opts: &str) -> bool {
+    opts.split(',').any(|part| {
+        part.trim_start()
+            .strip_prefix("outputdir")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    })
+}
+
+fn take_balanced(s: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let rest = s.trim_start();
+    if !rest.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&rest[open.len_utf8()..idx], &rest[idx + close.len_utf8()..]));
+            }
+        }
+    }
+    None
+}
+
+fn mask_tex_lines(text: &str) -> String {
+    let mut scanner = lemmata_project::CodeScanner::default();
+    text.lines()
+        .map(|l| scanner.mask_line(l).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn preamble_slice_or_all(text: &str) -> &str {
+    let mut offset = 0;
+    let mut scanner = lemmata_project::CodeScanner::default();
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let code = scanner.mask_line(line);
+        if let Some((pos, _)) = code.match_indices("\\begin{document}").find(|(pos, _)| {
+            code.as_bytes()[..*pos]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count()
+                % 2
+                == 0
+        }) {
+            return &text[..offset + pos];
+        }
+        offset += raw.len();
+    }
+    text
+}
+
+/// Traverses `project.main`'s preamble (and `\input`/`\include`/`\import`/`\subimport`/local `.sty`
+/// files up to depth 8, sandboxed via `read_project_text`) to check whether `minted` is loaded and
+/// whether any `outputdir=` option is already provided (`BD-6`).
+fn scan_minted_preamble(project: &Project) -> MintedPreamble {
+    let Ok(main_text) = lemmata_env::fs::read_project_text(
+        &project.root,
+        project.trusted,
+        &project.main,
+        lemmata_env::fs::TEXT_LIMIT,
+    ) else {
+        return MintedPreamble::default();
+    };
+    let main_dir = project
+        .main
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    seen.insert(project.main.clone());
+    let mut state = MintedPreamble::default();
+
+    fn walk(
+        project: &Project,
+        text: &str,
+        base: &Path,
+        main_dir: &Path,
+        seen: &mut HashSet<PathBuf>,
+        state: &mut MintedPreamble,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let masked = mask_tex_lines(text);
+        let bytes = masked.as_bytes();
+        let clean_rel = |p: PathBuf| -> PathBuf {
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect()
+        };
+        let append_ext = |p: &Path, ext: &str| -> PathBuf {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".");
+            s.push(ext);
+            PathBuf::from(s)
+        };
+        let read_if_file = |rel: &Path| -> Option<String> {
+            lemmata_env::fs::read_project_text(
+                &project.root,
+                project.trusted,
+                rel,
+                lemmata_env::fs::TEXT_LIMIT,
+            )
+            .ok()
+        };
+        let mut i = 0;
+        while let Some(rel_pos) = masked[i..].find('\\') {
+            let bs = i + rel_pos;
+            let preceding = bytes[..bs]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if preceding % 2 == 1 {
+                i = bs + 1;
+                continue;
+            }
+            let rest = &masked[bs + 1..];
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            let name = &rest[..name_len];
+            let after = rest[name_len..].trim_start_matches('*');
+            i = bs + 1 + name_len;
+
+            match name {
+                "documentclass" => {
+                    let (opts, after_opts) = match take_balanced(after, '[', ']') {
+                        Some((o, r)) => (Some(o), r),
+                        None => (None, after),
+                    };
+                    if opts.is_some_and(options_have_outputdir) {
+                        state.has_outputdir = true;
+                    }
+                    if let Some((cls, _)) = take_balanced(after_opts, '{', '}') {
+                        let cls = cls.trim();
+                        if !cls.is_empty() {
+                            let raw = Path::new(cls);
+                            let found = [main_dir.join(raw), raw.to_path_buf()]
+                                .into_iter()
+                                .map(clean_rel)
+                                .find_map(|p| {
+                                    let mut cands = Vec::with_capacity(2);
+                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("cls"))
+                                    {
+                                        cands.push(append_ext(&p, "cls"));
+                                    }
+                                    cands.push(p);
+                                    cands
+                                        .into_iter()
+                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                                });
+                            if let Some((child, body)) = found
+                                && seen.insert(child.clone())
+                            {
+                                let next_base =
+                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
+                                walk(project, &body, &next_base, main_dir, seen, state, depth + 1);
+                            }
+                        }
+                    }
+                }
+                "tcbuselibrary" => {
+                    if let Some((libs, _)) = take_balanced(after, '{', '}')
+                        && libs.split(',').any(|l| l.trim() == "minted")
+                    {
+                        state.loads_minted = true;
+                    }
+                }
+                "PassOptionsToPackage" => {
+                    if let Some((opts, after_opts)) = take_balanced(after, '{', '}')
+                        && let Some((pkgs, _)) = take_balanced(after_opts, '{', '}')
+                        && pkgs.split(',').any(|p| p.trim() == "minted")
+                        && options_have_outputdir(opts)
+                    {
+                        state.has_outputdir = true;
+                    }
+                }
+                "usepackage" | "RequirePackage" => {
+                    let (opts, after_opts) = match take_balanced(after, '[', ']') {
+                        Some((o, r)) => (Some(o), r),
+                        None => (None, after),
+                    };
+                    if let Some((pkgs, _)) = take_balanced(after_opts, '{', '}') {
+                        for pkg in pkgs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if pkg == "minted" {
+                                state.loads_minted = true;
+                                if opts.is_some_and(options_have_outputdir) {
+                                    state.has_outputdir = true;
+                                }
+                                continue;
+                            }
+                            if pkg == "tcolorbox"
+                                && opts.is_some_and(|o| {
+                                    o.split(',').any(|part| part.trim() == "minted")
+                                })
+                            {
+                                state.loads_minted = true;
+                            }
+                            let raw = Path::new(pkg);
+                            let found = [main_dir.join(raw), raw.to_path_buf()]
+                                .into_iter()
+                                .map(clean_rel)
+                                .find_map(|p| {
+                                    let mut cands = Vec::with_capacity(2);
+                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty"))
+                                    {
+                                        cands.push(append_ext(&p, "sty"));
+                                    }
+                                    cands.push(p);
+                                    cands
+                                        .into_iter()
+                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                                });
+                            if let Some((child, body)) = found
+                                && seen.insert(child.clone())
+                            {
+                                let next_base =
+                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
+                                walk(project, &body, &next_base, main_dir, seen, state, depth + 1);
+                            }
+                        }
+                    }
+                }
+                "input" | "include" | "import" | "subimport" => {
+                    let target = if name == "import" || name == "subimport" {
+                        take_balanced(after, '{', '}').and_then(|(dir, after_dir)| {
+                            take_balanced(after_dir, '{', '}')
+                                .map(|(file, _)| format!("{}{}", dir.trim(), file.trim()))
+                        })
+                    } else {
+                        take_balanced(after, '{', '}').map(|(t, _)| t.trim().to_string())
+                    };
+                    let Some(target) = target.filter(|t| !t.is_empty()) else {
+                        continue;
+                    };
+                    let raw = Path::new(&target);
+                    let bases: [&Path; 3] = if name == "subimport" {
+                        [base, main_dir, Path::new("")]
+                    } else {
+                        [main_dir, Path::new(""), base]
+                    };
+                    let found = bases
+                        .into_iter()
+                        .map(|b| clean_rel(b.join(raw)))
+                        .find_map(|p| {
+                            let mut cands = Vec::with_capacity(2);
+                            if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex")) {
+                                cands.push(append_ext(&p, "tex"));
+                            }
+                            cands.push(p);
+                            cands
+                                .into_iter()
+                                .find_map(|c| read_if_file(&c).map(|body| (c, body)))
+                        });
+                    if let Some((child, body)) = found
+                        && seen.insert(child.clone())
+                    {
+                        let next_base = child.parent().map(Path::to_path_buf).unwrap_or_default();
+                        walk(project, &body, &next_base, main_dir, seen, state, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk(
+        project,
+        preamble_slice_or_all(&main_text),
+        &main_dir,
+        &main_dir,
+        &mut seen,
+        &mut state,
+        0,
+    );
+    state
 }
 
 /// The main file as a command-line argument. A file named `-shell-escape.tex` would be read as
@@ -167,6 +792,104 @@ pub async fn build(
     build_with(project, opts, cancel, false, false).await
 }
 
+/// Checks whether build artifacts survived cancellation cleanly (`BD-3`): `main.aux` is a
+/// non-empty regular file and either `<stem>.pdf` is valid or (`direct_build` renamed it to
+/// `<stem>.last-good.pdf` before TeX opened a new PDF and `<stem>.pdf` was never truncated).
+#[cfg(test)]
+pub(crate) fn cancel_artifacts_intact(project: &Project) -> bool {
+    cancel_artifacts_intact_paths(
+        &out_file(project, "aux"),
+        &project.pdf_path(),
+        &last_good_pdf_path(project),
+    )
+}
+
+fn cancel_artifacts_intact_paths(aux: &Path, pdf: &Path, last_good: &Path) -> bool {
+    let aux_ok = std::fs::metadata(aux).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if !aux_ok {
+        return false;
+    }
+    is_valid_pdf(pdf) || (!pdf.exists() && is_valid_pdf(last_good))
+}
+
+/// RAII marker for `.lemmata-running` (`BD-3`): replaces premature deletion of `OK_STAMP` before
+/// spawn so clean cancellations preserve warm-build eligibility when `main.aux` and the PDF
+/// remain intact.
+pub(crate) struct RunningGuard {
+    running_stamp: PathBuf,
+    ok_stamp: PathBuf,
+    aux_path: PathBuf,
+    pdf_path: PathBuf,
+    last_good_pdf: PathBuf,
+    prior_ok: bool,
+    done: bool,
+}
+
+impl RunningGuard {
+    pub(crate) fn enter(project: &Project) -> Self {
+        let outdir = project.outdir_abs();
+        let running_stamp = outdir.join(RUNNING_STAMP);
+        let ok_stamp = outdir.join(OK_STAMP);
+        let aux_path = out_file(project, "aux");
+        let pdf_path = project.pdf_path();
+        let last_good_pdf = last_good_pdf_path(project);
+        let had_crashed = running_stamp.exists();
+        let prior_ok = !had_crashed
+            && std::fs::read_to_string(&ok_stamp)
+                .is_ok_and(|s| s == project.main.to_string_lossy());
+        if !prior_ok {
+            let _ = std::fs::remove_file(out_file(project, "fdb_latexmk"));
+            if had_crashed {
+                let _ = std::fs::remove_file(&ok_stamp);
+            }
+        }
+        let _ = write_build_file(&running_stamp, project.main.to_string_lossy().as_bytes());
+        Self {
+            running_stamp,
+            ok_stamp,
+            aux_path,
+            pdf_path,
+            last_good_pdf,
+            prior_ok,
+            done: false,
+        }
+    }
+
+    pub(crate) fn prior_ok(&self) -> bool {
+        self.prior_ok
+    }
+
+    pub(crate) fn finish_success(mut self) {
+        self.done = true;
+        let _ = std::fs::remove_file(&self.running_stamp);
+    }
+
+    pub(crate) fn finish_failed(mut self) {
+        self.done = true;
+        let _ = std::fs::remove_file(&self.running_stamp);
+        let _ = std::fs::remove_file(&self.ok_stamp);
+    }
+
+    pub(crate) fn finish_cancelled(mut self) {
+        self.done = true;
+        let _ = std::fs::remove_file(&self.running_stamp);
+        if !cancel_artifacts_intact_paths(&self.aux_path, &self.pdf_path, &self.last_good_pdf) {
+            let _ = std::fs::remove_file(&self.ok_stamp);
+        }
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.running_stamp);
+            if !cancel_artifacts_intact_paths(&self.aux_path, &self.pdf_path, &self.last_good_pdf) {
+                let _ = std::fs::remove_file(&self.ok_stamp);
+            }
+        }
+    }
+}
+
 /// Like `build`. With `skip_latexmk` (set after an earlier build reported
 /// `latexmk_failed`) the engine is run directly at once, when it can be.
 pub async fn build_with(
@@ -183,9 +906,12 @@ pub async fn build_with(
     if !has_latexmk && !can_go_direct {
         return Err(Error::NoLatexmk);
     }
-    refuse_unsafe(project)?;
+    // Capture whether the project requested shell escape BEFORE `restrict()` strips it (`BD-6`),
+    // so restricted builds always explain why shell escape is off.
+    let had_shell_escape = !project.trusted && project.config.shell_escape;
     let restricted = restrict(project);
     let project = restricted.as_ref().unwrap_or(project);
+    refuse_unsafe(project)?;
     let started = Instant::now();
     // What the build reads, once (off the async worker threads): for "nothing changed" and for the stamp it leaves.
     let project_for_hash = project.clone();
@@ -197,7 +923,17 @@ pub async fn build_with(
     .await
     .map_err(|e| Error::SpawnTool("latexmk".into(), std::io::Error::other(e.to_string())))?;
     // Nothing changed since the last good build: no TeX run at all, just its result again.
-    if !force && let Some(o) = cached_outcome_with(project, started, &tree, &files) {
+    if !force
+        && let Some(o) = cached_outcome_with(
+            project,
+            started,
+            &tree,
+            &files,
+            opts.installer,
+            had_shell_escape,
+            false,
+        )
+    {
         return Ok(o);
     }
     let started_at = SystemTime::now();
@@ -224,16 +960,24 @@ pub async fn build_with(
             std::io::Error::other("not found"),
         ));
     }
+    // BUG-046: treat `skip_latexmk && can_go_direct` like `no_latexmk` for warm & fmt eligibility.
+    let direct_only = no_latexmk || (skip_latexmk && can_go_direct);
     // Like latexmk's -f: past errors to the most complete PDF, unless the project asks to stop.
-    let keep_going = no_latexmk && !project.config.stop_on_error;
-    let warm = can_go_direct && (no_latexmk || !skip_latexmk) && warm_ok_with_tree(project, &tree);
-    // No stamp: the last build failed or was stopped midway, and a killed TeX run may have taken
-    // the log and synctex with it. latexmk's record still says the PDF matches, so it would do
-    // nothing once the text is back to what it last built (undoing a broken edit, say).
-    if !project.outdir_abs().join(OK_STAMP).is_file() {
-        let _ = std::fs::remove_file(out_file(project, "fdb_latexmk"));
+    let keep_going = direct_only && !project.config.stop_on_error;
+    // Check warm eligibility BEFORE writing `.lemmata-running` so a leftover `.lemmata-running`
+    // from an earlier hard crash disables warm builds while our own marker does not.
+    let warm_candidate = can_go_direct && warm_ok_with_tree(project, &tree);
+    // Write transient `.lemmata-running` instead of deleting `OK_STAMP` before spawn (`BD-3`).
+    let running_guard = RunningGuard::enter(project);
+    let prior_ok = running_guard.prior_ok();
+    if !prior_ok {
+        // Any existing `<stem>.pdf` / `.synctex.gz` did not come from a clean build (e.g. came
+        // from `PartialWithErrors` or an earlier failure). Clear it before spawning so a fatal
+        // non-truncating failure cannot falsely pass `written_since` within `MTIME_SLACK` or
+        // shadow `<stem>.last-good.*` (`BD-9`).
+        remove_stale_primary_outputs(project);
     }
-    let _ = std::fs::remove_file(project.outdir_abs().join(OK_STAMP));
+    let warm = warm_candidate && prior_ok;
     // A warm rebuild can start from the precompiled preamble; an explicit Recompile never does.
     let fmt = match &engine {
         Some(e) if warm && !force && format::eligible(project, opts.miktex) => {
@@ -241,11 +985,18 @@ pub async fn build_with(
         }
         _ => None,
     };
+    let mut backed_up = false;
     // On skipping, the earlier failure's output file stays to explain the note below.
     let mut status = Status::Failed;
     let mut direct_log: Option<String> = None;
-    if warm
-        && let Ok((s, log)) = direct_build(
+    let mut needs_latexmk = false;
+    let mut ran_latexmk = false;
+    if warm {
+        if prior_ok && !backed_up {
+            preserve_last_good_rename(project);
+            backed_up = true;
+        }
+        if let Ok(res) = direct_build(
             project,
             opts,
             deadline.saturating_duration_since(Instant::now()),
@@ -253,13 +1004,16 @@ pub async fn build_with(
             fmt.as_deref(),
             keep_going,
             &tree,
+            !direct_only,
         )
         .await
-    {
-        status = s;
-        direct_log = log;
+        {
+            status = res.status;
+            direct_log = res.log;
+            needs_latexmk = res.needs_latexmk;
+        }
     }
-    let fmt_failed = fmt.is_some() && status == Status::Failed;
+    let fmt_failed = fmt.is_some() && status == Status::Failed && !needs_latexmk;
     if fmt_failed {
         // Its errors could be the format's own: only a build without it gets to report them.
         let _ = std::fs::remove_file(project.log_path());
@@ -267,9 +1021,14 @@ pub async fn build_with(
     }
     // A failed direct build is run again by latexmk, which keeps going past errors the way the user
     // chose. Without latexmk it already went on past them, unless the precompiled preamble failed.
-    let settled = warm && (status != Status::Failed || (no_latexmk && !fmt_failed));
+    let settled =
+        warm && !needs_latexmk && (status != Status::Failed || (direct_only && !fmt_failed));
+    let mut fell_back = false;
     if !settled && no_latexmk {
-        let (s, log) = direct_build(
+        if prior_ok && !backed_up {
+            preserve_last_good_rename(project);
+        }
+        let res = direct_build(
             project,
             opts,
             deadline.saturating_duration_since(Instant::now()),
@@ -277,12 +1036,41 @@ pub async fn build_with(
             None,
             keep_going,
             &tree,
+            false,
         )
         .await?;
-        status = s;
-        direct_log = log;
-    } else if !settled && !(skip_latexmk && can_go_direct) {
+        status = res.status;
+        direct_log = res.log;
+    } else if !settled && skip_latexmk && can_go_direct {
+        if prior_ok && !backed_up {
+            preserve_last_good_rename(project);
+        }
+        let res = direct_build(
+            project,
+            opts,
+            deadline.saturating_duration_since(Instant::now()),
+            &mut cancel,
+            None,
+            keep_going,
+            &tree,
+            false,
+        )
+        .await?;
+        status = res.status;
+        direct_log = res.log;
+        // Cold direct build under `skip_latexmk` preserves the one-time fallback note without
+        // spamming it on subsequent warm rebuilds (`BUG-046`).
+        fell_back = !warm;
+    } else if !settled {
         direct_log = None;
+        ran_latexmk = true;
+        // Clear any log left by a failed warm direct_build pass so `log_fresh` reflects only
+        // whether latexmk itself managed to invoke TeX.
+        let _ = std::fs::remove_file(project.log_path());
+        if prior_ok && !backed_up {
+            preserve_last_good_copy(project);
+        }
+        unlink_if_symlink(&output_path);
         let (out, err) =
             match std::fs::File::create(&output_path).and_then(|f| f.try_clone().map(|g| (f, g))) {
                 Ok((f, g)) => (Stdio::from(f), Stdio::from(g)),
@@ -295,6 +1083,7 @@ pub async fn build_with(
             .stdout(out)
             .stderr(err);
         set_path(&mut cmd, opts);
+        set_tex_env(&mut cmd, project);
         status = match run_step(
             cmd,
             deadline.saturating_duration_since(Instant::now()),
@@ -310,7 +1099,10 @@ pub async fn build_with(
                 let _ = std::fs::write(&output_path, e.to_string());
                 Status::Failed
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                running_guard.finish_failed();
+                return Err(e);
+            }
         };
     }
 
@@ -318,8 +1110,7 @@ pub async fn build_with(
     // application control policy) and then writes no log. Rather than give up,
     // run the engine ourselves: the same passes, without latexmk.
     let log_fresh = written_since(&project.log_path(), started_at);
-    let mut fell_back = false;
-    if !no_latexmk && status == Status::Failed && !log_fresh && can_go_direct {
+    if !direct_only && status == Status::Failed && !log_fresh && can_go_direct {
         match direct_build(
             project,
             opts,
@@ -328,13 +1119,15 @@ pub async fn build_with(
             None,
             !project.config.stop_on_error,
             &tree,
+            false,
         )
         .await
         {
-            Ok((s, log)) => {
-                status = s;
-                direct_log = log;
+            Ok(res) => {
+                status = res.status;
+                direct_log = res.log;
                 fell_back = true;
+                ran_latexmk = false;
             }
             Err(e) => eprintln!("lemmata: building without latexmk failed too: {e}"),
         }
@@ -342,16 +1135,28 @@ pub async fn build_with(
 
     let duration_ms = started.elapsed().as_millis() as u64;
     if status == Status::Cancelled {
+        running_guard.finish_cancelled();
+        let last_good = last_good_pdf(project);
+        let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
+        let freshness = if last_good.is_some() {
+            PdfFreshness::Stale
+        } else {
+            PdfFreshness::None
+        };
         return Ok(Outcome {
             status,
             duration_ms,
             pdf: None,
+            pdf_freshness: freshness,
+            last_good_pdf: last_good,
+            last_good_synctex: last_st,
             diagnostics: Vec::new(),
             latexmk_failed: false,
         });
     }
     if status == Status::Timeout {
-        let mut d = read_log(project);
+        running_guard.finish_failed();
+        let mut d = read_log_with(project, None, Some(started_at));
         d.insert(
             0,
             Diagnostic {
@@ -361,18 +1166,30 @@ pub async fn build_with(
                 line: None,
                 message: format!(
                     "The build took longer than {} seconds and was stopped.",
-                    project.config.timeout_secs
+                    limit.as_secs()
                 ),
                 hint: Some(
                     "Try Fast mode in the Recompile menu, or look for an endless loop in a macro. You can change the limit with timeout_secs in lemmata.toml.".into(),
                 ),
                 fix: None,
+                secondary: false,
             },
         );
+        let last_good = last_good_pdf(project);
+        let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
+        let freshness = if last_good.is_some() {
+            remove_stale_primary_outputs(project);
+            PdfFreshness::Stale
+        } else {
+            PdfFreshness::None
+        };
         return Ok(Outcome {
             status,
             duration_ms,
             pdf: None,
+            pdf_freshness: freshness,
+            last_good_pdf: last_good,
+            last_good_synctex: last_st,
             diagnostics: d,
             latexmk_failed: false,
         });
@@ -380,28 +1197,16 @@ pub async fn build_with(
 
     let pdf = project.pdf_path();
     let fresh = written_since(&pdf, started_at);
-    let mut diagnostics = read_log_with(project, direct_log);
-    merge_blg_with_tree(project, &mut diagnostics, started_at, &tree);
-    // Files in the build folder (.bbl, .aux) aren't something the user can edit.
-    let outdir = project.config.outdir.trim_start_matches("./");
-    for d in &mut diagnostics {
-        if d.file
-            .as_deref()
-            .is_some_and(|f| Path::new(f.trim_start_matches("./")).starts_with(outdir))
-        {
-            d.file = None;
-            d.line = None;
-        }
-        if let (lemmata_log::Kind::MissingFile { name }, Some(installer)) =
-            (&d.kind, opts.installer)
-        {
-            d.fix = lemmata_pkgmap::fix_for(name, installer).map(|f| lemmata_log::Fix {
-                explanation: f.explanation,
-                command: f.command,
-                package: None,
-            });
-        }
-    }
+    let mut diagnostics = read_log_with(project, direct_log, Some(started_at));
+    post_process_diagnostics(
+        project,
+        &mut diagnostics,
+        started_at,
+        &tree,
+        opts.installer,
+        had_shell_escape,
+        false,
+    );
 
     if fell_back {
         let tail = tail_of(
@@ -418,10 +1223,6 @@ pub async fn build_with(
         diagnostics.push(note);
     }
 
-    if !project.trusted {
-        diagnostics.extend(restricted_notes(project));
-    }
-
     // Failed without a single error in the log: latexmk never got to TeX.
     if status == Status::Failed
         && !diagnostics
@@ -435,8 +1236,11 @@ pub async fn build_with(
         diagnostics.insert(0, lemmata_log::launcher::launcher_failure(&tail));
     }
 
-    if status == Status::Success && fresh {
-        mark_ok_with_tree(project, started_at, &files, &tree);
+    let pdf_valid = is_valid_pdf(&pdf);
+    let (out_pdf, pdf_freshness) = if status == Status::Success && fresh && pdf_valid {
+        running_guard.finish_success();
+        preserve_last_good_copy(project);
+        mark_ok_with_tree(project, started_at, &files, &tree, ran_latexmk);
         if fmt_failed {
             format::reject(project);
         }
@@ -445,12 +1249,32 @@ pub async fn build_with(
         {
             format::spawn_with_tree(project.clone(), e, path_env(opts), limit, &tree);
         }
-    }
+        (Some(pdf), PdfFreshness::Fresh)
+    } else if status == Status::Failed && fresh && pdf_valid {
+        running_guard.finish_failed();
+        (Some(pdf), PdfFreshness::PartialWithErrors)
+    } else {
+        running_guard.finish_failed();
+        let freshness = if last_good_pdf(project).is_some() {
+            if status != Status::Success || !pdf_valid {
+                remove_stale_primary_outputs(project);
+            }
+            PdfFreshness::Stale
+        } else {
+            PdfFreshness::None
+        };
+        (None, freshness)
+    };
 
+    let last_good = last_good_pdf(project);
+    let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
     Ok(Outcome {
         status,
         duration_ms,
-        pdf: fresh.then_some(pdf),
+        pdf: out_pdf,
+        pdf_freshness,
+        last_good_pdf: last_good,
+        last_good_synctex: last_st,
         diagnostics,
         latexmk_failed: fell_back,
     })
@@ -525,8 +1349,14 @@ pub(crate) fn outdir_leaves_project(project: &Project) -> bool {
     false
 }
 
+fn has_project_latexmkrc(project: &Project) -> bool {
+    let mut cfg = project.config.clone();
+    cfg.shell_escape = false;
+    lemmata_project::runs_programs(&project.root, &cfg)
+}
+
 /// What a build of a project the user hasn't trusted leaves out, said once per build.
-fn restricted_notes(project: &Project) -> Vec<Diagnostic> {
+fn restricted_notes(project: &Project, had_shell_escape: bool) -> Vec<Diagnostic> {
     let note = |message: &str| Diagnostic {
         severity: lemmata_log::Severity::Info,
         kind: lemmata_log::Kind::Other,
@@ -535,9 +1365,15 @@ fn restricted_notes(project: &Project) -> Vec<Diagnostic> {
         message: message.into(),
         hint: Some("Trust the project in its settings if you know where it comes from.".into()),
         fix: None,
+        secondary: false,
     };
     let mut notes = Vec::new();
-    if lemmata_project::runs_programs(&project.root, &lemmata_project::Config::default()) {
+    if had_shell_escape {
+        notes.push(note(
+            "This project asks for shell escape, which can run external programs, so restricted builds keep it turned off.",
+        ));
+    }
+    if has_project_latexmkrc(project) {
         notes.push(note(
             "This project has a latexmkrc, which can run programs, so restricted builds leave it out.",
         ));
@@ -558,6 +1394,99 @@ fn restricted_notes(project: &Project) -> Vec<Diagnostic> {
     notes
 }
 
+fn format_did_you_mean(suggestions: &[&str]) -> String {
+    let shown: Vec<String> = suggestions
+        .iter()
+        .take(3)
+        .map(|s| format!("`{s}`"))
+        .collect();
+    match shown.as_slice() {
+        [] => String::new(),
+        [a] => format!("Did you mean {a}?"),
+        [a, b] => format!("Did you mean {a} or {b}?"),
+        [a, b, c, ..] => format!("Did you mean {a}, {b}, or {c}?"),
+    }
+}
+
+/// Runs shared diagnostic post-processing (`.blg` merge, outdir stripping, `pkgmap` install fix
+/// or `suggest_similar` typo hints, Tectonic bundle hints, `restricted_notes`, and cascade
+/// collapsing). Shared by `build_with`, `tectonic::build`, and `cached_outcome_with` (`BUG-046`).
+pub(crate) fn post_process_diagnostics(
+    project: &Project,
+    diagnostics: &mut Vec<Diagnostic>,
+    started_at: SystemTime,
+    tree: &[lemmata_project::Entry],
+    installer: Option<lemmata_pkgmap::Installer<'_>>,
+    had_shell_escape: bool,
+    tectonic: bool,
+) {
+    merge_blg_with_tree(project, diagnostics, started_at, tree);
+    finalize_diagnostics(project, diagnostics, installer, had_shell_escape, tectonic);
+}
+
+/// Runs diagnostic refinement after `.blg` merging (and any engine-specific stderr diagnostics):
+/// strips build-folder paths, attaches `pkgmap` fixes or `suggest_similar` typo hints, applies
+/// Tectonic bundle hints, appends untrusted `restricted_notes`, and collapses cascade errors.
+pub(crate) fn finalize_diagnostics(
+    project: &Project,
+    diagnostics: &mut Vec<Diagnostic>,
+    installer: Option<lemmata_pkgmap::Installer<'_>>,
+    had_shell_escape: bool,
+    tectonic: bool,
+) {
+    // Files in the build folder (.bbl, .aux) aren't something the user can edit.
+    let norm_rel = |s: &str| {
+        let mut norm = s.replace('\\', "/");
+        while let Some(rest) = norm.strip_prefix("./") {
+            norm = rest.to_string();
+        }
+        norm
+    };
+    let outdir = norm_rel(&project.config.outdir)
+        .trim_end_matches('/')
+        .to_string();
+    for d in diagnostics.iter_mut() {
+        if d.file.as_deref().is_some_and(|f| {
+            let nf = norm_rel(f);
+            !outdir.is_empty()
+                && (nf == outdir || nf.strip_prefix(&outdir).is_some_and(|r| r.starts_with('/')))
+        }) {
+            d.file = None;
+            d.line = None;
+        }
+        if let lemmata_log::Kind::MissingFile { name } = &d.kind {
+            if lemmata_pkgmap::lookup(name).is_some() {
+                if !tectonic
+                    && let Some(installer) = installer
+                    && let Some(f) = lemmata_pkgmap::fix_for(name, installer)
+                {
+                    d.fix = Some(lemmata_log::Fix {
+                        explanation: f.explanation,
+                        command: f.command,
+                        package: None,
+                        action: None,
+                    });
+                }
+            } else {
+                let similar = lemmata_pkgmap::suggest_similar(name);
+                if !similar.is_empty() {
+                    d.hint = Some(format!(
+                        "{} Check the spelling of `{name}`.",
+                        format_did_you_mean(&similar)
+                    ));
+                }
+            }
+        }
+    }
+    if tectonic {
+        crate::tectonic::refine_tectonic_diagnostics(diagnostics);
+    }
+    if !project.trusted {
+        diagnostics.extend(restricted_notes(project, had_shell_escape));
+    }
+    lemmata_log::mark_cascades(diagnostics);
+}
+
 /// The result of the last good build again, when nothing changed since; `tree` and `files`
 /// (its `files_hash_with_tree`) are what this build reads.
 pub(crate) fn cached_outcome_with(
@@ -565,31 +1494,42 @@ pub(crate) fn cached_outcome_with(
     started: Instant,
     tree: &[lemmata_project::Entry],
     files: &str,
+    installer: Option<lemmata_pkgmap::Installer<'_>>,
+    had_shell_escape: bool,
+    tectonic: bool,
 ) -> Option<Outcome> {
     if !up_to_date_hashed(project, tree, files) {
         return None;
     }
-    let outdir = project.config.outdir.trim_start_matches("./").to_string();
+    let stamp_time = std::fs::metadata(project.outdir_abs().join(OK_STAMP))
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut diagnostics = read_log(project);
-    for d in &mut diagnostics {
-        if d.file
-            .as_deref()
-            .is_some_and(|f| Path::new(f.trim_start_matches("./")).starts_with(&outdir))
-        {
-            d.file = None;
-            d.line = None;
-        }
-    }
+    post_process_diagnostics(
+        project,
+        &mut diagnostics,
+        stamp_time,
+        tree,
+        installer,
+        had_shell_escape,
+        tectonic,
+    );
+    let last_good = last_good_pdf(project);
+    let last_st = last_good.as_ref().and_then(|_| last_good_synctex(project));
     Some(Outcome {
         status: Status::Success,
         duration_ms: started.elapsed().as_millis() as u64,
         pdf: None,
+        pdf_freshness: PdfFreshness::Fresh,
+        last_good_pdf: last_good,
+        last_good_synctex: last_st,
         diagnostics,
         latexmk_failed: false,
     })
 }
 
 /// The bibliography tool's own log explains what the main log can't.
+#[cfg(test)]
 pub(crate) fn merge_blg(
     project: &Project,
     diagnostics: &mut Vec<Diagnostic>,
@@ -607,10 +1547,15 @@ pub(crate) fn merge_blg_with_tree(
 ) {
     let blg_path = out_file(project, "blg");
     // The tool is rightly skipped when its input is unchanged: its log from the last run still holds.
-    let biber = project.config.bib == lemmata_project::Bib::Biber;
+    let resolved = resolve_bib_backend(project);
+    let expected_fp = match resolved {
+        ResolvedBib::Biber => bib_fingerprint_with_tree(project, true, tree),
+        ResolvedBib::Bibtex => bib_fingerprint_with_tree(project, false, tree),
+        ResolvedBib::None => None,
+    };
     let blg_ok = written_since(&blg_path, started_at)
         || (blg_path.is_file()
-            && bib_fingerprint_with_tree(project, biber, tree).is_some_and(|fp| {
+            && expected_fp.is_some_and(|fp| {
                 std::fs::read_to_string(out_file(project, "lemmata-bib")).is_ok_and(|s| s == fp)
             }));
     if blg_ok && let Ok(bytes) = lemmata_env::fs::read(&blg_path) {
@@ -704,22 +1649,100 @@ pub(crate) fn read_tail(path: &Path, n: u64) -> Vec<u8> {
     out
 }
 
+/// Normalized `.fls` `INPUT` paths from the current build so `lemmata_log::parse_with_inputs`
+/// validates pushed `FileStack` entries instead of getting fooled by stray parens in logs (`BD-7`).
+///
+/// When `since` is `Some`, ignores stale `.fls` files written before that build started so an
+/// earlier build's file list never masks newly added `.tex` files after an early failure/timeout.
+pub(crate) fn fls_inputs_since(
+    project: &Project,
+    since: Option<SystemTime>,
+) -> Option<HashSet<String>> {
+    // Tectonic does not write `.fls` files; any leftover `.fls` belongs to another engine.
+    if project.config.engine == lemmata_project::Engine::Tectonic {
+        return None;
+    }
+    let fls_path = out_file(project, "fls");
+    if let Some(started) = since
+        && !written_since(&fls_path, started)
+    {
+        return None;
+    }
+    let bytes = read_capped(&fls_path, LOG_CAP);
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let pwd = text
+        .lines()
+        .find_map(|l| l.strip_prefix("PWD "))
+        .map(|s| s.trim().replace('\\', "/"))
+        .map(|s| s.trim_end_matches('/').to_string());
+    let root_norm = project
+        .root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let mut out = HashSet::new();
+    for raw in text.lines().filter_map(|l| l.strip_prefix("INPUT ")) {
+        let norm = raw.trim().replace('\\', "/");
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(pwd) = &pwd {
+            if let Some(rel) = norm
+                .strip_prefix(pwd.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+            {
+                out.insert(rel.to_string());
+            } else if !Path::new(&norm).is_absolute() {
+                let stripped = norm.trim_start_matches("./");
+                if !stripped.is_empty() {
+                    out.insert(format!("{pwd}/{stripped}"));
+                }
+            }
+        }
+        if !root_norm.is_empty()
+            && let Some(rel) = norm
+                .strip_prefix(root_norm.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+        {
+            out.insert(rel.to_string());
+        }
+        out.insert(norm);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn fls_inputs(project: &Project) -> Option<HashSet<String>> {
+    fls_inputs_since(project, None)
+}
+
 /// The diagnostics in the main log. A run from the precompiled preamble didn't read the preamble,
 /// so what it said then comes from the log of the run that made the format.
 pub(crate) fn read_log(project: &Project) -> Vec<Diagnostic> {
-    read_log_with(project, None)
+    read_log_with(project, None, None)
 }
 
-fn read_log_with(project: &Project, cached_log: Option<String>) -> Vec<Diagnostic> {
+fn read_log_with(
+    project: &Project,
+    cached_log: Option<String>,
+    since: Option<SystemTime>,
+) -> Vec<Diagnostic> {
     let mut log = cached_log.unwrap_or_else(|| {
         String::from_utf8_lossy(&read_capped(&project.log_path(), LOG_CAP)).into_owned()
     });
     if project.config.engine == lemmata_project::Engine::Tectonic {
         log = crate::tectonic::normalize_log(&log);
     }
-    let mut d = lemmata_log::parse(&log);
+    let known = fls_inputs_since(project, since);
+    let outdir = project.config.outdir.trim_start_matches("./");
+    let mut d = lemmata_log::parse_with_inputs(&log, known.as_ref(), Some(outdir));
     if format::was_used(&log) {
-        let mut pre = lemmata_log::parse(&format::preamble_log(project));
+        let mut pre =
+            lemmata_log::parse_with_inputs(&format::preamble_log(project), None, Some(outdir));
         pre.retain(|x| !d.contains(x));
         pre.append(&mut d);
         d = pre;
@@ -738,22 +1761,55 @@ pub(crate) fn written_since(path: &Path, started_at: SystemTime) -> bool {
         .is_ok_and(|t| t + MTIME_SLACK >= started_at)
 }
 
-/// Puts the TeX and Perl folders first on PATH.
+/// Puts the TeX and Perl folders first on PATH (and appends detected helper folders).
 fn set_path(cmd: &mut Command, opts: &BuildOptions<'_>) {
     if let Some(p) = path_env(opts) {
         cmd.env("PATH", p);
     }
 }
 
-/// PATH with the TeX and Perl folders first, if either is known.
+/// Appends detected helper folders (`vendor_perl`, `~/.local/bin`, Python Scripts/framework bins)
+/// onto host PATH for tools such as Tectonic that don't have a TeX `bin_dir`.
+pub(crate) fn set_helper_path(cmd: &mut Command) {
+    let helpers = crate::detect::helper_dirs();
+    if !helpers.is_empty()
+        && let Some(p) = prepend_paths(&[], &helpers)
+    {
+        cmd.env("PATH", p);
+    }
+}
+
+/// PATH with the TeX and Perl folders first, host PATH next, and extra helper folders last.
 fn path_env(opts: &BuildOptions<'_>) -> Option<OsString> {
     let mut path_dirs: Vec<&Path> = Vec::new();
     path_dirs.extend(opts.bin_dir);
     path_dirs.extend(opts.perl_dir);
-    if path_dirs.is_empty() {
+    let helpers = crate::detect::helper_dirs();
+    if path_dirs.is_empty() && helpers.is_empty() {
         return None;
     }
-    prepend_paths(&path_dirs)
+    prepend_paths(&path_dirs, &helpers)
+}
+
+fn attach_tree_guard(child: &tokio::process::Child) -> Option<lemmata_env::proc::TreeGuard> {
+    #[cfg(unix)]
+    {
+        child.id().map(lemmata_env::proc::TreeGuard::from_pid)
+    }
+    #[cfg(windows)]
+    {
+        let h = child.raw_handle()?;
+        let job = lemmata_env::proc::JobHandle::new().ok()?;
+        // SAFETY: `child` is a live `tokio::process::Child` whose handle remains open until
+        // `child` is awaited/dropped.
+        unsafe { job.assign_raw(h) }.ok()?;
+        Some(lemmata_env::proc::TreeGuard::from_job(job))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child;
+        None
+    }
 }
 
 /// Runs one command to the end, killing it and its children on timeout or
@@ -776,8 +1832,7 @@ pub(crate) async fn run_step(
         cmd.env("PATH", p);
     }
     cmd.kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    lemmata_env::proc::isolate(cmd.as_std_mut());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let program = Path::new(cmd.as_std().get_program())
@@ -787,17 +1842,23 @@ pub(crate) async fn run_step(
         Ok(c) => c,
         Err(e) => return Err(Error::SpawnTool(program, e)),
     };
+    let mut guard = attach_tree_guard(&child);
     Ok(Some(tokio::select! {
-        res = child.wait() => match res {
-            Ok(s) if s.success() => Status::Success,
-            _ => Status::Failed,
-        },
+        res = child.wait() => {
+            if let Some(g) = guard.as_mut() {
+                g.disarm();
+            }
+            match res {
+                Ok(s) if s.success() => Status::Success,
+                _ => Status::Failed,
+            }
+        }
         _ = tokio::time::sleep(limit) => {
-            stop(&mut child).await;
+            stop(&mut child, guard.as_mut()).await;
             Status::Timeout
         }
         _ = cancel => {
-            stop(&mut child).await;
+            stop(&mut child, guard.as_mut()).await;
             Status::Cancelled
         }
     }))
@@ -817,13 +1878,33 @@ fn tool(opts: &BuildOptions<'_>, name: &str) -> Option<PathBuf> {
     }
 }
 
-/// biber and bibtex can live elsewhere than the engine (Arch puts biber in
-/// vendor_perl): the TeX folder, the Perl folder, then PATH.
-fn helper(opts: &BuildOptions<'_>, name: &str) -> Option<PathBuf> {
+fn helper_with(
+    opts: &BuildOptions<'_>,
+    name: &str,
+    path_lookup: impl Fn(&str) -> Option<PathBuf>,
+    helpers: &[PathBuf],
+) -> Option<PathBuf> {
     opts.bin_dir
         .and_then(|d| in_dir(d, name))
         .or_else(|| opts.perl_dir.and_then(|d| in_dir(d, name)))
-        .or_else(|| which::which(name).ok())
+        .or_else(|| path_lookup(name))
+        .or_else(|| helpers.iter().find_map(|d| in_dir(d, name)))
+}
+
+/// biber, bibtex, makeindex, and makeglossaries can live elsewhere than the engine (Arch puts
+/// biber in vendor_perl): the TeX folder, the Perl folder, PATH, then detected helper folders.
+fn helper(opts: &BuildOptions<'_>, name: &str) -> Option<PathBuf> {
+    let helpers = crate::detect::helper_dirs();
+    helper_with(opts, name, |n| which::which(n).ok(), &helpers)
+}
+
+fn glossary_tool_with(
+    opts: &BuildOptions<'_>,
+    path_lookup: impl Fn(&str) -> Option<PathBuf>,
+    helpers: &[PathBuf],
+) -> Option<PathBuf> {
+    helper_with(opts, "makeglossaries-lite", &path_lookup, helpers)
+        .or_else(|| helper_with(opts, "makeglossaries", &path_lookup, helpers))
 }
 
 const MAX_PASSES: usize = 5;
@@ -831,6 +1912,10 @@ const MAX_PASSES: usize = 5;
 /// Written into the build folder after a successful build, holding the main
 /// file. Its presence means the folder is in a state the direct build can continue from.
 pub(crate) const OK_STAMP: &str = ".lemmata-ok";
+
+/// Transient marker written while a build is in progress (`BD-3`), replacing premature deletion
+/// of [`OK_STAMP`] before spawn.
+pub(crate) const RUNNING_STAMP: &str = ".lemmata-running";
 
 /// Beside `OK_STAMP`: a hash of every project file's path and bytes when the last good build
 /// began. Content, not times: an autosave just before a build is in it, an edit during it isn't,
@@ -915,11 +2000,151 @@ pub(crate) fn files_hash_with_tree(
     format!("{:x}", h.finish())
 }
 
+fn main_stem(project: &Project) -> String {
+    project
+        .main
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "main".into())
+}
+
+/// Extracts all 4th braced arguments (`<out>` extensions) from `\@newglossary{name}{log}{in}{out}`
+/// entries on `line`.
+fn newglossary_outs(line: &str) -> Vec<&str> {
+    let mut outs = Vec::new();
+    for (pos, _) in line.match_indices("\\@newglossary") {
+        let mut rest = &line[pos + "\\@newglossary".len()..];
+        let mut out_arg = None;
+        for i in 0..4 {
+            let Some((arg, tail)) = take_balanced(rest, '{', '}') else {
+                out_arg = None;
+                break;
+            };
+            if i == 3 {
+                out_arg = Some(arg.trim());
+            }
+            rest = tail;
+        }
+        if let Some(arg) = out_arg {
+            outs.push(arg);
+        }
+    }
+    outs
+}
+
+/// True when the backslash at byte offset `pos` in `s` starts a real control sequence (even
+/// number of preceding backslashes, so `\\newglossary` is a line break + text, not a command).
+fn is_real_command_at(s: &str, pos: usize) -> bool {
+    s.as_bytes()[..pos]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 0
+}
+
+/// Returns `true` when the project uses custom index/glossary machinery that `direct_build`
+/// leaves to `latexmk`: custom `\@newglossary` outputs beyond `glo`/`acn`, `.xdy` (xindy),
+/// multiple `.idx` files, or index/glossary files whose stem does not match `<main_stem>` (`BD-2`).
+pub(crate) fn needs_latexmk_for_indices(project: &Project) -> bool {
+    let outdir = project.outdir_abs();
+    let stem = main_stem(project);
+    let mut idx_count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&outdir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            let ext_lower = ext.to_ascii_lowercase();
+            if ext_lower == "xdy" {
+                return true;
+            }
+            if matches!(ext_lower.as_str(), "idx" | "nlo" | "glo" | "acn") {
+                if ext_lower == "idx" {
+                    idx_count += 1;
+                    if idx_count > 1 {
+                        return true;
+                    }
+                }
+                let file_stem = p.file_stem().map(|s| s.to_string_lossy());
+                if file_stem.as_deref() != Some(stem.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(aux) = lemmata_env::fs::read_text(out_file(project, "aux")) {
+        for line in aux.lines() {
+            if newglossary_outs(line)
+                .into_iter()
+                .any(|out_ext| !matches!(out_ext, "glo" | "acn"))
+            {
+                return true;
+            }
+            if line.match_indices("\\@istfilename").any(|(pos, _)| {
+                take_balanced(&line[pos + "\\@istfilename".len()..], '{', '}')
+                    .is_some_and(|(ist, _)| ist.trim().to_ascii_lowercase().ends_with(".xdy"))
+            }) {
+                return true;
+            }
+        }
+    }
+    if let Ok(text) = lemmata_env::fs::read_project_text(
+        &project.root,
+        project.trusted,
+        &project.main,
+        lemmata_env::fs::TEXT_LIMIT,
+    ) {
+        let mut scanner = lemmata_project::CodeScanner::default();
+        for line in text.lines() {
+            let code = scanner.mask_line(line);
+            let s = code.as_ref();
+            // `\makegloss` (the old `gloss` package, not `\makeglossaries`) or `\newglossary`
+            // (custom glossary, not `\newglossaryentry`) or named multi-index `\makeindex[name=...]`.
+            let has_cmd = |cmd: &str| {
+                s.match_indices(cmd).any(|(pos, _)| {
+                    if !is_real_command_at(s, pos) {
+                        return false;
+                    }
+                    let after = &s[pos + cmd.len()..];
+                    !after
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                })
+            };
+            if has_cmd("\\makegloss") || has_cmd("\\newglossary") {
+                return true;
+            }
+            if s.match_indices("\\makeindex").any(|(pos, _)| {
+                is_real_command_at(s, pos)
+                    && take_balanced(&s[pos + "\\makeindex".len()..], '[', ']').is_some_and(
+                        |(opts, _)| {
+                            opts.split(',').any(|part| {
+                                part.trim_start()
+                                    .strip_prefix("name")
+                                    .is_some_and(|r| r.trim_start().starts_with('='))
+                            })
+                        },
+                    )
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the engine can be run directly instead of latexmk: the last build here
 /// succeeded, and nothing configures steps that only latexmk runs.
 fn warm_ok_with_tree(project: &Project, tree: &[lemmata_project::Entry]) -> bool {
     let outdir = project.outdir_abs();
     let main = project.main.to_string_lossy();
+    if outdir.join(RUNNING_STAMP).exists() {
+        return false;
+    }
     if !std::fs::read_to_string(outdir.join(OK_STAMP)).is_ok_and(|s| s == main) {
         return false;
     }
@@ -927,40 +2152,10 @@ fn warm_ok_with_tree(project: &Project, tree: &[lemmata_project::Entry]) -> bool
     if !changed_since_with_tree(project, &outdir.join(OK_STAMP), tree) {
         return false;
     }
-    let rcs = [
-        project.root.join("latexmkrc"),
-        project.root.join(".latexmkrc"),
-    ]
-    .into_iter()
-    .chain(user_rcs());
-    if rcs.into_iter().any(|p| p.exists()) {
+    if has_project_latexmkrc(project) || user_rcs().into_iter().any(|p| p.exists()) {
         return false;
     }
-    // Index and glossary files need makeindex or makeglossaries, which only latexmk runs — also
-    // check the main source in case `\makeindex`/`\makeglossaries` was just added before any
-    // `.idx`/`.glo` has been written.
-    let needs_tools = std::fs::read_dir(&outdir).is_ok_and(|d| {
-        d.flatten().any(|e| {
-            e.path()
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| ["idx", "glo", "nlo", "acn", "ist", "xdy"].contains(&x))
-        })
-    }) || lemmata_env::fs::read_text(project.main_abs()).is_ok_and(|text| {
-        let mut scanner = lemmata_project::CodeScanner::default();
-        text.lines().any(|line| {
-            let code = scanner.mask_line(line);
-            [
-                "\\makeindex",
-                "\\makeglossaries",
-                "\\makenomenclature",
-                "\\makegloss",
-            ]
-            .iter()
-            .any(|cmd| code.contains(cmd))
-        })
-    });
-    !needs_tools
+    !needs_latexmk_for_indices(project)
 }
 
 /// The last build succeeded, its PDF and log are there, and every project file is as it was when it began.
@@ -973,21 +2168,25 @@ pub fn up_to_date(project: &Project) -> bool {
 
 pub fn up_to_date_with_tree(project: &Project, entries: &[lemmata_project::Entry]) -> bool {
     // The cheap checks first: the hash reads every project file.
-    let stamp = project.outdir_abs().join(OK_STAMP);
+    let outdir = project.outdir_abs();
+    let stamp = outdir.join(OK_STAMP);
     let main = project.main.to_string_lossy();
-    std::fs::read_to_string(&stamp).is_ok_and(|s| s == main)
+    !outdir.join(RUNNING_STAMP).exists()
+        && std::fs::read_to_string(&stamp).is_ok_and(|s| s == main)
         && project.pdf_path().is_file()
         && project.log_path().is_file()
         && up_to_date_hashed(project, entries, &files_hash_with_tree(project, entries))
 }
 
 fn up_to_date_hashed(project: &Project, entries: &[lemmata_project::Entry], files: &str) -> bool {
-    let stamp = project.outdir_abs().join(OK_STAMP);
+    let outdir = project.outdir_abs();
+    let stamp = outdir.join(OK_STAMP);
     let main = project.main.to_string_lossy();
-    std::fs::read_to_string(&stamp).is_ok_and(|s| s == main)
+    !outdir.join(RUNNING_STAMP).exists()
+        && std::fs::read_to_string(&stamp).is_ok_and(|s| s == main)
         && project.pdf_path().is_file()
         && project.log_path().is_file()
-        && std::fs::read_to_string(project.outdir_abs().join(FILES_STAMP)).is_ok_and(|s| s == files)
+        && std::fs::read_to_string(outdir.join(FILES_STAMP)).is_ok_and(|s| s == files)
         && !others_changed(project, entries, &stamp)
 }
 
@@ -1077,9 +2276,10 @@ fn changed_since_with_tree(
 
 /// Records a successful build, and what the bibliography tool read, so the next one can go direct without running it again.
 /// `files` is `files_hash` from when the build began.
+#[cfg(test)]
 pub(crate) fn mark_ok(project: &Project, started_at: SystemTime, files: &str) {
     let tree = lemmata_project::tree(&project.root, &project.config.outdir);
-    mark_ok_with_tree(project, started_at, files, &tree);
+    mark_ok_with_tree(project, started_at, files, &tree, false);
 }
 
 pub(crate) fn mark_ok_with_tree(
@@ -1087,25 +2287,33 @@ pub(crate) fn mark_ok_with_tree(
     started_at: SystemTime,
     files: &str,
     tree: &[lemmata_project::Entry],
+    stamp_indices: bool,
 ) {
-    let biber = project.config.bib == lemmata_project::Bib::Biber;
     // A .bib saved while the build ran was maybe not what the tool read: then it runs next time.
     let bib_edited = bib_files_with_tree(tree).iter().any(|e| {
         std::fs::metadata(project.root.join(&e.path))
             .and_then(|m| m.modified())
             .is_ok_and(|t| t + MTIME_SLACK >= started_at)
     });
-    match bib_fingerprint_with_tree(project, biber, tree) {
+    let bib_fp = match resolve_bib_backend(project) {
+        ResolvedBib::Biber => bib_fingerprint_with_tree(project, true, tree),
+        ResolvedBib::Bibtex => bib_fingerprint_with_tree(project, false, tree),
+        ResolvedBib::None => None,
+    };
+    match bib_fp {
         Some(fp) if !bib_edited => {
-            let _ = std::fs::write(out_file(project, "lemmata-bib"), fp);
+            let _ = write_build_file(&out_file(project, "lemmata-bib"), fp);
         }
         _ => {
             let _ = std::fs::remove_file(out_file(project, "lemmata-bib"));
         }
     }
+    if stamp_indices {
+        stamp_index_fingerprints_since(project, started_at);
+    }
     let stamp = project.outdir_abs().join(OK_STAMP);
-    let _ = std::fs::write(&stamp, project.main.to_string_lossy().as_bytes());
-    let _ = std::fs::write(project.outdir_abs().join(FILES_STAMP), files);
+    let _ = write_build_file(&stamp, project.main.to_string_lossy().as_bytes());
+    let _ = write_build_file(&project.outdir_abs().join(FILES_STAMP), files);
     // Dated when the build began: a file saved while it ran was maybe not read, so it still counts as changed.
     let _ = std::fs::File::options()
         .write(true)
@@ -1151,11 +2359,30 @@ pub(crate) fn pass_args(
         args.push("-halt-on-error".into());
     }
     if miktex {
-        args.push("--enable-installer".into());
+        // MiKTeX ignores Kpathsea env vars (`max_print_line`, `TEXMF_OUTPUT_DIRECTORY`, `EGM-B2`)
+        // and requires explicit CLI flags to prevent log wrapping and interactive installer prompts.
+        args.push("--max-print-line=10000".into());
+        args.push(
+            if project.trusted {
+                "--enable-installer"
+            } else {
+                "--disable-installer"
+            }
+            .into(),
+        );
+        args.push(format!("--output-directory={outdir}"));
+    } else {
+        args.push(format!("-output-directory={outdir}"));
     }
-    args.push(format!("-output-directory={outdir}"));
     let main = main_arg(&project.main).to_string_lossy().replace('\\', "/");
-    let pretex = pretex(project);
+    // When running from a precompiled `.fmt`, `draft` was already baked into the format shim
+    // (and `shell_escape` / `include_only` are excluded by `format::eligible`), so pass `main`
+    // directly for `mylatexformat` to skip the preamble cleanly (`BD-4`).
+    let pretex = if fmt.is_some() {
+        String::new()
+    } else {
+        pretex(project)
+    };
     if pretex.is_empty() || main_has_tex_active_chars(&project.main) {
         args.push(main);
     } else {
@@ -1174,9 +2401,17 @@ pub(crate) fn texformats(fmt: &str) -> OsString {
     std::env::join_paths([dir, Path::new("")]).unwrap_or_default()
 }
 
+struct DirectOutcome {
+    status: Status,
+    log: Option<String>,
+    needs_latexmk: bool,
+}
+
 /// The part of latexmk that matters, without latexmk: run the engine, run
-/// biber or bibtex once when citations need it, and run the engine again
-/// while the log asks for another pass. Returns the status of the last run.
+/// biber or bibtex once when citations need it, run fingerprinted makeindex /
+/// makeglossaries-lite for standard index/glossary files when trusted (`BD-2`),
+/// and run the engine again while the log asks for another pass.
+#[allow(clippy::too_many_arguments)]
 async fn direct_build(
     project: &Project,
     opts: &BuildOptions<'_>,
@@ -1186,12 +2421,15 @@ async fn direct_build(
     // On past a pass that reported errors, as latexmk -f does.
     keep_going: bool,
     tree: &[lemmata_project::Entry],
-) -> Result<(Status, Option<String>), Error> {
+    // When true, bail out after pass 0 if custom glossaries / `.xdy` / multi-`.idx` appear.
+    allow_latexmk_bailout: bool,
+) -> Result<DirectOutcome, Error> {
     let engine = project.config.engine.binary();
     let engine_path = tool(opts, engine)
         .ok_or_else(|| Error::SpawnTool(engine.into(), std::io::Error::other("not found")))?;
     let deadline = Instant::now() + limit;
     let mut bib_checked = false;
+    let mut index_attempted = IndexAttempted::default();
     let mut status = Status::Failed;
     let mut failed = false;
     let mut last_log = None;
@@ -1215,6 +2453,7 @@ async fn direct_build(
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         set_path(&mut cmd, opts);
+        set_tex_env(&mut cmd, project);
         status = run_step(
             cmd,
             deadline.saturating_duration_since(Instant::now()),
@@ -1226,7 +2465,11 @@ async fn direct_build(
         if status == Status::Failed && keep_going && wrote_log {
             failed = true;
         } else if status != Status::Success {
-            return Ok((status, None));
+            return Ok(DirectOutcome {
+                status,
+                log: None,
+                needs_latexmk: false,
+            });
         }
 
         let log =
@@ -1240,6 +2483,16 @@ async fn direct_build(
         .iter()
         .any(|m| log.contains(m));
         last_log = Some(log);
+
+        // If pass 0 newly introduced custom glossaries (beyond glo/acn), `.xdy`, or multiple
+        // `.idx` files while `latexmk` is available, hand off to `latexmk` (`BD-2`).
+        if pass == 0 && allow_latexmk_bailout && needs_latexmk_for_indices(project) {
+            return Ok(DirectOutcome {
+                status: Status::Failed,
+                log: None,
+                needs_latexmk: true,
+            });
+        }
 
         // The bibliography tool runs at most once, and only when what it reads has changed.
         // A contents list that changed in this pass needs another one to print it.
@@ -1255,8 +2508,35 @@ async fn direct_build(
             )
             .await?
             {
-                Bib::Stopped(s) => return Ok((s, None)),
+                Bib::Stopped(s) => {
+                    return Ok(DirectOutcome {
+                        status: s,
+                        log: None,
+                        needs_latexmk: false,
+                    });
+                }
                 // The new .bbl only matters if it differs from the one the last pass used.
+                Bib::Ran { changed } => again |= changed,
+                Bib::Skipped => {}
+            }
+        }
+        if pass < MAX_PASSES - 1 {
+            match run_indices_and_glossaries(
+                project,
+                opts,
+                deadline.saturating_duration_since(Instant::now()),
+                cancel,
+                &mut index_attempted,
+            )
+            .await?
+            {
+                Bib::Stopped(s) => {
+                    return Ok(DirectOutcome {
+                        status: s,
+                        log: None,
+                        needs_latexmk: false,
+                    });
+                }
                 Bib::Ran { changed } => again |= changed,
                 Bib::Skipped => {}
             }
@@ -1265,7 +2545,11 @@ async fn direct_build(
             break;
         }
     }
-    Ok((if failed { Status::Failed } else { status }, last_log))
+    Ok(DirectOutcome {
+        status: if failed { Status::Failed } else { status },
+        log: last_log,
+        needs_latexmk: false,
+    })
 }
 
 /// The contents, figure and table lists, which a pass writes for the next one to print.
@@ -1276,15 +2560,382 @@ fn toc_state(project: &Project) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn file_hash_prefixed(prefix: &str, paths: &[PathBuf], extra: &str) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for p in paths {
+        if let Ok(bytes) = lemmata_env::fs::read(p) {
+            any = true;
+            p.file_name().hash(&mut h);
+            bytes.hash(&mut h);
+        }
+    }
+    if !any {
+        return None;
+    }
+    extra.hash(&mut h);
+    Some(format!("{prefix}:{:x}", h.finish()))
+}
+
+fn glossary_fingerprint(project: &Project) -> Option<String> {
+    let glo = out_file(project, "glo");
+    let acn = out_file(project, "acn");
+    if !glo.is_file() && !acn.is_file() {
+        return None;
+    }
+    let ist = out_file(project, "ist");
+    let aux_meta: String = lemmata_env::fs::read_text(out_file(project, "aux"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("\\@newglossary") || l.contains("\\@istfilename"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    file_hash_prefixed("glo", &[glo, acn, ist], &aux_meta)
+}
+
+/// Records index/glossary fingerprints already attempted during a single `direct_build` so a
+/// failing or outputless run is never repeated on passes 1..MAX_PASSES unless the input changes.
+#[derive(Default)]
+struct IndexAttempted {
+    idx: Option<String>,
+    nlo: Option<String>,
+    glo: Option<String>,
+}
+
+/// Stamps index/glossary fingerprints after a successful `latexmk` build, only when the tool's
+/// output was actually written during this build (preventing false stamps for skipped/untrusted
+/// or un-run tools).
+fn stamp_index_fingerprints_since(project: &Project, started_at: SystemTime) {
+    let stamp_pair = |in_ext: &str, out_ext: &str, stamp_ext: &str| {
+        let inp = out_file(project, in_ext);
+        let outp = out_file(project, out_ext);
+        let stamp = out_file(project, stamp_ext);
+        if inp.is_file()
+            && outp.is_file()
+            && written_since(&outp, started_at)
+            && let Some(fp) = file_hash_prefixed(in_ext, std::slice::from_ref(&inp), "")
+        {
+            let _ = write_build_file(&stamp, fp);
+        } else if !inp.is_file() || !outp.is_file() {
+            let _ = std::fs::remove_file(stamp);
+        }
+    };
+    stamp_pair("idx", "ind", "lemmata-idx");
+    stamp_pair("nlo", "nls", "lemmata-nlo");
+    let glo = out_file(project, "glo");
+    let acn = out_file(project, "acn");
+    let gls = out_file(project, "gls");
+    let acr = out_file(project, "acr");
+    let glo_fresh = (!glo.is_file() || (gls.is_file() && written_since(&gls, started_at)))
+        && (!acn.is_file() || (acr.is_file() && written_since(&acr, started_at)));
+    let glo_stamp = out_file(project, "lemmata-glo");
+    if glo_fresh && let Some(fp) = glossary_fingerprint(project) {
+        let _ = write_build_file(&glo_stamp, fp);
+    } else if !glo.is_file() && !acn.is_file() {
+        let _ = std::fs::remove_file(glo_stamp);
+    }
+}
+
+/// Runs fingerprinted `makeindex` (`.idx`, `.nlo`) and `makeglossaries-lite` (fallback
+/// `makeglossaries`) for standard `.glo`/`.acn` in `direct_build`, gated strictly on
+/// `project.trusted` (`BD-2`, `EGM-B2`).
+async fn run_indices_and_glossaries(
+    project: &Project,
+    opts: &BuildOptions<'_>,
+    limit: Duration,
+    cancel: &mut oneshot::Receiver<()>,
+    attempted: &mut IndexAttempted,
+) -> Result<Bib, Error> {
+    // Strictly gated on `project.trusted`: MiKTeX ignores `openout_any=p`, and
+    // `makeglossaries-lite` runs under `texlua` (a scripting interpreter).
+    if !project.trusted {
+        return Ok(Bib::Skipped);
+    }
+    let deadline = Instant::now() + limit;
+    let stem = main_stem(project);
+    let safe_stem = if stem.starts_with('-') {
+        format!("./{stem}")
+    } else {
+        stem.clone()
+    };
+    let mut any_ran = false;
+    let mut any_changed = false;
+
+    // 1. Standard index (`<stem>.idx` -> `<stem>.ind`) via `makeindex`.
+    let idx = out_file(project, "idx");
+    if idx.is_file()
+        && let Some(fp) = file_hash_prefixed("idx", std::slice::from_ref(&idx), "")
+        && attempted.idx.as_deref() != Some(fp.as_str())
+    {
+        let ind = out_file(project, "ind");
+        let stamp = out_file(project, "lemmata-idx");
+        let up_to_date = ind.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fp);
+        if !up_to_date && let Some(bin) = helper(opts, "makeindex") {
+            attempted.idx = Some(fp.clone());
+            let before = std::fs::read(&ind).ok();
+            let mut cmd = Command::new(bin);
+            cmd.args([format!("{safe_stem}.idx")])
+                .current_dir(project.outdir_abs())
+                .env("openout_any", "p")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            set_path(&mut cmd, opts);
+            if let Ok(status) = run_step(
+                cmd,
+                deadline.saturating_duration_since(Instant::now()),
+                cancel,
+            )
+            .await
+            {
+                if let Some(s @ (Status::Cancelled | Status::Timeout)) = status {
+                    return Ok(Bib::Stopped(s));
+                }
+                any_ran = true;
+                let succeeded = matches!(status, Some(Status::Success));
+                if succeeded {
+                    let _ = write_build_file(&stamp, &fp);
+                } else {
+                    let _ = std::fs::remove_file(&stamp);
+                }
+                any_changed |= std::fs::read(&ind).ok() != before;
+            } else {
+                let _ = std::fs::remove_file(&stamp);
+            }
+        }
+    }
+
+    // 2. Nomenclature (`<stem>.nlo` -> `<stem>.nls`) via `makeindex -s nomencl.ist`.
+    let nlo = out_file(project, "nlo");
+    if nlo.is_file()
+        && let Some(fp) = file_hash_prefixed("nlo", std::slice::from_ref(&nlo), "")
+        && attempted.nlo.as_deref() != Some(fp.as_str())
+    {
+        let nls = out_file(project, "nls");
+        let stamp = out_file(project, "lemmata-nlo");
+        let up_to_date = nls.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fp);
+        if !up_to_date && let Some(bin) = helper(opts, "makeindex") {
+            attempted.nlo = Some(fp.clone());
+            let before = std::fs::read(&nls).ok();
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                format!("{safe_stem}.nlo"),
+                "-s".into(),
+                "nomencl.ist".into(),
+                "-o".into(),
+                format!("{safe_stem}.nls"),
+                "-t".into(),
+                format!("{safe_stem}.nlg"),
+            ])
+            .current_dir(project.outdir_abs())
+            .env("openout_any", "p")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            set_path(&mut cmd, opts);
+            if let Ok(status) = run_step(
+                cmd,
+                deadline.saturating_duration_since(Instant::now()),
+                cancel,
+            )
+            .await
+            {
+                if let Some(s @ (Status::Cancelled | Status::Timeout)) = status {
+                    return Ok(Bib::Stopped(s));
+                }
+                any_ran = true;
+                let succeeded = matches!(status, Some(Status::Success));
+                if succeeded {
+                    let _ = write_build_file(&stamp, &fp);
+                } else {
+                    let _ = std::fs::remove_file(&stamp);
+                }
+                any_changed |= std::fs::read(&nls).ok() != before;
+            } else {
+                let _ = std::fs::remove_file(&stamp);
+            }
+        }
+    }
+
+    // 3. Standard glossaries/acronyms (`<stem>.glo` -> `.gls`, `<stem>.acn` -> `.acr`) via
+    // `makeglossaries-lite` (preferred: works on Windows without Perl), fallback `makeglossaries`.
+    if let Some(fp) = glossary_fingerprint(project)
+        && attempted.glo.as_deref() != Some(fp.as_str())
+    {
+        let glo = out_file(project, "glo");
+        let acn = out_file(project, "acn");
+        let gls = out_file(project, "gls");
+        let acr = out_file(project, "acr");
+        let stamp = out_file(project, "lemmata-glo");
+        let outputs_present =
+            (!glo.is_file() || gls.is_file()) && (!acn.is_file() || acr.is_file());
+        let up_to_date = outputs_present && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fp);
+        if !up_to_date
+            && let Some(bin) = glossary_tool_with(
+                opts,
+                |n| which::which(n).ok(),
+                &crate::detect::helper_dirs(),
+            )
+        {
+            attempted.glo = Some(fp.clone());
+            let before = (std::fs::read(&gls).ok(), std::fs::read(&acr).ok());
+            let mut cmd = Command::new(bin);
+            cmd.args([safe_stem])
+                .current_dir(project.outdir_abs())
+                .env("openout_any", "p")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            set_path(&mut cmd, opts);
+            if let Ok(status) = run_step(
+                cmd,
+                deadline.saturating_duration_since(Instant::now()),
+                cancel,
+            )
+            .await
+            {
+                if let Some(s @ (Status::Cancelled | Status::Timeout)) = status {
+                    return Ok(Bib::Stopped(s));
+                }
+                any_ran = true;
+                let succeeded = matches!(status, Some(Status::Success));
+                if succeeded {
+                    let _ = write_build_file(&stamp, &fp);
+                } else {
+                    let _ = std::fs::remove_file(&stamp);
+                }
+                let after = (std::fs::read(&gls).ok(), std::fs::read(&acr).ok());
+                any_changed |= after != before;
+            } else {
+                let _ = std::fs::remove_file(&stamp);
+            }
+        }
+    }
+
+    if any_ran {
+        Ok(Bib::Ran {
+            changed: any_changed,
+        })
+    } else {
+        Ok(Bib::Skipped)
+    }
+}
+
 enum Bib {
     Skipped,
     Ran { changed: bool },
     Stopped(Status),
 }
 
+/// Deterministic runtime bibliography backend for a build (`BD-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedBib {
+    Biber,
+    Bibtex,
+    None,
+}
+
+fn read_aux_with_chapters(project: &Project) -> Option<String> {
+    let mut aux = std::fs::read_to_string(out_file(project, "aux")).ok()?;
+    // \include sends its \citation and \bibdata lines to the chapter's own .aux, which main.aux names.
+    let chapters: Vec<String> = aux
+        .lines()
+        .filter_map(|l| l.strip_prefix("\\@input{")?.strip_suffix('}'))
+        .filter_map(lemmata_env::fs::inside_rel)
+        .map(|n| lemmata_env::fs::read_to_string(project.outdir_abs().join(n)).unwrap_or_default())
+        .collect();
+    if !chapters.is_empty() {
+        aux.push('\n');
+        aux.push_str(&chapters.join("\n"));
+    }
+    Some(aux)
+}
+
+fn aux_has_bibdata(project: &Project) -> bool {
+    read_aux_with_chapters(project).is_some_and(|aux| aux.contains("\\bibdata{"))
+}
+
+/// Checks `.fls` `OUTPUT` records for `<stem>.bcf`. Returns `None` when no `.fls` file exists.
+fn fls_outputs_bcf(project: &Project) -> Option<bool> {
+    let bytes = read_capped(&out_file(project, "fls"), LOG_CAP);
+    if bytes.is_empty() {
+        return None;
+    }
+    let fls = String::from_utf8_lossy(&bytes);
+    let want = format!("{}.bcf", main_stem(project));
+    let found = fls
+        .lines()
+        .filter_map(|l| l.strip_prefix("OUTPUT "))
+        .any(|raw| {
+            let norm = raw.trim().replace('\\', "/");
+            let name = norm.rsplit('/').next().unwrap_or(&norm);
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(&want)
+            } else {
+                name == want
+            }
+        });
+    Some(found)
+}
+
+/// Deterministically resolves which bibliography backend to run (`BD-1`):
+/// - Explicit `Bib::Biber` / `Bib::Bibtex` in `project.config.bib` wins.
+/// - For `Engine::Tectonic` with `Bib::Auto`, uses BibTeX at runtime without mutating `Config.bib`.
+/// - Respects `% !BIB TS-program` / `% !BIB program` when `bib` is `Auto` and unset in `lemmata.toml`.
+/// - Otherwise reads `.fls` `OUTPUT` entries for `<stem>.bcf` (→ Biber) and `.aux` + `\@input`
+///   files for `\bibdata{` (→ BibTeX, deleting stale `<stem>.bcf` when switching from biblatex).
+pub(crate) fn resolve_bib_backend(project: &Project) -> ResolvedBib {
+    match project.config.bib {
+        lemmata_project::Bib::Biber => return ResolvedBib::Biber,
+        lemmata_project::Bib::Bibtex => return ResolvedBib::Bibtex,
+        lemmata_project::Bib::Auto => {}
+    }
+    if project.config.engine == lemmata_project::Engine::Tectonic {
+        return ResolvedBib::Bibtex;
+    }
+    if !lemmata_project::config_sets_key(&project.root, "bib")
+        && let Some(magic) = lemmata_project::magic_bib(&project.main_abs())
+    {
+        return match magic {
+            lemmata_project::Bib::Biber => ResolvedBib::Biber,
+            lemmata_project::Bib::Bibtex => {
+                if fls_outputs_bcf(project) == Some(false) {
+                    let _ = std::fs::remove_file(out_file(project, "bcf"));
+                }
+                ResolvedBib::Bibtex
+            }
+            lemmata_project::Bib::Auto => ResolvedBib::None,
+        };
+    }
+    let bcf = out_file(project, "bcf");
+    match fls_outputs_bcf(project) {
+        Some(true) if bcf.is_file() => ResolvedBib::Biber,
+        Some(_) => {
+            if bcf.is_file() {
+                let _ = std::fs::remove_file(&bcf);
+            }
+            if aux_has_bibdata(project) {
+                ResolvedBib::Bibtex
+            } else {
+                ResolvedBib::None
+            }
+        }
+        None => {
+            if aux_has_bibdata(project) {
+                ResolvedBib::Bibtex
+            } else if bcf.is_file() {
+                ResolvedBib::Biber
+            } else {
+                ResolvedBib::None
+            }
+        }
+    }
+}
+
 /// Hash of what the bibliography tool would read: the citations TeX collected
 /// (from the .bcf for biber, the \citation lines of the .aux for bibtex) and the
-/// size and time of every .bib file.
+/// size and time of every .bib file, prefixed with `biber:` or `bibtex:` (`BD-1`).
 fn bib_fingerprint_with_tree(
     project: &Project,
     biber: bool,
@@ -1296,19 +2947,8 @@ fn bib_fingerprint_with_tree(
     if biber {
         std::fs::read(mirror("bcf")).ok()?.hash(&mut h);
     } else {
-        let mut aux = std::fs::read_to_string(mirror("aux")).ok()?;
-        // \include sends its \citation and \bibdata lines to the chapter's own .aux, which main.aux names.
-        let chapters: Vec<String> = aux
-            .lines()
-            .filter_map(|l| l.strip_prefix("\\@input{")?.strip_suffix('}'))
-            .filter_map(lemmata_env::fs::inside_rel)
-            .map(|n| {
-                lemmata_env::fs::read_to_string(project.outdir_abs().join(n)).unwrap_or_default()
-            })
-            .collect();
-        aux.push('\n');
-        aux.push_str(&chapters.join("\n"));
-        if !aux.contains("\\bibdata") {
+        let aux = read_aux_with_chapters(project)?;
+        if !aux.contains("\\bibdata{") {
             return None;
         }
         for line in aux.lines().filter(|l| {
@@ -1345,7 +2985,8 @@ fn bib_fingerprint_with_tree(
             (p, stat).hash(&mut h);
         }
     }
-    Some(format!("{:x}", h.finish()))
+    let tag = if biber { "biber" } else { "bibtex" };
+    Some(format!("{tag}:{:x}", h.finish()))
 }
 
 /// The project's .bib files, extracted from an existing project tree.
@@ -1389,7 +3030,11 @@ async fn run_bibliography_with_tree(
     cancel: &mut oneshot::Receiver<()>,
     tree: &[lemmata_project::Entry],
 ) -> Result<Bib, Error> {
-    let biber = project.config.bib == lemmata_project::Bib::Biber;
+    let biber = match resolve_bib_backend(project) {
+        ResolvedBib::Biber => true,
+        ResolvedBib::Bibtex => false,
+        ResolvedBib::None => return Ok(Bib::Skipped),
+    };
     let mirror = |ext: &str| out_file(project, ext);
     let Some(fingerprint) = bib_fingerprint_with_tree(project, biber, tree) else {
         return Ok(Bib::Skipped);
@@ -1398,11 +3043,7 @@ async fn run_bibliography_with_tree(
     if bbl.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fingerprint) {
         return Ok(Bib::Skipped);
     }
-    let stem = project
-        .main
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "main".into());
+    let stem = main_stem(project);
     let outdir = project.config.outdir.trim_end_matches('/');
     let (name, args) = if biber {
         (
@@ -1460,7 +3101,9 @@ async fn run_bibliography_with_tree(
     }
     let succeeded = matches!(status, Some(Status::Success));
     if succeeded {
-        let _ = std::fs::write(&stamp, &fingerprint);
+        let _ = write_build_file(&stamp, &fingerprint);
+    } else {
+        let _ = std::fs::remove_file(&stamp);
     }
     Ok(Bib::Ran {
         changed: !succeeded || std::fs::read(&bbl).ok() != before,
@@ -1504,10 +3147,14 @@ const ARTEFACTS: &[&str] = &[
     "idx",
     "ind",
     "ilg",
+    "nlo",
+    "nls",
+    "nlg",
     "glo",
     "gls",
     "glg",
     "ist",
+    "xdy",
     "acn",
     "acr",
     "alg",
@@ -1524,6 +3171,10 @@ const ARTEFACTS: &[&str] = &[
     "loa",
     "lol",
     "brf",
+    "lemmata-bib",
+    "lemmata-idx",
+    "lemmata-nlo",
+    "lemmata-glo",
 ];
 
 fn is_artefact(path: &Path) -> bool {
@@ -1542,6 +3193,26 @@ fn is_artefact(path: &Path) -> bool {
         && path.extension().is_none_or(|e| e != "pdf")
 }
 
+/// Removes a non-symlink `_minted-*` / `_minted` directory without ever following symlinks (`BD-6`).
+fn remove_minted_dir(dir: &Path) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let path = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            removed += remove_minted_dir(&path)?;
+        } else if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if std::fs::remove_dir(dir).is_ok() {
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn clean_dir(dir: &Path, keep: &Path) -> std::io::Result<usize> {
     let mut removed = 0;
     for e in std::fs::read_dir(dir)?.flatten() {
@@ -1551,6 +3222,14 @@ fn clean_dir(dir: &Path, keep: &Path) -> std::io::Result<usize> {
             continue;
         };
         if meta.is_dir() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("_minted-") || n == "_minted")
+            {
+                removed += remove_minted_dir(&path)?;
+                continue;
+            }
             removed += clean_dir(&path, keep)?;
             // Mirrored folders are kept for the next build; drop them only when they are empty.
             if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none())
@@ -1595,7 +3274,16 @@ pub fn clean(project: &Project) -> std::io::Result<usize> {
             "the build folder was not created by Lemmata, so it is left alone",
         ));
     }
+    // Preserve a clean PDF to `.last-good.pdf` before removing `OK_STAMP` if no backup exists yet,
+    // so a failed build right after `clean()` can still fall back cleanly (`BD-9`).
+    if std::fs::read_to_string(outdir.join(OK_STAMP))
+        .is_ok_and(|s| s == project.main.to_string_lossy())
+        && last_good_pdf(project).is_none()
+    {
+        preserve_last_good_copy(project);
+    }
     let _ = std::fs::remove_file(outdir.join(OK_STAMP));
+    let _ = std::fs::remove_file(outdir.join(RUNNING_STAMP));
     let _ = std::fs::remove_dir_all(outdir.join(format::DIR));
     clean_dir(&outdir, &project.pdf_path())
 }
@@ -1640,10 +3328,15 @@ pub(crate) fn prepare_outdir_with_tree(project: &Project, tree: &[lemmata_projec
     mirror(tree, &outdir);
 }
 
-fn prepend_paths(dirs: &[&Path]) -> Option<OsString> {
+fn prepend_paths(dirs: &[&Path], append_helpers: &[PathBuf]) -> Option<OsString> {
     let mut paths: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
     if let Some(existing) = lemmata_env::host_path() {
         paths.extend(std::env::split_paths(&existing));
+    }
+    for h in append_helpers {
+        if !paths.contains(h) {
+            paths.push(h.clone());
+        }
     }
     std::env::join_paths(paths).ok()
 }
@@ -1651,45 +3344,83 @@ fn prepend_paths(dirs: &[&Path]) -> Option<OsString> {
 /// How long a build gets to exit after the polite kill before it is forced.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
-/// Kills the child and everything it started, and waits for it, without ever
-/// hanging: TERM first, then force after a grace period.
-async fn stop(child: &mut tokio::process::Child) {
+/// Kills the child and everything it started via `lemmata_env::proc::TreeGuard` (process group on
+/// Unix, Win32 Job Object on Windows with async `taskkill` fallback), without ever blocking the
+/// Tokio runtime (`BD-3`).
+async fn stop(child: &mut tokio::process::Child, guard: Option<&mut lemmata_env::proc::TreeGuard>) {
     let pid = child.id();
-    kill_tree(pid, false);
-    if tokio::time::timeout(KILL_GRACE, child.wait())
-        .await
-        .is_err()
-    {
-        kill_tree(pid, true);
-        // If even this fails the child is dropped, and kill_on_drop has the last word.
-        let _ = tokio::time::timeout(KILL_GRACE, child.wait()).await;
+    if let Some(g) = guard {
+        g.signal(false);
+        #[cfg(windows)]
+        {
+            if tokio::time::timeout(Duration::from_millis(250), child.wait())
+                .await
+                .is_err()
+            {
+                g.signal(true);
+                kill_tree_async(pid).await;
+                let _ = tokio::time::timeout(KILL_GRACE, child.wait()).await;
+            }
+            g.disarm();
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            if tokio::time::timeout(KILL_GRACE, child.wait())
+                .await
+                .is_err()
+            {
+                g.signal(true);
+                let _ = tokio::time::timeout(KILL_GRACE, child.wait()).await;
+            }
+            // On Unix, if the leader exited on SIGTERM while a grandchild survived in the group,
+            // send SIGKILL to the process group before disarming.
+            #[cfg(unix)]
+            if let Some(p) = pid
+                && lemmata_env::proc::process_group_alive(p)
+            {
+                let _ = lemmata_env::proc::signal_process_group(p, true);
+            }
+            g.disarm();
+        }
+    } else {
+        #[cfg(unix)]
+        if let Some(p) = pid {
+            let _ = lemmata_env::proc::signal_process_group(p, false);
+        }
+        #[cfg(windows)]
+        kill_tree_async(pid).await;
+        if tokio::time::timeout(KILL_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(unix)]
+            if let Some(p) = pid {
+                let _ = lemmata_env::proc::signal_process_group(p, true);
+            }
+            #[cfg(windows)]
+            kill_tree_async(pid).await;
+            let _ = tokio::time::timeout(KILL_GRACE, child.wait()).await;
+        }
     }
 }
 
-/// latexmk spawns the engine and biber as children; signal them all.
-pub(crate) fn kill_tree(pid: Option<u32>, force: bool) {
+/// Async Windows `taskkill /T /F /PID` fallback when Job Object assignment was unavailable (`BD-3`).
+#[cfg(windows)]
+async fn kill_tree_async(pid: Option<u32>) {
     let Some(pid) = pid else { return };
-    #[cfg(unix)]
-    {
-        // The child leads its own process group (process_group(0) above). Signal the group with the system
-        // call itself: Debian's /usr/bin/kill can read "-<pid>" as a signal number and hit other processes.
-        let Ok(group) = i32::try_from(pid) else {
-            return;
-        };
-        if group > 1 {
-            // SAFETY: kill(2) only sends a signal; a negative pid addresses exactly that process group.
-            unsafe { libc::kill(-group, if force { libc::SIGKILL } else { libc::SIGTERM }) };
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = force; // taskkill /F is already as hard as Windows gets
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
-    }
+    let exe = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\taskkill.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("taskkill"));
+    let mut cmd = Command::new(exe);
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = tokio::time::timeout(KILL_GRACE, cmd.status()).await;
 }
 
 #[cfg(test)]
@@ -1909,7 +3640,7 @@ mod tests {
             std::fs::create_dir_all(&tools).unwrap();
             let body = |name: &str| {
                 format!(
-                    "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; -outdir=*) out=${{a#-outdir=}};; esac; done\necho {name} >> calls\necho done > $out/main.log\necho pdf > $out/main.pdf\n[ -f fail ] && exit 1\nexit 0\n"
+                    "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; -outdir=*) out=${{a#-outdir=}};; esac; done\necho {name} >> calls\necho done > $out/main.log\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > $out/main.pdf\n[ -f fail ] && exit 1\nexit 0\n"
                 )
             };
             for name in ["latexmk", "pdflatex"] {
@@ -2002,9 +3733,17 @@ mod tests {
         let f = Fake::new();
         f.build().await;
         assert_eq!(f.calls(), "latexmk");
+        // BD-2: standard single `main.idx` is handled by `direct_build`, whereas multiple `.idx`
+        // files, `.xdy`, or custom `\@newglossary` outputs keep `latexmk` in charge.
         std::fs::write(f.outdir().join("main.idx"), "").unwrap();
+        std::fs::write(f.outdir().join("names.idx"), "").unwrap();
         f.build().await;
         assert_eq!(f.calls(), "latexmk");
+        std::fs::remove_file(f.outdir().join("names.idx")).unwrap();
+        std::fs::write(f.outdir().join("custom.xdy"), "").unwrap();
+        f.build().await;
+        assert_eq!(f.calls(), "latexmk");
+        std::fs::remove_file(f.outdir().join("custom.xdy")).unwrap();
         std::fs::remove_file(f.outdir().join("main.idx")).unwrap();
         f.build().await;
         assert_eq!(f.calls(), "pdflatex");
@@ -2334,7 +4073,7 @@ mod tests {
         );
         script(
             "pdflatex",
-            "out=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${a#-output-directory=};; esac; done\nn=$(cat .count 2>/dev/null || echo 0); n=$((n+1)); echo $n > .count\nif [ $n -eq 1 ]; then echo 'LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.' > $out/main.log; else echo done > $out/main.log; fi\necho pdf > $out/main.pdf\n",
+            "out=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${a#-output-directory=};; esac; done\nn=$(cat .count 2>/dev/null || echo 0); n=$((n+1)); echo $n > .count\nif [ $n -eq 1 ]; then echo 'LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.' > $out/main.log; else echo done > $out/main.log; fi\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > $out/main.pdf\n",
         );
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true; // these exercise the latexmk path
@@ -2382,7 +4121,7 @@ mod tests {
         let latexmk = script("latexmk", "touch latexmk-ran\nexit 1\n");
         script(
             "pdflatex",
-            "out=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${a#-output-directory=};; esac; done\necho done > $out/main.log\necho pdf > $out/main.pdf\n",
+            "out=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${a#-output-directory=};; esac; done\necho done > $out/main.log\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > $out/main.pdf\n",
         );
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true; // these exercise the latexmk path
@@ -2914,13 +4653,35 @@ mod tests {
     fn miktex_installs_packages_unattended() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
-        let p = Project::open(d.path()).unwrap();
-        let args: Vec<String> = latexmk_args(&p, true)
+        let mut p = Project::open(d.path()).unwrap();
+        // Untrusted MiKTeX builds disable interactive/unsolicited package installation and set
+        // `--max-print-line=10000` (`BD-6`, `EGM-B2`).
+        let untrusted_args: Vec<String> = latexmk_args(&p, true)
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.contains(&"-pdflatex=pdflatex --enable-installer %O %S".to_string()));
-        assert_eq!(args.last().unwrap(), "main.tex");
+        assert!(untrusted_args.contains(
+            &"-pdflatex=pdflatex --disable-installer --max-print-line=10000 %O %S".to_string()
+        ));
+        assert_eq!(untrusted_args.last().unwrap(), "main.tex");
+        let untrusted_direct = pass_args(&p, ".lemmata/build", None, true);
+        assert!(untrusted_direct.contains(&"--max-print-line=10000".to_string()));
+        assert!(untrusted_direct.contains(&"--disable-installer".to_string()));
+        assert!(untrusted_direct.contains(&"--output-directory=.lemmata/build".to_string()));
+
+        // Trusted MiKTeX builds enable unattended package installation and still cap print width.
+        p.trusted = true;
+        let trusted_args: Vec<String> = latexmk_args(&p, true)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(trusted_args.contains(
+            &"-pdflatex=pdflatex --enable-installer --max-print-line=10000 %O %S".to_string()
+        ));
+        let trusted_direct = pass_args(&p, ".lemmata/build", None, true);
+        assert!(trusted_direct.contains(&"--max-print-line=10000".to_string()));
+        assert!(trusted_direct.contains(&"--enable-installer".to_string()));
+        assert!(trusted_direct.contains(&"--output-directory=.lemmata/build".to_string()));
     }
 
     #[test]
@@ -3136,7 +4897,7 @@ mod tests {
         let fake = d.path().join("fake-latexmk");
         std::fs::write(
             &fake,
-            "#!/bin/sh\nout=.lemmata/build\necho x > $out/main.log\necho pdf > $out/main.pdf\necho \"ERROR - BibTeX subsystem: Cannot find 'refs.bib'\" > $out/main.blg\n",
+            "#!/bin/sh\nout=.lemmata/build\necho x > $out/main.log\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > $out/main.pdf\necho \"ERROR - BibTeX subsystem: Cannot find 'refs.bib'\" > $out/main.blg\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3213,6 +4974,7 @@ mod tests {
             message: "Citation `k' undefined".into(),
             hint: None,
             fix: None,
+            secondary: false,
         }
     }
 
@@ -3682,6 +5444,1593 @@ mod tests {
             assert!(
                 matches!(refuse_unsafe(&p), Err(Error::Refused(_))),
                 "expected refuse_unsafe to reject {bad:?}"
+            );
+        }
+    }
+
+    fn valid_pdf_bytes(tag: &str) -> Vec<u8> {
+        let mut out = format!("%PDF-1.4\n% {tag}\n").into_bytes();
+        while out.len() < 80 {
+            out.push(b'0');
+        }
+        out.extend_from_slice(b"\n%%EOF\n");
+        out
+    }
+
+    #[test]
+    fn bd_1_bib_auto_resolves_fls_bcf_aux_bibdata_and_cleans_stale_bcf() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        assert_eq!(p.config.bib, lemmata_project::Bib::Auto);
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+
+        // latexmk receives `-bibtex` for Auto and Bibtex, and omits it for Biber.
+        let has_bibtex_flag = |p: &Project| {
+            latexmk_args(p, false)
+                .iter()
+                .any(|a| a.to_string_lossy() == "-bibtex")
+        };
+        assert!(has_bibtex_flag(&p));
+        p.config.bib = lemmata_project::Bib::Bibtex;
+        assert!(has_bibtex_flag(&p));
+        p.config.bib = lemmata_project::Bib::Biber;
+        assert!(!has_bibtex_flag(&p));
+        p.config.bib = lemmata_project::Bib::Auto;
+
+        // Nothing written yet -> None.
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::None);
+
+        // .fls records OUTPUT main.bcf and main.bcf exists -> Biber.
+        std::fs::write(
+            out_file(&p, "fls"),
+            "PWD /tmp\nOUTPUT .lemmata/build/main.aux\nOUTPUT .lemmata/build/main.bcf\n",
+        )
+        .unwrap();
+        std::fs::write(out_file(&p, "bcf"), "<bcf/>").unwrap();
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::Biber);
+
+        // Switching from biblatex to BibTeX: pass 0 .fls no longer outputs main.bcf,
+        // main.aux has \bibdata{refs}, and stale main.bcf is left over -> resolves BibTeX
+        // and deletes the stale main.bcf!
+        std::fs::write(
+            out_file(&p, "fls"),
+            "PWD /tmp\nOUTPUT .lemmata/build/main.aux\n",
+        )
+        .unwrap();
+        std::fs::write(out_file(&p, "aux"), "\\relax\n\\bibdata{refs}\n").unwrap();
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::Bibtex);
+        assert!(!out_file(&p, "bcf").exists(), "stale .bcf must be deleted");
+
+        // \bibdata inside an \@input chapter .aux is also detected.
+        std::fs::create_dir_all(p.outdir_abs().join("chapters")).unwrap();
+        std::fs::write(out_file(&p, "aux"), "\\relax\n\\@input{chapters/ch1.aux}\n").unwrap();
+        std::fs::write(
+            p.outdir_abs().join("chapters/ch1.aux"),
+            "\\citation{k}\n\\bibdata{refs}\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::Bibtex);
+
+        // Explicit config overrides auto detection.
+        p.config.bib = lemmata_project::Bib::Biber;
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::Biber);
+    }
+
+    #[test]
+    fn bd_1_magic_bib_respected_when_unset_and_overridden_by_lemmata_toml() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "% !BIB TS-program = bibtex\n\\documentclass{article}\n",
+        )
+        .unwrap();
+        let p = Project::open(d.path()).unwrap();
+        assert_eq!(p.config.bib, lemmata_project::Bib::Auto);
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::Bibtex);
+
+        std::fs::write(
+            d.path().join("main.tex"),
+            "% !BIB program = biber\n\\documentclass{article}\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::Biber);
+
+        // Explicitly writing `bib = "auto"` in lemmata.toml suppresses the magic comment.
+        std::fs::write(d.path().join("lemmata.toml"), "bib = \"auto\"\n").unwrap();
+        let p_auto = Project::open(d.path()).unwrap();
+        assert_eq!(p_auto.config.bib, lemmata_project::Bib::Auto);
+        assert_eq!(resolve_bib_backend(&p_auto), ResolvedBib::None);
+    }
+
+    #[test]
+    fn bd_1_bib_fingerprint_prefix_invalidates_on_backend_switch() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        std::fs::write(out_file(&p, "bcf"), "<bcf/>").unwrap();
+        std::fs::write(
+            out_file(&p, "aux"),
+            "\\relax\n\\citation{k}\n\\bibdata{refs}\n",
+        )
+        .unwrap();
+        let fp_biber = bib_fingerprint(&p, true).unwrap();
+        let fp_bibtex = bib_fingerprint(&p, false).unwrap();
+        assert!(fp_biber.starts_with("biber:"), "{fp_biber}");
+        assert!(fp_bibtex.starts_with("bibtex:"), "{fp_bibtex}");
+        assert_ne!(fp_biber, fp_bibtex);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_1_untrusted_natbib_project_builds_citations_with_bib_auto() {
+        let (Ok(pdflatex), Ok(bibtex)) = (which::which("pdflatex"), which::which("bibtex")) else {
+            tex_missing("pdflatex or bibtex");
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("refs.bib"),
+            "@article{k, author={Doe, Jane}, title={Title}, journal={J}, year={2024}}\n",
+        )
+        .unwrap();
+        // Backdate refs.bib past MTIME_SLACK so mark_ok_with_tree records `lemmata-bib`
+        // rather than treating refs.bib as edited mid-build.
+        let old = SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("refs.bib"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nSee \\cite{k}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+        )
+        .unwrap();
+        let p = Project::open(d.path()).unwrap();
+        assert!(!p.trusted);
+        assert_eq!(p.config.bib, lemmata_project::Bib::Auto);
+        let bin = pdflatex.parent().unwrap().to_path_buf();
+        let bib_dir = bibtex.parent().unwrap().to_path_buf();
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&bin),
+            installer: None,
+            miktex: false,
+            perl_dir: Some(&bib_dir),
+        };
+        let (_tx, rx) = oneshot::channel();
+        let out = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(out.status, Status::Success, "{:?}", out.diagnostics);
+        assert!(
+            !out.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, lemmata_log::Kind::UndefinedCitation { .. })),
+            "untrusted Bib::Auto BibTeX citations must resolve: {:?}",
+            out.diagnostics
+        );
+        assert!(
+            std::fs::read_to_string(out_file(&p, "lemmata-bib"))
+                .unwrap_or_default()
+                .starts_with("bibtex:")
+        );
+    }
+
+    #[test]
+    fn bd_2_needs_latexmk_for_indices_detects_custom_glossaries_xdy_and_multi_idx() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\makeglossaries\n\\newglossaryentry{a}{name=a,description=b}\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        let p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+
+        // Standard single idx, nlo, glo, acn + standard \@newglossary entries -> direct_build OK.
+        std::fs::write(out_file(&p, "idx"), "\\indexentry{a}{1}\n").unwrap();
+        std::fs::write(out_file(&p, "nlo"), "\\nomenclatureentry{a}{1}\n").unwrap();
+        std::fs::write(out_file(&p, "glo"), "\\glossaryentry{a}{1}\n").unwrap();
+        std::fs::write(out_file(&p, "acn"), "\\glossaryentry{b}{1}\n").unwrap();
+        std::fs::write(
+            out_file(&p, "aux"),
+            "\\@newglossary{main}{glg}{gls}{glo}\n\\@newglossary{acronym}{alg}{acr}{acn}\n",
+        )
+        .unwrap();
+        assert!(!needs_latexmk_for_indices(&p));
+
+        // Custom \@newglossary output extension (beyond glo/acn) -> latexmk.
+        std::fs::write(
+            out_file(&p, "aux"),
+            "\\@newglossary{symbols}{slg}{sls}{slo}\n",
+        )
+        .unwrap();
+        assert!(needs_latexmk_for_indices(&p));
+
+        // .xdy in \@istfilename -> latexmk.
+        std::fs::write(out_file(&p, "aux"), "\\@istfilename{main.xdy}\n").unwrap();
+        assert!(needs_latexmk_for_indices(&p));
+        std::fs::write(out_file(&p, "aux"), "\\relax\n").unwrap();
+        assert!(!needs_latexmk_for_indices(&p));
+
+        // Multiple .idx files -> latexmk.
+        std::fs::write(p.outdir_abs().join("authors.idx"), "").unwrap();
+        assert!(needs_latexmk_for_indices(&p));
+        std::fs::remove_file(p.outdir_abs().join("authors.idx")).unwrap();
+        assert!(!needs_latexmk_for_indices(&p));
+
+        // Named multi-index in main.tex -> latexmk.
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\makeindex[name=authors,title=Authors]\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        assert!(needs_latexmk_for_indices(&p));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_2_trusted_vs_untrusted_makeindex_nomencl_and_makeglossaries_lite() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let log_file = d.path().join("helper-calls.txt");
+        let make_tool = |name: &str, body: &str| {
+            let p = tools.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let pdf_fixture = d.path().join("fixture.pdf");
+        std::fs::write(&pdf_fixture, valid_pdf_bytes("idx")).unwrap();
+        make_tool(
+            "pdflatex",
+            &format!(
+                "out=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\necho pdflatex >> '{}'\nprintf 'done\\n' > \"$out/main.log\"\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\nprintf '\\\\indexentry{{foo}}{{1}}\\n' > \"$out/main.idx\"\nprintf '\\\\nomenclatureentry{{bar}}{{1}}\\n' > \"$out/main.nlo\"\nprintf '\\\\glossaryentry{{baz}}{{1}}\\n' > \"$out/main.glo\"\n",
+                log_file.display(),
+                pdf_fixture.display(),
+            ),
+        );
+        make_tool(
+            "makeindex",
+            &format!(
+                "echo \"makeindex $*\" >> '{}'\ncase \"$1\" in\n  *.idx) echo ind > main.ind ;;\n  *.nlo) echo nls > main.nls ;;\nesac\n",
+                log_file.display()
+            ),
+        );
+        make_tool(
+            "makeglossaries-lite",
+            &format!(
+                "echo \"makeglossaries-lite $*\" >> '{}'\necho gls > main.gls\n",
+                log_file.display()
+            ),
+        );
+
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+
+        // 1. Untrusted project MUST NOT run makeindex or makeglossaries-lite, and emits Info note.
+        let mut untrusted = Project::open(d.path()).unwrap();
+        untrusted.config.fast_preamble = false;
+        assert!(!untrusted.trusted);
+        let (_tx, rx) = oneshot::channel();
+        let out_u = build(&untrusted, &opts, rx).await.unwrap();
+        assert_eq!(out_u.status, Status::Success);
+        let calls_u = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(!calls_u.contains("makeindex"), "{calls_u}");
+        assert!(!calls_u.contains("makeglossaries-lite"), "{calls_u}");
+        assert!(
+            out_u
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == lemmata_log::Severity::Info
+                    && d.message.contains("index or glossary")),
+            "{:?}",
+            out_u.diagnostics
+        );
+        let _ = std::fs::remove_file(&log_file);
+
+        // 2. Trusted project runs makeindex (.idx + .nlo) and makeglossaries-lite, writes stamps,
+        // and reruns pdflatex once to include newly created .ind/.nls/.gls.
+        let mut trusted = Project::open(d.path()).unwrap();
+        trusted.trusted = true;
+        trusted.config.fast_preamble = false;
+        let (_tx, rx) = oneshot::channel();
+        let out_t1 = build_with(&trusted, &opts, rx, false, true).await.unwrap();
+        assert_eq!(out_t1.status, Status::Success);
+        let calls_t1 = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(calls_t1.contains("makeindex main.idx"), "{calls_t1}");
+        assert!(
+            calls_t1.contains("makeindex main.nlo -s nomencl.ist"),
+            "{calls_t1}"
+        );
+        assert!(calls_t1.contains("makeglossaries-lite main"), "{calls_t1}");
+        assert_eq!(
+            calls_t1.lines().filter(|l| *l == "pdflatex").count(),
+            2,
+            "{calls_t1}"
+        );
+        let _ = std::fs::remove_file(&log_file);
+
+        // 3. Second trusted build with unchanged .idx/.nlo/.glo skips all helpers (fingerprinted!).
+        let (_tx, rx) = oneshot::channel();
+        let out_t2 = build_with(&trusted, &opts, rx, false, true).await.unwrap();
+        assert_eq!(out_t2.status, Status::Success);
+        let calls_t2 = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(!calls_t2.contains("makeindex"), "{calls_t2}");
+        assert!(!calls_t2.contains("makeglossaries-lite"), "{calls_t2}");
+        assert_eq!(
+            calls_t2.lines().filter(|l| *l == "pdflatex").count(),
+            1,
+            "{calls_t2}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_3_cancel_preserves_ok_stamp_when_artifacts_intact_and_clears_when_corrupt() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        p.trusted = true;
+        p.config.fast_preamble = false;
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let mode_file = d.path().join("mode.txt");
+        let pdf_fixture = d.path().join("fixture.pdf");
+        std::fs::write(&pdf_fixture, valid_pdf_bytes("cancel")).unwrap();
+        let pdflatex = tools.join("pdflatex");
+        std::fs::write(
+            &pdflatex,
+            format!(
+                "#!/bin/sh\nMODE=$(cat '{}')\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\ncase \"$MODE\" in\n  ok)\n    cp '{}' \"$out/main.pdf\"\n    printf '\\\\relax\\n' > \"$out/main.aux\"\n    printf 'ok\\n' > \"$out/main.log\"\n    exit 0\n    ;;\n  sleep-clean)\n    sleep 10\n    exit 0\n    ;;\n  truncate-then-sleep)\n    : > \"$out/main.pdf\"\n    sleep 10\n    exit 0\n    ;;\nesac\n",
+                mode_file.display(),
+                pdf_fixture.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+
+        // 1. Clean build writes OK_STAMP and valid main.pdf + main.aux.
+        std::fs::write(&mode_file, "ok").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        assert_eq!(build(&p, &opts, rx).await.unwrap().status, Status::Success);
+        assert!(p.outdir_abs().join(OK_STAMP).is_file());
+        assert!(!p.outdir_abs().join(RUNNING_STAMP).exists());
+        assert!(cancel_artifacts_intact(&p));
+
+        // 2. Clean cancellation before TeX opens main.pdf preserves OK_STAMP (`BD-3`) and
+        // preserves the renamed `.last-good.pdf` (`BD-9`).
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% e1\n",
+        )
+        .unwrap();
+        std::fs::write(&mode_file, "sleep-clean").unwrap();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(());
+        });
+        let o_cancel = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(o_cancel.status, Status::Cancelled);
+        assert!(
+            p.outdir_abs().join(OK_STAMP).is_file(),
+            "clean cancel must preserve OK_STAMP"
+        );
+        assert!(!p.outdir_abs().join(RUNNING_STAMP).exists());
+        assert!(
+            o_cancel
+                .last_good_pdf
+                .as_ref()
+                .is_some_and(|f| is_valid_pdf(f))
+        );
+        assert_eq!(o_cancel.pdf_freshness, PdfFreshness::Stale);
+
+        // 3. Cancellation AFTER TeX truncated main.pdf clears OK_STAMP, while `.last-good.pdf` survives.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% e2\n",
+        )
+        .unwrap();
+        std::fs::write(&mode_file, "truncate-then-sleep").unwrap();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx.send(());
+        });
+        let o_trunc = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(o_trunc.status, Status::Cancelled);
+        assert!(
+            !p.outdir_abs().join(OK_STAMP).exists(),
+            "corrupt/truncated PDF on cancel must clear OK_STAMP"
+        );
+        assert!(!p.outdir_abs().join(RUNNING_STAMP).exists());
+        assert!(
+            o_trunc
+                .last_good_pdf
+                .as_ref()
+                .is_some_and(|f| is_valid_pdf(f))
+        );
+
+        // 4. Empty main.aux also causes cancel_artifacts_intact to return false.
+        std::fs::write(out_file(&p, "aux"), "").unwrap();
+        assert!(!cancel_artifacts_intact(&p));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_4_draft_builds_compile_and_use_draft_format() {
+        let doc = "\\documentclass{article}\n\\begin{document}\nDraft hello.\n\\end{document}\n";
+        let Some(r) = Real::new(doc, "draft = true\n") else {
+            return;
+        };
+        let first = r.build().await;
+        assert_eq!(first.status, Status::Success, "{:?}", Real::errors(&first));
+        assert!(r.verdict().await, "draft preamble format should validate");
+        let second = r.build().await;
+        assert_eq!(
+            second.status,
+            Status::Success,
+            "{:?}",
+            Real::errors(&second)
+        );
+        assert!(
+            r.used_format(),
+            "warm draft rebuild should use the precompiled draft format"
+        );
+    }
+
+    #[test]
+    fn bd_6_minted_outputdir_injection_traverses_preamble_and_respects_guards() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        // shell_escape off -> no minted outputdir injection.
+        assert!(!pretex(&p).contains("minted"));
+
+        // shell_escape on -> injects outputdir=.lemmata/build.
+        p.config.shell_escape = true;
+        assert_eq!(
+            pretex(&p),
+            "\\PassOptionsToPackage{outputdir=.lemmata/build}{minted}"
+        );
+
+        // Windows-style backslashes in outdir normalize to forward slashes.
+        p.config.outdir = ".lemmata\\build".into();
+        assert_eq!(
+            pretex(&p),
+            "\\PassOptionsToPackage{outputdir=.lemmata/build}{minted}"
+        );
+
+        // Non-ASCII or space-containing outdir is skipped.
+        p.config.outdir = "build dir".into();
+        assert!(!pretex(&p).contains("minted"));
+        p.config.outdir = "café/build".into();
+        assert!(!pretex(&p).contains("minted"));
+        p.config.outdir = ".lemmata/build".into();
+
+        // \input-ted preamble loading minted -> injects.
+        std::fs::write(d.path().join("preamble.tex"), "\\usepackage{minted}\n").unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\input{preamble}\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        assert!(pretex(&p).contains("\\PassOptionsToPackage{outputdir=.lemmata/build}{minted}"));
+
+        // \input-ted preamble that already specifies outputdir= -> suppresses injection.
+        std::fs::write(
+            d.path().join("preamble.tex"),
+            "\\usepackage[outputdir=custom]{minted}\n",
+        )
+        .unwrap();
+        assert!(!pretex(&p).contains("minted"));
+
+        // \PassOptionsToPackage{outputdir=...}{minted} in preamble -> suppresses injection.
+        std::fs::write(
+            d.path().join("preamble.tex"),
+            "\\PassOptionsToPackage{outputdir=custom}{minted}\n\\usepackage{minted}\n",
+        )
+        .unwrap();
+        assert!(!pretex(&p).contains("minted"));
+
+        // Local .cls loading \RequirePackage{minted} -> injects.
+        std::fs::write(
+            d.path().join("mycls.cls"),
+            "\\LoadClass{article}\n\\RequirePackage{minted}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{mycls}\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        assert!(pretex(&p).contains("\\PassOptionsToPackage{outputdir=.lemmata/build}{minted}"));
+
+        // \tcbuselibrary{minted} -> injects.
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\tcbuselibrary{skins,minted}\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        assert!(pretex(&p).contains("\\PassOptionsToPackage{outputdir=.lemmata/build}{minted}"));
+
+        // Commented-out minted -> does not inject.
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% \\usepackage{minted}\n\\begin{document}x\\end{document}\n",
+        )
+        .unwrap();
+        assert!(!pretex(&p).contains("minted"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_6_untrusted_shell_escape_emits_info_note_and_clean_removes_minted_dirs_safely() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(d.path().join("lemmata.toml"), "shell_escape = true\n").unwrap();
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let pdf_fixture = d.path().join("fixture.pdf");
+        std::fs::write(&pdf_fixture, valid_pdf_bytes("shell")).unwrap();
+        let pdflatex = tools.join("pdflatex");
+        std::fs::write(
+            &pdflatex,
+            format!(
+                "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'ok\\n' > \"$out/main.log\"\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\n",
+                pdf_fixture.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut p = Project::open(d.path()).unwrap();
+        p.config.fast_preamble = false;
+        assert!(!p.trusted);
+        assert!(p.config.shell_escape);
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+        let (_tx, rx) = oneshot::channel();
+        let out = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(out.status, Status::Success);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.severity == lemmata_log::Severity::Info
+                    && d.message.contains("shell escape")),
+            "untrusted project with shell_escape=true must report Info diagnostic: {:?}",
+            out.diagnostics
+        );
+
+        // Cached up-to-date outcome also retains the shell_escape Info diagnostic (`BUG-046`).
+        let (_tx, rx) = oneshot::channel();
+        let cached = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(cached.status, Status::Success);
+        assert!(
+            cached
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == lemmata_log::Severity::Info
+                    && d.message.contains("shell escape")),
+            "{:?}",
+            cached.diagnostics
+        );
+
+        // clean() removes real `_minted-*` dirs without following symlinks outside outdir.
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("keep.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        let minted_real = p.outdir_abs().join("_minted-main/sub");
+        std::fs::create_dir_all(&minted_real).unwrap();
+        std::fs::write(minted_real.join("snippet.pygtex"), "code").unwrap();
+        let minted_link = p.outdir_abs().join("_minted-evil");
+        std::os::unix::fs::symlink(outside.path(), &minted_link).unwrap();
+
+        clean(&p).unwrap();
+        assert!(!p.outdir_abs().join("_minted-main").exists());
+        assert!(
+            victim.is_file(),
+            "symlink target outside outdir must survive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_6_and_bd_7_tex_env_vars_reach_engine_and_fls_inputs_filter_stray_parens() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let env_dump = d.path().join("env.txt");
+        let pdflatex = tools.join("pdflatex");
+        std::fs::write(
+            &pdflatex,
+            format!(
+                "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'OUT=%s\\nMPL=%s\\nEL=%s\\nHEL=%s\\n' \"$TEXMF_OUTPUT_DIRECTORY\" \"$max_print_line\" \"$error_line\" \"$half_error_line\" > '{}'\nprintf 'ok\\n' > \"$out/main.log\"\nprintf 'pdf' > \"$out/main.pdf\"\n",
+                env_dump.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let p = Project::open(d.path()).unwrap();
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+        let (_tx, rx) = oneshot::channel();
+        let _ = build(&p, &opts, rx).await.unwrap();
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        assert!(dumped.contains("OUT=.lemmata/build\n"), "{dumped}");
+        assert!(dumped.contains("MPL=10000\n"), "{dumped}");
+        assert!(dumped.contains("EL=254\n"), "{dumped}");
+        assert!(dumped.contains("HEL=230\n"), "{dumped}");
+
+        // .fls INPUT validation stops stray parens in logs from hijacking FileStack attribution.
+        std::fs::write(
+            out_file(&p, "fls"),
+            format!("PWD {}\nINPUT ./main.tex\n", p.root.display()),
+        )
+        .unwrap();
+        let log = "(./main.tex\n(./fake-paren-not-in-fls.tex\n! Undefined control sequence.\nl.7 \\bogus\n)\n";
+        std::fs::write(p.log_path(), log).unwrap();
+        let diags = read_log(&p);
+        let err = diags
+            .iter()
+            .find(|d| d.kind == lemmata_log::Kind::UndefinedControlSequence)
+            .unwrap();
+        assert_eq!(
+            err.file.as_deref().map(|f| f.trim_start_matches("./")),
+            Some("main.tex"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn bd_8_missing_package_suggests_similar_typos_and_preserves_exact_pkgmap_fixes() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        p.trusted = true;
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+
+        let mut diags = vec![
+            Diagnostic {
+                severity: lemmata_log::Severity::Error,
+                kind: lemmata_log::Kind::MissingFile {
+                    name: "Amsmath.sty".into(),
+                },
+                file: Some("main.tex".into()),
+                line: Some(2),
+                message: "File `Amsmath.sty' not found.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            Diagnostic {
+                severity: lemmata_log::Severity::Error,
+                kind: lemmata_log::Kind::MissingFile {
+                    name: "graphix.sty".into(),
+                },
+                file: Some("main.tex".into()),
+                line: Some(3),
+                message: "File `graphix.sty' not found.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            Diagnostic {
+                severity: lemmata_log::Severity::Error,
+                kind: lemmata_log::Kind::MissingFile {
+                    name: "amsmath.sty".into(),
+                },
+                file: Some("main.tex".into()),
+                line: Some(4),
+                message: "File `amsmath.sty' not found.".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+        ];
+        finalize_diagnostics(
+            &p,
+            &mut diags,
+            Some(lemmata_pkgmap::Installer::Tlmgr { sudo: false }),
+            false,
+            false,
+        );
+
+        assert!(
+            diags[0].hint.as_deref().unwrap().contains("Did you mean")
+                && diags[0].hint.as_deref().unwrap().contains("amsmath.sty"),
+            "{:?}",
+            diags[0]
+        );
+        assert!(
+            diags[1].hint.as_deref().unwrap().contains("Did you mean")
+                && diags[1].hint.as_deref().unwrap().contains("graphicx.sty"),
+            "{:?}",
+            diags[1]
+        );
+        assert!(
+            diags[2]
+                .fix
+                .as_ref()
+                .and_then(|f| f.command.as_deref())
+                .is_some_and(|c| c.contains("tlmgr install")),
+            "{:?}",
+            diags[2]
+        );
+    }
+
+    #[test]
+    fn bd_9_is_valid_pdf_edge_cases() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!is_valid_pdf(&d.path().join("missing.pdf")));
+        assert!(!is_valid_pdf(d.path()));
+
+        // Too short (< 64 bytes).
+        let short = d.path().join("short.pdf");
+        std::fs::write(&short, b"%PDF-1.4\n%%EOF\n").unwrap();
+        assert!(!is_valid_pdf(&short));
+
+        // Missing %PDF- header.
+        let bad_hdr = d.path().join("bad_hdr.pdf");
+        std::fs::write(&bad_hdr, format!("XXXX-1.4\n{}\n%%EOF\n", "0".repeat(80))).unwrap();
+        assert!(!is_valid_pdf(&bad_hdr));
+
+        // Missing %%EOF marker.
+        let no_eof = d.path().join("no_eof.pdf");
+        std::fs::write(&no_eof, format!("%PDF-1.4\n{}\n", "0".repeat(80))).unwrap();
+        assert!(!is_valid_pdf(&no_eof));
+
+        // %%EOF outside the final 1024 bytes.
+        let early_eof = d.path().join("early_eof.pdf");
+        std::fs::write(
+            &early_eof,
+            format!("%PDF-1.4\n%%EOF\n{}\n", "x".repeat(1200)),
+        )
+        .unwrap();
+        assert!(!is_valid_pdf(&early_eof));
+
+        // Valid 64+ byte PDF with %PDF- and %%EOF in tail 1024 bytes.
+        let valid = d.path().join("valid.pdf");
+        std::fs::write(&valid, valid_pdf_bytes("ok")).unwrap();
+        assert!(is_valid_pdf(&valid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_9_stem_keyed_last_good_paths_and_survival_across_truncation() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(d.path().join("slides.tex"), "\\documentclass{beamer}\n").unwrap();
+
+        let mut p_main = Project::open(d.path()).unwrap();
+        p_main.trusted = true;
+        let mut p_slides = p_main.clone();
+        p_slides.main = PathBuf::from("slides.tex");
+        assert_eq!(
+            last_good_pdf_path(&p_main).file_name().unwrap(),
+            "main.last-good.pdf"
+        );
+        assert_eq!(
+            last_good_synctex_path(&p_main).file_name().unwrap(),
+            "main.last-good.synctex.gz"
+        );
+        assert_eq!(
+            last_good_pdf_path(&p_slides).file_name().unwrap(),
+            "slides.last-good.pdf"
+        );
+        assert_ne!(last_good_pdf_path(&p_main), last_good_pdf_path(&p_slides));
+
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let mode_file = d.path().join("mode.txt");
+        let good_pdf = valid_pdf_bytes("good-v1");
+        let partial_pdf = valid_pdf_bytes("partial-v2");
+        let good_path = d.path().join("fixture-good.pdf");
+        let partial_path = d.path().join("fixture-partial.pdf");
+        std::fs::write(&good_path, &good_pdf).unwrap();
+        std::fs::write(&partial_path, &partial_pdf).unwrap();
+
+        let script = |name: &str| {
+            let p = tools.join(name);
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nMODE=$(cat '{}')\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; -outdir=*) out=${{a#-outdir=}};; esac; done\ncase \"$MODE\" in\n  good)\n    cp '{}' \"$out/main.pdf\"\n    printf 'synctex-v1' > \"$out/main.synctex.gz\"\n    printf '\\\\relax\\n' > \"$out/main.aux\"\n    printf 'ok\\n' > \"$out/main.log\"\n    exit 0\n    ;;\n  truncate-fail)\n    : > \"$out/main.pdf\"\n    printf '! Undefined control sequence.\\nl.1 \\\\boom\\n' > \"$out/main.log\"\n    exit 1\n    ;;\n  partial-fail)\n    cp '{}' \"$out/main.pdf\"\n    printf '! Undefined control sequence.\\nl.1 \\\\boom\\n' > \"$out/main.log\"\n    exit 1\n    ;;\nesac\n",
+                    mode_file.display(),
+                    good_path.display(),
+                    partial_path.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let latexmk = script("latexmk");
+        script("pdflatex");
+        let opts = BuildOptions {
+            latexmk: &latexmk,
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+
+        // 1. First latexmk build succeeds: Fresh + `.last-good.*` copied cleanly (never hard-linked!).
+        std::fs::write(&mode_file, "good").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o1 = build(&p_main, &opts, rx).await.unwrap();
+        assert_eq!(o1.status, Status::Success);
+        assert_eq!(o1.pdf_freshness, PdfFreshness::Fresh);
+        assert_eq!(o1.pdf.as_deref(), Some(p_main.pdf_path().as_path()));
+        assert_eq!(
+            std::fs::read(last_good_pdf_path(&p_main)).unwrap(),
+            good_pdf
+        );
+        assert_eq!(
+            std::fs::read(last_good_synctex_path(&p_main)).unwrap(),
+            b"synctex-v1"
+        );
+        // Verify distinct inodes (never hard_link).
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m_primary = std::fs::metadata(p_main.pdf_path()).unwrap();
+            let m_backup = std::fs::metadata(last_good_pdf_path(&p_main)).unwrap();
+            assert_ne!(m_primary.ino(), m_backup.ino());
+        }
+
+        // 2. Warm direct_build (then latexmk fallback) fails and truncates main.pdf (`O_TRUNC`).
+        // `.last-good.pdf` and `.last-good.synctex.gz` MUST survive with exact v1 bytes!
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% broken\n",
+        )
+        .unwrap();
+        std::fs::write(&mode_file, "truncate-fail").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o2 = build(&p_main, &opts, rx).await.unwrap();
+        assert_eq!(o2.status, Status::Failed);
+        assert!(o2.pdf.is_none());
+        assert_eq!(o2.pdf_freshness, PdfFreshness::Stale);
+        assert_eq!(
+            o2.last_good_pdf.as_deref(),
+            Some(last_good_pdf_path(&p_main).as_path())
+        );
+        assert_eq!(
+            o2.display_pdf(),
+            Some(last_good_pdf_path(&p_main).as_path())
+        );
+        assert_eq!(
+            std::fs::read(last_good_pdf_path(&p_main)).unwrap(),
+            good_pdf
+        );
+        assert_eq!(usable_pdf(&p_main), Some(last_good_pdf_path(&p_main)));
+        assert_eq!(
+            usable_synctex(&p_main),
+            Some(last_good_synctex_path(&p_main))
+        );
+
+        // 3. Failing build with a valid partial PDF reports PartialWithErrors and does NOT
+        // overwrite `.last-good.pdf` with the broken partial PDF!
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% partial\n",
+        )
+        .unwrap();
+        std::fs::write(&mode_file, "partial-fail").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o3 = build(&p_main, &opts, rx).await.unwrap();
+        assert_eq!(o3.status, Status::Failed);
+        assert_eq!(o3.pdf.as_deref(), Some(p_main.pdf_path().as_path()));
+        assert_eq!(o3.pdf_freshness, PdfFreshness::PartialWithErrors);
+        assert_eq!(
+            std::fs::read(last_good_pdf_path(&p_main)).unwrap(),
+            good_pdf,
+            "partial PDF must never clobber .last-good.pdf"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug_046_skip_latexmk_allows_warm_direct_and_cached_outcome_post_processes() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let pdf_fixture = d.path().join("fixture.pdf");
+        std::fs::write(&pdf_fixture, valid_pdf_bytes("bug046")).unwrap();
+        let pdflatex = tools.join("pdflatex");
+        std::fs::write(
+            &pdflatex,
+            format!(
+                "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'LaTeX Warning: Citation `missingkey\\x27 on page 1 undefined on input line 3.\\n' > \"$out/main.log\"\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\n",
+                pdf_fixture.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_latexmk = tools.join("latexmk");
+        std::fs::write(&fake_latexmk, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_latexmk, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut p = Project::open(d.path()).unwrap();
+        p.trusted = true;
+        p.config.fast_preamble = false;
+        let opts = BuildOptions {
+            latexmk: &fake_latexmk,
+            bin_dir: Some(&tools),
+            installer: Some(lemmata_pkgmap::Installer::Tlmgr { sudo: false }),
+            miktex: false,
+            perl_dir: None,
+        };
+
+        // 1. Cold build with skip_latexmk=true sets latexmk_failed=true and emits the fallback note once.
+        let (_tx, rx) = oneshot::channel();
+        let cold = build_with(&p, &opts, rx, true, false).await.unwrap();
+        assert_eq!(cold.status, Status::Success);
+        assert!(cold.latexmk_failed);
+        assert!(
+            cold.diagnostics
+                .iter()
+                .any(|d| d.message.contains("latexmk could not run"))
+        );
+
+        // 2. Warm rebuild with skip_latexmk=true takes the warm direct path without spamming
+        // the fallback note (`BUG-046`).
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% warm\n",
+        )
+        .unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let warm = build_with(&p, &opts, rx, true, false).await.unwrap();
+        assert_eq!(warm.status, Status::Success);
+        assert!(!warm.latexmk_failed);
+        assert!(
+            !warm
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("latexmk could not run")),
+            "warm rebuild under skip_latexmk must not spam fallback note: {:?}",
+            warm.diagnostics
+        );
+
+        // 3. Cached up-to-date outcome runs full post_process_diagnostics (including .blg merge!).
+        std::fs::write(
+            out_file(&p, "blg"),
+            "ERROR - BibTeX subsystem: Cannot find 'missing.bib'\n",
+        )
+        .unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let cached = build_with(&p, &opts, rx, true, false).await.unwrap();
+        assert_eq!(cached.status, Status::Success);
+        assert!(
+            cached
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("missing.bib")),
+            "cached_outcome_with must preserve .blg diagnostics: {:?}",
+            cached.diagnostics
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_1_real_biblatex_backend_bibtex_and_no_bib_cleans_stale_bcf() {
+        // Real TeX Live: `\usepackage[backend=bibtex]{biblatex}` resolves to BibTeX under `Bib::Auto`.
+        let (Ok(pdflatex), Ok(bibtex)) = (which::which("pdflatex"), which::which("bibtex")) else {
+            tex_missing("pdflatex or bibtex");
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("refs.bib"),
+            "@article{k, author={Doe, Jane}, title={Title}, journal={J}, year={2024}}\n",
+        )
+        .unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(d.path().join("refs.bib"))
+            .and_then(|f| f.set_modified(old));
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\usepackage[backend=bibtex]{biblatex}\n\\addbibresource{refs.bib}\n\\begin{document}\nSee \\cite{k}.\n\\printbibliography\n\\end{document}\n",
+        )
+        .unwrap();
+        let p = Project::open(d.path()).unwrap();
+        assert!(!p.trusted);
+        assert_eq!(p.config.bib, lemmata_project::Bib::Auto);
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: pdflatex.parent(),
+            installer: None,
+            miktex: false,
+            perl_dir: bibtex.parent(),
+        };
+        let (_tx, rx) = oneshot::channel();
+        let out = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(out.status, Status::Success, "{:?}", out.diagnostics);
+        assert!(
+            !out.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, lemmata_log::Kind::UndefinedCitation { .. })),
+            "biblatex backend=bibtex citations should resolve under Bib::Auto: {:?}",
+            out.diagnostics
+        );
+        let bib_stamp = std::fs::read_to_string(out_file(&p, "lemmata-bib")).unwrap();
+        assert!(bib_stamp.starts_with("bibtex:"), "{bib_stamp}");
+
+        // Switching from biblatex to no bibliography at all still deletes stale `<stem>.bcf`.
+        std::fs::write(out_file(&p, "bcf"), "<stale-bcf/>").unwrap();
+        std::fs::write(out_file(&p, "aux"), "\\relax\n").unwrap();
+        std::fs::write(
+            out_file(&p, "fls"),
+            "PWD /tmp\nOUTPUT .lemmata/build/main.aux\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_bib_backend(&p), ResolvedBib::None);
+        assert!(!out_file(&p, "bcf").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_2_untrusted_never_stamps_stale_ind_and_failing_makeindex_runs_once_per_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n% line break before text: \\\\newglossary not a cmd\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        // `\\newglossary` (escaped line break + text) must NOT trigger `needs_latexmk_for_indices`.
+        assert!(!needs_latexmk_for_indices(&p));
+
+        // Multiple `\@newglossary` entries on one line with a custom output extension are caught.
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        std::fs::write(
+            out_file(&p, "aux"),
+            "\\@newglossary{main}{glg}{gls}{glo}\\@newglossary{sym}{slg}{sls}{slo}\n",
+        )
+        .unwrap();
+        assert!(needs_latexmk_for_indices(&p));
+        let _ = std::fs::remove_file(out_file(&p, "aux"));
+
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let pdf_fixture = d.path().join("fixture.pdf");
+        std::fs::write(&pdf_fixture, valid_pdf_bytes("bd2-idx")).unwrap();
+        let calls = d.path().join("calls.log");
+        let pass_count = d.path().join("passes");
+        let mode = d.path().join("idx_mode");
+        let pdflatex = tools.join("pdflatex");
+        std::fs::write(
+            &pdflatex,
+            format!(
+                "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nn=$(cat '{}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{}'\nif [ $n -eq 1 ]; then printf 'LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\\n' > \"$out/main.log\"; else printf 'ok\\n' > \"$out/main.log\"; fi\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\nprintf '\\\\indexentry{{foo}}{{1}}\\n' > \"$out/main.idx\"\n",
+                pass_count.display(),
+                pass_count.display(),
+                pdf_fixture.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let makeindex = tools.join("makeindex");
+        std::fs::write(
+            &makeindex,
+            format!(
+                "#!/bin/sh\necho makeindex >> '{}'\nif [ \"$(cat '{}')\" = \"fail\" ]; then exit 1; fi\nprintf 'sorted\\n' > main.ind\n",
+                calls.display(),
+                mode.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&makeindex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+
+        // Pre-existing stale `main.ind`: untrusted build must NOT run makeindex AND must NOT
+        // stamp `main.lemmata-idx` as up-to-date!
+        std::fs::write(out_file(&p, "ind"), "stale-ind").unwrap();
+        std::fs::write(&mode, "ok").unwrap();
+        p.trusted = false;
+        let (_tx, rx) = oneshot::channel();
+        let o1 = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(o1.status, Status::Success);
+        assert!(!calls.exists(), "untrusted build must not invoke makeindex");
+        assert!(
+            !out_file(&p, "lemmata-idx").exists(),
+            "untrusted build must not stamp stale main.ind as up-to-date"
+        );
+
+        // Once trusted, a rebuild MUST run makeindex (not skipped by a bogus stamp!).
+        p.trusted = true;
+        let _ = std::fs::remove_file(&pass_count);
+        let (_tx, rx) = oneshot::channel();
+        let o2 = build_with(&p, &opts, rx, true, true).await.unwrap();
+        assert_eq!(o2.status, Status::Success);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(out_file(&p, "ind")).unwrap(),
+            "sorted\n"
+        );
+
+        // A failing makeindex run must remove any stale stamp and run at most once for an
+        // unchanged `.idx` even when TeX reruns for labels.
+        let _ = std::fs::remove_file(&calls);
+        let _ = std::fs::remove_file(&pass_count);
+        std::fs::write(&mode, "fail").unwrap();
+        // Change `.idx` so it isn't considered up-to-date.
+        std::fs::write(out_file(&p, "lemmata-idx"), "idx:stale").unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let o3 = build_with(&p, &opts, rx, true, true).await.unwrap();
+        assert_eq!(o3.status, Status::Success);
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap().lines().count(),
+            1,
+            "failing makeindex must not re-run on pass 1 for an unchanged .idx"
+        );
+        assert!(
+            !out_file(&p, "lemmata-idx").exists(),
+            "failing makeindex must clear stale .lemmata-idx stamp"
+        );
+
+        // `makeglossaries-lite` falls back to `makeglossaries` when lite is absent.
+        let mg = tools.join(format!("makeglossaries{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&mg, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            glossary_tool_with(&opts, |_| None, &[]),
+            Some(mg.clone()),
+            "must fall back to makeglossaries when makeglossaries-lite is absent"
+        );
+        let mgl = tools.join(format!(
+            "makeglossaries-lite{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::write(&mgl, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            glossary_tool_with(&opts, |_| None, &[]),
+            Some(mgl),
+            "must prefer makeglossaries-lite when available"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_4_draft_format_validates_with_graphicx_includegraphics() {
+        // Real TeX Live: draft format with graphicx + includegraphics validates byte-for-byte.
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let doc = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\nHi \\includegraphics[width=2cm]{fig.png}\n\\end{document}\n";
+        let Some(r) = Real::new(doc, "draft = true\n") else {
+            return;
+        };
+        std::fs::write(r.project().root.join("fig.png"), png).unwrap();
+        let first = r.build().await;
+        assert_eq!(first.status, Status::Success, "{:?}", Real::errors(&first));
+        assert!(
+            r.verdict().await,
+            "draft preamble format with graphicx must validate byte-for-byte"
+        );
+        let second = r.build().await;
+        assert_eq!(
+            second.status,
+            Status::Success,
+            "{:?}",
+            Real::errors(&second)
+        );
+        assert!(
+            r.used_format(),
+            "warm draft rebuild should use draft format"
+        );
+    }
+
+    #[test]
+    fn bd_6_minted_tcolorbox_tex_active_main_and_windows_outdir_stripping() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\usepackage[most,minted]{tcolorbox}\n\\begin{document}\nx\n\\end{document}\n",
+        )
+        .unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        p.trusted = true;
+        p.config.shell_escape = true;
+        assert_eq!(
+            pretex(&p),
+            "\\PassOptionsToPackage{outputdir=.lemmata/build}{minted}"
+        );
+
+        // Main file with TeX-active `#` and minted loaded (without draft/include_only) must skip
+        // pretex injection rather than refusing the build with a bogus draft/include_only error.
+        std::fs::write(
+            d.path().join("paper#1.tex"),
+            "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}\nx\n\\end{document}\n",
+        )
+        .unwrap();
+        p.main = PathBuf::from("paper#1.tex");
+        assert!(pretex(&p).is_empty());
+        assert!(refuse_unsafe(&p).is_ok());
+
+        // Windows backslash outdir paths are stripped from diagnostics by finalize_diagnostics.
+        let mut diags = vec![Diagnostic {
+            severity: lemmata_log::Severity::Warning,
+            kind: lemmata_log::Kind::Other,
+            file: Some(r".\.lemmata\build\main.aux".into()),
+            line: Some(4),
+            message: "Some warning".into(),
+            hint: None,
+            fix: None,
+            secondary: false,
+        }];
+        finalize_diagnostics(&p, &mut diags, None, false, false);
+        assert_eq!(diags[0].file, None);
+        assert_eq!(diags[0].line, None);
+    }
+
+    #[test]
+    fn bd_7_fls_inputs_ignores_tectonic_and_stale_fls() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        let fls = out_file(&p, "fls");
+        std::fs::write(
+            &fls,
+            format!(
+                "PWD {}\nINPUT ./main.tex\nINPUT ./chapters/ch1.tex\n",
+                p.root.display()
+            ),
+        )
+        .unwrap();
+        let known = fls_inputs(&p).unwrap();
+        assert!(known.contains("./chapters/ch1.tex"));
+        let abs_ch1 = format!(
+            "{}/chapters/ch1.tex",
+            p.root
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+        );
+        assert!(known.contains(&abs_ch1));
+
+        // Stale `.fls` older than `since` (beyond MTIME_SLACK) is ignored.
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&fls)
+            .and_then(|f| f.set_modified(old));
+        assert!(fls_inputs_since(&p, Some(SystemTime::now())).is_none());
+
+        // Tectonic never reads leftover `.fls` files from other engines.
+        p.config.engine = lemmata_project::Engine::Tectonic;
+        assert!(fls_inputs(&p).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_9_display_pdf_cached_symlink_safety_and_timeout_limit_message() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "DO-NOT-OVERWRITE").unwrap();
+
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+
+        // 1. Outcome::display_pdf() on cached Fresh (pdf: None) never returns stale last_good_pdf.
+        let cached = Outcome {
+            status: Status::Success,
+            duration_ms: 1,
+            pdf: None,
+            pdf_freshness: PdfFreshness::Fresh,
+            last_good_pdf: Some(last_good_pdf_path(&p)),
+            last_good_synctex: None,
+            diagnostics: Vec::new(),
+            latexmk_failed: false,
+        };
+        assert_eq!(cached.display_pdf(), None);
+
+        // 2. usable_synctex returns None when primary PDF is invalid and last-good PDF is absent,
+        // even if an orphaned `.last-good.synctex.gz` exists.
+        std::fs::write(p.pdf_path(), "trunc").unwrap();
+        std::fs::write(last_good_synctex_path(&p), "orphan").unwrap();
+        assert_eq!(usable_synctex(&p), None);
+        let _ = std::fs::remove_file(last_good_synctex_path(&p));
+
+        // 3. Planted symlinks for `.last-good.pdf` and `.lemmata-running` are unlinked and never
+        // overwrite external targets!
+        std::fs::write(p.pdf_path(), valid_pdf_bytes("safe")).unwrap();
+        symlink(&victim, last_good_pdf_path(&p)).unwrap();
+        preserve_last_good_copy(&p);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "DO-NOT-OVERWRITE"
+        );
+        assert!(is_valid_pdf(&last_good_pdf_path(&p)));
+        assert!(
+            !last_good_pdf_path(&p)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        symlink(&victim, p.outdir_abs().join(RUNNING_STAMP)).unwrap();
+        let guard = RunningGuard::enter(&p);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "DO-NOT-OVERWRITE"
+        );
+        guard.finish_success();
+
+        // 4. Timeout message reports effective `limit.as_secs()`, not raw `timeout_secs` (0).
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let slow = tools.join("pdflatex");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.trusted = false;
+        p.config.timeout_secs = 1;
+        let opts = BuildOptions {
+            latexmk: Path::new("/nonexistent/latexmk"),
+            bin_dir: Some(&tools),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+        let (_tx, rx) = oneshot::channel();
+        let out = build(&p, &opts, rx).await.unwrap();
+        assert_eq!(out.status, Status::Timeout);
+        assert!(
+            out.diagnostics[0].message.contains("1 seconds"),
+            "{:?}",
+            out.diagnostics[0]
+        );
+    }
+
+    /// BD-9: clean v1 -> `PartialWithErrors` v2 -> fatal non-truncating Build 3 (both within
+    /// `MTIME_SLACK` < 2 s AND after > 2 s) must return `PdfFreshness::Stale`, and `usable_pdf()` /
+    /// `usable_synctex()` must resolve to clean v1 (`main.last-good.*`), NEVER broken v2. Also
+    /// verifies `is_valid_pdf` on `Status::Success`, `direct_build` `.last-good.*` protection, and
+    /// `clean()` preservation of `.last-good.pdf`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bd_9_partial_with_errors_then_fatal_non_truncating_falls_back_to_last_good() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let tools = d.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+
+        let mode_file = d.path().join("mode.txt");
+        let v1_bytes = valid_pdf_bytes("clean-v1");
+        let v2_bytes = valid_pdf_bytes("partial-broken-v2");
+        let v1_fixture = d.path().join("v1.pdf");
+        let v2_fixture = d.path().join("v2.pdf");
+        std::fs::write(&v1_fixture, &v1_bytes).unwrap();
+        std::fs::write(&v2_fixture, &v2_bytes).unwrap();
+
+        let script_body = format!(
+            "#!/bin/sh\nMODE=$(cat '{}')\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; -outdir=*) out=${{a#-outdir=}};; esac; done\ncase \"$MODE\" in\n  good)\n    cp '{}' \"$out/main.pdf\"\n    printf 'synctex-v1' > \"$out/main.synctex.gz\"\n    printf '\\\\relax\\n' > \"$out/main.aux\"\n    printf 'ok\\n' > \"$out/main.log\"\n    exit 0\n    ;;\n  partial)\n    cp '{}' \"$out/main.pdf\"\n    printf 'synctex-v2-broken' > \"$out/main.synctex.gz\"\n    printf '! Undefined control sequence.\\nl.2 \\\\oops\\n' > \"$out/main.log\"\n    exit 1\n    ;;\n  fatal-no-touch)\n    printf '! Emergency stop.\\n' > \"$out/main.log\"\n    exit 1\n    ;;\n  short-ok)\n    printf '%%PDF-1.4\\n' > \"$out/main.pdf\"\n    printf 'ok\\n' > \"$out/main.log\"\n    exit 0\n    ;;\nesac\n",
+            mode_file.display(),
+            v1_fixture.display(),
+            v2_fixture.display(),
+        );
+        for name in ["latexmk", "pdflatex"] {
+            let p_tool = tools.join(name);
+            std::fs::write(&p_tool, &script_body).unwrap();
+            std::fs::set_permissions(&p_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Exercise BOTH direct_build (untrusted / no latexmk) AND latexmk paths.
+        for (label, trusted, use_latexmk) in
+            [("direct_build", false, false), ("latexmk", true, true)]
+        {
+            let sub = tempfile::tempdir().unwrap();
+            std::fs::write(sub.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+            let mut p = Project::open(sub.path()).unwrap();
+            p.trusted = trusted;
+            p.config.fast_preamble = false;
+            let latexmk_path = if use_latexmk {
+                tools.join("latexmk")
+            } else {
+                PathBuf::from("/nonexistent/latexmk")
+            };
+            let opts = BuildOptions {
+                latexmk: &latexmk_path,
+                bin_dir: Some(&tools),
+                installer: None,
+                miktex: false,
+                perl_dir: None,
+            };
+
+            // 1. Clean v1 succeeds -> Fresh + `.last-good.*` protected cleanly.
+            std::fs::write(&mode_file, "good").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            let o1 = build_with(&p, &opts, rx, false, true).await.unwrap();
+            assert_eq!(o1.status, Status::Success, "{label}");
+            assert_eq!(o1.pdf_freshness, PdfFreshness::Fresh, "{label}");
+            assert_eq!(
+                std::fs::read(last_good_pdf_path(&p)).unwrap(),
+                v1_bytes,
+                "{label}: clean build must populate .last-good.pdf"
+            );
+            assert_eq!(
+                std::fs::read(last_good_synctex_path(&p)).unwrap(),
+                b"synctex-v1",
+                "{label}: clean build must populate .last-good.synctex.gz"
+            );
+
+            // 2. PartialWithErrors v2 writes broken PDF v2 + broken synctex v2 while preserving v1.
+            std::fs::write(&mode_file, "partial").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            let o2 = build_with(&p, &opts, rx, false, true).await.unwrap();
+            assert_eq!(o2.status, Status::Failed, "{label}");
+            assert_eq!(o2.pdf_freshness, PdfFreshness::PartialWithErrors, "{label}");
+            assert_eq!(o2.pdf.as_deref(), Some(p.pdf_path().as_path()), "{label}");
+            assert_eq!(std::fs::read(last_good_pdf_path(&p)).unwrap(), v1_bytes);
+
+            // 3a. Fatal non-truncating Build 3 IMMEDIATELY (within 2 s MTIME_SLACK): must NOT
+            // falsely report PartialWithErrors and usable_pdf()/usable_synctex() MUST return v1!
+            std::fs::write(&mode_file, "fatal-no-touch").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            let o3_fast = build_with(&p, &opts, rx, false, true).await.unwrap();
+            assert_eq!(o3_fast.status, Status::Failed, "{label} (<2s)");
+            assert_eq!(
+                o3_fast.pdf_freshness,
+                PdfFreshness::Stale,
+                "{label} (<2s): must not falsely report PartialWithErrors"
+            );
+            assert!(o3_fast.pdf.is_none(), "{label} (<2s)");
+            assert_eq!(
+                usable_pdf(&p),
+                Some(last_good_pdf_path(&p)),
+                "{label} (<2s): usable_pdf must return v1 last-good"
+            );
+            assert_eq!(
+                std::fs::read(usable_pdf(&p).unwrap()).unwrap(),
+                v1_bytes,
+                "{label} (<2s): usable_pdf bytes must be v1, never broken v2"
+            );
+            assert_eq!(
+                usable_synctex(&p),
+                Some(last_good_synctex_path(&p)),
+                "{label} (<2s): usable_synctex must return v1 last-good"
+            );
+            assert_eq!(
+                std::fs::read(usable_synctex(&p).unwrap()).unwrap(),
+                b"synctex-v1"
+            );
+
+            // 3b. Repeat PartialWithErrors v2, backdate v2's mtime beyond MTIME_SLACK (> 2 s),
+            // then run fatal non-truncating Build 3: must STILL return Stale + v1 (never v2!).
+            std::fs::write(&mode_file, "partial").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            let o2b = build_with(&p, &opts, rx, false, true).await.unwrap();
+            assert_eq!(
+                o2b.pdf_freshness,
+                PdfFreshness::PartialWithErrors,
+                "{label}"
+            );
+            let old = SystemTime::now() - Duration::from_secs(10);
+            std::fs::File::options()
+                .write(true)
+                .open(p.pdf_path())
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+
+            std::fs::write(&mode_file, "fatal-no-touch").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            let o3_old = build_with(&p, &opts, rx, false, true).await.unwrap();
+            assert_eq!(o3_old.status, Status::Failed, "{label} (>2s)");
+            assert_eq!(o3_old.pdf_freshness, PdfFreshness::Stale, "{label} (>2s)");
+            assert!(o3_old.pdf.is_none(), "{label} (>2s)");
+            assert_eq!(
+                usable_pdf(&p),
+                Some(last_good_pdf_path(&p)),
+                "{label} (>2s)"
+            );
+            assert_eq!(
+                std::fs::read(usable_pdf(&p).unwrap()).unwrap(),
+                v1_bytes,
+                "{label} (>2s): usable_pdf must return v1, never broken v2"
+            );
+
+            // 4. Status::Success with an invalid (< 64-byte) PDF must NOT report Fresh or clobber v1.
+            std::fs::write(&mode_file, "short-ok").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            let o4 = build_with(&p, &opts, rx, false, true).await.unwrap();
+            assert_eq!(o4.pdf_freshness, PdfFreshness::Stale, "{label} (short-ok)");
+            assert!(o4.pdf.is_none(), "{label} (short-ok)");
+            assert_eq!(
+                std::fs::read(usable_pdf(&p).unwrap()).unwrap(),
+                v1_bytes,
+                "{label} (short-ok): invalid PDF on exit 0 must not overwrite v1"
+            );
+
+            // 5. After `clean()` removes OK_STAMP, `.last-good.pdf` remains valid even if `.last-good`
+            // was missing before `clean()`.
+            std::fs::write(&mode_file, "good").unwrap();
+            let (_tx, rx) = oneshot::channel();
+            assert_eq!(
+                build_with(&p, &opts, rx, false, true)
+                    .await
+                    .unwrap()
+                    .pdf_freshness,
+                PdfFreshness::Fresh
+            );
+            let _ = std::fs::remove_file(last_good_pdf_path(&p));
+            clean(&p).unwrap();
+            assert_eq!(
+                std::fs::read(last_good_pdf_path(&p)).unwrap(),
+                v1_bytes,
+                "{label}: clean() must preserve clean PDF in .last-good.pdf before dropping OK_STAMP"
             );
         }
     }

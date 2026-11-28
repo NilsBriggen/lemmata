@@ -12,7 +12,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use lemmata_log::{Diagnostic, Severity};
-use lemmata_tex::Status;
+use lemmata_tex::{PdfFreshness, Status};
 use std::collections::HashSet;
 
 #[cfg(test)]
@@ -27,6 +27,8 @@ pub struct Build<'a> {
     /// The last build ended without writing a PDF.
     pub failed: bool,
     pub status: Option<Status>,
+    /// Freshness of the displayed PDF (`BD-9`).
+    pub pdf_freshness: PdfFreshness,
     /// Changes after every build, so the raw log reloads.
     pub id: u64,
     /// True when the Problems panel is currently open in the left sidebar.
@@ -50,6 +52,10 @@ pub enum Action {
     OpenUrl(String),
     Goto(String, usize),
     AddPackage(String),
+    /// Switch the project compiler engine (`BD-8` 1-click fix).
+    SwitchEngine(String),
+    /// Request enabling shell escape (`BD-8` 1-click fix; untrusted projects open trust settings).
+    EnableShellEscape,
     Export,
     OpenExternally,
     Present,
@@ -260,14 +266,34 @@ impl Pane {
             );
             body.min.y = r.bottom();
         }
-        if b.failed && has_pdf && !b.raw_log_open && !b.building {
-            let errors = b
-                .diagnostics
-                .iter()
-                .filter(|d| d.severity == Severity::Error)
-                .count();
-            let r = Rect::from_min_size(body.min, vec2(body.width(), 38.0));
-            ui.painter().rect_filled(r, 0, p.error_soft);
+        let freshness_banner = if has_pdf && !b.raw_log_open && !b.building {
+            match b.pdf_freshness {
+                PdfFreshness::Stale => Some((
+                    p.error_soft,
+                    p.error,
+                    icons::CIRCLE_ALERT,
+                    "Showing last successful PDF — build has errors",
+                )),
+                PdfFreshness::PartialWithErrors => Some((
+                    p.warn_soft,
+                    p.warn,
+                    icons::TRIANGLE_ALERT,
+                    "PDF updated with errors",
+                )),
+                PdfFreshness::None if b.failed => Some((
+                    p.error_soft,
+                    p.error,
+                    icons::CIRCLE_ALERT,
+                    "Showing last successful PDF — build has errors",
+                )),
+                PdfFreshness::Fresh | PdfFreshness::None => None,
+            }
+        } else {
+            None
+        };
+        if let Some((bg, icon_color, icon, label)) = freshness_banner {
+            let r = Rect::from_min_size(body.min, vec2(body.width(), 36.0));
+            ui.painter().rect_filled(r, 0, bg);
             ui.painter()
                 .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
             let mut c = ui.new_child(
@@ -282,21 +308,11 @@ impl Pane {
             {
                 out.push(Action::OpenProblems);
             }
-            let with = if errors > 0 {
-                format!(" with {errors} error{}", if errors == 1 { "" } else { "s" })
-            } else {
-                String::new()
-            };
             c.with_layout(egui::Layout::left_to_right(egui::Align::Center), |c| {
+                c.spacing_mut().item_spacing.x = 6.0;
+                icons::show(c, icon, 14.0, icon_color);
                 c.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "The latest build failed{with}. This is the last PDF that built."
-                        ))
-                        .size(12.5)
-                        .color(p.ink),
-                    )
-                    .truncate(),
+                    egui::Label::new(egui::RichText::new(label).size(12.5).color(p.ink)).truncate(),
                 );
             });
             body.min.y = r.bottom();
@@ -1247,6 +1263,7 @@ mod tests {
                         note: None,
                         failed: false,
                         status: None,
+                        pdf_freshness: PdfFreshness::Fresh,
                         id: 0,
                         problems_open: false,
                         raw_log_open: false,
@@ -1295,6 +1312,75 @@ mod tests {
                 left_edge <= right_edge + 1.0,
                 "PDF toolbar controls overlapped at w={w}: left_edge={left_edge} > right_edge={right_edge}"
             );
+        }
+    }
+
+    #[test]
+    fn freshness_banners_show_for_stale_and_partial_pdf_and_omit_for_fresh() {
+        use egui_kittest::kittest::Queryable;
+
+        for (freshness, expected_text) in [
+            (
+                PdfFreshness::Stale,
+                Some("Showing last successful PDF — build has errors"),
+            ),
+            (
+                PdfFreshness::PartialWithErrors,
+                Some("PDF updated with errors"),
+            ),
+            (PdfFreshness::Fresh, None),
+        ] {
+            let mut h = crate::testing::cpu_harness_state(
+                [640.0, 420.0],
+                crate::theme::LIGHT,
+                move |ui, (pane, actions): &mut (Option<Pane>, Vec<Action>)| {
+                    let pane = pane.get_or_insert_with(|| {
+                        let mut pn = Pane::new(ui.ctx());
+                        pn.view.pages = vec![vec2(600.0, 800.0)];
+                        pn.view.current_page = 1;
+                        pn
+                    });
+                    let b = Build {
+                        diagnostics: &[],
+                        building: false,
+                        note: None,
+                        failed: freshness == PdfFreshness::Stale,
+                        status: Some(if freshness == PdfFreshness::Fresh {
+                            Status::Success
+                        } else {
+                            Status::Failed
+                        }),
+                        pdf_freshness: freshness,
+                        id: 1,
+                        problems_open: false,
+                        raw_log_open: false,
+                        source: &|_, _, _| Vec::new(),
+                    };
+                    actions.extend(pane.show(ui, &crate::theme::LIGHT, &b));
+                },
+                (None, Vec::new()),
+            );
+            h.run_steps(2);
+            if let Some(text) = expected_text {
+                assert!(
+                    h.query_by_label(text).is_some(),
+                    "expected banner {text:?} for {freshness:?}"
+                );
+                h.get_by_label("View problems").click();
+                h.run_steps(2);
+                assert!(
+                    h.state()
+                        .1
+                        .iter()
+                        .any(|a| matches!(a, Action::OpenProblems)),
+                    "View problems button should emit OpenProblems for {freshness:?}"
+                );
+            } else {
+                assert!(
+                    h.query_by_label("View problems").is_none(),
+                    "Fresh PDF must not show freshness banner"
+                );
+            }
         }
     }
 }

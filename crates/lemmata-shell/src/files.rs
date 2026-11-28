@@ -517,10 +517,10 @@ pub struct Reference {
 /// How `\input`, `\include`, `\includegraphics`, `\bibliography` etc. would name `rel`.
 fn reference_names(rel: &str) -> Vec<String> {
     let mut names = vec![rel.to_string()];
-    if let Some(stem) = Path::new(rel)
+    let is_known_ext = Path::new(rel)
         .extension()
         .and_then(|e| e.to_str())
-        .filter(|e| {
+        .is_some_and(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
                 "tex"
@@ -535,10 +535,12 @@ fn reference_names(rel: &str) -> Vec<String> {
                     | "tiff"
                     | "bmp"
             )
-        })
-        .map(|e| &rel[..rel.len() - e.len() - 1])
-    {
-        names.push(stem.to_string());
+        });
+    if is_known_ext {
+        let stem = strip_ext(rel);
+        if stem != rel {
+            names.push(stem);
+        }
     }
     names
 }
@@ -847,23 +849,26 @@ fn rename_on_disk(src: &Path, dst: &Path, to: &str) -> CmdResult<()> {
 /// Do both paths name one file? Only names that differ by case can, so a
 /// case-sensitive file system (Linux) still sees two files there.
 fn is_same_file(a: &Path, b: &Path) -> bool {
-    if !a
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
-    {
+    // Full Unicode case-folding so non-ASCII case-only renames like `Übung.tex` -> `übung.tex`
+    // reach the canonical/inode identity check on case-insensitive filesystems (`BUG-132`).
+    if a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
         return false;
     }
-    if matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y) {
-        return true;
+    let sym_a = std::fs::symlink_metadata(a).ok();
+    let sym_b = std::fs::symlink_metadata(b).ok();
+    if let (Some(ma), Some(mb)) = (&sym_a, &sym_b)
+        && ma.file_type().is_symlink() != mb.file_type().is_symlink()
+    {
+        return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        if let (Some(x), Some(y)) = (&sym_a, &sym_b) {
             return x.dev() == y.dev() && x.ino() == y.ino();
         }
     }
-    false
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 impl Shell {
@@ -2128,5 +2133,51 @@ mod tests {
         trash_into(root, &["link.tex".into()]).unwrap();
         assert!(root.join("link.tex").symlink_metadata().is_err());
         assert_eq!(std::fs::read_to_string(&external_file).unwrap(), "secret");
+    }
+
+    /// BUG-048: `reference_names` must use `strip_ext` so trailing slashes neither corrupt stems
+    /// nor panic on UTF-8 char boundaries.
+    #[test]
+    fn reference_names_handles_trailing_slashes_and_utf8() {
+        assert_eq!(
+            reference_names("chapters/a.tex"),
+            vec!["chapters/a.tex", "chapters/a"]
+        );
+        assert_eq!(reference_names("chapters/a.tex/"), vec!["chapters/a.tex/"]);
+        assert_eq!(reference_names("é.tex"), vec!["é.tex", "é"]);
+        assert_eq!(reference_names("é.tex/"), vec!["é.tex/"]);
+        // Calling `rewrite_references` with a trailing-slash non-ASCII path must not panic.
+        assert_eq!(
+            rewrite_references("\\input{é}\n", "é.tex/", "new.tex/"),
+            "\\input{é}\n"
+        );
+    }
+
+    /// BUG-132: `is_same_file` uses full Unicode case-folding plus canonical/inode identity.
+    #[cfg(unix)]
+    #[test]
+    fn is_same_file_handles_unicode_case_fold_and_distinct_files() {
+        let d = tempfile::tempdir().unwrap();
+        let upper = d.path().join("Übung.tex");
+        let lower = d.path().join("übung.tex");
+        let other = d.path().join("other.tex");
+        std::fs::write(&upper, "a").unwrap();
+
+        // Simulate a case-insensitive FS returning the same inode for `Übung.tex` and `übung.tex`.
+        std::fs::hard_link(&upper, &lower).unwrap();
+        std::fs::hard_link(&upper, &other).unwrap();
+        assert!(
+            is_same_file(&upper, &lower),
+            "Unicode case-only rename of same inode must be recognized as same file"
+        );
+        assert!(
+            !is_same_file(&upper, &other),
+            "different filenames sharing an inode must not silently overwrite each other"
+        );
+
+        // Two distinct files on a case-sensitive FS differing only by Unicode case are NOT the same file.
+        std::fs::remove_file(&lower).unwrap();
+        std::fs::write(&lower, "b").unwrap();
+        assert!(!is_same_file(&upper, &lower));
     }
 }

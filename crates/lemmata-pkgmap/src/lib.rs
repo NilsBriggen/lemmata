@@ -107,6 +107,118 @@ pub fn lookup(file: &str) -> Option<&'static Provider> {
     table().get(file)
 }
 
+/// Damerau-Levenshtein (optimal string alignment) distance treating adjacent
+/// character transpositions as a single edit.
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let m = a.len();
+    let n = b.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
+}
+
+fn suggest_from_candidates<'a>(
+    stem: &str,
+    candidates: impl Iterator<Item = (&'a str, &'static str)>,
+) -> Vec<&'static str> {
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    let stem_len = stem_lower.chars().count();
+    let max_dist = match stem_len {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    };
+
+    let mut exact: Vec<&'static str> = Vec::new();
+    let mut fuzzy: Vec<(usize, &'static str)> = Vec::new();
+
+    for (cand_stem, value) in candidates {
+        if cand_stem.eq_ignore_ascii_case(stem) {
+            exact.push(value);
+            continue;
+        }
+        if max_dist == 0 {
+            continue;
+        }
+        let cand_len = cand_stem.chars().count();
+        if cand_len.abs_diff(stem_len) > max_dist {
+            continue;
+        }
+        let cand_lower = cand_stem.to_ascii_lowercase();
+        let dist = damerau_levenshtein(&stem_lower, &cand_lower);
+        if dist <= max_dist {
+            fuzzy.push((dist, value));
+        }
+    }
+
+    if !exact.is_empty() {
+        exact.sort_unstable();
+        exact.dedup();
+        return exact;
+    }
+
+    fuzzy.sort_unstable();
+    fuzzy.dedup_by(|a, b| a.1 == b.1);
+    fuzzy.truncate(5);
+    fuzzy.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Suggests similar known CTAN filenames (or `.sty` package names when `name`
+/// has no extension) for casing and typo mistakes such as `Amsmath.sty` or
+/// `graphix.sty`.
+///
+/// Exact case-insensitive matches are checked first for all lengths. Otherwise,
+/// Damerau-Levenshtein matching is gated by stem length: `<= 1` for `4..=6`
+/// characters, `<= 2` for `>= 7` characters, and disabled for shorter stems.
+pub fn suggest_similar(name: &str) -> Vec<&'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return Vec::new();
+    }
+
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => suggest_from_candidates(
+            stem,
+            table().keys().filter_map(|k| {
+                let (c_stem, c_ext) = k.rsplit_once('.')?;
+                c_ext
+                    .eq_ignore_ascii_case(ext)
+                    .then_some((c_stem, k.as_str()))
+            }),
+        ),
+        None => suggest_from_candidates(
+            name,
+            package_names().iter().map(|p| (p.as_str(), p.as_str())),
+        ),
+    }
+}
+
 fn distro_package(d: &Distro, p: &Provider) -> Option<String> {
     if d.by == "package" {
         return Some(format!("{}{}", d.prefix, p.package));
@@ -236,5 +348,48 @@ mod tests {
         assert_eq!(f.command.as_deref(), Some("sudo tlmgr install minted"));
         let m = fix_for("minted.sty", Installer::Miktex).unwrap();
         assert_eq!(m.command.as_deref(), Some("miktex packages install minted"));
+    }
+
+    #[test]
+    fn suggest_similar_exact_case_insensitive_all_lengths() {
+        assert_eq!(suggest_similar("Amsmath.sty"), vec!["amsmath.sty"]);
+        assert_eq!(suggest_similar("Amsmath"), vec!["amsmath"]);
+        assert_eq!(suggest_similar("BM.sty"), vec!["bm.sty"]);
+        assert_eq!(suggest_similar("ieeetran.cls"), vec!["IEEEtran.cls"]);
+        assert_eq!(suggest_similar("Amsmath.STY"), vec!["amsmath.sty"]);
+    }
+
+    #[test]
+    fn suggest_similar_damerau_levenshtein_and_length_gates() {
+        // Length < 4: no fuzzy suggestions unless exact case-insensitive match.
+        assert!(suggest_similar("foo.sty").is_empty());
+        assert!(suggest_similar("bx.sty").is_empty());
+
+        // Length 4..=6: distance <= 1 (including adjacent transpositions), rejects distance 2.
+        let trans = suggest_similar("tizk.sty");
+        assert!(trans.contains(&"tikz.sty"), "{trans:?}");
+        assert!(suggest_similar("tikzz.sty").contains(&"tikz.sty"));
+        assert!(!suggest_similar("tizzk.sty").contains(&"tikz.sty"));
+
+        // Length >= 7: distance <= 2, closest match first.
+        let gfx = suggest_similar("graphix.sty");
+        assert_eq!(gfx.first().copied(), Some("graphicx.sty"), "{gfx:?}");
+        let gfx_bare = suggest_similar("graphix");
+        assert_eq!(gfx_bare.first().copied(), Some("graphicx"), "{gfx_bare:?}");
+        let trans7 = suggest_similar("grahpicx.sty");
+        assert_eq!(trans7.first().copied(), Some("graphicx.sty"), "{trans7:?}");
+        assert_eq!(suggest_similar("geometery.sty"), vec!["geometry.sty"]);
+        assert_eq!(
+            suggest_similar("plainat.bst").first().copied(),
+            Some("plainnat.bst")
+        );
+
+        // Deduplicated and no false positives for local/unknown files or paths.
+        let unique: std::collections::HashSet<&str> = gfx.iter().copied().collect();
+        assert_eq!(unique.len(), gfx.len());
+        assert!(suggest_similar("mycustom.sty").is_empty());
+        assert!(suggest_similar("local.tex").is_empty());
+        assert!(suggest_similar("./graphix.sty").is_empty());
+        assert!(suggest_similar("").is_empty());
     }
 }

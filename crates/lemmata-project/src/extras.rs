@@ -162,12 +162,18 @@ pub(crate) fn labels_with(
                         labels: Vec::new(),
                     });
                 } else if let Some(i) = stack.iter().rposition(|o| o.name == name.as_str()) {
-                    let open = stack.drain(i..).next().unwrap();
-                    let (snippet, graphic) =
-                        describe(&open.name, &code[open.body_from..whole.start()]);
-                    for l in open.labels {
-                        out[l].snippet = snippet.clone();
-                        out[l].graphic = graphic.clone();
+                    // Populate snippets/graphics for every drained inner environment too so
+                    // labels in an unclosed inner env aren't dropped on outer `\end{...}` (`BUG-141`).
+                    for open in stack.drain(i..) {
+                        if open.labels.is_empty() {
+                            continue;
+                        }
+                        let (snippet, graphic) =
+                            describe(&open.name, &code[open.body_from..whole.start()]);
+                        for l in open.labels {
+                            out[l].snippet = snippet.clone();
+                            out[l].graphic = graphic.clone();
+                        }
                     }
                 }
             } else if let Some(cmd) = m.get(4) {
@@ -369,7 +375,11 @@ impl Counter {
                 let mut with_tex = child.clone().into_os_string();
                 with_tex.push(".tex");
                 let with_tex = PathBuf::from(with_tex);
-                if child.extension().is_none_or(|e| e != "tex") && self.has(root, &with_tex) {
+                if child
+                    .extension()
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("tex"))
+                    && self.has(root, &with_tex)
+                {
                     child = with_tex;
                 } else if child.extension().is_none() {
                     child.set_extension("tex");
@@ -663,5 +673,53 @@ mod tests {
         let c_trusted = counts(&p);
         assert_eq!(c_trusted.files.len(), 2);
         assert_eq!(c_trusted.total_words, 3);
+    }
+
+    #[test]
+    fn unclosed_inner_environment_labels_keep_snippets_on_outer_end() {
+        // BUG-141: labels inside an unclosed inner environment must still get snippets/graphics
+        // when an outer `\end{...}` drains the stack.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\begin{equation}\nx = 1 \\label{eq:unclosed}\n\\end{document}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+        let l = labels(&p);
+        let eq = l.iter().find(|x| x.label == "eq:unclosed").unwrap();
+        assert_eq!(eq.env, "equation");
+        assert_eq!(eq.snippet, "x = 1");
+
+        // Also works for an unclosed inner `figure` with `\caption` and `\includegraphics`.
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\begin{figure}\n\\includegraphics{img/plot.pdf}\n\\caption{My plot}\\label{fig:unclosed}\n\\end{document}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+        let l = labels(&p);
+        let fig = l.iter().find(|x| x.label == "fig:unclosed").unwrap();
+        assert_eq!(fig.env, "figure");
+        assert_eq!(fig.snippet, "My plot");
+        assert_eq!(fig.graphic, "img/plot.pdf");
+    }
+
+    #[test]
+    fn counts_follows_dotted_filenames() {
+        // BUG-142: `\input{ch1.intro}` and `\input{fig.v2.tex}` must resolve dotted filenames.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\nMain word.\n\\input{ch1.intro}\n\\input{fig.v2.tex}\n\\end{document}\n",
+        );
+        write(d.path(), "ch1.intro.tex", "Alpha beta gamma.\n");
+        write(d.path(), "fig.v2.tex", "Delta epsilon.\n");
+        let p = Project::open(d.path()).unwrap();
+        let c = counts(&p);
+        let files: Vec<&str> = c.files.iter().map(|f| f.file.as_str()).collect();
+        assert_eq!(files, ["main.tex", "ch1.intro.tex", "fig.v2.tex"]);
+        assert_eq!(c.total_words, 7);
     }
 }

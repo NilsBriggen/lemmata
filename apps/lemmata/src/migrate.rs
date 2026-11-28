@@ -250,15 +250,30 @@ mod leveldb {
     /// (0: UTF-16, 1: Latin-1). Only the `lemmata.*` keys, of any origin.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn read(dir: &Path) -> Result<Vec<(String, String)>, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         // A copy: LevelDB locks its folder, and the Tauri app's must stay as it is.
-        let tmp = std::env::temp_dir().join(format!("lemmata-migrate-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmata-migrate-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let result = (|| {
             for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-                if e.file_name() != "LOCK" {
-                    std::fs::copy(e.path(), tmp.join(e.file_name())).map_err(|e| e.to_string())?;
+                if e.file_name() == "LOCK" {
+                    continue;
                 }
+                // Skip subdirectories and other non-regular entries so `fs::copy` never aborts
+                // migration (BUG-097).
+                let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                std::fs::copy(e.path(), tmp.join(e.file_name())).map_err(|e| e.to_string())?;
             }
             rows(&tmp)
         })();
@@ -450,5 +465,30 @@ mod tests {
         assert_eq!(rows[1].0, RECENT);
         assert!(rows[1].1.contains("thèse"));
         assert_eq!(rows[0].1, r#"{"groups":[],"members":{}}"#);
+    }
+
+    #[test]
+    fn leveldb_read_skips_subdirectories_and_non_regular_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db =
+            rusty_leveldb::DB::open(tmp.path(), rusty_leveldb::Options::default()).unwrap();
+        let mut latin1 = vec![1u8];
+        latin1.extend(br#"[{"path":"/paper","lastOpened":2}]"#);
+        db.put(b"_http://tauri.localhost\0\x01lemmata.recent", &latin1)
+            .unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        // A stray subdirectory (e.g. Chromium's `lost/`) must not abort LevelDB migration (BUG-097).
+        std::fs::create_dir_all(tmp.path().join("lost")).unwrap();
+        std::fs::write(tmp.path().join("lost/nested.log"), b"ignored").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path().join("lost"), tmp.path().join("link-to-dir"))
+            .unwrap();
+
+        let rows = leveldb::read(tmp.path()).expect("leveldb::read should skip non-files");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, RECENT);
+        assert!(rows[0].1.contains("/paper"));
     }
 }

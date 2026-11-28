@@ -98,14 +98,6 @@ impl Workspace {
     pub fn open_project_settings_on(&mut self, section: ProjectSection) {
         let mut config = self.info.config.clone();
         config.main.get_or_insert_with(|| self.info.main.clone());
-        if config.engine == Engine::Tectonic
-            || config
-                .targets
-                .iter()
-                .any(|t| t.engine == Some(Engine::Tectonic))
-        {
-            config.bib = Bib::Bibtex;
-        }
         let timeout = config.timeout_secs.to_string();
         let chapters = lemmata_env::fs::read_text(self.info.root.join(&self.info.main))
             .map(|t| lemmata_project::included_chapters(&t))
@@ -238,14 +230,13 @@ pub fn show_build_section(
                     .map_or(Engine::Pdflatex, |e| e.0);
             }
         });
-        let uses_tectonic = c.engine == Engine::Tectonic
-            || c.targets.iter().any(|t| t.engine == Some(Engine::Tectonic));
+        let tectonic_active = c.engine == Engine::Tectonic;
         widgets::field(&mut cols[1], p, "Bibliography", |ui| {
-            ui.add_enabled_ui(!uses_tectonic, |ui| {
-                let mut v = if c.bib == Bib::Bibtex {
-                    "bibtex"
-                } else {
-                    "biber"
+            ui.add_enabled_ui(!tectonic_active, |ui| {
+                let mut v = match c.bib {
+                    Bib::Auto => "auto",
+                    Bib::Biber => "biber",
+                    Bib::Bibtex => "bibtex",
                 }
                 .to_owned();
                 if widgets::select(
@@ -254,23 +245,23 @@ pub fn show_build_section(
                     "Bibliography",
                     &mut v,
                     &[
+                        ("auto", "Auto (detect)"),
                         ("biber", "Biber (biblatex)"),
                         ("bibtex", "BibTeX (natbib, .bst)"),
                     ],
                 ) {
-                    c.bib = if v == "bibtex" {
-                        Bib::Bibtex
-                    } else {
-                        Bib::Biber
+                    c.bib = match v.as_str() {
+                        "biber" => Bib::Biber,
+                        "bibtex" => Bib::Bibtex,
+                        _ => Bib::Auto,
                     };
                 }
             });
+            if tectonic_active {
+                hint(ui, p, "Tectonic uses BibTeX at runtime.");
+            }
         });
     });
-    if c.engine == Engine::Tectonic || c.targets.iter().any(|t| t.engine == Some(Engine::Tectonic))
-    {
-        c.bib = Bib::Bibtex;
-    }
     ui.add_space(-6.0);
     hint(
         ui,
@@ -281,7 +272,7 @@ pub fn show_build_section(
         hint(
             ui,
             p,
-            "Tectonic downloads the packages a document needs on first use, so it needs an internet connection then. It runs BibTeX itself; biblatex with biber is not supported, so BibTeX is used.",
+            "Tectonic downloads the packages a document needs on first use, so it needs an internet connection then. It runs BibTeX itself at runtime; biblatex with biber is not supported.",
         );
     }
     ui.columns(2, |cols| {
@@ -646,5 +637,81 @@ mod tests {
         assert_eq!((timeout_ok("0"), timeout_ok("7200")), (Some(0), Some(7200)));
         assert_eq!(timeout_ok("86401"), None);
         assert_eq!(timeout_ok("x"), None);
+    }
+
+    #[test]
+    fn tectonic_project_settings_preserves_bib_auto_in_lemmata_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("tectonic-paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("lemmata.toml"), "engine = \"tectonic\"\n").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        assert_eq!(ws.info.config.engine, Engine::Tectonic);
+        assert_eq!(ws.info.config.bib, Bib::Auto);
+
+        // Opening Project Settings and rendering the Build section must NOT mutate `Bib::Auto`.
+        ws.open_project_settings();
+        assert_eq!(ws.project_settings.as_ref().unwrap().config.bib, Bib::Auto);
+        let candidates = ws.main_candidates();
+        let ps = ws.project_settings.take().unwrap();
+        let mut h = crate::testing::cpu_harness_state(
+            [680.0, 520.0],
+            crate::theme::LIGHT,
+            move |ui, state| {
+                show_build_section(ui, &crate::theme::LIGHT, state, &candidates);
+            },
+            ps,
+        );
+        h.run_steps(2);
+        let ps = h.state().config.clone();
+        assert_eq!(
+            ps.bib,
+            Bib::Auto,
+            "BD-1: viewing Tectonic Project Settings must keep config.bib == Bib::Auto"
+        );
+
+        // Re-open, save Project Settings, and verify `lemmata.toml` still keeps `Bib::Auto`.
+        ws.open_project_settings();
+        let mut settings = Settings::default();
+        ws.save_project_settings(&backend, &mut settings);
+        // Drain `after_writes` immediately since no dirty buffers are open.
+        for then in std::mem::take(&mut ws.after_writes) {
+            then(&mut ws, &backend);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ws.project_settings_saved {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out saving project settings"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ws.info.config.bib, Bib::Auto);
+        let toml = std::fs::read_to_string(proj.join("lemmata.toml")).unwrap();
+        assert!(
+            !toml.contains("bib ="),
+            "BD-1: saving Tectonic Project Settings must omit Bib::Auto from lemmata.toml: {toml}"
+        );
     }
 }

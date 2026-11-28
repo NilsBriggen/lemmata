@@ -211,9 +211,9 @@ enum GitCmd {
     Branches,
 }
 
-/// Where the desktop app keeps the Tectonic it downloads: its data folder (Tauri's
-/// app_data_dir for the identifier dev.briggen.lemmata), then `tectonic`.
-fn app_tectonic_dir() -> Option<PathBuf> {
+/// The desktop app's data folder (matching `dev.briggen.lemmata`), shared for the downloaded
+/// Tectonic binary and Lemmata's history-store registry (`BUG-093`).
+fn app_data_dir() -> Option<PathBuf> {
     let var = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
@@ -226,14 +226,15 @@ fn app_tectonic_dir() -> Option<PathBuf> {
     } else {
         var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))?
     };
-    Some(data.join("dev.briggen.lemmata").join("tectonic"))
+    Some(data.join("dev.briggen.lemmata"))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // The app's Tectonic counts as installed here too.
-    if let Some(dir) = app_tectonic_dir() {
-        lemmata_tex::tectonic::set_install_dir(dir);
+    // Share the app's downloaded Tectonic and history-store registry (`BUG-093`).
+    if let Some(data) = app_data_dir() {
+        lemmata_tex::tectonic::set_install_dir(data.join("tectonic"));
+        lemmata_history::set_registry(data.join("history-stores"));
     }
     let cli = Cli::parse();
     TRUST.store(cli.trust, std::sync::atomic::Ordering::Relaxed);
@@ -334,6 +335,71 @@ fn touched_since(m: &std::fs::Metadata, since: std::time::SystemTime) -> bool {
     m.modified().is_ok_and(|t| t > since)
 }
 
+/// Build output artifacts ignored when `outdir` is the project root (`"."` / `""`), so
+/// `lemmata watch` neither ignores source edits nor loops on its own build outputs (`BUG-094`).
+fn is_build_artifact(rel: &Path) -> bool {
+    let name = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".synctex.gz")
+        || name.ends_with(".run.xml")
+        || name.ends_with(".blx.bib")
+        || name.ends_with(".bcf-save-error")
+        || name.ends_with(".last-good.pdf")
+        || name.ends_with(".last-good.synctex.gz")
+    {
+        return true;
+    }
+    let Some(ext) = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    if ext == "pdf" {
+        // TeX writes `<stem>.pdf` at the outdir root; figures in subfolders stay watched.
+        return rel.parent().is_none_or(|p| p.as_os_str().is_empty());
+    }
+    matches!(
+        ext.as_str(),
+        "aux"
+            | "log"
+            | "fls"
+            | "fdb_latexmk"
+            | "synctex"
+            | "bbl"
+            | "blg"
+            | "bcf"
+            | "out"
+            | "toc"
+            | "lof"
+            | "lot"
+            | "nav"
+            | "snm"
+            | "vrb"
+            | "idx"
+            | "ind"
+            | "ilg"
+            | "glo"
+            | "gls"
+            | "glg"
+            | "acn"
+            | "acr"
+            | "alg"
+            | "nlo"
+            | "nls"
+            | "nlg"
+            | "dvi"
+            | "xdv"
+            | "fmt"
+            | "brf"
+            | "thm"
+            | "lol"
+    )
+}
+
 fn watch_path_relevant(
     root: &Path,
     outdir: &Path,
@@ -351,8 +417,13 @@ fn watch_path_relevant(
                 .components()
                 .filter(|c| matches!(c, std::path::Component::Normal(_)))
                 .collect();
+            let in_outdir = if outdir.as_os_str().is_empty() {
+                is_build_artifact(rel)
+            } else {
+                rel.starts_with(&outdir)
+            };
             rel.components().next().is_some()
-                && !rel.starts_with(&outdir)
+                && !in_outdir
                 && !rel
                     .components()
                     .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
@@ -366,7 +437,7 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
     use notify_debouncer_mini::new_debouncer;
     use std::time::Duration;
 
-    let project = Project::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+    let project = open(&dir)?;
     let root = project.root.clone();
     let mut outdir = project.config.outdir.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -424,7 +495,7 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
 
 /// Compiles the project and prints its diagnostics.
 async fn build(dir: &Path, json: bool) -> anyhow::Result<Outcome> {
-    let project = Project::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let project = open(dir)?;
     let outcome = compile(&project).await?;
 
     if json {
@@ -454,7 +525,7 @@ async fn build(dir: &Path, json: bool) -> anyhow::Result<Outcome> {
 async fn compile(project: &Project) -> anyhow::Result<Outcome> {
     // Like the app: a project runs nothing of its own unless the user says so (--trust).
     let mut project = project.clone();
-    project.trusted = TRUST.load(std::sync::atomic::Ordering::Relaxed);
+    project.trusted = project.trusted || TRUST.load(std::sync::atomic::Ordering::Relaxed);
     let project = &project;
     let det = lemmata_tex::detect(&[]);
     let has_engine = det.tool(project.config.engine.binary()).is_some();
@@ -563,7 +634,9 @@ fn outline(dir: &Path, json: bool) -> anyhow::Result<()> {
 }
 
 fn open(dir: &Path) -> anyhow::Result<Project> {
-    Project::open(dir).with_context(|| format!("opening {}", dir.display()))
+    let mut project = Project::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    project.trusted = TRUST.load(std::sync::atomic::Ordering::Relaxed);
+    Ok(project)
 }
 
 fn clean(dir: &Path, json: bool) -> anyhow::Result<()> {
@@ -577,6 +650,36 @@ fn clean(dir: &Path, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves the target file for `lemmata format`, stripping leading `./` prefixes before
+/// validating containment (`BUG-096`).
+fn resolve_format_target(root: &Path, main: &Path, file: Option<&Path>) -> anyhow::Result<PathBuf> {
+    match file {
+        Some(f) => {
+            let normalized = f.to_string_lossy().replace('\\', "/");
+            let mut rel = normalized.as_str();
+            while let Some(rest) = rel.strip_prefix("./") {
+                rel = rest;
+            }
+            let safe = lemmata_env::fs::inside_rel(rel).with_context(|| {
+                format!(
+                    "{} isn't inside the project",
+                    plain(&f.display().to_string())
+                )
+            })?;
+            Ok(root.join(safe))
+        }
+        None => Ok(root.join(main)),
+    }
+}
+
+/// Strictly validates UTF-8 output from the formatter so invalid bytes never corrupt a source
+/// file via lossy replacement (`BUG-096`).
+fn decode_formatter_output(stdout: Vec<u8>) -> anyhow::Result<String> {
+    String::from_utf8(stdout).map_err(|_| {
+        anyhow::anyhow!("The formatter returned invalid UTF-8, so the file was left unchanged.")
+    })
+}
+
 fn format_cmd(
     dir: &Path,
     file: Option<&Path>,
@@ -587,19 +690,13 @@ fn format_cmd(
     use std::process::{Command, Stdio};
 
     let project = open(dir)?;
-    let target = match file {
-        Some(f) => {
-            let rel = f.to_string_lossy().replace('\\', "/");
-            let safe = lemmata_env::fs::inside_rel(&rel).with_context(|| {
-                format!(
-                    "{} isn't inside the project",
-                    plain(&f.display().to_string())
-                )
-            })?;
-            project.root.join(safe)
-        }
-        None => project.main_abs(),
-    };
+    let target = resolve_format_target(&project.root, &project.main, file)?;
+    if !lemmata_env::fs::may_read(&project.root, project.trusted, &target) {
+        bail!(
+            "{} links to a file outside the project (pass --trust to allow reading it)",
+            plain(&target.display().to_string())
+        );
+    }
     let text = lemmata_env::fs::read_text(&target)
         .with_context(|| format!("reading {}", plain(&target.display().to_string())))?;
     let unit = if indent.eq_ignore_ascii_case("tab") {
@@ -691,7 +788,7 @@ fn format_cmd(
     if !status.success() {
         bail!("{}", plain(String::from_utf8_lossy(&stderr).trim()));
     }
-    let formatted = String::from_utf8_lossy(&stdout).into_owned();
+    let formatted = decode_formatter_output(stdout)?;
     if formatted == text {
         return Ok(true);
     }
@@ -702,8 +799,7 @@ fn format_cmd(
         );
         return Ok(false);
     }
-    let trusted = TRUST.load(std::sync::atomic::Ordering::Relaxed);
-    lemmata_env::fs::may_write(&project.root, trusted, &target)?;
+    lemmata_env::fs::may_write(&project.root, project.trusted, &target)?;
     let bytes = lemmata_env::fs::encode_like_disk(&target, &formatted)?;
     lemmata_env::fs::write_atomic(&target, &bytes)?;
     println!("Formatted {}", plain(&target.display().to_string()));
@@ -712,9 +808,15 @@ fn format_cmd(
 
 fn history_cmd(dir: &Path, json: bool, action: HistoryCmd) -> anyhow::Result<()> {
     let project = open(dir)?;
-    let trusted = TRUST.load(std::sync::atomic::Ordering::Relaxed);
-    let h = match lemmata_history::History::open(&project.root, trusted) {
+    let h = match lemmata_history::History::open(&project.root, project.trusted) {
         Ok(h) => h,
+        Err(lemmata_history::Error::UntrustedRepo(_)) => {
+            bail!(
+                "This project is inside a git repository, which is not used without --trust \
+                 (repositories can carry hooks and filters). Pass --trust to use its git history \
+                 instead of creating a separate .lemmata/history store."
+            );
+        }
         Err(lemmata_history::Error::NotARepo(_))
             if matches!(action, HistoryCmd::Snapshot { .. }) =>
         {
@@ -876,7 +978,9 @@ mod tests {
                 explanation: "fix\x1b[31m explanation\u{9b}1m".into(),
                 command: Some("cmd \x1b]52;c;pwn\x07".into()),
                 package: None,
+                action: None,
             }),
+            secondary: false,
         };
         let rendered = format_diagnostic(&d);
         assert!(
@@ -992,5 +1096,116 @@ mod tests {
             let before = now - std::time::Duration::from_secs(5);
             assert!(watch_path_relevant(root, outdir, &moved, before));
         }
+    }
+
+    /// BUG-094: `lemmata watch` still rebuilds on source edits when `outdir` is `"."` or `""`,
+    /// while ignoring build artifacts written to the project root.
+    #[test]
+    fn watch_handles_root_outdir_without_ignoring_sources_or_looping_on_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in [
+            "main.tex",
+            "chapters/intro.tex",
+            "figures/plot.pdf",
+            "main.pdf",
+            "main.aux",
+            "main.log",
+            "main.fls",
+            "main.fdb_latexmk",
+            "main.synctex.gz",
+            "main.last-good.pdf",
+            "main.run.xml",
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        for outdir in [Path::new("."), Path::new("")] {
+            assert!(watch_path_relevant(
+                root,
+                outdir,
+                &root.join("main.tex"),
+                since
+            ));
+            assert!(watch_path_relevant(
+                root,
+                outdir,
+                &root.join("chapters/intro.tex"),
+                since
+            ));
+            assert!(watch_path_relevant(
+                root,
+                outdir,
+                &root.join("figures/plot.pdf"),
+                since
+            ));
+            for artifact in [
+                "main.pdf",
+                "main.aux",
+                "main.log",
+                "main.fls",
+                "main.fdb_latexmk",
+                "main.synctex.gz",
+                "main.last-good.pdf",
+                "main.run.xml",
+            ] {
+                assert!(
+                    !watch_path_relevant(root, outdir, &root.join(artifact), since),
+                    "{artifact} should be ignored when outdir={}",
+                    outdir.display()
+                );
+            }
+        }
+    }
+
+    /// BUG-096: `resolve_format_target` strips leading `./` and `decode_formatter_output` rejects
+    /// invalid UTF-8 rather than corrupting files with U+FFFD.
+    #[test]
+    fn format_helpers_strip_dot_slash_and_enforce_strict_utf8() {
+        let root = Path::new("/proj");
+        let main = Path::new("main.tex");
+        assert_eq!(
+            resolve_format_target(root, main, Some(Path::new("./main.tex"))).unwrap(),
+            PathBuf::from("/proj/main.tex")
+        );
+        assert_eq!(
+            resolve_format_target(root, main, Some(Path::new("././chapters/ch1.tex"))).unwrap(),
+            PathBuf::from("/proj/chapters/ch1.tex")
+        );
+        assert!(resolve_format_target(root, main, Some(Path::new("../secret.tex"))).is_err());
+
+        assert_eq!(
+            decode_formatter_output(b"hello \\alpha\n".to_vec()).unwrap(),
+            "hello \\alpha\n"
+        );
+        assert!(decode_formatter_output(vec![0xff, 0xfe, b'\n']).is_err());
+    }
+
+    /// BUG-093: `History::open(..., false)` returns `Error::UntrustedRepo` for both repo roots
+    /// and nested subdirectories without creating a shadow store.
+    #[test]
+    fn enclosing_git_repo_returns_untrusted_repo_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(matches!(
+            lemmata_history::History::open(&plain, false),
+            Err(lemmata_history::Error::NotARepo(_) | lemmata_history::Error::NoGit)
+        ));
+
+        let repo = tmp.path().join("repo");
+        let nested = repo.join("papers/thesis");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(matches!(
+            lemmata_history::History::open(&repo, false),
+            Err(lemmata_history::Error::UntrustedRepo(_) | lemmata_history::Error::NoGit)
+        ));
+        assert!(matches!(
+            lemmata_history::History::open(&nested, false),
+            Err(lemmata_history::Error::UntrustedRepo(_) | lemmata_history::Error::NoGit)
+        ));
     }
 }

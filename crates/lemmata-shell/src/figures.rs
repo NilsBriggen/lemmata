@@ -18,7 +18,8 @@ fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
             format!("{stem}-{n}.{ext}")
         };
         let p = dir.join(name);
-        if !p.exists() {
+        // Check `symlink_metadata` so broken symlinks are treated as occupied (`BUG-131`).
+        if p.symlink_metadata().is_err() {
             return p;
         }
         n += 1;
@@ -91,34 +92,145 @@ impl Shell {
 
     /// Saves a pasted image (PNG bytes).
     pub fn save_pasted_image(&self, bytes: &[u8]) -> CmdResult<String> {
+        use std::io::Write;
         let p = project(self)?;
         if !bytes.starts_with(b"\x89PNG") {
             return Err("Only PNG screenshots can be pasted.".into());
         }
         let dir = p.root.join(&p.config.figures_dir);
-        let dest = unique(&dir, "pasted-figure", "png");
-        writable(&p, &dest)?;
+        writable(&p, &dir)?;
         std::fs::create_dir_all(&dir).map_err(err)?;
-        std::fs::write(&dest, bytes).map_err(err)?;
-        Ok(rel(&p, &dest))
+        // Reserve the filename atomically via `create_new(true)` so concurrent pastes never
+        // collide or follow broken symlinks (`BUG-131`).
+        let mut n = 1usize;
+        loop {
+            let name = if n == 1 {
+                "pasted-figure.png".to_string()
+            } else {
+                format!("pasted-figure-{n}.png")
+            };
+            let dest = dir.join(name);
+            if dest.symlink_metadata().is_ok() {
+                n += 1;
+                continue;
+            }
+            writable(&p, &dest)?;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+            {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(bytes) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(err(e));
+                    }
+                    return Ok(rel(&p, &dest));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                }
+                Err(e) => return Err(err(e)),
+            }
+        }
     }
 
     /// Whether the main file loads `package` (directly or via a list).
     pub fn has_package(&self, package: String) -> CmdResult<bool> {
         let p = project(self)?;
         let text = lemmata_env::fs::read_text(p.main_abs()).map_err(err)?;
-        let mut scanner = lemmata_project::CodeScanner::default();
-        Ok(text.lines().any(|l| {
-            let code = scanner.mask_line(l);
-            code.contains("\\usepackage")
-                && code
-                    .split(['{', '}', ','])
-                    .any(|part| part.trim() == package)
-                || code.contains("\\documentclass")
-                    && code.contains("beamer")
-                    && package == "graphicx"
-        }))
+        Ok(text_has_package(&text, &package))
     }
+}
+
+/// Skips balanced `open..close` delimiter pair (with `\` escapes), returning `(inner, rest)`.
+fn take_balanced(s: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let rest = s.trim_start();
+    if !rest.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&rest[open.len_utf8()..idx], &rest[idx + close.len_utf8()..]));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `text` loads `package` in a `\usepackage[...]{...}` / `\RequirePackage[...]{...}`
+/// `{...}` argument list (ignoring `[...]` options and comments, `BUG-131`), or uses the `beamer`
+/// document class (which loads `graphicx` implicitly).
+fn text_has_package(text: &str, package: &str) -> bool {
+    if package.is_empty() {
+        return false;
+    }
+    let mut scanner = lemmata_project::CodeScanner::default();
+    let masked = text
+        .lines()
+        .map(|l| scanner.mask_line(l).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bytes = masked.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = masked[i..].find('\\') {
+        let bs = i + rel;
+        let preceding = bytes[..bs]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if preceding % 2 == 1 {
+            i = bs + 1;
+            continue;
+        }
+        let rest = &masked[bs + 1..];
+        let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        let name = &rest[..name_len];
+        let after = &rest[name_len..];
+        i = bs + 1 + name_len;
+        match name {
+            "usepackage" | "RequirePackage" => {
+                let after_opts = match take_balanced(after, '[', ']') {
+                    Some((_, tail)) => tail,
+                    None => after,
+                };
+                if let Some((pkgs, _)) = take_balanced(after_opts, '{', '}')
+                    && pkgs.split(',').any(|part| part.trim() == package)
+                {
+                    return true;
+                }
+            }
+            "documentclass" if package == "graphicx" => {
+                let after_opts = match take_balanced(after, '[', ']') {
+                    Some((_, tail)) => tail,
+                    None => after,
+                };
+                if let Some((cls, _)) = take_balanced(after_opts, '{', '}')
+                    && cls.trim() == "beamer"
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -133,5 +245,94 @@ mod tests {
         std::fs::write(d.path().join("a.png"), "").unwrap();
         assert!(unique(d.path(), "a", "png").ends_with("a-2.png"));
         assert!(unique(d.path(), "b", "png").ends_with("b.png"));
+    }
+
+    /// BUG-131: `has_package` parses only `{...}` package lists, ignoring `[...]` options.
+    #[test]
+    fn has_package_parses_only_braced_package_list() {
+        assert!(!text_has_package(
+            "\\documentclass{article}\n\\usepackage[a,graphicx,b]{foo}\n",
+            "graphicx"
+        ));
+        assert!(text_has_package(
+            "\\documentclass{article}\n\\usepackage[a,graphicx,b]{foo}\n",
+            "foo"
+        ));
+        assert!(text_has_package(
+            "\\documentclass{article}\n\\usepackage[dvipsnames]{xcolor, graphicx}\n",
+            "graphicx"
+        ));
+        assert!(!text_has_package(
+            "\\documentclass{article}\n\\usepackage[dvipsnames]{xcolor, graphicx}\n",
+            "dvipsnames"
+        ));
+        assert!(!text_has_package(
+            "\\documentclass{article}\n\\usepackage[\n  graphicx\n]{foo}\n",
+            "graphicx"
+        ));
+        assert!(text_has_package(
+            "\\documentclass[aspectratio=169]{beamer}\n",
+            "graphicx"
+        ));
+        assert!(!text_has_package(
+            "\\documentclass[beamer]{article}\n",
+            "graphicx"
+        ));
+        assert!(!text_has_package(
+            "\\documentclass{article}\n% \\usepackage{graphicx}\n",
+            "graphicx"
+        ));
+        assert!(!text_has_package("\\usepackage{graphicx}\n", ""));
+    }
+
+    /// BUG-131: `unique()` skips broken symlinks and concurrent `save_pasted_image` calls never collide.
+    #[cfg(unix)]
+    #[test]
+    fn unique_and_save_pasted_image_skip_broken_symlinks_and_avoid_toctou() {
+        let proj = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(proj.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let figs = root.join("figures");
+        std::fs::create_dir_all(&figs).unwrap();
+
+        // Broken symlink must be treated as occupied by both `unique()` and `save_pasted_image`.
+        let broken = figs.join("pasted-figure.png");
+        std::os::unix::fs::symlink(data.path().join("does-not-exist.png"), &broken).unwrap();
+        assert!(unique(&figs, "pasted-figure", "png").ends_with("pasted-figure-2.png"));
+
+        let shell = std::sync::Arc::new(crate::Shell::new(
+            crate::Dirs {
+                resources: data.path().into(),
+                data: data.path().into(),
+                cache: data.path().into(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        ));
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        let handles: Vec<_> = (0..6u8)
+            .map(|i| {
+                let shell = shell.clone();
+                std::thread::spawn(move || {
+                    let bytes = [0x89, b'P', b'N', b'G', i];
+                    (i, shell.save_pasted_image(&bytes).unwrap())
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for h in handles {
+            let (i, rel_path) = h.join().unwrap();
+            assert_ne!(rel_path, "figures/pasted-figure.png");
+            assert!(seen.insert(rel_path.clone()), "duplicate path {rel_path}");
+            assert_eq!(
+                std::fs::read(root.join(&rel_path)).unwrap(),
+                vec![0x89, b'P', b'N', b'G', i]
+            );
+        }
+        assert!(!data.path().join("does-not-exist.png").exists());
     }
 }

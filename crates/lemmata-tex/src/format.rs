@@ -8,10 +8,10 @@ use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 /// Folder inside the build folder.
 pub(crate) const DIR: &str = "fmt";
@@ -51,6 +51,17 @@ const SHIM: &str = r"\catcode64=11 \catcode95=11 \catcode58=11
 \input{@MAIN@}
 ";
 
+/// Builds the shim content written to `SHIM_FILE`. When `draft` mode is active, prepends
+/// `\PassOptionsToPackage{draft}{graphicx}` so the dumped format captures draft graphics options.
+fn shim_for(project: &Project, main: &str) -> String {
+    let mut out = String::new();
+    if project.config.draft {
+        out.push_str("\\PassOptionsToPackage{draft}{graphicx}\n");
+    }
+    out.push_str(&SHIM.replace("@MAIN@", main));
+    out
+}
+
 /// Whether this project's builds may use a precompiled preamble at all.
 pub(crate) fn eligible(project: &Project, miktex: bool) -> bool {
     let c = &project.config;
@@ -62,7 +73,6 @@ pub(crate) fn eligible(project: &Project, miktex: bool) -> bool {
     c.fast_preamble
         && c.engine == Engine::Pdflatex
         && !c.shell_escape
-        && !c.draft
         // \includeonly must come before the preamble, which the format has already read.
         && c.include_only_names().is_empty()
         && !miktex
@@ -89,8 +99,30 @@ pub(crate) fn usable(project: &Project, engine: &Path) -> Option<String> {
     usable_with_tree(project, engine, &tree)
 }
 
-/// The folders a format is being made in, each with the switch that stops it.
-static BUSY: Mutex<Vec<(PathBuf, watch::Sender<bool>)>> = Mutex::new(Vec::new());
+struct Job {
+    dir: PathBuf,
+    stop: watch::Sender<bool>,
+    done: Arc<Notify>,
+}
+
+/// The folders a format is being made in, each with the switch that stops it and a completion notifier.
+static BUSY: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+
+struct JobGuard {
+    dir: PathBuf,
+    done: Arc<Notify>,
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.dir.join("tmp"));
+        let _ = std::fs::remove_dir_all(self.dir.join("check"));
+        BUSY.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|j| j.dir != self.dir);
+        self.done.notify_waiters();
+    }
+}
 
 /// Makes and checks a format for the current preamble in the background, unless that was done already.
 pub(crate) fn spawn_with_tree(
@@ -105,29 +137,57 @@ pub(crate) fn spawn_with_tree(
     }
     let dir = dir(&project);
     let (tx, stop) = watch::channel(false);
+    let done = Arc::new(Notify::new());
     {
         let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        if busy.iter().any(|(d, _)| d == &dir) {
+        if busy.iter().any(|j| j.dir == dir) {
             return;
         }
-        busy.push((dir.clone(), tx));
+        busy.push(Job {
+            dir: dir.clone(),
+            stop: tx,
+            done: Arc::clone(&done),
+        });
     }
     tokio::spawn(async move {
+        let _guard = JobGuard { dir, done };
         make(&project, &engine, path.as_ref(), limit, &stop).await;
-        let _ = std::fs::remove_dir_all(dir.join("tmp"));
-        let _ = std::fs::remove_dir_all(dir.join("check"));
-        BUSY.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(d, _)| d != &dir);
     });
 }
 
 /// Stops the background format runs of the project in `root`. Their TeX runs in the project's
 /// folder, and Windows won't move a folder to the trash while a process works in it.
 pub fn stop_background(root: &Path) {
-    for (dir, tx) in BUSY.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        if dir.starts_with(root) {
-            let _ = tx.send(true);
+    for job in BUSY.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if job.dir.starts_with(root) {
+            let _ = job.stop.send(true);
+        }
+    }
+}
+
+/// Stops any background format runs under `root` and awaits their cleanup (`BUG-045`).
+pub async fn stop_background_async(root: &Path) {
+    let waiters: Vec<Arc<Notify>> = {
+        let busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        busy.iter()
+            .filter(|j| j.dir.starts_with(root))
+            .map(|j| {
+                let _ = j.stop.send(true);
+                Arc::clone(&j.done)
+            })
+            .collect()
+    };
+    for done in waiters {
+        let notified = done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_busy = BUSY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|j| Arc::ptr_eq(&j.done, &done));
+        if still_busy {
+            notified.await;
         }
     }
 }
@@ -174,16 +234,23 @@ fn key_path(project: &Project) -> PathBuf {
     dir(project).join(format!("{}.key", stem(project)))
 }
 
+/// True when `%` immediately after `before` starts a TeX comment (an even number of
+/// immediately preceding backslashes, so `\%` is literal while `\\%` is a line break + comment).
+fn is_unescaped(before: &str) -> bool {
+    before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
+}
+
 /// The main file up to `\begin{document}`, which mylatexformat needs to find in the main file itself.
 fn preamble(main: &str) -> Option<&str> {
-    // Not one in a comment: TeX dumps at the real one.
+    // Not one in a comment (or preceded by an odd backslash like `\\begin{document}`): TeX dumps at the real one.
     main.match_indices("\\begin{document}")
         .map(|(i, _)| i)
         .find(|&i| {
             let line = &main[main[..i].rfind('\n').map_or(0, |n| n + 1)..i];
-            !line
-                .char_indices()
-                .any(|(j, c)| c == '%' && !line[..j].ends_with('\\'))
+            is_unescaped(line)
+                && !line
+                    .char_indices()
+                    .any(|(j, c)| c == '%' && is_unescaped(&line[..j]))
         })
         .map(|i| &main[..i])
 }
@@ -212,7 +279,15 @@ fn key_with_tree(
     let day = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() / 86_400);
-    (SHIM, preamble, &project.main, stat(engine), day).hash(&mut h);
+    (
+        SHIM,
+        project.config.draft,
+        preamble,
+        &project.main,
+        stat(engine),
+        day,
+    )
+        .hash(&mut h);
     for i in inputs {
         let path = project.root.join(i);
         // The project's own files by content: on FAT/exFAT a same-size edit can keep its time.
@@ -224,7 +299,9 @@ fn key_with_tree(
             _ => (i, stat(&path)).hash(&mut h),
         }
     }
-    // A file the preamble looks for but doesn't find yet leaves no trace in the .fls.
+    // Style/class/config files that the preamble looks for but didn't find yet leave no trace in
+    // the .fls. Body `.tex` files are intentionally excluded here because preamble `.tex` inputs
+    // are already content-hashed via `inputs` above (`BD-4`).
     tex_files(tree).hash(&mut h);
     format!("{:016x}", h.finish())
 }
@@ -234,11 +311,14 @@ fn tex_files(entries: &[lemmata_project::Entry]) -> Vec<&str> {
     for e in entries {
         if e.is_dir {
             out.extend(tex_files(&e.children));
-        } else if [
-            ".tex", ".sty", ".cls", ".cfg", ".def", ".clo", ".fd", ".ltx",
-        ]
-        .iter()
-        .any(|x| e.path.ends_with(x))
+        } else if Path::new(&e.path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["sty", "cls", "cfg", "def", "clo", "fd", "ltx"]
+                    .iter()
+                    .any(|x| ext.eq_ignore_ascii_case(x))
+            })
         {
             out.push(e.path.as_str());
         }
@@ -305,7 +385,7 @@ async fn make(
     let _ = std::fs::remove_dir_all(&tmp);
     let main = project.main.to_string_lossy().replace('\\', "/");
     if std::fs::create_dir_all(&tmp).is_err()
-        || std::fs::write(dir.join(SHIM_FILE), SHIM.replace("@MAIN@", &main)).is_err()
+        || std::fs::write(dir.join(SHIM_FILE), shim_for(project, &main)).is_err()
     {
         return;
     }
@@ -488,7 +568,10 @@ fn command(project: &Project, engine: &Path, path: Option<&OsString>) -> Command
     cmd.current_dir(&project.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .env("max_print_line", "10000")
+        .env("error_line", "254")
+        .env("half_error_line", "230");
     if let Some(p) = path {
         cmd.env("PATH", p);
     }
@@ -544,6 +627,7 @@ fn skipped(name: &str) -> bool {
         ".fdb_latexmk",
         ".pdf",
         "latexmk-output.txt",
+        crate::build::RUNNING_STAMP,
     ]
     .iter()
     .any(|x| name.ends_with(x))
@@ -654,9 +738,13 @@ mod tests {
             assert!(!eligible(&p, false), "{engine:?}");
         }
         p.config.engine = Engine::Pdflatex;
+        // BD-4: draft mode is eligible for precompiled preambles (keyed separately and passing draft to graphicx).
         p.config.draft = true;
-        assert!(!eligible(&p, false), "draft");
+        assert!(eligible(&p, false), "draft");
         p.config.draft = false;
+        p.config.include_only = vec!["chapters/a".into()];
+        assert!(!eligible(&p, false), "include_only");
+        p.config.include_only.clear();
         p.config.shell_escape = true;
         assert!(!eligible(&p, false), "shell escape");
         p.config.shell_escape = false;
@@ -669,7 +757,7 @@ mod tests {
 
     #[test]
     fn the_key_follows_the_preamble_and_what_it_read_but_not_the_body() {
-        let (d, p) = project(
+        let (d, mut p) = project(
             "\\documentclass{article}\n\\input{macros}\n\\begin{document}\nA\n\\end{document}\n",
         );
         std::fs::write(d.path().join("macros.tex"), "\\newcommand\\x{x}").unwrap();
@@ -684,8 +772,28 @@ mod tests {
         std::fs::write(d.path().join("macros.tex"), "\\newcommand\\x{yy}").unwrap();
         assert_ne!(k, key(&p, &engine, pre, &inputs), "an input changed");
         let k = key(&p, &engine, pre, &inputs);
+        // BD-4: toggling draft mode must change the format key.
+        p.config.draft = true;
+        assert_ne!(k, key(&p, &engine, pre, &inputs), "draft changed");
+        p.config.draft = false;
+        // BD-4: adding a new body `.tex` file must NOT invalidate the format key.
+        let k = key(&p, &engine, pre, &inputs);
         std::fs::write(d.path().join("chapter.tex"), "").unwrap();
-        assert_ne!(k, key(&p, &engine, pre, &inputs), "a TeX file appeared");
+        assert_eq!(
+            k,
+            key(&p, &engine, pre, &inputs),
+            "a body .tex file must not invalidate the format"
+        );
+        // Adding a style/class/config file (.sty/.cls/.cfg/.def/.clo/.fd/.ltx) still invalidates it.
+        std::fs::write(d.path().join("local.sty"), "").unwrap();
+        assert_ne!(k, key(&p, &engine, pre, &inputs), "a .sty file appeared");
+        let k = key(&p, &engine, pre, &inputs);
+        std::fs::write(d.path().join("UPPER.CLS"), "").unwrap();
+        assert_ne!(
+            k,
+            key(&p, &engine, pre, &inputs),
+            "uppercase .CLS extension still invalidates format"
+        );
         let k = key(&p, &engine, pre, &inputs);
         std::fs::write(d.path().join("photo.png"), "").unwrap();
         assert_eq!(
@@ -801,6 +909,73 @@ mod tests {
         assert_eq!(
             preamble(main),
             Some("%\\begin{document} old\n\\geometry{}\n")
+        );
+    }
+
+    #[test]
+    fn preamble_handles_escaped_percent_and_double_backslash_comments() {
+        // BUG-047: even trailing backslashes before `%` (`\\%`) start a comment; odd (`\%`, `\\\%`) do not.
+        let line_break_comment = "\\documentclass{article}\n\\def\\a{x\\\\% \\begin{document}}\n\\begin{document}\nHi\n\\end{document}\n";
+        assert_eq!(
+            preamble(line_break_comment),
+            Some("\\documentclass{article}\n\\def\\a{x\\\\% \\begin{document}}\n")
+        );
+
+        let escaped_pct =
+            "\\documentclass{article}\n\\title{100\\%}\\begin{document}\nHi\n\\end{document}\n";
+        assert_eq!(
+            preamble(escaped_pct),
+            Some("\\documentclass{article}\n\\title{100\\%}")
+        );
+
+        let triple_bs_pct =
+            "\\documentclass{article}\n\\title{a\\\\\\%}\\begin{document}\nHi\n\\end{document}\n";
+        assert_eq!(
+            preamble(triple_bs_pct),
+            Some("\\documentclass{article}\n\\title{a\\\\\\%}")
+        );
+
+        let quad_bs_comment = "\\documentclass{article}\n\\title{a\\\\\\\\% \\begin{document}}\n\\begin{document}\nHi\n\\end{document}\n";
+        assert_eq!(
+            preamble(quad_bs_comment),
+            Some("\\documentclass{article}\n\\title{a\\\\\\\\% \\begin{document}}\n")
+        );
+    }
+
+    #[test]
+    fn draft_shim_prepends_pass_options_to_graphicx() {
+        let (_d, mut p) = project("\\documentclass{article}\n\\begin{document}\n\\end{document}\n");
+        let plain = shim_for(&p, "main.tex");
+        assert!(!plain.contains("\\PassOptionsToPackage{draft}{graphicx}"));
+        assert!(plain.ends_with("\\input{main.tex}\n"));
+
+        p.config.draft = true;
+        let draft = shim_for(&p, "main.tex");
+        assert!(draft.starts_with("\\PassOptionsToPackage{draft}{graphicx}\n"));
+        assert!(draft.ends_with("\\input{main.tex}\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_background_async_waits_for_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
+        let fake = d.path().join("fake-pdflatex");
+        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tree = lemmata_project::tree(&p.root, &p.config.outdir);
+        spawn_with_tree(p.clone(), fake, None, Duration::from_secs(60), &tree);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        stop_background_async(&p.root).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            !BUSY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|j| j.dir.starts_with(&p.root)),
+            "background job entry must be removed before stop_background_async returns"
         );
     }
 

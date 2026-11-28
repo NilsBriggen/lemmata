@@ -55,14 +55,22 @@ impl Node {
     fn h_span(&self) -> (f32, f32) {
         match self.kind {
             Kind::Kern | Kind::Glue | Kind::Math | Kind::Current => (self.h, self.h),
-            _ => (self.h, self.h + self.w),
+            _ => {
+                let a = self.h;
+                let b = self.h + self.w;
+                (a.min(b), a.max(b))
+            }
         }
     }
 
     fn v_span(&self) -> (f32, f32) {
         match self.kind {
             Kind::Kern | Kind::Glue | Kind::Math | Kind::Current => (self.v, self.v),
-            _ => (self.v - self.height, self.v + self.depth),
+            _ => {
+                let a = self.v - self.height;
+                let b = self.v + self.depth;
+                (a.min(b), a.max(b))
+            }
         }
     }
 
@@ -90,8 +98,151 @@ pub struct Index {
     /// For each (input tag, line): the boxes that are on that line or hold a
     /// node of it, in document order.
     by_line: HashMap<(u32, u32), Vec<u32>>,
-    /// (tag, path); relative paths are already joined to the synctex directory.
+    /// (tag, path); relative paths are resolved against project_root or synctex_dir.
     inputs: Vec<(u32, PathBuf)>,
+}
+
+/// Generated TeX build output extensions that live in `synctex_dir` (e.g. `.lemmata/build`)
+/// and never need a `project_root` filesystem probe during `Input:` resolution.
+const GENERATED_EXTS: &[&str] = &[
+    "aux", "toc", "bbl", "out", "nav", "snm", "vrb", "lof", "lot", "bcf", "idx", "ind", "glo",
+    "gls", "acn", "acr",
+];
+
+const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Maximum distance in PDF points to escape a `.sty`/`.cls`/generated node to a nearby
+/// project-file leaf during `backward_preferring`.
+const MAX_ESCAPE_DIST: f32 = 24.0;
+
+fn is_generated_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| GENERATED_EXTS.iter().any(|g| ext.eq_ignore_ascii_case(g)))
+}
+
+/// Whether `rel` stays lexically confined beneath a root directory (no `..` escaping above depth 0,
+/// no root/prefix component, no NUL byte).
+fn stays_inside_root(rel: &Path) -> bool {
+    if rel.as_os_str().as_encoded_bytes().contains(&0) {
+        return false;
+    }
+    let mut depth: usize = 0;
+    for c in rel.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn is_absolute_input(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    Path::new(raw).is_absolute()
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
+        || raw.starts_with(r"\\")
+}
+
+/// Resolves a SyncTeX `Input:` path:
+/// - Absolute paths are normalized directly without any filesystem probe.
+/// - Known generated extensions (`.aux`, `.toc`, `.bbl`, ...) resolve directly against
+///   `synctex_dir` without probing `project_root`.
+/// - Other relative paths resolve against `project_root` first when lexically confined and
+///   permitted by `lemmata_env::fs::may_read` (regular file inside `project_root`), falling back
+///   to `synctex_dir`.
+fn resolve_input_path(raw: &str, project_root: &Path, synctex_dir: &Path) -> PathBuf {
+    if is_absolute_input(raw) {
+        return crate::normalize(raw);
+    }
+    let p = Path::new(raw);
+    if is_generated_ext(p) || project_root == synctex_dir {
+        return crate::normalize(&synctex_dir.join(p).to_string_lossy());
+    }
+    if stays_inside_root(p) {
+        let in_root = project_root.join(p);
+        if lemmata_env::fs::may_read(project_root, false, &in_root)
+            && std::fs::metadata(&in_root).is_ok_and(|m| m.is_file())
+        {
+            return crate::normalize(&in_root.to_string_lossy());
+        }
+    }
+    crate::normalize(&synctex_dir.join(p).to_string_lossy())
+}
+
+/// Normalizes a path string for matching: strips Windows `\\?\` prefixes, normalizes `\` to `/`,
+/// collapses `/./` and redundant `/`, and lowercases when `case_insensitive` is set.
+pub(crate) fn path_key(path: &Path, case_insensitive: bool) -> String {
+    let raw = path.to_string_lossy();
+    let mut s = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    if s.contains('\\') {
+        s = s.replace('\\', "/");
+    }
+    let unc_prefix = s.starts_with("//");
+    while s.contains("/./") {
+        s = s.replace("/./", "/");
+    }
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    if unc_prefix {
+        s.insert(0, '/');
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        if rest.is_empty() {
+            break;
+        }
+        s = rest.to_string();
+    }
+    if case_insensitive {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+fn file_name_key(key: &str) -> Option<&str> {
+    let trimmed = key.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.rsplit('/').next().unwrap_or(trimmed))
+}
+
+fn canonical_key(path: &Path, case_insensitive: bool) -> Option<String> {
+    path.canonicalize()
+        .ok()
+        .map(|c| path_key(&c, case_insensitive))
+}
+
+/// Filters candidate boxes to `preferred_page` when that page is present in `boxes`;
+/// otherwise returns all candidate boxes unchanged in document order.
+pub(crate) fn select_preferred_page(
+    boxes: Vec<PdfBox>,
+    preferred_page: Option<u32>,
+) -> Vec<PdfBox> {
+    if let Some(pref) = preferred_page
+        && boxes.iter().any(|b| b.page == pref)
+    {
+        return boxes.into_iter().filter(|b| b.page == pref).collect();
+    }
+    boxes
 }
 
 fn dist(span: (f32, f32), p: f32) -> f32 {
@@ -118,7 +269,8 @@ impl Index {
     /// entire uncompressed `.synctex` file in memory at once.
     pub(crate) fn parse_reader<R: std::io::BufRead>(
         mut reader: R,
-        base: &Path,
+        project_root: &Path,
+        synctex_dir: &Path,
         limit: u64,
     ) -> Result<Index, ParseError> {
         let (mut unit, mut mag, mut xoff, mut yoff) = (1.0f64, 1000.0f64, 0.0f64, 0.0f64);
@@ -126,6 +278,7 @@ impl Index {
         let mut nodes: Vec<Node> = Vec::new();
         let mut sheets = Vec::new();
         let mut in_content = false;
+        let mut in_sheet = false;
         let mut page = 0u32;
         // Open boxes, and the last node added at each level (sheet level first).
         let mut open: Vec<u32> = Vec::new();
@@ -181,9 +334,8 @@ impl Index {
             // Inputs are listed before the content and again after it (aux files).
             if let Some(r) = raw.strip_prefix("Input:") {
                 let (tag, path) = r.split_once(':').ok_or(ParseError::Unsupported)?;
-                let joined = base.join(path);
-                let norm = crate::normalize(&joined.to_string_lossy());
-                inputs.push((tag.parse().map_err(|_| ParseError::Unsupported)?, norm));
+                let resolved = resolve_input_path(path, project_root, synctex_dir);
+                inputs.push((tag.parse().map_err(|_| ParseError::Unsupported)?, resolved));
                 continue;
             }
             if !in_content {
@@ -221,22 +373,32 @@ impl Index {
                         start: nodes.len(),
                         end: usize::MAX,
                     });
+                    in_sheet = true;
                     open.clear();
                     last = vec![NONE];
                 }
                 '}' => {
-                    if let Some(s) = sheets.last_mut() {
-                        s.end = nodes.len();
+                    if in_sheet {
+                        if let Some(s) = sheets.last_mut() {
+                            s.end = nodes.len();
+                        }
+                        in_sheet = false;
                     }
                     open.clear();
                     last = vec![NONE];
                 }
                 ']' | ')' => {
+                    if !in_sheet {
+                        continue;
+                    }
                     if open.pop().is_some() {
                         last.pop();
                     }
                 }
                 '[' | '(' | 'h' | 'v' | 'x' | 'k' | 'g' | '$' => {
+                    if !in_sheet {
+                        continue;
+                    }
                     let mut parts = rest.split(':');
                     let mut ids = parts.next().ok_or(ParseError::Unsupported)?.split(',');
                     let tag: u32 = ids
@@ -343,18 +505,25 @@ impl Index {
 
     /// Tags of the recorded inputs that are the same file as `path`.
     fn tags_for(&self, path: &Path) -> Vec<u32> {
-        let want = crate::normalize(&path.to_string_lossy());
-        let mut want_canon: Option<Option<PathBuf>> = None;
-        let name = want.file_name();
+        self.tags_for_with_case(path, CASE_INSENSITIVE_FS)
+    }
+
+    /// Cross-platform testable helper for `tags_for`, allowing explicit case sensitivity control.
+    pub(crate) fn tags_for_with_case(&self, path: &Path, case_insensitive: bool) -> Vec<u32> {
+        let want_key = path_key(path, case_insensitive);
+        let want_name = file_name_key(&want_key);
+        let mut want_canon: Option<Option<String>> = None;
         self.inputs
             .iter()
             .filter(|(_, p)| {
-                if *p == want {
+                let p_key = path_key(p, case_insensitive);
+                if p_key == want_key {
                     return true;
                 }
-                if p.file_name() == name {
-                    let wc = want_canon.get_or_insert_with(|| want.canonicalize().ok());
-                    wc.is_some() && p.canonicalize().ok() == *wc
+                if want_name.is_some() && file_name_key(&p_key) == want_name {
+                    let wc =
+                        want_canon.get_or_insert_with(|| canonical_key(path, case_insensitive));
+                    wc.is_some() && canonical_key(p, case_insensitive) == *wc
                 } else {
                     false
                 }
@@ -364,13 +533,34 @@ impl Index {
     }
 
     pub fn forward(&self, tex_file: &Path, line: u32) -> Vec<PdfBox> {
+        self.forward_with_hint(tex_file, line, None, None)
+    }
+
+    /// Forward search with optional `fallback_line` (e.g. closing `\end{align}` / `\end{tabular}`
+    /// tried before nearest-line `abs_diff`) and optional `preferred_page` (1-based PDF page kept
+    /// when candidate hits span multiple pages, e.g. Beamer overlays).
+    pub fn forward_with_hint(
+        &self,
+        tex_file: &Path,
+        line: u32,
+        fallback_line: Option<u32>,
+        preferred_page: Option<u32>,
+    ) -> Vec<PdfBox> {
         let tags = self.tags_for(tex_file);
         if tags.is_empty() {
             return Vec::new();
         }
         let exact = self.hits(&tags, line);
         if !exact.is_empty() {
-            return exact;
+            return select_preferred_page(exact, preferred_page);
+        }
+        if let Some(fb) = fallback_line
+            && fb != line
+        {
+            let fb_hits = self.hits(&tags, fb);
+            if !fb_hits.is_empty() {
+                return select_preferred_page(fb_hits, preferred_page);
+            }
         }
         let mut lines: Vec<u32> = self
             .by_line
@@ -384,7 +574,7 @@ impl Index {
         for l in lines.into_iter().take(32) {
             let hits = self.hits(&tags, l);
             if !hits.is_empty() {
-                return hits;
+                return select_preferred_page(hits, preferred_page);
             }
         }
         Vec::new()
@@ -468,17 +658,124 @@ impl Index {
 
     pub fn backward(&self, page: u32, x: f64, y: f64) -> Option<SourceLocation> {
         let (x, y) = (x as f32, y as f32);
-        let n = if self.over_text(page, x, y) {
-            self.descend(page, x, y)?
-        } else {
-            self.nearest(self.page_nodes(page).iter(), x, y)?
-        };
-        let tag = self.inputs.iter().find(|(t, _)| *t == n.tag)?;
+        let n = self.hit_node(page, x, y)?;
+        let path = self.input_path(n.tag)?;
         Some(SourceLocation {
-            file: tag.1.clone(),
+            file: path.to_path_buf(),
             line: n.line,
             column: None,
         })
+    }
+
+    /// Inverse search that prefers project files over `.sty`/`.cls`/generated wrapper nodes:
+    /// 1. If the directly hit node belongs to a project file with `line > 0`, return it.
+    /// 2. Otherwise walk enclosing `parent` boxes looking for the closest `line > 0` ancestor
+    ///    belonging to a project file.
+    /// 3. Otherwise pick the nearest project-file leaf on `page` within `24pt`.
+    /// 4. If none exists within `24pt`, fall back to the directly hit node.
+    pub fn backward_preferring<F: Fn(&Path) -> bool>(
+        &self,
+        page: u32,
+        x: f64,
+        y: f64,
+        is_project_file: F,
+    ) -> Option<SourceLocation> {
+        let (x32, y32) = (x as f32, y as f32);
+        let n = self.hit_node(page, x32, y32)?;
+        if n.line > 0
+            && let Some(path) = self.input_path(n.tag)
+            && is_project_file(path)
+        {
+            return Some(SourceLocation {
+                file: path.to_path_buf(),
+                line: n.line,
+                column: None,
+            });
+        }
+
+        // Escape `.sty`/macro wrapper leaves by walking parent boxes.
+        let mut cur = n.parent;
+        while cur != NONE {
+            let Some(pnode) = self.nodes.get(cur as usize) else {
+                break;
+            };
+            if pnode.line > 0
+                && let Some(path) = self.input_path(pnode.tag)
+                && is_project_file(path)
+            {
+                return Some(SourceLocation {
+                    file: path.to_path_buf(),
+                    line: pnode.line,
+                    column: None,
+                });
+            }
+            cur = pnode.parent;
+        }
+
+        // No project ancestor: pick the nearest project-file leaf on the same page within 24pt.
+        let project_tags: HashMap<u32, &Path> = self
+            .inputs
+            .iter()
+            .filter(|(_, p)| is_project_file(p))
+            .map(|(t, p)| (*t, p.as_path()))
+            .collect();
+        if !project_tags.is_empty() {
+            let max_d2 = MAX_ESCAPE_DIST * MAX_ESCAPE_DIST;
+            let mut best: Option<(f32, bool, &Path, u32)> = None;
+            for cand in self.page_nodes(page) {
+                if cand.line == 0 || cand.child != NONE {
+                    continue;
+                }
+                let Some(&path) = project_tags.get(&cand.tag) else {
+                    continue;
+                };
+                let dx = dist(cand.h_span(), x32);
+                let dy = dist(cand.v_span(), y32);
+                let d2 = dx * dx + dy * dy;
+                if d2 > max_d2 {
+                    continue;
+                }
+                let echo = self.is_echo(cand);
+                let better = match best {
+                    None => true,
+                    Some((bd2, becho, _, _)) => {
+                        d2 < bd2 - 1e-3 || ((d2 - bd2).abs() <= 1e-3 && !echo && becho)
+                    }
+                };
+                if better {
+                    best = Some((d2, echo, path, cand.line));
+                }
+            }
+            if let Some((_, _, path, line)) = best {
+                return Some(SourceLocation {
+                    file: path.to_path_buf(),
+                    line,
+                    column: None,
+                });
+            }
+        }
+
+        let path = self.input_path(n.tag)?;
+        Some(SourceLocation {
+            file: path.to_path_buf(),
+            line: n.line,
+            column: None,
+        })
+    }
+
+    fn hit_node(&self, page: u32, x: f32, y: f32) -> Option<&Node> {
+        if self.over_text(page, x, y) {
+            self.descend(page, x, y)
+        } else {
+            self.nearest(self.page_nodes(page).iter(), x, y)
+        }
+    }
+
+    fn input_path(&self, tag: u32) -> Option<&Path> {
+        self.inputs
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, p)| p.as_path())
     }
 
     /// Off the text: the closest kern, glue or math node on the page.
@@ -513,26 +810,74 @@ impl Index {
                 .is_some_and(|p| (p.tag, p.line) == (n.tag, n.line))
     }
 
-    /// Walks down the boxes, always into the child nearest the point.
+    /// Walks down the boxes, always into the child nearest the point using 2D `(primary,
+    /// secondary)` distance with `1e-3` epsilon tie-breaking so multi-column layouts never snap
+    /// to the wrong column.
     fn descend(&self, page: u32, x: f32, y: f32) -> Option<&Node> {
+        const EPS: f32 = 1e-3;
+        let is_point =
+            |n: &Node| matches!(n.kind, Kind::Kern | Kind::Glue | Kind::Math | Kind::Current);
         let mut level = self.sheet(page)?.first;
         let mut along_h = false;
         let mut hit = None;
         while level != NONE {
             let kids = self.children(level, |k, g| (k.tag, k.line) == (g.tag, g.line));
             let only_echoes = kids.iter().all(|(_, n)| self.is_echo(n));
+            let primary_of = |n: &Node| {
+                if along_h {
+                    dist(n.h_span(), x)
+                } else {
+                    dist(n.v_span(), y)
+                }
+            };
+            let mut min_primary = f32::INFINITY;
+            for &(_, n) in &kids {
+                if self.is_echo(n) && !only_echoes {
+                    continue;
+                }
+                let p = primary_of(n);
+                if p < min_primary {
+                    min_primary = p;
+                }
+            }
+            // Inside an HBox, SyncTeX point leaves (`k`, `g`, `x`, `$`) carry only baseline `v`
+            // with no height/depth, whereas sibling boxes (such as zero-width `\strut` boxes)
+            // span `[v - height, v + depth]`. When both appear at the same primary distance,
+            // compare baselines so a strut box on the same line never hijacks a leaf.
+            let (mut has_point, mut has_box) = (false, false);
+            if along_h {
+                for &(_, n) in &kids {
+                    if self.is_echo(n) && !only_echoes {
+                        continue;
+                    }
+                    if primary_of(n) <= min_primary + EPS {
+                        if is_point(n) {
+                            has_point = true;
+                        } else {
+                            has_box = true;
+                        }
+                    }
+                }
+            }
+            let use_baseline = along_h && has_point && has_box;
             let mut best: Option<(f32, u32)> = None;
             for (i, n) in kids {
                 if self.is_echo(n) && !only_echoes {
                     continue;
                 }
-                let d = if along_h {
-                    dist(n.h_span(), x)
-                } else {
-                    dist(n.v_span(), y)
-                };
-                if best.is_none_or(|(bd, _)| d < bd - 1e-3) {
-                    best = Some((d, i));
+                if primary_of(n) <= min_primary + EPS {
+                    let secondary = if along_h {
+                        if use_baseline {
+                            (n.v - y).abs()
+                        } else {
+                            dist(n.v_span(), y)
+                        }
+                    } else {
+                        dist(n.h_span(), x)
+                    };
+                    if best.is_none_or(|(bs, _)| secondary < bs - EPS) {
+                        best = Some((secondary, i));
+                    }
                 }
             }
             // A box with nothing to choose from (only echoes, say): the box itself is the answer.

@@ -44,24 +44,33 @@ impl History {
         std::fs::create_dir_all(dest)?;
         let prefix = self.run(&["rev-parse", "--show-prefix"])?;
         let prefix = prefix.trim();
-        let paths = self.paths(&["ls-tree", "-r", "-z", "--name-only", id, "--", "."])?;
-        for path in &paths {
+        let listed = self.run(&["ls-tree", "-r", "-z", id, "--", "."])?;
+        let mut count = 0;
+        for entry in listed.split('\0').filter(|s| !s.is_empty()) {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            // Skip `160000` gitlinks (submodules / nested git repositories) that `git show` cannot read.
+            if meta.starts_with("160000 ") {
+                continue;
+            }
+            // `ls-tree` only lists names inside the folder; checked again where the file goes.
+            let Some(rel) = lemmata_env::fs::inside_rel(path) else {
+                continue;
+            };
             let out = check(
                 self.cmd()
                     .args(["show", &format!("{id}:{prefix}{path}")])
                     .output()?,
             )?;
-            // `paths` only lists names inside the folder; checked again where the file goes.
-            let Some(rel) = lemmata_env::fs::inside_rel(path) else {
-                continue;
-            };
             let to = dest.join(rel);
             if let Some(dir) = to.parent() {
                 std::fs::create_dir_all(dir)?;
             }
             std::fs::write(to, out.stdout)?;
+            count += 1;
         }
-        Ok(paths.len())
+        Ok(count)
     }
 }
 
@@ -415,6 +424,44 @@ mod tests {
         assert!(!dest.join("extra.tex").exists() && !dest.join("stale.tex").exists());
         // Lemmata's own folder never gets into a snapshot, so not into the unpacked tree either.
         assert!(!dest.join(".lemmata").exists());
+    }
+
+    #[test]
+    fn extract_tree_skips_nested_git_repos_and_submodules() {
+        // BUG-052: `160000` gitlinks in a snapshot must be skipped instead of failing `git show`.
+        let (d, h) = project();
+        let root = d.path();
+        let sub = root.join("nested_sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("sub.tex"), "nested\n").unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        run_git(&sub, &["init", "-q"]);
+        run_git(&sub, &["add", "."]);
+        run_git(&sub, &["commit", "-q", "-m", "init sub"]);
+
+        let snap = h.snapshot("with submodule").unwrap().unwrap();
+        let dest = root.join(LATEXDIFF_DIR).join("old");
+        let count = h.extract_tree(&snap, &dest).unwrap();
+        assert_eq!(count, 2);
+        assert!(dest.join("main.tex").is_file());
+        assert!(dest.join("chapters/one.tex").is_file());
+        assert!(!dest.join("nested_sub").exists());
     }
 
     const MISSING_ULEM_LOG: &str = "(/usr/share/texmf-dist/tex/latex/base/article.cls)\n! LaTeX Error: File `ulem.sty' not found.\n\nType X to quit or <RETURN> to proceed,\nor enter new name. (Default extension: sty)\n\nEnter file name: \n./.lemmata/build/latexdiff/diff.tex:8: Emergency stop.\n<read *> \n";

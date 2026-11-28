@@ -369,6 +369,55 @@ async fn fetch_limited(
     Ok(buf)
 }
 
+/// Atomically stages and swaps downloaded dictionary files into `<root>/<code>/index.{aff,dic}`
+/// using unique PID + atomic counter temp/backup directories so concurrent downloads never collide (`BUG-135`).
+fn install_files(root: &Path, code: &str, label: &str, aff: &str, dic: &str) -> Result<(), Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    static SWAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
+    std::fs::create_dir_all(root).map_err(io)?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = root.join(format!(".{code}.{pid}-{id}.part"));
+    let backup = root.join(format!(".{code}.{pid}-{id}.old"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp).map_err(io)?;
+    let write_res = std::fs::write(tmp.join("index.aff"), aff)
+        .and_then(|()| std::fs::write(tmp.join("index.dic"), dic));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(io(e));
+    }
+
+    let dest = root.join(code);
+    let had_old = {
+        let _guard = SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_dir_all(&backup);
+        let had_old = match std::fs::rename(&dest, &backup) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(io(e));
+            }
+        };
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            if had_old {
+                let _ = std::fs::rename(&backup, &dest);
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(io(e));
+        }
+        had_old
+    };
+    if had_old {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
 /// Downloads `code` into `<root>/<code>/index.{aff,dic}`. Files are checked
 /// before anything is written, and the folder appears all at once.
 pub async fn download(root: &Path, code: &str) -> Result<(), Error> {
@@ -380,30 +429,7 @@ pub async fn download(root: &Path, code: &str) -> Result<(), Error> {
     let dic = fetch(client, &dic_url, r.label).await?;
     verify(&dic, r.dic_sha256, r.label)?;
     let (aff, dic) = to_utf8(&aff, &dic)?;
-    let io = |e: std::io::Error| Error(format!("Couldn't save the {} dictionary: {e}", r.label));
-    let tmp = root.join(format!(".{code}.part"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(io)?;
-    std::fs::write(tmp.join("index.aff"), aff).map_err(io)?;
-    std::fs::write(tmp.join("index.dic"), dic).map_err(io)?;
-    let dest = root.join(code);
-    let backup = root.join(format!(".{code}.old"));
-    let _ = std::fs::remove_dir_all(&backup);
-    let had_old = dest.exists();
-    if had_old {
-        std::fs::rename(&dest, &backup).map_err(io)?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
-        if had_old {
-            let _ = std::fs::rename(&backup, &dest);
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(io(e));
-    }
-    if had_old {
-        let _ = std::fs::remove_dir_all(&backup);
-    }
-    Ok(())
+    install_files(root, code, r.label, &aff, &dic)
 }
 
 #[cfg(test)]
@@ -567,5 +593,41 @@ mod tests {
                 .0
                 .contains("more than")
         );
+    }
+
+    #[test]
+    fn concurrent_install_files_uses_unique_dirs_without_race() {
+        // BUG-135: concurrent installs for the same language must not collide on temp/backup paths.
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::sync::Arc::new(dir.path().to_path_buf());
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let root = std::sync::Arc::clone(&root);
+                std::thread::spawn(move || {
+                    for round in 0..4 {
+                        install_files(
+                            &root,
+                            "es",
+                            "Español",
+                            "SET UTF-8\n",
+                            &format!("1\npalabra{i}_{round}\n"),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let dest = root.join("es");
+        assert!(dest.join("index.aff").is_file());
+        assert!(dest.join("index.dic").is_file());
+        // No stray `.part` or `.old` directories left behind.
+        let entries: Vec<_> = std::fs::read_dir(root.as_ref())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["es"]);
     }
 }

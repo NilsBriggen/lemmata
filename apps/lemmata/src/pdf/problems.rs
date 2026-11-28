@@ -9,13 +9,14 @@ use crate::widgets::{self, Button, Rich, Size};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use lemmata_log::{Diagnostic, Kind, Severity};
+use lemmata_log::{Diagnostic, FixAction, Kind, Severity};
 use lemmata_tex::Status;
 use std::time::Instant;
 
 #[derive(Default)]
 pub struct Problems {
     show_info: bool,
+    show_secondary: bool,
     /// The raw log and the build it was read after.
     log: Option<(u64, Result<String, String>)>,
     /// Split lines cached per build id for virtualized log rendering and search.
@@ -126,11 +127,17 @@ impl Problems {
         let mut out = Vec::new();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.app);
-        let errors: Vec<&Diagnostic> = b
+        let primary_errors: Vec<&Diagnostic> = b
             .diagnostics
             .iter()
-            .filter(|d| d.severity == Severity::Error)
+            .filter(|d| d.severity == Severity::Error && !d.secondary)
             .collect();
+        let secondary_errors: Vec<&Diagnostic> = b
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error && d.secondary)
+            .collect();
+        let error_count = primary_errors.len() + secondary_errors.len();
         let warnings: Vec<&Diagnostic> = b
             .diagnostics
             .iter()
@@ -152,12 +159,12 @@ impl Problems {
         h.add_space(6.0);
         h.spacing_mut().item_spacing.x = 6.0;
         widgets::label(&mut h, p, "Problems");
-        if !errors.is_empty() {
+        if error_count > 0 {
             widgets::chip(
                 &mut h,
                 p,
                 None,
-                &errors.len().to_string(),
+                &error_count.to_string(),
                 widgets::ChipTone::Error,
             );
         }
@@ -185,10 +192,6 @@ impl Problems {
 
         let body = Rect::from_min_max(pos2(rect.left(), head.bottom() + 4.0), rect.max);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body));
-        let mut shown: Vec<&Diagnostic> = errors.iter().chain(&warnings).copied().collect();
-        if self.show_info {
-            shown.extend(&infos);
-        }
         egui::ScrollArea::vertical()
             .id_salt("problems-sidebar")
             .auto_shrink([false, false])
@@ -203,7 +206,7 @@ impl Problems {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        if errors.is_empty() && warnings.is_empty() {
+                        if error_count == 0 && warnings.is_empty() {
                             ui.vertical_centered(|ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.add_space(20.0);
@@ -265,8 +268,29 @@ impl Problems {
                                 ui.add_space(6.0);
                             });
                         }
-                        for (i, d) in shown.iter().enumerate() {
+                        for (i, d) in primary_errors.iter().enumerate() {
                             self.card(ui, p, d, i, b, &mut out);
+                        }
+                        if !secondary_errors.is_empty() {
+                            let n = secondary_errors.len();
+                            let text = format!(
+                                "Show {n} secondary / cascading error{}",
+                                if n == 1 { "" } else { "s" }
+                            );
+                            widgets::checkbox(ui, p, &mut self.show_secondary, &text);
+                            if self.show_secondary {
+                                for (i, d) in secondary_errors.iter().enumerate() {
+                                    self.card(ui, p, d, primary_errors.len() + i, b, &mut out);
+                                }
+                            }
+                        }
+                        for (i, d) in warnings.iter().enumerate() {
+                            self.card(ui, p, d, error_count + i, b, &mut out);
+                        }
+                        if self.show_info {
+                            for (i, d) in infos.iter().enumerate() {
+                                self.card(ui, p, d, error_count + warnings.len() + i, b, &mut out);
+                            }
                         }
                         if !infos.is_empty() {
                             let n = infos.len();
@@ -491,12 +515,13 @@ impl Problems {
         out: &mut Vec<Action>,
     ) {
         let (edge, icon) = match d.severity {
+            Severity::Error if d.secondary => (p.muted, icons::CIRCLE_X),
             Severity::Error => (p.error, icons::CIRCLE_X),
             Severity::Warning => (p.warn, icons::TRIANGLE_ALERT),
             Severity::Info => (p.faint, icons::INFO),
         };
         egui::Frame::new()
-            .fill(p.surface)
+            .fill(if d.secondary { p.surface_2 } else { p.surface })
             .stroke(Stroke::new(1.0, p.card_hairline))
             .corner_radius(9)
             .shadow(p.shadow_card)
@@ -585,18 +610,52 @@ impl Problems {
                 }
                 match &d.fix {
                     Some(fix) => {
-                        indent(ui, &mut |ui| {
-                            Rich::new()
-                                .add(&fix.explanation, FontId::proportional(12.5), p.muted)
-                                .line_height(17.5)
-                                .wrap(ui.available_width())
-                                .show(ui);
-                        });
+                        if !fix.explanation.trim().is_empty() {
+                            indent(ui, &mut |ui| {
+                                Rich::new()
+                                    .add(&fix.explanation, FontId::proportional(12.5), p.muted)
+                                    .line_height(17.5)
+                                    .wrap(ui.available_width())
+                                    .show(ui);
+                            });
+                        }
+                        if let Some(h) = &d.hint
+                            && !h.trim().is_empty()
+                            && h.trim() != fix.explanation.trim()
+                        {
+                            indent(ui, &mut |ui| {
+                                Rich::new()
+                                    .add(h, FontId::proportional(12.5), p.muted)
+                                    .line_height(17.5)
+                                    .wrap(ui.available_width())
+                                    .show(ui);
+                            });
+                        }
                         if let Some(pkg) = &fix.package {
                             indent(ui, &mut |ui| {
                                 let t = format!("Add \\usepackage{{{pkg}}}");
                                 if Button::new(&t).size(Size::Sm).show(ui, p).clicked() {
                                     out.push(Action::AddPackage(pkg.clone()));
+                                }
+                            });
+                        }
+                        if let Some(action) = &fix.action {
+                            indent(ui, &mut |ui| match action {
+                                FixAction::SwitchEngine(engine) => {
+                                    let label =
+                                        format!("Switch to {}", engine_display_name(engine));
+                                    if Button::new(&label).size(Size::Sm).show(ui, p).clicked() {
+                                        out.push(Action::SwitchEngine(engine.clone()));
+                                    }
+                                }
+                                FixAction::EnableShellEscape => {
+                                    if Button::new("Enable shell escape")
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        out.push(Action::EnableShellEscape);
+                                    }
                                 }
                             });
                         }
@@ -630,7 +689,9 @@ impl Problems {
                         }
                     }
                     None => {
-                        if let Some(h) = &d.hint {
+                        if let Some(h) = &d.hint
+                            && !h.trim().is_empty()
+                        {
                             indent(ui, &mut |ui| {
                                 Rich::new()
                                     .add(h, FontId::proportional(12.5), p.muted)
@@ -642,6 +703,16 @@ impl Problems {
                     }
                 }
             });
+    }
+}
+
+fn engine_display_name(engine: &str) -> &str {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "pdflatex" => "pdfLaTeX",
+        "xelatex" => "XeLaTeX",
+        "lualatex" => "LuaLaTeX",
+        "tectonic" => "Tectonic",
+        _ => engine,
     }
 }
 
@@ -813,7 +884,9 @@ mod tests {
                 explanation: "Install helper.".into(),
                 command: Some(cmd.into()),
                 package: None,
+                action: None,
             }),
+            secondary: false,
         };
 
         // Unknown command: copy-only (no Open terminal button).
@@ -828,6 +901,7 @@ mod tests {
                     note: None,
                     failed: true,
                     status: Some(Status::Failed),
+                    pdf_freshness: lemmata_tex::PdfFreshness::None,
                     id: 1,
                     problems_open: true,
                     raw_log_open: false,
@@ -853,6 +927,7 @@ mod tests {
                     note: None,
                     failed: true,
                     status: Some(Status::Failed),
+                    pdf_freshness: lemmata_tex::PdfFreshness::None,
                     id: 1,
                     problems_open: true,
                     raw_log_open: false,
@@ -870,6 +945,162 @@ mod tests {
                 .1
                 .iter()
                 .any(|a| matches!(a, Action::InstallTool(lemmata_shell::ToolInstall::Pygments)))
+        );
+    }
+
+    #[test]
+    fn secondary_cascade_errors_collapse_by_default_and_expand_on_toggle() {
+        use egui_kittest::kittest::Queryable;
+
+        let diags = [
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(3),
+                message: "Primary root-cause error".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(4),
+                message: "Cascading follow-up error one".into(),
+                hint: None,
+                fix: None,
+                secondary: true,
+            },
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(5),
+                message: "Cascading follow-up error two".into(),
+                hint: None,
+                fix: None,
+                secondary: true,
+            },
+        ];
+
+        let mut h = crate::testing::cpu_harness_state(
+            [360.0, 500.0],
+            crate::theme::LIGHT,
+            move |ui, probs: &mut Problems| {
+                let b = Build {
+                    diagnostics: &diags,
+                    building: false,
+                    note: None,
+                    failed: true,
+                    status: Some(Status::Failed),
+                    pdf_freshness: lemmata_tex::PdfFreshness::Stale,
+                    id: 1,
+                    problems_open: true,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                probs.show_sidebar(ui, &crate::theme::LIGHT, &b);
+            },
+            Problems::default(),
+        );
+        h.run_steps(2);
+        assert!(h.query_by_label("Primary root-cause error").is_some());
+        assert!(h.query_by_label("Cascading follow-up error one").is_none());
+        assert!(h.query_by_label("Cascading follow-up error two").is_none());
+        h.get_by_label("Show 2 secondary / cascading errors")
+            .click();
+        h.run_steps(2);
+        assert!(h.query_by_label("Cascading follow-up error one").is_some());
+        assert!(h.query_by_label("Cascading follow-up error two").is_some());
+    }
+
+    #[test]
+    fn hint_renders_alongside_fix_when_distinct_and_fix_actions_emit_events() {
+        use egui_kittest::kittest::Queryable;
+
+        let diags = [
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(2),
+                message: "fontspec needs XeLaTeX".into(),
+                hint: Some("Distinct helpful hint about Unicode fonts.".into()),
+                fix: Some(lemmata_log::Fix {
+                    explanation: "Switch your compiler engine to XeLaTeX.".into(),
+                    command: None,
+                    package: None,
+                    action: Some(FixAction::SwitchEngine("xelatex".into())),
+                }),
+                secondary: false,
+            },
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(4),
+                message: "minted needs shell escape".into(),
+                hint: Some("Same text as explanation.".into()),
+                fix: Some(lemmata_log::Fix {
+                    explanation: "Same text as explanation.".into(),
+                    command: None,
+                    package: None,
+                    action: Some(FixAction::EnableShellEscape),
+                }),
+                secondary: false,
+            },
+        ];
+
+        let mut h = crate::testing::cpu_harness_state(
+            [360.0, 560.0],
+            crate::theme::LIGHT,
+            move |ui, (probs, actions): &mut (Problems, Vec<Action>)| {
+                let b = Build {
+                    diagnostics: &diags,
+                    building: false,
+                    note: None,
+                    failed: true,
+                    status: Some(Status::Failed),
+                    pdf_freshness: lemmata_tex::PdfFreshness::Stale,
+                    id: 1,
+                    problems_open: true,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                actions.extend(probs.show_sidebar(ui, &crate::theme::LIGHT, &b));
+            },
+            (Problems::default(), Vec::new()),
+        );
+        h.run_steps(2);
+        // Distinct hint renders alongside fix explanation.
+        assert!(
+            h.query_by_label("Switch your compiler engine to XeLaTeX.")
+                .is_some()
+        );
+        assert!(
+            h.query_by_label("Distinct helpful hint about Unicode fonts.")
+                .is_some()
+        );
+        // Duplicate hint matching fix.explanation is shown only once.
+        assert_eq!(h.query_all_by_label("Same text as explanation.").count(), 1);
+
+        h.get_by_label("Switch to XeLaTeX").click();
+        h.run_steps(2);
+        h.get_by_label("Enable shell escape").click();
+        h.run_steps(2);
+        assert!(
+            h.state()
+                .1
+                .iter()
+                .any(|a| matches!(a, Action::SwitchEngine(e) if e == "xelatex"))
+        );
+        assert!(
+            h.state()
+                .1
+                .iter()
+                .any(|a| matches!(a, Action::EnableShellEscape))
         );
     }
 }

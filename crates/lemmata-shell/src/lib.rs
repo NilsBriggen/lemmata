@@ -67,6 +67,8 @@ pub enum Event {
     BuildStarted,
     /// What the build status says now (Tectonic fetching packages).
     BuildProgress(String),
+    /// The active compiler changed from a `% !TeX program` directive (`BD-5`).
+    EngineChanged(lemmata_project::Engine),
     /// Files changed or removed by another program.
     FilesChanged {
         changed: Vec<String>,
@@ -435,6 +437,7 @@ impl Shell {
     }
 
     pub fn analyze_project(&self) -> CmdResult<ProjectAnalysis> {
+        let _ = self.sync_magic_engine();
         let p = project(self)?;
         let tree = lemmata_project::tree(&p.root, &p.config.outdir);
         Ok(analysis_of_cached(self, &p, tree))
@@ -460,7 +463,7 @@ impl Shell {
         if self.current_project() != generation {
             return Err("A newer project open superseded this one.".into());
         }
-        lemmata_synctex::forget();
+        lemmata_synctex::forget_all();
         let (mut project, tree) = Project::open_with_tree(&path).map_err(err)?;
         project.trusted = trusted;
         let analysis = analysis_of(&project, tree);
@@ -520,10 +523,9 @@ impl Shell {
 
     /// Opens the project's PDF with the system's default viewer. The path comes from the project, never the page.
     pub fn open_pdf_externally(&self) -> CmdResult<()> {
-        let pdf = project(self)?.pdf_path();
-        if !pdf.is_file() {
-            return Err("There is no PDF yet. Compile the document first.".into());
-        }
+        let p = project(self)?;
+        let pdf = lemmata_tex::usable_pdf(&p)
+            .ok_or("There is no PDF yet. Compile the document first.")?;
         open_external(&pdf.to_string_lossy()).map_err(|e| format!("Could not open the PDF: {e}"))
     }
 
@@ -552,6 +554,7 @@ impl Shell {
     }
 
     pub fn project_info_cmd(&self) -> CmdResult<ProjectInfo> {
+        let _ = self.sync_magic_engine();
         let guard = self.project.lock_safe();
         guard
             .as_ref()
@@ -568,18 +571,54 @@ impl Shell {
         if !lemmata_project::valid_outdir(&config.figures_dir) {
             return Err("The figures folder must stay inside the project.".into());
         }
+        // Mutate and persist a clone first so a failed `save_config()` never mutates in-memory state (`BUG-044`).
+        let mut candidate = p.clone();
         if let Some(main) = &config.main {
             let main_path = PathBuf::from(main);
-            if !lemmata_project::main_inside(&p.root, &main_path) {
+            if !lemmata_project::main_inside(&candidate.root, &main_path) {
                 return Err(format!(
                     "The main file {main} does not exist inside the project."
                 ));
             }
-            p.main = main_path;
+            candidate.main = main_path;
         }
-        p.config = config;
-        p.save_config().map_err(err)?;
+        candidate.config = config;
+        candidate.save_config().map_err(err)?;
+        *p = candidate;
         Ok(project_info(p))
+    }
+
+    /// Re-evaluates `% !TeX program` under `BD-5` precedence (`lemmata.toml` > `% !TeX program` >
+    /// `Engine::Pdflatex`). Returns `Some(new_engine)` and emits `Event::EngineChanged` if the
+    /// open project's effective engine changed.
+    pub fn sync_magic_engine(&self) -> Option<lemmata_project::Engine> {
+        let changed = {
+            let mut guard = self.project.lock_safe();
+            let p = guard.as_mut()?;
+            if lemmata_project::config_sets_key(&p.root, "engine") {
+                return None;
+            }
+            let desired = lemmata_project::magic_engine(&p.main_abs())
+                .unwrap_or(lemmata_project::Engine::Pdflatex);
+            if p.config.engine != desired {
+                p.config.engine = desired;
+                Some(desired)
+            } else {
+                None
+            }
+        };
+        if let Some(engine) = changed {
+            self.emit_project(self.current_project(), Event::EngineChanged(engine));
+        }
+        changed
+    }
+
+    /// Resolves a `% !TeX root` directive chain starting from `path` (project-relative), returning
+    /// the resolved project-relative root file if declared (`BD-5`).
+    pub fn resolve_root_for(&self, path: &str) -> CmdResult<Option<String>> {
+        let p = project(self)?;
+        let rel = files::safe_rel(path)?;
+        Ok(lemmata_project::resolve_root_for(&p.root, &rel).map(|r| rel_string(&r)))
     }
 }
 
@@ -683,6 +722,14 @@ impl Shell {
         self.written
             .lock_safe()
             .insert(written, files::hash_bytes(&bytes));
+        let is_open_main = self.project.lock_safe().as_ref().is_some_and(|p| {
+            p.root == root
+                && (p.main_abs() == abs
+                    || rel_string(&p.main) == path.trim_start_matches("./").replace('\\', "/"))
+        });
+        if is_open_main {
+            let _ = self.sync_magic_engine();
+        }
         Ok(())
     }
 }
@@ -697,6 +744,32 @@ fn cancel_running(state: &Shell) -> u64 {
         let _ = tx.send(());
     }
     generation
+}
+
+/// Evicts cached SyncTeX indexes after a build wrote a fresh PDF or became stale (`BD-12`).
+fn forget_synctex_after_build(project: &Project, outcome: &Outcome) {
+    if let Some(pdf) = outcome.pdf.as_deref() {
+        lemmata_synctex::forget(pdf);
+        if let Some(lg) = outcome.last_good_pdf.as_deref() {
+            lemmata_synctex::forget(lg);
+        }
+    } else if outcome.pdf_freshness == lemmata_tex::PdfFreshness::Stale {
+        lemmata_synctex::forget(&project.pdf_path());
+    }
+}
+
+/// Stops any background precompiled-preamble builds under `root` and awaits their cleanup (`BUG-045`).
+fn stop_background_blocking(root: &Path) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(lemmata_tex::stop_background_async(root));
+    } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        rt.block_on(lemmata_tex::stop_background_async(root));
+    } else {
+        lemmata_tex::stop_background(root);
+    }
 }
 
 impl Shell {
@@ -717,17 +790,21 @@ impl Shell {
                 status: lemmata_tex::Status::Cancelled,
                 duration_ms: 0,
                 pdf: None,
+                pdf_freshness: lemmata_tex::PdfFreshness::None,
+                last_good_pdf: None,
+                last_good_synctex: None,
                 diagnostics: Vec::new(),
                 latexmk_failed: false,
             });
         }
-        let mut project = self
+        let _ = self.sync_magic_engine();
+        let project = self
             .project
             .lock_safe()
             .clone()
             .ok_or("No project is open.")?;
-        // A downloaded project's lemmata.toml can't run programs on its own: the user must have trusted it.
-        project.config.shell_escape &= project.trusted;
+        // `lemmata-tex` captures `had_shell_escape` BEFORE calling `restrict()`, so untrusted
+        // projects still never get shell escape while still reporting why it was disabled (`BD-6`).
         let known = self.detection.lock_safe().clone();
         let detection = match known {
             Some(d) => d,
@@ -743,14 +820,16 @@ impl Shell {
             "Tectonic is not installed. Install it from the start screen, or choose another compiler in the project settings.",
         )?;
             self.emit_project(self.current_project(), Event::BuildStarted);
-            return lemmata_tex::tectonic::build(&project, exe, rx, force, &|n| {
+            let outcome = lemmata_tex::tectonic::build(&project, exe, rx, force, &|n| {
                 self.emit_project(
                     self.current_project(),
                     Event::BuildProgress(tectonic::fetch_message(n)),
                 );
             })
             .await
-            .map_err(err);
+            .map_err(err)?;
+            forget_synctex_after_build(&project, &outcome);
+            return Ok(outcome);
         }
         let latexmk = match detection.tool("latexmk") {
             Some(p) => p,
@@ -773,6 +852,7 @@ impl Shell {
         let outcome = lemmata_tex::build_with(&project, &opts, rx, skip_latexmk, force)
             .await
             .map_err(err)?;
+        forget_synctex_after_build(&project, &outcome);
         if outcome.latexmk_failed {
             self.latexmk_broken.store(true, Ordering::Relaxed);
         }
@@ -782,15 +862,21 @@ impl Shell {
     /// "Clear cached files": removes aux files and logs so the next build starts clean.
     pub fn clean_build(&self) -> CmdResult<usize> {
         cancel_running(self);
-        let guard = self.project.lock_safe();
-        let project = guard.as_ref().ok_or("No project is open.")?;
-        lemmata_tex::clean(project).map_err(err)
+        // Wait for any cancelled build to finish and exit before touching build files (`BUG-045`).
+        let _running = self.build_lock.blocking_lock();
+        let p = project(self)?;
+        stop_background_blocking(&p.root);
+        lemmata_synctex::forget(&p.pdf_path());
+        lemmata_synctex::forget(&lemmata_tex::last_good_pdf_path(&p));
+        lemmata_tex::clean(&p).map_err(err)
     }
 
     pub fn read_pdf(&self) -> CmdResult<Vec<u8>> {
         let pdf = {
             let guard = self.project.lock_safe();
-            guard.as_ref().ok_or("No project is open.")?.pdf_path()
+            let p = guard.as_ref().ok_or("No project is open.")?;
+            lemmata_tex::usable_pdf(p)
+                .ok_or_else(|| "No PDF yet. Build the project first.".to_string())?
         };
         let bytes = lemmata_env::fs::read(&pdf)
             .map_err(|_| "No PDF yet. Build the project first.".to_string())?;
@@ -809,7 +895,7 @@ impl Shell {
     }
 }
 
-fn synctex_and_pdf(state: &Shell) -> CmdResult<(PathBuf, PathBuf, PathBuf)> {
+fn synctex_and_pdf(state: &Shell) -> CmdResult<(PathBuf, PathBuf, PathBuf, PathBuf)> {
     let synctex = state
         .detection
         .lock_safe()
@@ -819,7 +905,47 @@ fn synctex_and_pdf(state: &Shell) -> CmdResult<(PathBuf, PathBuf, PathBuf)> {
         .unwrap_or_else(|| PathBuf::from("synctex"));
     let guard = state.project.lock_safe();
     let p = guard.as_ref().ok_or("No project is open.")?;
-    Ok((synctex, p.pdf_path(), p.root.clone()))
+    let pdf = lemmata_tex::usable_pdf(p).unwrap_or_else(|| p.pdf_path());
+    Ok((synctex, pdf, p.root.clone(), p.outdir_abs()))
+}
+
+/// Whether `f` is an editable project source file (inside `root`, outside `outdir`, and not a
+/// `.sty`/`.cls` macro wrapper or generated TeX artifact) for inverse SyncTeX escaping (`BD-11`).
+fn is_inside_project(f: &Path, root: &Path, outdir_abs: &Path) -> bool {
+    let file = lemmata_project::canonical(f).unwrap_or_else(|_| f.to_path_buf());
+    if !file.starts_with(root) {
+        return false;
+    }
+    if outdir_abs != root && file.starts_with(outdir_abs) {
+        return false;
+    }
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    !matches!(
+        ext.as_deref(),
+        Some(
+            "sty"
+                | "cls"
+                | "aux"
+                | "toc"
+                | "bbl"
+                | "out"
+                | "nav"
+                | "snm"
+                | "vrb"
+                | "lof"
+                | "lot"
+                | "bcf"
+                | "idx"
+                | "ind"
+                | "glo"
+                | "gls"
+                | "acn"
+                | "acr"
+        )
+    )
 }
 
 impl Shell {
@@ -829,9 +955,20 @@ impl Shell {
         line: u32,
         column: u32,
     ) -> CmdResult<Vec<lemmata_synctex::PdfBox>> {
-        let (synctex, pdf, _) = synctex_and_pdf(self)?;
+        self.synctex_forward_hint(path, line, column, lemmata_synctex::ForwardHint::default())
+    }
+
+    pub fn synctex_forward_hint(
+        &self,
+        path: String,
+        line: u32,
+        column: u32,
+        hint: lemmata_synctex::ForwardHint,
+    ) -> CmdResult<Vec<lemmata_synctex::PdfBox>> {
+        let (synctex, pdf, root, _) = synctex_and_pdf(self)?;
         let abs = resolve(self, &path)?;
-        lemmata_synctex::forward(&synctex, &pdf, &abs, line, column).map_err(err)
+        lemmata_synctex::forward_with_hint(&synctex, &pdf, &root, &abs, line, column, hint)
+            .map_err(err)
     }
 }
 
@@ -845,8 +982,13 @@ pub struct SourceHit {
 
 impl Shell {
     pub fn synctex_backward(&self, page: u32, x: f64, y: f64) -> CmdResult<Option<SourceHit>> {
-        let (synctex, pdf, root) = synctex_and_pdf(self)?;
-        let Some(loc) = lemmata_synctex::backward(&synctex, &pdf, page, x, y).map_err(err)? else {
+        let (synctex, pdf, root, outdir_abs) = synctex_and_pdf(self)?;
+        let Some(loc) =
+            lemmata_synctex::backward_preferring(&synctex, &pdf, &root, page, x, y, |f| {
+                is_inside_project(f, &root, &outdir_abs)
+            })
+            .map_err(err)?
+        else {
             return Ok(None);
         };
         // Plain form, like the project root: with `\\?\` it would never be inside the project on Windows.
@@ -1074,22 +1216,30 @@ impl Shell {
     /// Moves a whole project folder to the system trash, from the library.
     pub fn trash_project(&self, path: String) -> CmdResult<()> {
         let dir = projects::deletable_project(Path::new(&path), self.dirs.home.as_deref())?;
-        if self
-            .project
-            .lock_safe()
-            .as_ref()
-            .is_some_and(|p| p.root == dir)
-        {
+        let is_open = || {
+            self.project
+                .lock_safe()
+                .as_ref()
+                .is_some_and(|p| p.root == dir)
+        };
+        if is_open() {
+            cancel_running(self);
+        }
+        // Wait for any in-flight build to exit and release file handles (`BUG-045`).
+        let build_guard = self.build_lock.blocking_lock();
+        if is_open() {
             cancel_running(self);
             *self.watcher.lock_safe() = None;
             *self.project.lock_safe() = None;
+            lemmata_synctex::forget_all();
             // texlab works in the folder. The app stops it on closing only once it has started,
             // so one still starting when the project closed runs on; dropping it kills it, and a
             // start still under way finds the project gone (see lsp_start) and drops its own.
             drop(self.lsp.blocking_lock().take());
         }
+        drop(build_guard);
         // A precompiled preamble may still be in the making there, open or not.
-        lemmata_tex::stop_background(&dir);
+        stop_background_blocking(&dir);
         // Its thumbnail's name comes from the folder, which is gone afterwards.
         let thumb = thumbnail_path(self, &path);
         // Windows refuses while a process still has a file in the folder open: the language server
@@ -1124,9 +1274,10 @@ impl Shell {
         package: String,
         read: impl FnOnce(&lemmata_project::Project) -> CmdResult<String>,
     ) -> CmdResult<()> {
-        if !package
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        if package.is_empty()
+            || !package
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
         {
             return Err("Not a package name.".into());
         }
@@ -1138,15 +1289,23 @@ impl Shell {
             .iter()
             .position(|l| lemmata_project::strip_comment(l).contains("\\begin{document}"))
             .unwrap_or(lines.len());
-        let after = lines[..begin]
+        let preamble = &lines[..begin];
+        let (start, cmd) = preamble
             .iter()
-            .rposition(|l| l.trim_start().starts_with("\\usepackage"))
+            .rposition(|l| {
+                lemmata_project::strip_comment(l)
+                    .trim_start()
+                    .starts_with("\\usepackage")
+            })
+            .map(|i| (i, "\\usepackage"))
             .or_else(|| {
-                lines[..begin]
+                preamble
                     .iter()
                     .position(|l| lemmata_project::strip_comment(l).contains("\\documentclass"))
+                    .map(|i| (i, "\\documentclass"))
             })
             .ok_or("The main file has no \\documentclass.")?;
+        let after = command_end_line(preamble, start, cmd);
         let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         out.insert(after + 1, format!("\\usepackage{{{package}}}"));
         let mut joined = out.join(eol);
@@ -1160,7 +1319,91 @@ impl Shell {
             Some(files::content_hash(text.as_bytes())),
         )
     }
+}
 
+/// Finds the line index where `cmd`'s required `{...}` argument ends (starting at `start`,
+/// stepping past any optional multi-line `[...]` option list and comments, `BUG-130`).
+fn command_end_line(lines: &[&str], start: usize, cmd: &str) -> usize {
+    enum Phase {
+        BeforeOptOrArg,
+        InOpt(usize),
+        BeforeArg,
+        InArg(usize),
+    }
+    let mut phase = Phase::BeforeOptOrArg;
+    for (idx, raw) in lines.iter().enumerate().skip(start) {
+        let code = lemmata_project::strip_comment(raw);
+        let slice = if idx == start {
+            let Some(pos) = code.rfind(cmd) else {
+                return start;
+            };
+            let rest = &code[pos + cmd.len()..];
+            rest.strip_prefix('*').unwrap_or(rest)
+        } else {
+            code
+        };
+        let mut escaped = false;
+        for ch in slice.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            match phase {
+                Phase::BeforeOptOrArg => {
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                    if ch == '[' {
+                        phase = Phase::InOpt(1);
+                    } else if ch == '{' {
+                        phase = Phase::InArg(1);
+                    } else {
+                        return start;
+                    }
+                }
+                Phase::InOpt(depth) => {
+                    if ch == '[' {
+                        phase = Phase::InOpt(depth + 1);
+                    } else if ch == ']' {
+                        if depth == 1 {
+                            phase = Phase::BeforeArg;
+                        } else {
+                            phase = Phase::InOpt(depth - 1);
+                        }
+                    }
+                }
+                Phase::BeforeArg => {
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                    if ch == '{' {
+                        phase = Phase::InArg(1);
+                    } else {
+                        return start;
+                    }
+                }
+                Phase::InArg(depth) => {
+                    if ch == '{' {
+                        phase = Phase::InArg(depth + 1);
+                    } else if ch == '}' {
+                        if depth == 1 {
+                            return idx;
+                        } else {
+                            phase = Phase::InArg(depth - 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    start
+}
+
+impl Shell {
     pub fn outline(&self) -> CmdResult<lemmata_project::Outline> {
         Ok(lemmata_project::outline(&project(self)?))
     }
@@ -1873,5 +2116,521 @@ mod tests {
             shell.analyze_project().unwrap().cites.is_empty(),
             "analyze_project served cached external entry after trust revocation"
         );
+    }
+
+    fn test_shell(base: &std::path::Path) -> crate::Shell {
+        crate::Shell::new(
+            crate::Dirs {
+                resources: base.to_path_buf(),
+                data: base.to_path_buf(),
+                cache: base.to_path_buf(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        )
+    }
+
+    fn valid_pdf_bytes(tag: &str) -> Vec<u8> {
+        let body = format!(
+            "%PDF-1.4\n% {tag}\n1 0 obj << /Type /Catalog >> endobj\n% padding to exceed 64 bytes for is_valid_pdf\n%%EOF\n"
+        );
+        assert!(body.len() >= 64);
+        body.into_bytes()
+    }
+
+    /// BUG-044: failed `save_config()` must not mutate in-memory `project.main` or `project.config`.
+    #[cfg(unix)]
+    #[test]
+    fn set_config_failed_save_does_not_mutate_in_memory_project() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(root.join("other.tex"), "\\documentclass{article}\n").unwrap();
+        let ext_toml = outside.path().join("external.toml");
+        std::fs::write(&ext_toml, "# external\n").unwrap();
+        std::os::unix::fs::symlink(&ext_toml, root.join("lemmata.toml")).unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        let before = shell.project_info_cmd().unwrap();
+        let mut next = before.config.clone();
+        next.main = Some("other.tex".into());
+        next.engine = lemmata_project::Engine::Xelatex;
+        next.draft = true;
+
+        assert!(shell.set_config(next).is_err());
+        let after = shell.project_info_cmd().unwrap();
+        assert_eq!(after.main, before.main);
+        assert_eq!(after.config, before.config);
+    }
+
+    /// BUG-045: `clean_build` waits for `build_lock` before deleting build artifacts.
+    #[test]
+    fn clean_build_waits_for_in_flight_build_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let outdir = root.join(".lemmata/build");
+        std::fs::create_dir_all(&outdir).unwrap();
+        let aux = outdir.join("main.aux");
+        std::fs::write(&aux, "\\relax\n").unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = std::sync::Arc::new(test_shell(data.path()));
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let guard = shell.build_lock.lock().await;
+            let shell_bg = shell.clone();
+            let cleaner = tokio::task::spawn_blocking(move || shell_bg.clean_build());
+            // Give `clean_build` a moment to block on `build_lock`.
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            assert!(
+                aux.is_file(),
+                "clean_build deleted build artifacts while build_lock was still held"
+            );
+            drop(guard);
+            let removed = cleaner.await.unwrap().unwrap();
+            assert!(removed >= 1);
+            assert!(!aux.exists());
+        });
+
+        // Also works cleanly from a plain synchronous thread outside any Tokio runtime.
+        std::fs::write(&aux, "\\relax\n").unwrap();
+        assert!(shell.clean_build().unwrap() >= 1);
+        assert!(!aux.exists());
+    }
+
+    /// BUG-130: reject empty package names and advance past multi-line `\documentclass[...]{...}`
+    /// and multi-line `\usepackage[...]{...}`.
+    #[test]
+    fn add_package_rejects_empty_and_handles_multiline_commands() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+
+        let multiline_cls = "\
+\\documentclass[
+  12pt,
+  a4paper % ] comment with bracket
+]{article}
+\\begin{document}
+Hi
+\\end{document}
+";
+        std::fs::write(d.path().join("main.tex"), multiline_cls).unwrap();
+        shell
+            .open_project(1, d.path().to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        assert!(shell.add_package(String::new()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("main.tex")).unwrap(),
+            multiline_cls
+        );
+
+        shell.add_package("amsmath".into()).unwrap();
+        let got = std::fs::read_to_string(d.path().join("main.tex")).unwrap();
+        assert_eq!(
+            got,
+            "\
+\\documentclass[
+  12pt,
+  a4paper % ] comment with bracket
+]{article}
+\\usepackage{amsmath}
+\\begin{document}
+Hi
+\\end{document}
+"
+        );
+
+        // Multi-line `\usepackage[...]{...}`: insert after its closing `}`.
+        let multiline_pkg = "\
+\\documentclass{article}
+\\usepackage[
+  margin=1in
+]{geometry}
+\\begin{document}
+\\end{document}
+";
+        std::fs::write(d.path().join("main.tex"), multiline_pkg).unwrap();
+        shell.add_package("booktabs".into()).unwrap();
+        let got = std::fs::read_to_string(d.path().join("main.tex")).unwrap();
+        assert_eq!(
+            got,
+            "\
+\\documentclass{article}
+\\usepackage[
+  margin=1in
+]{geometry}
+\\usepackage{booktabs}
+\\begin{document}
+\\end{document}
+"
+        );
+    }
+
+    /// BD-5: `lemmata.toml` > `% !TeX program` > `Engine::Pdflatex`, plus `resolve_root_for`.
+    #[test]
+    fn magic_engine_precedence_and_root_resolution() {
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("chapters/ch1.tex"),
+            "% !TeX root = ../main.tex\n\\section{One}\n",
+        )
+        .unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        assert_eq!(
+            shell.project_info_cmd().unwrap().config.engine,
+            lemmata_project::Engine::Pdflatex
+        );
+        assert_eq!(
+            shell.resolve_root_for("chapters/ch1.tex").unwrap(),
+            Some("main.tex".to_string())
+        );
+
+        // Saving `main.tex` with `% !TeX program = xelatex` switches effective engine.
+        shell
+            .write_text(
+                &root,
+                "main.tex".into(),
+                "% !TeX program = xelatex\n\\documentclass{article}\n\\begin{document}\n\\end{document}\n".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            shell.project_info_cmd().unwrap().config.engine,
+            lemmata_project::Engine::Xelatex
+        );
+
+        // Removing the directive falls back to Pdflatex when `lemmata.toml` has no `engine`.
+        shell
+            .write_text(
+                &root,
+                "main.tex".into(),
+                "\\documentclass{article}\n\\begin{document}\n\\end{document}\n".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            shell.project_info_cmd().unwrap().config.engine,
+            lemmata_project::Engine::Pdflatex
+        );
+
+        // Explicit `lemmata.toml` `engine` overrides `% !TeX program`.
+        let mut cfg = shell.project_info_cmd().unwrap().config;
+        cfg.engine = lemmata_project::Engine::Lualatex;
+        shell.set_config(cfg).unwrap();
+        shell
+            .write_text(
+                &root,
+                "main.tex".into(),
+                "% !TeX program = xelatex\n\\documentclass{article}\n\\begin{document}\n\\end{document}\n".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            shell.project_info_cmd().unwrap().config.engine,
+            lemmata_project::Engine::Lualatex
+        );
+    }
+
+    /// BD-9, BD-10, BD-11A, BD-12: `read_pdf`, `export_pdf`, `synctex_forward_hint`, and
+    /// `synctex_backward` fall back to `.last-good.*`, resolve relative inputs against
+    /// `project_root`, honor `ForwardHint`, and escape `.sty` wrapper hits.
+    #[test]
+    fn read_pdf_and_synctex_fall_back_to_last_good_and_escape_sty() {
+        let bp = |pt: f64| (pt * 65781.76).round() as i64;
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        let build = root.join(".lemmata/build");
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(root.join("chapters/intro.tex"), "\\section{Intro}\n").unwrap();
+        std::fs::write(root.join("local.sty"), "% local wrapper\n").unwrap();
+
+        // Simulate a failed build that truncated `main.pdf` to 0 bytes while `.last-good.*` survived.
+        let good_pdf = valid_pdf_bytes("last-good-v1");
+        std::fs::write(build.join("main.pdf"), b"").unwrap();
+        std::fs::write(build.join("main.last-good.pdf"), &good_pdf).unwrap();
+
+        let synctex_text = format!(
+            "SyncTeX Version:1\n\
+             Input:1:./main.tex\n\
+             Input:2:./chapters/intro.tex\n\
+             Input:3:/usr/share/texlive/texmf-dist/tex/latex/beamer/beamerbaseframe.sty\n\
+             Input:4:./local.sty\n\
+             Output:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\n\
+             Content:\n\
+             {{1\n\
+             [1,12:{h0},{v0}:{w},{ht},0\n\
+             (3,99:{h0},{v1}:{w},{lht},0\nx3,99:{h1},{v1}\n)\n\
+             (4,55:{h0},{v2}:{w},{lht},0\nx4,55:{h1},{v2}\n)\n\
+             (2,20:{h0},{v3}:{w},{lht},0\nx2,20:{h1},{v3}\n)\n\
+             ]\n\
+             }}1\n\
+             {{2\n\
+             [2,20:{h0},{v0}:{w},{ht},0\n\
+             (2,20:{h0},{v3}:{w},{lht},0\nx2,20:{h1},{v3}\n)\n\
+             ]\n\
+             }}2\n",
+            h0 = bp(72.0),
+            h1 = bp(100.0),
+            w = bp(400.0),
+            v0 = bp(700.0),
+            ht = bp(650.0),
+            lht = bp(12.0),
+            v1 = bp(100.0),
+            v2 = bp(140.0),
+            v3 = bp(200.0),
+        );
+        std::fs::write(build.join("main.last-good.synctex"), synctex_text).unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        // `read_pdf` and `export_pdf` serve the surviving `.last-good.pdf`.
+        assert_eq!(shell.read_pdf().unwrap(), good_pdf);
+        let exported = data.path().join("out.pdf");
+        shell
+            .export_pdf(exported.to_string_lossy().into_owned())
+            .unwrap();
+        assert_eq!(std::fs::read(&exported).unwrap(), good_pdf);
+
+        // `synctex_backward` escapes both system `beamerbaseframe.sty` and local `local.sty`
+        // to the enclosing `main.tex` line 12.
+        let hit_sys = shell.synctex_backward(1, 100.0, 96.0).unwrap().unwrap();
+        assert_eq!(hit_sys.path, "main.tex");
+        assert_eq!(hit_sys.line, 12);
+        assert!(hit_sys.inside_project);
+
+        let hit_local = shell.synctex_backward(1, 100.0, 136.0).unwrap().unwrap();
+        assert_eq!(hit_local.path, "main.tex");
+        assert_eq!(hit_local.line, 12);
+        assert!(hit_local.inside_project);
+
+        // `synctex_forward_hint` resolves relative `chapters/intro.tex` against `project_root`,
+        // applies `fallback_line`, and prefers `preferred_page`.
+        let boxes = shell
+            .synctex_forward_hint(
+                "chapters/intro.tex".into(),
+                18,
+                0,
+                lemmata_synctex::ForwardHint {
+                    fallback_line: Some(20),
+                    preferred_page: Some(2),
+                },
+            )
+            .unwrap();
+        assert!(!boxes.is_empty());
+        assert!(boxes.iter().all(|b| b.page == 2), "{boxes:?}");
+
+        // Plain `synctex_forward` still delegates cleanly.
+        let plain_boxes = shell
+            .synctex_forward("chapters/intro.tex".into(), 20, 0)
+            .unwrap();
+        assert!(!plain_boxes.is_empty());
+    }
+
+    /// BD-6: `Shell::build` no longer pre-strips `shell_escape` on untrusted projects, so
+    /// `lemmata-tex` both enforces `-no-shell-escape` AND emits the Info diagnostic explaining why.
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_build_keeps_shell_escape_for_lemmata_tex_reporting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lemmata.toml"), "shell_escape = true\n").unwrap();
+
+        let bin = d.path().join("fakebin");
+        std::fs::create_dir(&bin).unwrap();
+        let args_file = d.path().join("pdflatex-args.txt");
+        let fake_pdflatex = bin.join("pdflatex");
+        let pdf_payload = String::from_utf8(valid_pdf_bytes("built")).unwrap();
+        std::fs::write(
+            &fake_pdflatex,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmkdir -p .lemmata/build\nprintf '%s' '{}' > .lemmata/build/main.pdf\nprintf 'Output written on main.pdf.\\n' > .lemmata/build/main.log\nexit 0\n",
+                args_file.display(),
+                pdf_payload.replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        *shell.detection.lock().unwrap() = Some(lemmata_tex::Detection {
+            bin_dir: Some(bin),
+            distribution: lemmata_tex::Distribution::TexLive { year: Some(2024) },
+            tools: vec![lemmata_tex::detect::Tool {
+                name: "pdflatex".into(),
+                path: Some(fake_pdflatex),
+                required: true,
+            }],
+            ready: true,
+            tex_ready: true,
+            tectonic: None,
+            outdated: false,
+        });
+
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(shell.build(true)).unwrap();
+        assert_eq!(outcome.status, lemmata_tex::Status::Success);
+        let invoked = std::fs::read_to_string(&args_file).unwrap();
+        assert!(invoked.contains("-no-shell-escape"), "{invoked}");
+        assert!(
+            !invoked.contains(" -shell-escape") && !invoked.starts_with("-shell-escape"),
+            "{invoked}"
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.to_lowercase().contains("shell")),
+            "expected restricted shell-escape Info diagnostic, got: {:?}",
+            outcome.diagnostics
+        );
+    }
+
+    /// BUG-093: `history_status` reports `HistoryStatus::UntrustedRepo` for an untrusted git repo
+    /// and `history_enable` refuses without creating a shadow `.lemmata/history` store.
+    #[test]
+    fn untrusted_git_repo_history_status_and_enable_never_create_shadow_store() {
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let status = shell.history_status().unwrap();
+        if matches!(status, crate::history::HistoryStatus::NoGit { .. }) {
+            return;
+        }
+        assert_eq!(status, crate::history::HistoryStatus::UntrustedRepo);
+        assert!(
+            shell.history_enable().is_err(),
+            "history_enable must refuse inside an untrusted git repo"
+        );
+        assert!(
+            !root.join(lemmata_history::STORE).exists(),
+            "must not create shadow .lemmata/history inside an untrusted git repo"
+        );
+    }
+
+    /// BD-5: `sync_magic_engine` emits `Event::EngineChanged` on `% !TeX program` changes while
+    /// never overriding an explicit `engine` in `lemmata.toml`.
+    #[test]
+    fn sync_magic_engine_emits_event_and_respects_lemmata_toml() {
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let dirs = crate::Dirs {
+            resources: data.path().into(),
+            data: data.path().into(),
+            cache: data.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(
+            dirs,
+            std::sync::Arc::new(move |ev| {
+                sink_events.lock().unwrap().push(ev);
+            }),
+        );
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), true)
+            .unwrap();
+
+        shell
+            .write_text(
+                &root,
+                "main.tex".into(),
+                "% !TeX program = xelatex\n\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            shell.project_info_cmd().unwrap().config.engine,
+            lemmata_project::Engine::Xelatex
+        );
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            crate::Event::Project(1, inner)
+                if matches!(inner.as_ref(), crate::Event::EngineChanged(lemmata_project::Engine::Xelatex))
+        )));
+
+        // Pin `engine` in `lemmata.toml`: subsequent `% !TeX program` change must not override it.
+        events.lock().unwrap().clear();
+        std::fs::write(root.join("lemmata.toml"), "engine = \"xelatex\"\n").unwrap();
+        shell
+            .write_text(
+                &root,
+                "main.tex".into(),
+                "% !TeX program = lualatex\n\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            shell.project_info_cmd().unwrap().config.engine,
+            lemmata_project::Engine::Xelatex
+        );
+        assert!(events.lock().unwrap().is_empty());
     }
 }

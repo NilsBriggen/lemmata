@@ -6,7 +6,8 @@ use crate::backend::{Backend, Msg, Save};
 use crate::pdf::pane::{self, Action as PaneAction};
 use crate::store::Settings;
 use lemmata_log::{Diagnostic, Kind, Severity};
-use lemmata_tex::{Outcome, Status};
+use lemmata_tex::{Outcome, PdfFreshness, Status};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// The PDF's lines come from the last build: a file with unsaved changes may be off by some lines.
@@ -20,18 +21,288 @@ fn is_editable_source(path: &str, inside_project: bool, outdir: &str) -> bool {
 }
 
 /// Automatic builds wait this long after the last autosave, so a build isn't started and
-/// cancelled again while typing.
-const AUTO_COMPILE_DELAY: Duration = Duration::from_millis(1500);
+/// cancelled again while typing (`BD-3`).
+const AUTO_COMPILE_DELAY: Duration = Duration::from_millis(800);
+
+fn engine_label(engine: lemmata_project::Engine) -> &'static str {
+    match engine {
+        lemmata_project::Engine::Pdflatex => "pdfLaTeX",
+        lemmata_project::Engine::Xelatex => "XeLaTeX",
+        lemmata_project::Engine::Lualatex => "LuaLaTeX",
+        lemmata_project::Engine::Tectonic => "Tectonic",
+    }
+}
+
+fn parse_engine(name: &str) -> Option<lemmata_project::Engine> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "pdflatex" => Some(lemmata_project::Engine::Pdflatex),
+        "xelatex" => Some(lemmata_project::Engine::Xelatex),
+        "lualatex" => Some(lemmata_project::Engine::Lualatex),
+        "tectonic" => Some(lemmata_project::Engine::Tectonic),
+        _ => None,
+    }
+}
+
+fn is_math_or_tabular_env(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches('*'),
+        "align"
+            | "alignat"
+            | "flalign"
+            | "equation"
+            | "gather"
+            | "multline"
+            | "eqnarray"
+            | "dmath"
+            | "dgroup"
+            | "dseries"
+            | "darray"
+            | "split"
+            | "cases"
+            | "dcases"
+            | "rcases"
+            | "aligned"
+            | "gathered"
+            | "matrix"
+            | "pmatrix"
+            | "bmatrix"
+            | "Bmatrix"
+            | "vmatrix"
+            | "Vmatrix"
+            | "smallmatrix"
+            | "array"
+            | "tabular"
+            | "tabularx"
+            | "tabulary"
+            | "longtable"
+            | "supertabular"
+            | "tblr"
+            | "longtblr"
+            | "NiceTabular"
+            | "NiceArray"
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SyncTok<'a> {
+    Begin(&'a str),
+    End(&'a str),
+    Pause,
+}
+
+/// Extracts `\begin{...}`, `\end{...}`, and `\pause` tokens from a comment-/verbatim-masked line,
+/// returning `(byte_offset, token)` while skipping escaped backslashes like `\\pause` or `\\begin`.
+fn scan_sync_tokens(masked: &str) -> Vec<(usize, SyncTok<'_>)> {
+    let mut out = Vec::new();
+    let bytes = masked.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += masked[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let cmd_start = i;
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if !bytes[i].is_ascii_alphabetic() {
+            // Single non-letter control symbol (`\\`, `\%`, `\{`, etc.): skip it intact.
+            i += masked[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let cmd = &masked[name_start..i];
+        match cmd {
+            "pause" => out.push((cmd_start, SyncTok::Pause)),
+            "begin" | "end" => {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'{'
+                    && let Some(close) = masked[j + 1..].find('}')
+                {
+                    let env = masked[j + 1..j + 1 + close].trim();
+                    if !env.is_empty() {
+                        out.push((
+                            cmd_start,
+                            if cmd == "begin" {
+                                SyncTok::Begin(env)
+                            } else {
+                                SyncTok::End(env)
+                            },
+                        ));
+                    }
+                    i = j + 1 + close + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Finds the closing `\end{...}` line (1-based) when `cursor_line_1based` sits inside a math or
+/// tabular environment whose body SyncTeX attaches to `\end{...}` (`BD-10`).
+fn math_or_tabular_fallback_line(lines: &[String], cursor_line_1based: usize) -> Option<u32> {
+    if cursor_line_1based == 0 || cursor_line_1based > lines.len() {
+        return None;
+    }
+    let mut scanner = lemmata_project::CodeScanner::default();
+    let mut stack: Vec<String> = Vec::new();
+    for line in &lines[..cursor_line_1based] {
+        let masked = scanner.mask_line(line);
+        for (_, tok) in scan_sync_tokens(&masked) {
+            match tok {
+                SyncTok::Begin(env) => stack.push(env.to_owned()),
+                SyncTok::End(env) => {
+                    if let Some(pos) = stack.iter().rposition(|e| e == env) {
+                        stack.truncate(pos);
+                    }
+                }
+                SyncTok::Pause => {}
+            }
+        }
+    }
+    // Pick the outermost enclosing math/tabular environment (e.g. `align` wrapping `bmatrix`).
+    let target_depth = stack.iter().position(|e| is_math_or_tabular_env(e))?;
+    let target_name = stack[target_depth].clone();
+    for (idx, line) in lines.iter().enumerate().skip(cursor_line_1based) {
+        let masked = scanner.mask_line(line);
+        for (_, tok) in scan_sync_tokens(&masked) {
+            match tok {
+                SyncTok::Begin(env) => stack.push(env.to_owned()),
+                SyncTok::End(env) => {
+                    if let Some(pos) = stack.iter().rposition(|e| e == env) {
+                        if pos == target_depth && env == target_name {
+                            return Some((idx + 1) as u32);
+                        }
+                        stack.truncate(pos);
+                        if stack.len() <= target_depth {
+                            return None;
+                        }
+                    }
+                }
+                SyncTok::Pause => {}
+            }
+        }
+    }
+    None
+}
+
+/// Counts uncommented `\pause` commands preceding the cursor inside the active Beamer `frame`
+/// environment (`BD-10`). Returns `None` if the cursor is not inside a `frame`.
+fn beamer_pause_count(
+    lines: &[String],
+    cursor_line_1based: usize,
+    cursor_col_0based: Option<usize>,
+) -> Option<usize> {
+    if cursor_line_1based == 0 || cursor_line_1based > lines.len() {
+        return None;
+    }
+    let mut scanner = lemmata_project::CodeScanner::default();
+    let mut frame_depth = 0usize;
+    let mut pauses = 0usize;
+    for (idx, line) in lines[..cursor_line_1based].iter().enumerate() {
+        let is_cursor_line = idx + 1 == cursor_line_1based;
+        let masked = scanner.mask_line(line);
+        let limit_byte = if is_cursor_line {
+            match cursor_col_0based {
+                Some(col) => masked
+                    .char_indices()
+                    .nth(col)
+                    .map_or(masked.len(), |(b, _)| b),
+                None => 0,
+            }
+        } else {
+            masked.len()
+        };
+        for (pos, tok) in scan_sync_tokens(&masked) {
+            match tok {
+                SyncTok::Begin(env) if env.trim_end_matches('*') == "frame" => {
+                    if frame_depth == 0 {
+                        pauses = 0;
+                    }
+                    frame_depth += 1;
+                }
+                SyncTok::End(env) if env.trim_end_matches('*') == "frame" => {
+                    if !is_cursor_line || pos < limit_byte {
+                        frame_depth = frame_depth.saturating_sub(1);
+                        if frame_depth == 0 {
+                            pauses = 0;
+                        }
+                    }
+                }
+                SyncTok::Pause if frame_depth > 0 && (!is_cursor_line || pos < limit_byte) => {
+                    pauses += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (frame_depth > 0).then_some(pauses)
+}
+
+/// A single SyncTeX highlight box `(h, v, width, height)` in PDF points.
+type SyncBox = (f32, f32, f32, f32);
+
+/// Picks the target PDF page (breaking Beamer overlay ties via `pause_count` when consecutive pages
+/// share near-identical `(h, v)` coordinates) and collects all boxes on that page (`BD-10`).
+fn pick_forward_sync_boxes(
+    boxes: &[lemmata_synctex::PdfBox],
+    pause_count: Option<usize>,
+) -> Option<(usize, Vec<SyncBox>)> {
+    if boxes.is_empty() {
+        return None;
+    }
+    let mut pages: Vec<u32> = Vec::new();
+    for b in boxes {
+        if !pages.contains(&b.page) {
+            pages.push(b.page);
+        }
+    }
+    let target_page = if pages.len() > 1 {
+        let is_beamer_overlay = pages.windows(2).all(|w| w[1] == w[0] + 1) && {
+            let first = boxes.iter().find(|b| b.page == pages[0]).unwrap();
+            pages[1..].iter().all(|&pg| {
+                boxes.iter().any(|b| {
+                    b.page == pg && (b.h - first.h).abs() <= 2.0 && (b.v - first.v).abs() <= 2.0
+                })
+            })
+        };
+        if is_beamer_overlay && let Some(pauses) = pause_count {
+            pages[pauses.min(pages.len() - 1)]
+        } else {
+            pages[0]
+        }
+    } else {
+        pages[0]
+    };
+    let page_boxes: Vec<(f32, f32, f32, f32)> = boxes
+        .iter()
+        .filter(|b| b.page == target_page)
+        .map(|b| (b.h as f32, b.v as f32, b.width as f32, b.height as f32))
+        .collect();
+    (!page_boxes.is_empty()).then_some((target_page as usize, page_boxes))
+}
 
 /// An export waiting for the build with this number.
 type Pending<T> = Option<(u64, T)>;
 
-#[derive(Default)]
 pub struct BuildState {
     pub building: bool,
     /// Bumped by every build and Stop; a result for an older one is dropped.
     pub seq: u64,
+    /// Build sequence already cancelled in-flight because a newer build was scheduled (`BD-3`).
+    cancelled_seq: Option<u64>,
     pub outcome: Option<Outcome>,
+    /// Freshness of the displayed PDF (`BD-9`).
+    pub pdf_freshness: PdfFreshness,
     pub finished_at: Option<std::time::SystemTime>,
     pub diagnostics: Vec<Diagnostic>,
     /// Bumped whenever `diagnostics` is replaced, so editors show the new ones.
@@ -46,6 +317,8 @@ pub struct BuildState {
     pub note: Option<String>,
     /// A build waits until then; `force` with it.
     pub deadline: Option<(Instant, bool)>,
+    /// Beamer `\pause` count captured during `sync_forward` for `Msg::Synced` tie-breaking.
+    pending_sync_pause: Option<usize>,
     told_no_tex: bool,
     last_thumbnail: Option<Instant>,
     /// Build once the project's settings come back from lemmata.toml.
@@ -56,23 +329,64 @@ pub struct BuildState {
     pub(crate) export: Option<(u64, Save)>,
     /// Closed files' text for the excerpts under errors, read once per build (`diag_gen`), not
     /// on every frame.
-    sources: std::cell::RefCell<(u64, std::collections::HashMap<String, Option<String>>)>,
+    sources: std::cell::RefCell<(u64, HashMap<String, Option<String>>)>,
+}
+
+impl Default for BuildState {
+    fn default() -> Self {
+        Self {
+            building: false,
+            seq: 0,
+            cancelled_seq: None,
+            outcome: None,
+            pdf_freshness: PdfFreshness::None,
+            finished_at: None,
+            diagnostics: Vec::new(),
+            diag_gen: 0,
+            problem: None,
+            problem_focus: None,
+            raw_log_open: false,
+            want_problems: false,
+            note: None,
+            deadline: None,
+            pending_sync_pause: None,
+            told_no_tex: false,
+            last_thumbnail: None,
+            after_config: false,
+            arxiv: None,
+            export_check: None,
+            export: None,
+            sources: std::cell::RefCell::new((0, HashMap::new())),
+        }
+    }
 }
 
 impl BuildState {
-    /// The exports waiting for build `seq`. When a newer build is running in its place, they wait
-    /// for that one; after a Stop they are dropped.
+    /// The exports waiting for build `seq`. When a newer build is running or queued in its place,
+    /// they wait for that one; after an explicit Stop they are dropped.
     fn take_waiting(&mut self, seq: u64) -> (Pending<bool>, Pending<Save>) {
         let arxiv = self.arxiv.filter(|(s, _)| *s == seq);
         let export = self.export.filter(|(s, _)| *s == seq);
-        let newer = self.building.then_some(self.seq);
+        let newer = if seq != self.seq {
+            if self.building {
+                Some(self.seq)
+            } else if self.deadline.is_some() {
+                Some(self.seq + 1)
+            } else {
+                None
+            }
+        } else if self.deadline.is_some() {
+            Some(self.seq + 1)
+        } else {
+            None
+        };
         if let Some((_, f)) = arxiv {
             self.arxiv = newer.map(|s| (s, f));
         }
         if let Some((_, w)) = export {
             self.export = newer.map(|s| (s, w));
         }
-        if seq == self.seq {
+        if seq == self.seq && newer.is_none() {
             (arxiv, export)
         } else {
             (None, None)
@@ -278,6 +592,7 @@ impl Workspace {
                             message: msg,
                             hint: Some("Live check (texlab)".into()),
                             fix: None,
+                            secondary: false,
                         });
                     }
                 }
@@ -416,8 +731,37 @@ impl Workspace {
         }));
     }
 
+    /// Updates the workspace engine and emits a `Tone::Info` notice when `% !TeX program` switches
+    /// the active compiler on save/reload (`BD-5`).
+    pub(crate) fn apply_magic_engine(&mut self, engine: lemmata_project::Engine) {
+        if self.info.config.engine != engine
+            && !self.config_writing
+            && self.config_queued.is_none()
+            && !self.config_waiting
+        {
+            self.info.config.engine = engine;
+            self.notice(
+                format!(
+                    "Switched compiler to {} from % !TeX program.",
+                    engine_label(engine)
+                ),
+                Tone::Info,
+            );
+        }
+    }
+
+    /// Cancels an in-flight build immediately when a replacement build is armed (`BD-3`), without
+    /// dropping any pending debounce deadline or clearing `building` before `Msg::Built` arrives.
+    fn cancel_running_for_edit(&mut self, backend: &Backend) {
+        if self.build.building && self.build.cancelled_seq != Some(self.build.seq) {
+            self.build.cancelled_seq = Some(self.build.seq);
+            backend.shell.stop_build();
+        }
+    }
+
     pub fn run_build(&mut self, backend: &Backend, force: bool) {
         self.build.deadline = None;
+        self.build.cancelled_seq = None;
         if !self.tex_ready {
             // Still being looked for: the build starts when TeX is found.
             if self.tex_known && !self.build.told_no_tex {
@@ -442,6 +786,7 @@ impl Workspace {
     pub fn stop_build(&mut self, backend: &Backend) {
         self.build.seq += 1;
         self.build.building = false;
+        self.build.cancelled_seq = None;
         self.build.deadline = None;
         self.spawn(backend, |shell| {
             shell.stop_build();
@@ -455,6 +800,15 @@ impl Workspace {
 
     /// Builds that were waiting for their time, and the thumbnail when it's drawn.
     pub fn poll_build(&mut self, ctx: &eframe::egui::Context, backend: &Backend) {
+        // Immediate cancel when a replacement build is actually queued (`self.build.deadline`)
+        // while a build is still in flight (`BD-3`). Never cancels pre-save when autosave is off,
+        // a buffer is conflicted, or an edit hasn't armed a replacement build.
+        if self.build.building
+            && self.build.cancelled_seq != Some(self.build.seq)
+            && self.build.deadline.is_some()
+        {
+            self.cancel_running_for_edit(backend);
+        }
         if let Some((at, force)) = self.build.deadline {
             let now = Instant::now();
             if now >= at && !self.writing() {
@@ -479,14 +833,30 @@ impl Workspace {
         let Some(path) = self.active.clone() else {
             return;
         };
-        let Some(line) = self.editors.get(&path).map(|e| e.cursor_line()) else {
+        let Some((line, col, lines)) = self.editors.get(&path).map(|e| {
+            let line = e.cursor_line();
+            let col = e.cursor_col().saturating_sub(1);
+            let lines: Vec<String> = (0..e.doc.line_count()).map(|i| e.doc.line(i)).collect();
+            (line, col, lines)
+        }) else {
             return;
         };
         if self.buffers.is_dirty(&path) {
             self.notice(UNBUILT_EDITS, Tone::Info);
         }
+        let fallback_line = math_or_tabular_fallback_line(&lines, line);
+        let preferred_page = self
+            .pane
+            .has_pdf()
+            .then_some(self.pane.view.current_page as u32)
+            .filter(|&p| p > 0);
+        self.build.pending_sync_pause = beamer_pause_count(&lines, line, Some(col));
+        let hint = lemmata_synctex::ForwardHint {
+            fallback_line,
+            preferred_page,
+        };
         self.spawn(backend, move |shell| {
-            Msg::Synced(shell.synctex_forward(path, line as u32, 0))
+            Msg::Synced(shell.synctex_forward_hint(path, line as u32, 0, hint))
         });
     }
 
@@ -580,6 +950,7 @@ impl Workspace {
             note: build.note.as_deref(),
             failed: build.failed(),
             status: build.outcome.as_ref().map(|o| o.status),
+            pdf_freshness: build.pdf_freshness,
             id: build.seq,
             problems_open: true,
             raw_log_open: build.raw_log_open,
@@ -612,6 +983,7 @@ impl Workspace {
             note: build.note.as_deref(),
             failed: build.failed(),
             status: build.outcome.as_ref().map(|o| o.status),
+            pdf_freshness: build.pdf_freshness,
             id: build.diag_gen,
             problems_open,
             raw_log_open: build.raw_log_open,
@@ -668,6 +1040,19 @@ impl Workspace {
                 }
                 PaneAction::Goto(file, line) => self.goto(backend, &file, line),
                 PaneAction::AddPackage(pkg) => self.add_package(backend, settings, pkg),
+                PaneAction::SwitchEngine(engine) => {
+                    if let Some(eng) = parse_engine(&engine) {
+                        self.set_config(backend, settings, |c| c.engine = eng);
+                    }
+                }
+                PaneAction::EnableShellEscape => {
+                    // Never auto-trust an untrusted project (`BD-8`): route through trust settings.
+                    if !self.trusted {
+                        self.open_project_trust_settings();
+                    } else {
+                        self.set_config(backend, settings, |c| c.shell_escape = true);
+                    }
+                }
                 PaneAction::Export => self.export(backend, settings, Save::Pdf),
                 PaneAction::OpenExternally => {
                     self.spawn(backend, |shell| Msg::Done(shell.open_pdf_externally()));
@@ -722,6 +1107,9 @@ impl Workspace {
         let auto = self.auto_writes.remove(path);
         if settings.auto_compile && !quiet {
             self.build_soon(auto, false);
+            if self.build.building {
+                self.cancel_running_for_edit(backend);
+            }
         }
         if *path == self.info.main
             && let Some(pkg) = self.adding_package.take()
@@ -744,12 +1132,22 @@ impl Workspace {
                 if seq == self.build.seq {
                     self.build.building = false;
                 }
+                let was_cancelled = self.build.cancelled_seq == Some(seq);
+                if was_cancelled {
+                    self.build.cancelled_seq = None;
+                }
                 let (arxiv, export) = self.build.take_waiting(seq);
                 if seq != self.build.seq {
                     return None;
                 }
+                // Never drop a completed `Status::Success` outcome + PDF (or a failure when no
+                // replacement build is queued) just because `was_cancelled` raced with completion.
+                let cancelled_outcome = matches!(&result, Ok(o) if o.status == Status::Cancelled)
+                    || (was_cancelled
+                        && self.build.deadline.is_some()
+                        && !matches!(&result, Ok(o) if o.status == Status::Success));
                 match result {
-                    Ok(o) if o.status == Status::Cancelled => {
+                    Ok(_) if cancelled_outcome => {
                         if let Some((_, what)) = export {
                             self.offer_stale_export(what);
                         }
@@ -758,11 +1156,17 @@ impl Workspace {
                         self.build.diagnostics = o.diagnostics.clone();
                         self.build.diag_gen += 1;
                         self.build.finished_at = Some(std::time::SystemTime::now());
+                        let prev_freshness = self.build.pdf_freshness;
+                        self.build.pdf_freshness = o.pdf_freshness;
                         // A failed build with no PDF opens Problems in the left sidebar.
-                        if matches!(o.status, Status::Failed | Status::Timeout) && o.pdf.is_none() && self.build.errors() > 0 {
+                        if matches!(o.status, Status::Failed | Status::Timeout)
+                            && o.pdf.is_none()
+                            && self.build.errors() > 0
+                        {
                             self.build.want_problems = true;
                         }
                         let wrote = o.pdf.is_some();
+                        let has_display_pdf = o.display_pdf().is_some();
                         let ok = o.status == Status::Success;
                         self.build.outcome = Some(o);
                         if wrote {
@@ -771,12 +1175,20 @@ impl Workspace {
                                 result: shell.read_pdf(),
                             });
                             // The library thumbnail, at most every two minutes.
-                            if self.build.last_thumbnail.is_none_or(|t| t.elapsed() >= Duration::from_secs(120)) {
+                            if self
+                                .build
+                                .last_thumbnail
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(120))
+                            {
                                 self.build.last_thumbnail = Some(Instant::now());
                                 self.pane.view.request_png();
                             }
-                        } else if !self.pane.has_pdf() {
-                            // No new PDF (up to date, or it failed), but an older one may exist.
+                        } else if !self.pane.has_pdf()
+                            || (has_display_pdf
+                                && prev_freshness == PdfFreshness::PartialWithErrors)
+                        {
+                            // No new PDF (up to date, or failed with a surviving `.last-good.pdf`):
+                            // load the best available PDF without blanking the viewer if none exists.
                             self.spawn(backend, move |shell| Msg::Pdf {
                                 seq,
                                 result: shell.read_pdf(),
@@ -812,6 +1224,11 @@ impl Workspace {
                     }
                     Err(e) => {
                         self.build.outcome = None;
+                        self.build.pdf_freshness = if self.pane.has_pdf() {
+                            PdfFreshness::Stale
+                        } else {
+                            PdfFreshness::None
+                        };
                         self.build.diagnostics = vec![Diagnostic {
                             severity: Severity::Error,
                             kind: Kind::Other,
@@ -820,6 +1237,7 @@ impl Workspace {
                             message: e,
                             hint: None,
                             fix: None,
+                            secondary: false,
                         }];
                         self.build.diag_gen += 1;
                         self.build.want_problems = true;
@@ -836,11 +1254,12 @@ impl Workspace {
             // No PDF has been built yet, or an older read answered late.
             Msg::Pdf { .. } => {}
             Msg::Synced(Ok(boxes)) => {
-                if let Some(b) = boxes.first() {
+                let pause_count = self.build.pending_sync_pause.take();
+                if let Some((page, page_boxes)) = pick_forward_sync_boxes(&boxes, pause_count) {
                     self.build.raw_log_open = false;
                     self.history.clear_viewer();
                     let ctx = backend.ctx().clone();
-                    self.pane.view.show_box(&ctx, b.page as usize, b.h as f32, b.v as f32, b.width as f32, b.height as f32);
+                    self.pane.view.show_boxes(&ctx, page, &page_boxes);
                 } else {
                     self.notice(
                         "No PDF position matches this line. Position data is written when a build finishes; compile the document and try again.",
@@ -848,10 +1267,13 @@ impl Workspace {
                     );
                 }
             }
-            Msg::Synced(Err(e)) => self.notice(
-                format!("Couldn't jump to the PDF: {e}. Position data is written when a build finishes."),
-                Tone::Info,
-            ),
+            Msg::Synced(Err(e)) => {
+                self.build.pending_sync_pause = None;
+                self.notice(
+                    format!("Couldn't jump to the PDF: {e}. Position data is written when a build finishes."),
+                    Tone::Info,
+                );
+            }
             Msg::SourceHit(Ok(Some(hit))) => {
                 if !is_editable_source(&hit.path, hit.inside_project, &self.info.config.outdir) {
                     self.notice("That text comes from a generated or system file, not from your project.", Tone::Info);
@@ -965,6 +1387,9 @@ impl Workspace {
             Msg::PackageAdded(Err(e)) => self.open_error = Some(e),
             Msg::Event(lemmata_shell::Event::BuildProgress(note)) => self.build.note = Some(note),
             Msg::Event(lemmata_shell::Event::BuildStarted) => {}
+            Msg::Event(lemmata_shell::Event::EngineChanged(engine)) => {
+                self.apply_magic_engine(engine);
+            }
             Msg::Done(Err(e)) => self.notice(e, Tone::Error),
             other => return Some(other),
         }
@@ -1246,6 +1671,415 @@ mod tests {
         assert_eq!(
             b.source_excerpt(tmp.path(), "main.tex", 1, 1),
             vec!["updated".to_owned()]
+        );
+    }
+
+    #[test]
+    fn math_and_tabular_fallback_line_finds_closing_end_ignoring_comments_and_nesting() {
+        let lines: Vec<String> = [
+            "\\documentclass{article}",
+            "\\begin{document}",
+            "% \\begin{align} commented out",
+            "Plain prose.",
+            "\\begin{align}",
+            "  a &= \\begin{bmatrix}",
+            "    1 & 2 \\\\",
+            "    3 & 4",
+            "  \\end{bmatrix} \\\\",
+            "  % \\end{align} commented out",
+            "  b &= c",
+            "\\end{align}",
+            "\\begin{table}",
+            "\\begin{tabular}{ll}",
+            "  x & y \\\\",
+            "\\end{tabular}",
+            "\\end{table}",
+            "\\end{document}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Outside math/tabular: no fallback.
+        assert_eq!(math_or_tabular_fallback_line(&lines, 4), None);
+        // Inside nested bmatrix inside align: resolves to outer `\end{align}` (line 12).
+        assert_eq!(math_or_tabular_fallback_line(&lines, 7), Some(12));
+        // Inside align after commented `\end{align}`: resolves to real `\end{align}` (line 12).
+        assert_eq!(math_or_tabular_fallback_line(&lines, 11), Some(12));
+        // On `\end{align}` itself: already at closing line -> None.
+        assert_eq!(math_or_tabular_fallback_line(&lines, 12), None);
+        // Inside tabular inside table float: resolves to `\end{tabular}` (line 16), not `\end{table}`.
+        assert_eq!(math_or_tabular_fallback_line(&lines, 15), Some(16));
+    }
+
+    #[test]
+    fn beamer_pause_count_ignores_comments_escaped_slashes_and_verbatim() {
+        let lines: Vec<String> = [
+            "\\begin{frame}{Demo}",
+            "First point",
+            "% \\pause commented out",
+            "Line break \\\\pause not a pause",
+            "Inline \\verb|\\pause| ignored",
+            "\\pause",
+            "Second point",
+            "\\pause",
+            "Third point \\pause Fourth point",
+            "\\end{frame}",
+            "Outside frame \\pause",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert_eq!(beamer_pause_count(&lines, 2, Some(0)), Some(0));
+        assert_eq!(beamer_pause_count(&lines, 5, Some(0)), Some(0));
+        assert_eq!(beamer_pause_count(&lines, 7, Some(0)), Some(1));
+        // Before same-line `\pause` on line 9: 2 pauses; after it: 3 pauses.
+        assert_eq!(beamer_pause_count(&lines, 9, Some(5)), Some(2));
+        assert_eq!(beamer_pause_count(&lines, 9, Some(25)), Some(3));
+        // Outside frame: None.
+        assert_eq!(beamer_pause_count(&lines, 11, Some(0)), None);
+    }
+
+    #[test]
+    fn pick_forward_sync_boxes_breaks_beamer_ties_and_keeps_multi_boxes() {
+        let mk = |page, h, v, w| lemmata_synctex::PdfBox {
+            page,
+            x: h,
+            y: v,
+            h,
+            v,
+            width: w,
+            height: 12.0,
+        };
+        // Beamer overlay across consecutive pages 4, 5, 6 at identical coordinates.
+        let overlays = vec![
+            mk(4, 72.0, 200.0, 120.0),
+            mk(4, 72.0, 216.0, 90.0),
+            mk(5, 72.0, 200.0, 120.0),
+            mk(5, 72.0, 216.0, 90.0),
+            mk(6, 72.0, 200.0, 120.0),
+        ];
+        // pause_count = 1 picks second overlay (page 5) and keeps BOTH wrapped boxes on page 5!
+        let (page, boxes) = pick_forward_sync_boxes(&overlays, Some(1)).unwrap();
+        assert_eq!(page, 5);
+        assert_eq!(boxes.len(), 2);
+
+        // pause_count beyond overlay count clamps cleanly to last overlay (page 6).
+        let (page, boxes) = pick_forward_sync_boxes(&overlays, Some(5)).unwrap();
+        assert_eq!(page, 6);
+        assert_eq!(boxes.len(), 1);
+
+        // Wrapped paragraph spanning page 2 bottom -> page 3 top (different y coords) is NOT
+        // treated as Beamer overlay: always stays on page 2.
+        let wrapped = vec![mk(2, 72.0, 710.0, 200.0), mk(3, 72.0, 80.0, 150.0)];
+        let (page, _) = pick_forward_sync_boxes(&wrapped, Some(1)).unwrap();
+        assert_eq!(page, 2);
+    }
+
+    #[test]
+    fn auto_compile_delay_is_fixed_800ms() {
+        assert_eq!(AUTO_COMPILE_DELAY, Duration::from_millis(800));
+    }
+
+    fn test_workspace(
+        trusted: bool,
+    ) -> (tempfile::TempDir, eframe::egui::Context, Backend, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let analysis = backend
+            .shell
+            .open_project(1, proj.to_string_lossy().into_owned(), trusted)
+            .unwrap();
+        let ws = Workspace::open(analysis, &dirs, &backend, true, 1, trusted);
+        (tmp, ctx, backend, ws)
+    }
+
+    #[test]
+    fn enable_shell_escape_respects_trust_and_switch_engine_updates_config() {
+        let (_tmp, ctx, backend, mut ws) = test_workspace(false);
+        let mut settings = Settings::default();
+
+        // Untrusted project: EnableShellEscape MUST NOT auto-trust or enable shell_escape.
+        ws.handle_pane_actions(
+            &ctx,
+            vec![PaneAction::EnableShellEscape],
+            &backend,
+            &mut settings,
+        );
+        assert!(
+            !ws.trusted,
+            "BD-8: must never auto-trust an untrusted project"
+        );
+        assert!(
+            !ws.info.config.shell_escape,
+            "BD-8: must not silently enable shell_escape on untrusted project"
+        );
+        assert_eq!(
+            ws.project_settings.as_ref().map(|ps| ps.initial_section),
+            Some(super::super::project_settings::ProjectSection::Trust),
+            "BD-8: should open Project Settings on the Trust section"
+        );
+
+        // Trusted project: EnableShellEscape updates config directly.
+        ws.trusted = true;
+        ws.project_settings = None;
+        ws.handle_pane_actions(
+            &ctx,
+            vec![PaneAction::EnableShellEscape],
+            &backend,
+            &mut settings,
+        );
+        assert!(ws.info.config.shell_escape);
+
+        // SwitchEngine updates project compiler config directly.
+        ws.handle_pane_actions(
+            &ctx,
+            vec![PaneAction::SwitchEngine("xelatex".into())],
+            &backend,
+            &mut settings,
+        );
+        assert_eq!(ws.info.config.engine, lemmata_project::Engine::Xelatex);
+    }
+
+    #[test]
+    fn mid_build_edit_cancels_immediately_and_failed_build_preserves_pdf_with_freshness() {
+        let (_tmp, ctx, backend, mut ws) = test_workspace(true);
+        let settings = Settings::default();
+
+        // Simulate an open editor and an in-flight build (as `run_build` leaves `deadline = None`).
+        let text = "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n";
+        ws.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new(text, true),
+        );
+        ws.buffers.loaded("main.tex", text);
+        ws.build.deadline = None;
+        ws.build.seq = 1;
+        ws.build.building = true;
+
+        // 1. Editing during an in-flight build with `autosave_ms == 0.0` (manual save only) MUST
+        // NOT cancel the in-flight build because no replacement build is scheduled (`BD-3`).
+        ws.editors.get_mut("main.tex").unwrap().doc.version += 1;
+        ws.buffers.edit("main.tex", Instant::now(), 0);
+        ws.poll_build(&ctx, &backend);
+        assert!(
+            ws.build.building && ws.build.cancelled_seq.is_none(),
+            "BD-3: unsaved edit with autosave_ms == 0 must not cancel in-flight build"
+        );
+
+        // 2. Editing a conflicted file during an in-flight build MUST NOT cancel either.
+        ws.buffers.conflict("main.tex");
+        ws.editors.get_mut("main.tex").unwrap().doc.version += 1;
+        ws.buffers.edit("main.tex", Instant::now(), 600);
+        ws.poll_build(&ctx, &backend);
+        assert!(
+            ws.build.building && ws.build.cancelled_seq.is_none(),
+            "BD-3: conflicted buffer edit must not cancel in-flight build"
+        );
+        ws.buffers.resolve("main.tex", true);
+
+        // 3. Saving while a build is running (`after_save` with `auto_compile = true`) cancels
+        // immediately, keeps `building == true` until `Msg::Built` arrives, and arms the 800ms
+        // debounce deadline (`BD-3`).
+        ws.build.seq = 2;
+        ws.build.building = true;
+        ws.build.cancelled_seq = None;
+        ws.build.export = Some((2, Save::Pdf));
+        ws.build.arxiv = Some((2, true));
+        ws.auto_writes.insert("main.tex".into());
+        let before_save = Instant::now();
+        ws.after_save(&backend, &settings, "main.tex");
+        assert!(
+            ws.build.building,
+            "BD-3: building must stay true until Msg::Built arrives"
+        );
+        assert_eq!(ws.build.cancelled_seq, Some(2));
+        let (deadline, force) = ws.build.deadline.expect("auto-compile deadline queued");
+        assert!(!force);
+        let delay = deadline.saturating_duration_since(before_save);
+        assert!(
+            delay >= Duration::from_millis(750) && delay <= Duration::from_millis(950),
+            "BD-3: expected ~800ms debounce, got {delay:?}"
+        );
+
+        // 4. Pending export & arXiv requests survive edit-cancel when `Msg::Built(2, Cancelled)`
+        // arrives while the replacement build's 800ms debounce is still pending!
+        ws.on_build_msg(
+            &backend,
+            &settings,
+            Msg::Built(
+                2,
+                Ok(Outcome {
+                    status: Status::Cancelled,
+                    duration_ms: 5,
+                    pdf: None,
+                    pdf_freshness: PdfFreshness::None,
+                    last_good_pdf: None,
+                    last_good_synctex: None,
+                    diagnostics: Vec::new(),
+                    latexmk_failed: false,
+                }),
+            ),
+        );
+        assert!(!ws.build.building);
+        assert_eq!(
+            ws.build.export,
+            Some((3, Save::Pdf)),
+            "BD-3: pending export must retarget to replacement build seq 3"
+        );
+        assert_eq!(
+            ws.build.arxiv,
+            Some((3, true)),
+            "BD-3: pending arxiv export must retarget to replacement build seq 3"
+        );
+        ws.build.export = None;
+        ws.build.arxiv = None;
+        ws.build.deadline = None;
+
+        // 5. A completed `Status::Success` outcome + PDF is NEVER dropped by `was_cancelled` when
+        // no newer build is queued/running.
+        ws.build.seq = 3;
+        ws.build.building = true;
+        ws.build.cancelled_seq = Some(3);
+        ws.build.deadline = None;
+        ws.on_build_msg(
+            &backend,
+            &settings,
+            Msg::Built(
+                3,
+                Ok(Outcome {
+                    status: Status::Success,
+                    duration_ms: 30,
+                    pdf: Some(ws.info.root.join(".lemmata/build/main.pdf")),
+                    pdf_freshness: PdfFreshness::Fresh,
+                    last_good_pdf: Some(ws.info.root.join(".lemmata/build/main.last-good.pdf")),
+                    last_good_synctex: None,
+                    diagnostics: Vec::new(),
+                    latexmk_failed: false,
+                }),
+            ),
+        );
+        assert_eq!(ws.build.pdf_freshness, PdfFreshness::Fresh);
+        assert!(
+            ws.build
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.status == Status::Success),
+            "completed Status::Success outcome must not be dropped"
+        );
+
+        // 6. Simulate an already-loaded PDF in the viewer, followed by a Stale failed build (`BD-9`).
+        ws.pane.view.pages = vec![eframe::egui::vec2(600.0, 800.0)];
+        ws.build.seq = 4;
+        ws.build.building = true;
+        ws.build.cancelled_seq = None;
+        ws.on_build_msg(
+            &backend,
+            &settings,
+            Msg::Built(
+                4,
+                Ok(Outcome {
+                    status: Status::Failed,
+                    duration_ms: 42,
+                    pdf: None,
+                    pdf_freshness: PdfFreshness::Stale,
+                    last_good_pdf: Some(ws.info.root.join(".lemmata/build/main.last-good.pdf")),
+                    last_good_synctex: None,
+                    diagnostics: Vec::new(),
+                    latexmk_failed: false,
+                }),
+            ),
+        );
+        assert_eq!(ws.build.pdf_freshness, PdfFreshness::Stale);
+        assert_eq!(
+            ws.pane.view.page_count(),
+            1,
+            "BD-9: Stale failed build must not blank the PDF viewer"
+        );
+
+        // 7. PartialWithErrors updates freshness cleanly too.
+        ws.build.seq = 5;
+        ws.build.building = true;
+        ws.on_build_msg(
+            &backend,
+            &settings,
+            Msg::Built(
+                5,
+                Ok(Outcome {
+                    status: Status::Failed,
+                    duration_ms: 55,
+                    pdf: Some(ws.info.root.join(".lemmata/build/main.pdf")),
+                    pdf_freshness: PdfFreshness::PartialWithErrors,
+                    last_good_pdf: Some(ws.info.root.join(".lemmata/build/main.last-good.pdf")),
+                    last_good_synctex: None,
+                    diagnostics: Vec::new(),
+                    latexmk_failed: false,
+                }),
+            ),
+        );
+        assert_eq!(ws.build.pdf_freshness, PdfFreshness::PartialWithErrors);
+    }
+
+    #[test]
+    fn magic_engine_directive_syncs_workspace_and_emits_info_notice() {
+        let (_tmp, _ctx, backend, mut ws) = test_workspace(true);
+        let settings = Settings::default();
+        assert_eq!(ws.info.config.engine, lemmata_project::Engine::Pdflatex);
+
+        // Saving `% !TeX program = xelatex` in `main.tex` emits `Event::EngineChanged`, updates
+        // `ws.info.config.engine`, and pushes a `Tone::Info` notice (`BD-5`).
+        let updated = "% !TeX program = xelatex\n\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n";
+        backend
+            .shell
+            .write_text(&ws.info.root, "main.tex".into(), updated.into(), None)
+            .unwrap();
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(&backend, &settings, msg);
+        }
+        assert_eq!(ws.info.config.engine, lemmata_project::Engine::Xelatex);
+        assert!(
+            ws.notices.iter().any(|n| {
+                n.tone == Tone::Info
+                    && n.text.contains("XeLaTeX")
+                    && n.text.contains("% !TeX program")
+            }),
+            "expected Tone::Info notice for XeLaTeX switch, got: {:?}",
+            ws.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+
+        // When `lemmata.toml` explicitly pins `engine`, changing `% !TeX program` MUST NOT override it.
+        ws.notices.clear();
+        std::fs::write(ws.info.root.join("lemmata.toml"), "engine = \"xelatex\"\n").unwrap();
+        let lualatex = "% !TeX program = lualatex\n\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n";
+        backend
+            .shell
+            .write_text(&ws.info.root, "main.tex".into(), lualatex.into(), None)
+            .unwrap();
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(&backend, &settings, msg);
+        }
+        assert_eq!(
+            ws.info.config.engine,
+            lemmata_project::Engine::Xelatex,
+            "explicit engine in lemmata.toml must win over % !TeX program"
+        );
+        assert!(
+            ws.notices.is_empty(),
+            "must not emit engine-switch notice when lemmata.toml pins engine"
         );
     }
 }

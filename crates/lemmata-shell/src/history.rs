@@ -9,12 +9,14 @@ use std::sync::Mutex;
 /// Commands run in parallel now; two git commands on one repository at once fail on its index lock.
 static GIT: Mutex<()> = Mutex::new(());
 
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum HistoryStatus {
     On,
     /// The folder isn't a git repository; history can be turned on.
     NotARepo,
+    /// The folder is inside a git repository and isn't trusted yet (`BUG-093`).
+    UntrustedRepo,
     /// Git isn't installed.
     NoGit {
         message: String,
@@ -55,6 +57,7 @@ impl Shell {
                 HistoryStatus::On
             }
             Err(Error::NotARepo(_)) => HistoryStatus::NotARepo,
+            Err(Error::UntrustedRepo(_)) => HistoryStatus::UntrustedRepo,
             Err(e @ Error::NoGit) => HistoryStatus::NoGit {
                 message: e.to_string(),
             },
@@ -73,6 +76,10 @@ impl Shell {
     pub fn history_enable(&self) -> CmdResult<()> {
         let (root, outdir) = root_and_outdir(self)?;
         let _one_at_a_time = GIT.lock_safe();
+        // Never create a shadow `.lemmata/history` store inside an untrusted `.git` repo (`BUG-093`).
+        if let Err(e @ Error::UntrustedRepo(_)) = History::open(&root, self.trusted()) {
+            return Err(err(e));
+        }
         let h = History::init(&root).map_err(err)?;
         let _ = h.exclude_folder(&outdir);
         h.snapshot("History turned on").map_err(err)?;

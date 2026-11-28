@@ -8,10 +8,9 @@ use std::path::Path;
 impl Shell {
     pub fn export_pdf(&self, dest: String) -> CmdResult<()> {
         let p = project(self)?;
-        if !p.pdf_path().is_file() {
-            return Err("Build the project first; there's no PDF yet.".into());
-        }
-        export::atomic_copy(&p.pdf_path(), Path::new(&dest))
+        let pdf =
+            lemmata_tex::usable_pdf(&p).ok_or("Build the project first; there's no PDF yet.")?;
+        export::atomic_copy(&pdf, Path::new(&dest))
     }
 
     /// Zips the whole project (not hidden files or the build folder), for a

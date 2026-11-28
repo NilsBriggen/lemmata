@@ -37,6 +37,12 @@ pub enum Error {
         "this project came with a history folder of its own (.lemmata/history), which could run programs. Trust the project in its settings to use it."
     )]
     Foreign,
+    /// The project sits inside a git repository and isn't trusted yet, so neither its git
+    /// repository nor a shadow `.lemmata/history` store should be used (`BUG-093`).
+    #[error(
+        "this project is inside a git repository, which isn't used until the project is trusted (repositories can carry hooks and filters)."
+    )]
+    UntrustedRepo(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -103,12 +109,24 @@ pub fn parse_status(z: &str, prefix: &str) -> Vec<FileStatus> {
     out
 }
 
+/// Caches only `Some(path)` in `cache` so a missing `git` binary is never latched forever (`BUG-137`).
+fn probe_git_with(
+    cache: &std::sync::OnceLock<PathBuf>,
+    finder: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(git) = cache.get() {
+        return Some(git.clone());
+    }
+    let git = finder()?;
+    Some(cache.get_or_init(|| git).clone())
+}
+
 /// The git program, if there is a usable one. On macOS, /usr/bin/git is a stub
 /// that opens an install dialog when the Command Line Tools are missing, and
 /// Lemmata calls git after every save, so it only counts when they are there.
 fn find_git() -> Option<PathBuf> {
-    static GIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    GIT.get_or_init(|| {
+    static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    probe_git_with(&GIT, || {
         let git = which::which("git").ok()?;
         if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
             let tools = Command::new("xcode-select").arg("-p").output();
@@ -116,7 +134,6 @@ fn find_git() -> Option<PathBuf> {
         }
         Some(git)
     })
-    .clone()
 }
 
 /// No console window flashes up on Windows, and git runs with the user's
@@ -132,10 +149,11 @@ fn no_window(c: &mut Command) {
 }
 
 /// Whether `root` is inside a git repository, judged by a `.git` entry (a
-/// folder, or a file for worktrees) in `root` or a folder above it. Lemmata's
-/// own store is `.lemmata/history`, below `root`, so it never counts.
+/// folder, or a file for worktrees) in `root` or a folder above it via `symlink_metadata`
+/// without invoking `git`. Lemmata's own store is `.lemmata/history`, below `root`, so it never counts.
 fn in_repository(root: &Path) -> bool {
-    root.ancestors().any(|dir| dir.join(".git").exists())
+    root.ancestors()
+        .any(|dir| dir.join(".git").symlink_metadata().is_ok())
 }
 
 /// Which files of the project differ from the last commit. Empty when the
@@ -366,7 +384,8 @@ pub fn set_registry(path: PathBuf) {
 }
 
 fn registered() -> Vec<String> {
-    let mut ids = MADE.lock().map(|m| m.clone()).unwrap_or_default();
+    let guard = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ids = guard.clone();
     if let Some(text) = REGISTRY
         .get()
         .and_then(|p| lemmata_env::fs::read_to_string(p).ok())
@@ -376,13 +395,19 @@ fn registered() -> Vec<String> {
     ids
 }
 
-fn register(id: &str) {
-    if let Ok(mut m) = MADE.lock() {
-        m.push(id.to_string());
+fn register_with(registry: Option<&Path>, id: &str) {
+    // Hold `MADE` across the entire in-memory + on-disk read-modify-write so concurrent
+    // `History::init` / `History::open` calls never lose updates to the registry file (`BUG-134`).
+    let mut guard = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|existing| existing == id) {
+        guard.push(id.to_string());
     }
-    if let Some(p) = REGISTRY.get() {
+    if let Some(p) = registry {
         let mut text = lemmata_env::fs::read_to_string(p).unwrap_or_default();
         if !text.lines().any(|l| l == id) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
             text.push_str(id);
             text.push('\n');
             if let Some(dir) = p.parent() {
@@ -391,6 +416,10 @@ fn register(id: &str) {
             let _ = lemmata_env::fs::write_atomic(p, text.as_bytes());
         }
     }
+}
+
+fn register(id: &str) {
+    register_with(REGISTRY.get().map(PathBuf::as_path), id);
 }
 
 /// A store's id, written when Lemmata makes it.
@@ -453,9 +482,6 @@ impl History {
     /// never the project's own repository, as either could run programs (hooks, filters).
     pub fn open(root: &Path, trusted: bool) -> Result<History> {
         let git = find_git().ok_or(Error::NoGit)?;
-        let guard = lemmata_env::git_guard(&git, root).ok_or_else(|| {
-            Error::Git("the repository's config names a filter that can't be turned off".into())
-        })?;
         let store = root.join(STORE);
         if store.join("HEAD").is_file() {
             if !store_is_plain(root, &store) {
@@ -471,6 +497,9 @@ impl History {
                 }
                 _ => return Err(Error::Foreign),
             }
+            let guard = lemmata_env::git_guard(&git, root).ok_or_else(|| {
+                Error::Git("the repository's config names a filter that can't be turned off".into())
+            })?;
             let h = History {
                 git,
                 root: root.to_path_buf(),
@@ -483,8 +512,14 @@ impl History {
             return Ok(h);
         }
         if !trusted {
+            if in_repository(root) {
+                return Err(Error::UntrustedRepo(root.to_path_buf()));
+            }
             return Err(Error::NotARepo(root.to_path_buf()));
         }
+        let guard = lemmata_env::git_guard(&git, root).ok_or_else(|| {
+            Error::Git("the repository's config names a filter that can't be turned off".into())
+        })?;
         let mut rev = Command::new(&git);
         rev.arg("-C")
             .arg(root)
@@ -660,10 +695,11 @@ impl History {
                 return Ok(None);
             }
         }
-        let message = if label.trim().is_empty() {
+        let clean = sanitize_label(label);
+        let message = if clean.is_empty() {
             "Snapshot"
         } else {
-            label.trim()
+            clean.as_str()
         };
         let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
         if let Some(p) = &parent {
@@ -690,7 +726,7 @@ impl History {
             "log",
             &format!("--max-count={limit}"),
             &format!("--notes={NOTES_REF}"),
-            "--format=%x1e%H%x1f%ct%x1f%s%x1f%N",
+            "--format=%x1e%H%x1f%ct%x1f%s%x1f%N%x1f",
             "--name-status",
             // Paths from the project folder, not the repository's top.
             "--relative",
@@ -804,6 +840,7 @@ impl History {
                 "diff-tree",
                 "-r",
                 "-z",
+                "--relative",
                 "--name-only",
                 cur_id,
                 id,
@@ -881,18 +918,29 @@ impl History {
     /// label is kept as a git note.
     pub fn relabel(&self, id: &str, label: &str) -> Result<()> {
         let id = valid_rev(id)?;
-        self.run(&[
-            "notes",
-            "--ref",
-            NOTES_REF,
-            "add",
-            "-f",
-            "-m",
-            label.trim(),
-            id,
-        ])?;
+        let clean = sanitize_label(label);
+        self.run(&["notes", "--ref", NOTES_REF, "add", "-f", "-m", &clean, id])?;
         Ok(())
     }
+}
+
+/// Replaces control characters (newlines, tabs, record/unit separators, etc.) in snapshot labels
+/// with single spaces and trims outer whitespace so labels never corrupt `History::list` (`BUG-053`).
+fn sanitize_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut prev_ctrl = false;
+    for c in label.chars() {
+        if c.is_control() {
+            if !prev_ctrl {
+                out.push(' ');
+                prev_ctrl = true;
+            }
+        } else {
+            out.push(c);
+            prev_ctrl = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn check(out: Output) -> Result<Output> {
@@ -906,14 +954,19 @@ fn check(out: Output) -> Result<Output> {
 }
 
 fn parse_entry(entry: &str) -> Option<Snapshot> {
-    let mut lines = entry.lines().filter(|l| !l.is_empty());
-    let mut head = lines.next()?.split('\x1f');
-    let id = head.next()?.to_string();
-    let time = head.next()?.parse().ok()?;
-    let subject = head.next().unwrap_or("").to_string();
-    let note = head.next().unwrap_or("").trim().to_string();
+    let mut parts = entry.splitn(5, '\x1f');
+    let id = parts.next()?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let time = parts.next()?.trim().parse().ok()?;
+    let subject = sanitize_label(parts.next().unwrap_or(""));
+    let note = sanitize_label(parts.next().unwrap_or(""));
+    let rest = parts.next().unwrap_or("");
     let label = if note.is_empty() { subject } else { note };
-    let changes = lines
+    let changes = rest
+        .lines()
+        .filter(|l| !l.is_empty())
         .filter_map(|l| {
             let (status, path) = l.split_once('\t')?;
             let status = match status {
@@ -1475,7 +1528,8 @@ mod tests {
         assert!(!now.contains("fsmonitor"), "{now}");
     }
 
-    /// Without trust, the project's own repository isn't used for history either.
+    /// Without trust, the project's own repository isn't used for history either, and
+    /// `History::open(..., false)` returns `Error::UntrustedRepo` without invoking `git` (`BUG-093`).
     #[test]
     fn an_untrusted_project_never_uses_its_own_repository() {
         let d = tempfile::tempdir().unwrap();
@@ -1486,8 +1540,27 @@ mod tests {
         assert!(init.status().unwrap().success());
         assert!(matches!(
             History::open(root, false),
-            Err(Error::NotARepo(_))
+            Err(Error::UntrustedRepo(ref p)) if p == root
         ));
+        assert!(!root.join(STORE).exists());
+
+        // Nested subfolder inside an untrusted git repo also returns UntrustedRepo.
+        let nested = root.join("papers/ch1");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(matches!(
+            History::open(&nested, false),
+            Err(Error::UntrustedRepo(ref p)) if p == &nested
+        ));
+
+        // Even a broken/unreadable `.git` file (worktree/fake marker) returns UntrustedRepo via
+        // `symlink_metadata` without invoking `git`.
+        let fake = tempfile::tempdir().unwrap();
+        fs::write(fake.path().join(".git"), "gitdir: /nonexistent/path\n").unwrap();
+        assert!(matches!(
+            History::open(fake.path(), false),
+            Err(Error::UntrustedRepo(_))
+        ));
+
         assert!(History::open(root, true).is_ok());
     }
 
@@ -1500,6 +1573,141 @@ mod tests {
         let id = h.snapshot("Automatic snapshot").unwrap().unwrap();
         h.relabel(&id, "Sent to supervisor").unwrap();
         assert_eq!(h.list(5).unwrap()[0].label, "Sent to supervisor");
+    }
+
+    #[test]
+    fn restore_all_works_in_repo_subfolder() {
+        // BUG-051: `diff-tree` in `restore_all` must pass `--relative` so subfolder projects match
+        // `ls-tree` paths and actually restore files.
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "--quiet"]);
+        let root = d.path().join("papers/thesis");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("main.tex"), "v1\n").unwrap();
+        fs::write(d.path().join("unrelated.txt"), "keep\n").unwrap();
+
+        let h = History::open(&root, true).unwrap();
+        let snap1 = h.snapshot("v1").unwrap().unwrap();
+        fs::write(root.join("main.tex"), "v2\n").unwrap();
+        fs::write(root.join("extra.tex"), "extra\n").unwrap();
+        h.snapshot("v2").unwrap().unwrap();
+
+        let changed = h.restore_all(&snap1).unwrap();
+        assert!(
+            changed >= 2,
+            "expected at least 2 restored/removed files, got {changed}"
+        );
+        assert_eq!(fs::read_to_string(root.join("main.tex")).unwrap(), "v1\n");
+        assert!(!root.join("extra.tex").exists());
+        assert_eq!(
+            fs::read_to_string(d.path().join("unrelated.txt")).unwrap(),
+            "keep\n"
+        );
+    }
+
+    #[test]
+    fn relabel_and_list_sanitize_control_chars_and_multiline_notes() {
+        // BUG-053: control characters / newlines in `relabel` or `snapshot` (or pre-existing notes)
+        // must never inject fake `Change` entries into `History::list`.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::write(root.join("main.tex"), "one\n").unwrap();
+        let h = History::init(root).unwrap();
+        let id = h.snapshot("Init\nA\tfake.tex").unwrap().unwrap();
+
+        let list = h.list(10).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].label, "Init A fake.tex");
+        assert_eq!(
+            list[0].changes,
+            vec![Change {
+                status: "added",
+                path: "main.tex".into()
+            }]
+        );
+
+        h.relabel(&id, "Draft 1\r\nA\tfake.tex\x1fextra\x1ebogus")
+            .unwrap();
+        let list = h.list(10).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].label, "Draft 1 A fake.tex extra bogus");
+        assert_eq!(
+            list[0].changes,
+            vec![Change {
+                status: "added",
+                path: "main.tex".into()
+            }]
+        );
+
+        // Even if a pre-existing raw multi-line git note is already in the repo, the `%x1f`
+        // header terminator prevents it from fabricating `Change` rows.
+        h.run(&[
+            "notes",
+            "--ref",
+            NOTES_REF,
+            "add",
+            "-f",
+            "-m",
+            "Legacy line 1\nA\tinjected.tex",
+            &id,
+        ])
+        .unwrap();
+        let list = h.list(10).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].label, "Legacy line 1 A injected.tex");
+        assert_eq!(
+            list[0].changes,
+            vec![Change {
+                status: "added",
+                path: "main.tex".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn concurrent_register_preserves_all_store_ids() {
+        // BUG-134: holding `MADE` across the registry read-modify-write prevents lost updates.
+        let d = tempfile::tempdir().unwrap();
+        let reg = std::sync::Arc::new(d.path().join("stores.txt"));
+        let count = 16usize;
+        let handles: Vec<_> = (0..count)
+            .map(|i| {
+                let reg = std::sync::Arc::clone(&reg);
+                std::thread::spawn(move || {
+                    let id = format!("{i:032x}");
+                    register_with(Some(reg.as_path()), &id);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = fs::read_to_string(reg.as_ref()).unwrap();
+        let lines: std::collections::HashSet<&str> = text.lines().collect();
+        for i in 0..count {
+            let expected = format!("{i:032x}");
+            assert!(
+                lines.contains(expected.as_str()),
+                "missing store id {expected} in {text:?}"
+            );
+        }
+        assert_eq!(lines.len(), count);
+    }
+
+    #[test]
+    fn find_git_cache_does_not_latch_none() {
+        // BUG-137: `None` must never be permanently latched in `find_git()`.
+        let cache = std::sync::OnceLock::new();
+        assert_eq!(probe_git_with(&cache, || None), None);
+        let found = PathBuf::from("/usr/bin/git");
+        assert_eq!(
+            probe_git_with(&cache, || Some(found.clone())),
+            Some(found.clone())
+        );
+        assert_eq!(
+            probe_git_with(&cache, || Some(PathBuf::from("/other/git"))),
+            Some(found)
+        );
     }
 
     #[test]
