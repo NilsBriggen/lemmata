@@ -341,12 +341,20 @@ fn parse_bib_with_lines(src: &str) -> Result<(Bibliography, HashMap<String, u32>
         }
     }
     let mut entry_lines: HashMap<String, u32> = HashMap::with_capacity(raw.entries.len());
+    let mut cursor = 0usize;
+    let mut cur_line = 1u32;
     for e in &raw.entries {
         let mut at = e.span.start.min(src.len());
         while at < src.len() && src.as_bytes()[at].is_ascii_whitespace() {
             at += 1;
         }
-        let line = (src[..at].bytes().filter(|&b| b == b'\n').count() + 1) as u32;
+        let line = if at >= cursor {
+            cur_line += src[cursor..at].bytes().filter(|&b| b == b'\n').count() as u32;
+            cursor = at;
+            cur_line
+        } else {
+            (src[..at].bytes().filter(|&b| b == b'\n').count() + 1) as u32
+        };
         entry_lines
             .entry(e.v.key.v.to_ascii_lowercase())
             .or_insert(line);

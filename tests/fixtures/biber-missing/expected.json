@@ -1,7 +1,7 @@
 [
   {
     "file": "./main.tex",
-    "hint": "The bibliography tool did not run, most often because a .bib file named in \\addbibresource{} or \\bibliography{} is missing from the project. Also check that biber (or bibtex) is installed.",
+    "hint": "No entry with this key in your .bib files, or the bibliography hasn't been built yet.",
     "kind": {
       "key": "knuth1984",
       "type": "undefined-citation"
@@ -19,5 +19,16 @@
     "line": 6,
     "message": "Empty bibliography.",
     "severity": "warning"
+  },
+  {
+    "file": null,
+    "hint": "Check the name in \\addbibresource{} or \\bibliography{}, and that the file is in the project.",
+    "kind": {
+      "name": "missing.bib",
+      "type": "missing-file"
+    },
+    "line": null,
+    "message": "Bibliography file 'missing.bib' was not found.",
+    "severity": "error"
   }
 ]

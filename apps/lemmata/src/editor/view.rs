@@ -286,6 +286,9 @@ pub struct Editor {
     pub conflict_operation: Option<String>,
     /// Cached Git conflict scan result keyed by `doc.version` (`OV-4`).
     conflicts: (u64, crate::panels::conflicts::ScanResult),
+    /// True when the last conflict scan saw any marker line (`<<<<<<<`/`|||||||`/`=======`/`>>>>>>>`),
+    /// allowing `sync_line_caches` to skip whole-file rescans in O(1) on marker-free edits.
+    conflicts_has_marker: bool,
     /// Conflict start lines baked into `tops` so `tops_dirty` triggers when conflict lines change.
     tops_conflict_lines: Vec<usize>,
     /// Drained `Doc::journal` entries preserved for `Workspace::nav_history` offset mapping (`WF-2`).
@@ -370,37 +373,25 @@ impl Editor {
             grammar_marks: (((u64::MAX, 0, 0), u64::MAX), Vec::new()),
             conflict_operation: None,
             conflicts: (u64::MAX, Default::default()),
+            conflicts_has_marker: false,
             tops_conflict_lines: Vec::new(),
             nav_journal: Vec::new(),
         }
     }
 
     fn ensure_conflicts(&mut self) {
+        sync_line_caches(self);
         if self.conflicts.0 == self.doc.version {
             return;
         }
-        // Fast zero-allocation pre-check on rope lines before materializing full text.
-        let any_marker = self.doc.rope.lines().any(|line| {
-            if line.len_bytes() < 7 {
-                return false;
-            }
-            let mut buf = [0u8; 7];
-            let mut filled = 0;
-            for chunk in line.chunks() {
-                let take = (7 - filled).min(chunk.len());
-                buf[filled..filled + take].copy_from_slice(&chunk.as_bytes()[..take]);
-                filled += take;
-                if filled == 7 {
-                    break;
-                }
-            }
-            matches!(&buf, b"<<<<<<<" | b"|||||||" | b"=======" | b">>>>>>>")
-        });
+        // Fast chunk-level pre-check avoiding per-line B-tree rope slicing on large files.
+        let any_marker = rope_has_conflict_marker(&self.doc.rope);
         let scan = if any_marker {
             crate::panels::conflicts::scan(&self.doc.text())
         } else {
             crate::panels::conflicts::ScanResult::default()
         };
+        self.conflicts_has_marker = any_marker;
         self.conflicts = (self.doc.version, scan);
     }
 
@@ -625,12 +616,25 @@ impl Editor {
         if self.foldable.0 != self.doc.version {
             self.foldable = (self.doc.version, HashMap::new());
         }
+        if let Some(&cached) = self.foldable.1.get(&n) {
+            return cached;
+        }
         let doc = &self.doc;
-        *self
-            .foldable
-            .1
-            .entry(n)
-            .or_insert_with(|| fold::can_fold(doc, n))
+        let hl = &mut self.hl;
+        let tex = self.tex;
+        let mut all_exact = true;
+        let ans = fold::can_fold_fast(doc, n, |k| {
+            if !tex {
+                return false;
+            }
+            let (v, exact) = hl.is_verbatim_line_budgeted(doc, k);
+            all_exact &= exact;
+            v
+        });
+        if all_exact {
+            self.foldable.1.insert(n, ans);
+        }
+        ans
     }
 
     /// The text of the main selection.
@@ -746,12 +750,65 @@ fn misspelled_on_line(
     (out, has_pending)
 }
 
+fn line_starts_with_conflict_marker(doc: &Doc, line_idx: usize) -> bool {
+    let line = doc.rope.line(line_idx);
+    if line.len_bytes() < 7 {
+        return false;
+    }
+    let mut buf = [0u8; 7];
+    let mut filled = 0;
+    for chunk in line.chunks() {
+        let take = (7 - filled).min(chunk.len());
+        buf[filled..filled + take].copy_from_slice(&chunk.as_bytes()[..take]);
+        filled += take;
+        if filled == 7 {
+            break;
+        }
+    }
+    matches!(&buf, b"<<<<<<<" | b"|||||||" | b"=======" | b">>>>>>>")
+}
+
+fn rope_has_conflict_marker(rope: &ropey::Rope) -> bool {
+    let mut col = 0usize;
+    let mut buf = [0u8; 7];
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if col >= 7 {
+                match bytes[i..].iter().position(|&b| b == b'\n') {
+                    Some(rel) => {
+                        i += rel + 1;
+                        col = 0;
+                    }
+                    None => break,
+                }
+            } else {
+                let b = bytes[i];
+                i += 1;
+                if b == b'\n' {
+                    col = 0;
+                } else {
+                    buf[col] = b;
+                    col += 1;
+                    if col == 7 && matches!(&buf, b"<<<<<<<" | b"|||||||" | b"=======" | b">>>>>>>")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Patches incremental highlighter (`ED-10`) and prose (`WR-9`) `LineStateCache`s from pending
 /// `Doc` edits while preserving the accumulated `(from, tail)` span for `update_heights`.
 fn sync_line_caches(ed: &mut Editor) {
     if ed.hl_version == ed.doc.version {
         return;
     }
+    let prev_version = ed.hl_version;
     let edit = ed.doc.take_edit();
     let old_lines = ed.last_line_count;
     let new_lines = ed.doc.line_count();
@@ -770,6 +827,14 @@ fn sync_line_caches(ed: &mut Editor) {
                 ed.prose.patch(from, old_lines, new_lines, tail, |k, st| {
                     advance_prose_line(&ed.doc, k, st);
                 });
+                // When the file had no conflict markers at `prev_version`, only the edited lines
+                // could introduce one; skip the whole-file scan on normal typing.
+                if !ed.conflicts_has_marker && ed.conflicts.0 == prev_version {
+                    let end = new_lines.saturating_sub(tail);
+                    if !(from..end).any(|k| line_starts_with_conflict_marker(&ed.doc, k)) {
+                        ed.conflicts.0 = ed.doc.version;
+                    }
+                }
             }
             Some((from, _)) => {
                 ed.hl.invalidate_from(from);

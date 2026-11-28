@@ -1218,6 +1218,15 @@ impl Highlighter {
         });
         matches!(st.mode, Mode::Verbatim(_))
     }
+
+    /// Frame-budgeted variant of [`Self::is_verbatim_line`] for viewport rendering (gutter fold
+    /// indicators): returns `(is_verbatim, exact)` without exceeding the per-frame catch-up cap.
+    pub fn is_verbatim_line_budgeted(&mut self, d: &Doc, line: usize) -> (bool, bool) {
+        let (st, exact) = self.cache.state_at(line, |k, s| {
+            advance_doc_line(d, k, s);
+        });
+        (matches!(st.mode, Mode::Verbatim(_)), exact)
+    }
 }
 
 #[cfg(test)]

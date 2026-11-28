@@ -37,6 +37,7 @@
     },
     "line": 5,
     "message": "An & was used outside a table.",
+    "secondary": true,
     "severity": "error"
   },
   {
@@ -47,6 +48,7 @@
     },
     "line": 6,
     "message": "\\begin{document} is closed by \\end{align}.",
+    "secondary": true,
     "severity": "error"
   }
 ]

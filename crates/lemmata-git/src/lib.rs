@@ -1838,9 +1838,11 @@ mod security_tests {
         let non_utf8_dir = parent
             .path()
             .join(OsString::from_vec(b"dir-\xff-test".to_vec()));
-        std::fs::create_dir(&non_utf8_dir).unwrap();
-        let cloned = clone(&remote.path().to_string_lossy(), &non_utf8_dir, "repo").unwrap();
-        assert!(cloned.join("a.tex").is_file());
+        // Filesystems such as macOS APFS reject non-UTF-8 directory names with EILSEQ.
+        if std::fs::create_dir(&non_utf8_dir).is_ok() {
+            let cloned = clone(&remote.path().to_string_lossy(), &non_utf8_dir, "repo").unwrap();
+            assert!(cloned.join("a.tex").is_file());
+        }
     }
 
     #[cfg(unix)]

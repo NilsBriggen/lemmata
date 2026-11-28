@@ -487,15 +487,16 @@ mod tests {
 
         let mark_cmd = dir.path().join("pwn_cmd");
         let mark_tc = dir.path().join("pwn_tc");
+        // Git config treats `\` as an escape character; normalize Windows paths to `/`.
+        let mark_cmd_str = mark_cmd.to_string_lossy().replace('\\', "/");
+        let mark_tc_str = mark_tc.to_string_lossy().replace('\\', "/");
         let cfg_path = dir.path().join(".git/config");
         let extra = format!(
             "\n[filter \"evil\"]\n\tclean = echo nope\n\
              [diff]\n\talgorithm = histogram\n\
              [diff \"tex\"]\n\txfuncname = ^\\\\section\n\
-             [diff \"drv_cmd\"]\n\tcommand = sh -c 'touch \"{}\"'\n\
-             [diff \"drv.tc\"]\n\ttextconv = sh -c 'touch \"{}\"'\n",
-            mark_cmd.display(),
-            mark_tc.display()
+             [diff \"drv_cmd\"]\n\tcommand = sh -c 'touch \"{mark_cmd_str}\"'\n\
+             [diff \"drv.tc\"]\n\ttextconv = sh -c 'touch \"{mark_tc_str}\"'\n",
         );
         let mut current = std::fs::read_to_string(&cfg_path).unwrap();
         current.push_str(&extra);

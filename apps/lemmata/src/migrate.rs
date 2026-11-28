@@ -48,6 +48,7 @@ fn run_with(
 }
 
 /// The `lemmata.*` keys of the newest localStorage that has them.
+#[cfg_attr(windows, allow(unused_variables))]
 fn read(dirs: &Dirs) -> Result<Option<Vec<(String, String)>>, String> {
     #[cfg(unix)]
     {

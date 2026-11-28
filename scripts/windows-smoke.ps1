@@ -58,10 +58,11 @@ $sw.Stop()
 $results += [pscustomobject]@{ Scenario = "lemmata doctor"; Step = "TeX detection"; Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); Pdf = $null; Direct = $null }
 
 # The first build installs packages on the fly; keep that out of the comparison. MiKTeX's mirrors time out
-# now and then, so it gets a few tries.
+# now and then, so it gets a few tries. Pass --trust so MiKTeX auto-installer is enabled (untrusted
+# builds intentionally pass --disable-installer).
 $warm = Fresh "warmup"
 foreach ($i in 1..3) {
-    & $Cli build $warm 2>&1 | Out-String | Write-Host
+    & $Cli @trust build $warm 2>&1 | Out-String | Write-Host
     if (Test-Path (Join-Path $warm ".lemmata/build/main.pdf")) { break }
 }
 if (-not (Test-Path (Join-Path $warm ".lemmata/build/main.pdf"))) { $failures += "warm-up: no PDF after 3 tries (MiKTeX could not install the packages)" }

@@ -190,6 +190,227 @@ pub fn can_fold(d: &Doc, n: usize) -> bool {
     false
 }
 
+/// Counts net `\begin{name}` (+1) and `\end{name}` (-1) tokens on a single non-verbatim line,
+/// returning `true` if `depth` ever drops to 0 on this line.
+fn step_env_depth_on_line(line: &str, name: &str, depth: &mut usize) -> bool {
+    if !line.contains("\\begin") && !line.contains("\\end") {
+        return false;
+    }
+    let comment_byte = super::commands::comment_start(line)
+        .map(|c| line.char_indices().nth(c).map_or(line.len(), |(b, _)| b));
+    let active = match comment_byte {
+        Some(b) => &line[..b],
+        None => line,
+    };
+    let begin_pat = format!("\\begin{{{name}}}");
+    let end_pat = format!("\\end{{{name}}}");
+    let bytes = active.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let mut bs = 0;
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'\\' {
+            bs += 1;
+            i += 1;
+        }
+        if bs % 2 == 0 {
+            continue;
+        }
+        let tok_start = i - 1;
+        let rest = &active[tok_start..];
+        if rest.starts_with(&begin_pat) {
+            *depth += 1;
+            i = tok_start + begin_pat.len();
+        } else if rest.starts_with(&end_pat) {
+            *depth = depth.saturating_sub(1);
+            i = tok_start + end_pat.len();
+            if *depth == 0 {
+                return true;
+            }
+        } else {
+            // Skip escaped next byte if we didn't advance past the slash run.
+            if i == start + bs && i < bytes.len() {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Fast per-keystroke `can_fold` backed by the editor's incremental verbatim state (`ED-10`/`ED-12`),
+/// avoiding whole-file `envs::tokens(d)` scans on normal edits in 20k-line files.
+pub fn can_fold_fast(d: &Doc, n: usize, mut is_verbatim: impl FnMut(usize) -> bool) -> bool {
+    let lines = d.line_count();
+    if n >= lines {
+        return false;
+    }
+    let first_byte = with_line(d, n, |t| t.trim_start().as_bytes().first().copied());
+    if !matches!(first_byte, Some(b'\\' | b'%')) {
+        return false;
+    }
+    if is_verbatim(n) {
+        return false;
+    }
+    let text = d.line(n);
+    let trimmed = text.trim_start();
+
+    // 1. Section headings: stop at the first non-blank line or same/higher heading.
+    if trimmed.starts_with('\\')
+        && let Some(h) = HEADING.captures(&text)
+    {
+        let lv = level(&h[1]);
+        for k in n + 1..lines {
+            if is_verbatim(k) {
+                if with_line(d, k, |t| !t.trim().is_empty()) {
+                    return true;
+                }
+                continue;
+            }
+            let res = with_line(d, k, |t| {
+                let tr = t.trim_start();
+                if tr.starts_with('\\')
+                    && (HEADING.captures(t).is_some_and(|x| level(&x[1]) <= lv)
+                        || END_DOCUMENT.is_match(t))
+                {
+                    return Some(false);
+                }
+                if !tr.is_empty() {
+                    return Some(true);
+                }
+                None
+            });
+            if let Some(ans) = res {
+                return ans;
+            }
+        }
+        return false;
+    }
+
+    // 2. Preamble (`\documentclass` .. `\begin{document}`).
+    if trimmed.starts_with("\\documentclass") && DOCUMENTCLASS.is_match(&text) {
+        let mut has_body = false;
+        for k in n + 1..lines {
+            if is_verbatim(k) {
+                if with_line(d, k, |t| !t.trim().is_empty()) {
+                    has_body = true;
+                }
+                continue;
+            }
+            let found_doc = with_line(d, k, |t| {
+                let comment_b = super::commands::comment_start(t)
+                    .map(|c| t.char_indices().nth(c).map_or(t.len(), |(b, _)| b));
+                let active = match comment_b {
+                    Some(b) => &t[..b],
+                    None => t,
+                };
+                if active.contains("\\begin{document}") {
+                    return Some(true);
+                }
+                if !t.trim().is_empty() {
+                    has_body = true;
+                }
+                None
+            });
+            if found_doc == Some(true) {
+                return has_body;
+            }
+        }
+        return false;
+    }
+
+    // 3. Environments: resolve locally within 256 lines; fall back to `envs::tokens` only for
+    // very long open environments visible on screen.
+    if trimmed.starts_with("\\begin{")
+        && let Some(b) = BEGIN.captures(&text)
+        && &b[1] != "document"
+    {
+        let name = &b[1];
+        let is_verb_env = super::commands::VERBATIM.contains(&name);
+        if is_verb_env {
+            let end_pat = format!("\\end{{{name}}}");
+            let after_open = &text[b.get(0).unwrap().end()..];
+            if after_open.contains(&end_pat) {
+                return false;
+            }
+            let limit = lines.min(n + 256);
+            for k in n + 1..limit {
+                if with_line(d, k, |t| t.contains(&end_pat)) {
+                    return k > n + 1;
+                }
+            }
+            return if limit == lines {
+                false
+            } else {
+                can_fold(d, n)
+            };
+        }
+        let mut depth = 0usize;
+        if step_env_depth_on_line(&text, name, &mut depth) || depth == 0 {
+            return false;
+        }
+        let limit = lines.min(n + 256);
+        for k in n + 1..limit {
+            if is_verbatim(k) {
+                continue;
+            }
+            let closed = with_line(d, k, |t| step_env_depth_on_line(t, name, &mut depth));
+            if closed {
+                return k > n + 1;
+            }
+        }
+        return if limit == lines {
+            false
+        } else {
+            can_fold(d, n)
+        };
+    }
+
+    // 4. Display maths `\[ ... \]`.
+    if opens_display_math(&text) {
+        for k in n + 1..lines {
+            if is_verbatim(k) {
+                continue;
+            }
+            enum Step {
+                Continue,
+                Close,
+                Abort,
+            }
+            let step = with_line(d, k, |t| {
+                if t.trim_start().starts_with("\\end{document}") && END_DOCUMENT.is_match(t) {
+                    return Step::Abort;
+                }
+                match first_display_math_marker(t) {
+                    Some(false) => Step::Close,
+                    Some(true) => Step::Abort,
+                    None => Step::Continue,
+                }
+            });
+            match step {
+                Step::Close => return k > n + 1,
+                Step::Abort => return false,
+                Step::Continue => {}
+            }
+        }
+        return false;
+    }
+
+    // 5. Comment runs.
+    if is_comment(&text)
+        && (n == 0 || is_verbatim(n - 1) || !with_line(d, n - 1, is_comment))
+        && n + 1 < lines
+        && !is_verbatim(n + 1)
+        && with_line(d, n + 1, is_comment)
+    {
+        return true;
+    }
+    false
+}
+
 /// The lines (0-based, inclusive) a fold starting on line `n` hides, if it can fold.
 pub fn fold_lines(d: &Doc, n: usize) -> Option<(usize, usize)> {
     let lines = d.line_count();
