@@ -735,6 +735,78 @@ pub fn paint_card(ui: &Ui, p: &Palette, rect: Rect) {
     );
 }
 
+/// Paints only the card's drop shadow and rounded surface fill; pair with `finish_card_corners`
+/// after drawing child content so the semi-transparent hairline border is stroked exactly once.
+pub fn paint_card_bg(ui: &Ui, p: &Palette, rect: Rect) {
+    let rad = CornerRadius::same(theme::R_LG);
+    let painter = ui.painter();
+    painter.add(p.shadow_card.as_shape(rect, rad));
+    painter.rect_filled(rect, rad, p.surface);
+}
+
+/// Masks any child pixels that bled past a rounded card's `R_LG` corners (egui clip rects are
+/// strictly rectangular) and re-strokes the card's crisp rounded hairline outline on top.
+pub fn finish_card_corners(ui: &Ui, p: &Palette, rect: Rect) {
+    let r = (theme::R_LG as f32)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    // Inset slightly so the 1 px inside hairline stroke seamlessly anti-aliases the arc edge.
+    let arc_r = (r - 0.35).max(0.5);
+    const SEGMENTS: usize = 12;
+    let mut mesh = egui::epaint::Mesh::default();
+    let corners = [
+        // (outer corner, arc center, start angle, end angle)
+        (
+            rect.left_top(),
+            egui::pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+        (
+            rect.right_top(),
+            egui::pos2(rect.right() - r, rect.top() + r),
+            1.5 * std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+        ),
+        (
+            rect.right_bottom(),
+            egui::pos2(rect.right() - r, rect.bottom() - r),
+            0.0,
+            0.5 * std::f32::consts::PI,
+        ),
+        (
+            rect.left_bottom(),
+            egui::pos2(rect.left() + r, rect.bottom() - r),
+            0.5 * std::f32::consts::PI,
+            std::f32::consts::PI,
+        ),
+    ];
+    for (outer, center, a0, a1) in corners {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(outer, p.app);
+        for i in 0..=SEGMENTS {
+            let t = i as f32 / SEGMENTS as f32;
+            let a = a0 + (a1 - a0) * t;
+            let pt = egui::pos2(center.x + arc_r * a.cos(), center.y + arc_r * a.sin());
+            mesh.colored_vertex(pt, p.app);
+        }
+        for i in 0..SEGMENTS as u32 {
+            mesh.add_triangle(base, base + 1 + i, base + 2 + i);
+        }
+    }
+    let painter = ui.painter();
+    painter.add(egui::Shape::mesh(mesh));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(theme::R_LG),
+        Stroke::new(1.0, p.card_hairline),
+        StrokeKind::Inside,
+    );
+}
+
 /// Cached 128×128 Typeset Split app icon texture for crisp rendering in the rail and dialogs.
 pub fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
     let id = egui::Id::unique("lemmata-logo-tex");

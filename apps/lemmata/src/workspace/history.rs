@@ -513,7 +513,8 @@ impl Workspace {
         settings: &mut crate::store::Settings,
     ) {
         let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0, p.surface);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::R_LG - 1), p.surface);
         if self.history.diff.is_some() {
             self.history_diff(ui, p, backend, settings);
         } else if self.history.review.is_some() {
@@ -1651,7 +1652,16 @@ impl Workspace {
             });
         }
         let rest = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(rest, 0, p.code_bg);
+        ui.painter().rect_filled(
+            rest,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: theme::R_LG - 1,
+                se: theme::R_LG - 1,
+            },
+            p.code_bg,
+        );
         if !hunks::is_text_path(&path) {
             ui.add_space(8.0);
             ui.label(

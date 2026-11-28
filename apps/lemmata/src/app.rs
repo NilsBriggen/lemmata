@@ -3490,6 +3490,9 @@ pub(crate) mod tests {
         });
         wait_for(&mut h, "the tab", |h| {
             h.query_by_label("Text of introduction.tex").is_some()
+                && h.state().project.as_ref().is_some_and(|ws| {
+                    crate::workspace::tree::find(&ws.info.tree, "introduction.tex").is_some()
+                })
         });
 
         // Duplicate, then delete the copy and undo that.

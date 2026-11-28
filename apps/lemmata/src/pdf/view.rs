@@ -249,6 +249,8 @@ pub struct PdfView {
     has_synctex: bool,
     /// Disabled by `Pane` while a modal, sheet, or toolbar menu is open above the PDF (`WF-6`).
     pub allow_shortcuts: bool,
+    /// Corner radius for the PDF well background (rounded bottom corners inside a PDF pane card).
+    pub corner_radius: CornerRadius,
     /// The egui widget id of the interactive PDF canvas, used to gate keyboard reading controls.
     canvas_id: Option<egui::Id>,
     /// The pages have keyboard focus (Ctrl+F searches the PDF, Ctrl+C copies the selection).
@@ -323,6 +325,7 @@ impl PdfView {
             png_wanted: false,
             has_synctex: true,
             allow_shortcuts: true,
+            corner_radius: CornerRadius::ZERO,
             canvas_id: None,
             focused: false,
             png: None,
@@ -1319,7 +1322,8 @@ impl PdfView {
         }
         self.receive(&ctx);
         let mut area = ui.max_rect();
-        ui.painter().rect_filled(area, 0, p.pdf_ground);
+        ui.painter()
+            .rect_filled(area, self.corner_radius, p.pdf_ground);
         if let Some(error) = self.error.clone() {
             let banner = Rect::from_min_size(area.min, vec2(area.width(), 32.0));
             ui.painter().rect_filled(banner, 0, p.error_soft);

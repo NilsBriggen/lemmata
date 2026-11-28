@@ -202,7 +202,8 @@ impl Pane {
     pub fn show(&mut self, ui: &mut Ui, p: &Palette, b: &Build) -> Vec<Action> {
         let mut out = Vec::new();
         let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0, p.pdf_ground);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::R_LG - 1), p.pdf_ground);
         let ctx = ui.ctx().clone();
         let has_pdf = self.has_pdf();
         if b.raw_log_open || !has_pdf {
@@ -252,7 +253,16 @@ impl Pane {
 
         // .bar
         let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
-        ui.painter().rect_filled(bar, 0, p.surface);
+        ui.painter().rect_filled(
+            bar,
+            CornerRadius {
+                nw: theme::R_LG - 1,
+                ne: theme::R_LG - 1,
+                sw: 0,
+                se: 0,
+            },
+            p.surface,
+        );
         ui.painter().hline(
             bar.x_range(),
             bar.bottom() - 0.5,
@@ -305,7 +315,16 @@ impl Pane {
         if let Some(side) = self.side.filter(|_| !b.raw_log_open) {
             let side_w = (body.width() * 0.30).clamp(120.0, 200.0);
             let r = Rect::from_min_size(body.min, vec2(side_w, body.height()));
-            ui.painter().rect_filled(r, 0, p.surface);
+            ui.painter().rect_filled(
+                r,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: theme::R_LG - 1,
+                    se: 0,
+                },
+                p.surface,
+            );
             ui.painter()
                 .vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, p.border));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 8.0))));
@@ -389,6 +408,16 @@ impl Pane {
         }
 
         self.view.allow_shortcuts = self.allow_shortcuts && self.menu.is_none();
+        self.view.corner_radius = CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: if self.side.is_some() && !b.raw_log_open {
+                0
+            } else {
+                theme::R_LG - 1
+            },
+            se: theme::R_LG - 1,
+        };
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body));
         if b.raw_log_open {
             // Not drawn, so it can't tell that it lost focus: Ctrl+F is the raw log's own meanwhile.

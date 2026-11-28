@@ -2948,7 +2948,7 @@ impl Workspace {
             action = Some(Action::Settings);
         }
         if show_editor && code.width() > 2.0 {
-            widgets::paint_card(ui, p, code);
+            widgets::paint_card_bg(ui, p, code);
             if self.code_column(
                 &mut ui.new_child(egui::UiBuilder::new().max_rect(code.shrink(1.0))),
                 p,
@@ -2957,9 +2957,10 @@ impl Workspace {
             ) {
                 action = Some(Action::Settings);
             }
+            widgets::finish_card_corners(ui, p, code);
         }
         if show_pdf && pdf.width() > 2.0 {
-            widgets::paint_card(ui, p, pdf);
+            widgets::paint_card_bg(ui, p, pdf);
             let inner = pdf.shrink(1.0);
             if self.history.has_viewer() {
                 self.show_history_viewer(
@@ -2976,6 +2977,7 @@ impl Workspace {
             ) {
                 action = Some(Action::Settings);
             }
+            widgets::finish_card_corners(ui, p, pdf);
         }
         // Splitters in the quiet 8 px gaps between panes.
         if show_sidebar && !drawer_mode {
@@ -3190,7 +3192,8 @@ impl Workspace {
     ) -> bool {
         let mut changed = false;
         let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0, p.code_bg);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(theme::R_LG - 1), p.code_bg);
         let mut y = rect.top();
         if !self.focus_mode {
             let strip = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 40.0));

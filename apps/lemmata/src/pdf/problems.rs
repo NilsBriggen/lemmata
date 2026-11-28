@@ -317,7 +317,16 @@ impl Problems {
     ) -> Vec<Action> {
         let mut out = Vec::new();
         let body = ui.max_rect();
-        ui.painter().rect_filled(body, 0, p.surface);
+        ui.painter().rect_filled(
+            body,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: theme::R_LG - 1,
+                se: theme::R_LG - 1,
+            },
+            p.surface,
+        );
         if !b.building
             && self.log.as_ref().is_none_or(|(id, _)| *id != b.id)
             && self.asked != Some(b.id)

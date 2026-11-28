@@ -2135,28 +2135,28 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, &name));
         r.clone().on_hover_text(t.as_str());
         let painter = ui.painter();
-        if on {
-            let active_r = tr.with_max_y(rect.bottom());
-            let nw = if idx == 0 && off < 1.0 {
+        let tab_radius = CornerRadius {
+            nw: if tr.left() <= rect.left() + 0.5 {
                 theme::R_LG - 1
             } else {
                 0
-            };
-            painter.rect_filled(
-                active_r,
-                CornerRadius {
-                    nw,
-                    ne: 0,
-                    sw: 0,
-                    se: 0,
-                },
-                p.code_bg,
-            );
+            },
+            ne: if tr.right() >= rect.right() - 0.5 {
+                theme::R_LG - 1
+            } else {
+                0
+            },
+            sw: 0,
+            se: 0,
+        };
+        if on {
+            let active_r = tr.with_max_y(rect.bottom());
+            painter.rect_filled(active_r, tab_radius, p.code_bg);
         } else if r.hovered() {
-            painter.rect_filled(tr, 0, p.surface_3.gamma_multiply(0.55));
+            painter.rect_filled(tr, tab_radius, p.surface_3.gamma_multiply(0.55));
         }
         if dragging.as_deref() == Some(t.as_str()) {
-            painter.rect_filled(tr, 0, p.surface_2.gamma_multiply(0.5));
+            painter.rect_filled(tr, tab_radius, p.surface_2.gamma_multiply(0.5));
         }
         painter.vline(tr.right() - 0.5, tr.y_range(), Stroke::new(1.0, p.border));
         let ink = if on { p.ink } else { p.muted };
@@ -2305,7 +2305,17 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
     let mut cite = false;
     let mut comment = false;
     let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0, p.surface);
+    let edit_bar_r = if ws.focus_mode {
+        CornerRadius {
+            nw: theme::R_LG - 1,
+            ne: theme::R_LG - 1,
+            sw: 0,
+            se: 0,
+        }
+    } else {
+        CornerRadius::ZERO
+    };
+    ui.painter().rect_filled(rect, edit_bar_r, p.surface);
     ui.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
