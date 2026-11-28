@@ -129,6 +129,69 @@ pub struct Lookups {
     pub code_actions: Option<(String, u64, usize, Vec<crate::lsp::CodeAction>)>,
 }
 
+impl Lookups {
+    /// Refreshes `.bib` entry 1-based line numbers (and added/removed keys) in `self.cites` from a
+    /// dirty in-memory `.bib` buffer via `lemmata_project::symbols::scan_text` (`WF-1`).
+    /// Returns `true` when `self.cites` changed (and increments `self.generation`).
+    pub fn sync_dirty_bib(&mut self, file: &str, text: &str) -> bool {
+        let scanned: Vec<(String, u32)> = lemmata_project::symbols::scan_text(file, text, true)
+            .into_iter()
+            .filter(|o| {
+                o.kind == lemmata_project::symbols::Kind::Cite
+                    && o.role == lemmata_project::symbols::Role::Def
+            })
+            .map(|o| (o.name, o.line))
+            .collect();
+
+        let existing: Vec<lemmata_bib::Entry> = self
+            .cites
+            .iter()
+            .filter(|e| e.file == file)
+            .cloned()
+            .collect();
+        let mut used = vec![false; existing.len()];
+        let mut next_for_file = Vec::with_capacity(scanned.len());
+        for (key, line) in scanned {
+            let found = existing
+                .iter()
+                .enumerate()
+                .find(|(idx, e)| !used[*idx] && e.key == key)
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, e)| !used[*idx] && e.key.eq_ignore_ascii_case(&key))
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = found {
+                used[idx] = true;
+                let mut e = existing[idx].clone();
+                e.key = key;
+                e.line = line;
+                next_for_file.push(e);
+            } else {
+                next_for_file.push(lemmata_bib::Entry {
+                    key,
+                    kind: String::new(),
+                    title: String::new(),
+                    authors: String::new(),
+                    names: String::new(),
+                    year: String::new(),
+                    file: file.to_owned(),
+                    line,
+                });
+            }
+        }
+        if existing == next_for_file {
+            return false;
+        }
+        self.cites.retain(|e| e.file != file);
+        self.cites.extend(next_for_file);
+        self.generation += 1;
+        true
+    }
+}
+
 // ── Vocabulary (data.ts) ───────────────────────────────────────────────────
 
 pub struct Env {
@@ -1747,6 +1810,7 @@ mod tests {
                 names: "Knuth, Donald and X".into(),
                 year: "1984".into(),
                 file: "refs.bib".into(),
+                line: 1,
             }],
             packages: vec!["amsmath".into(), "graphicx".into()],
             loaded_packages: Default::default(),
@@ -2138,6 +2202,7 @@ mod tests {
             names: "Lamport, Leslie".into(),
             year: "1994".into(),
             file: "refs.bib".into(),
+            line: 5,
         });
         l.labels.push(lemmata_project::extras::Label {
             label: "eq:euler".into(),
@@ -2360,5 +2425,44 @@ mod tests {
         );
         assert_eq!(ranked2[0].0.display.as_deref(), Some("\\sectionmark"));
         assert_eq!(ranked2[0].1, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn wf1_sync_dirty_bib_tracks_line_shifts_additions_and_deletions() {
+        let mut l = look();
+        l.cites.push(lemmata_bib::Entry {
+            key: "other2020".into(),
+            kind: "article".into(),
+            title: "Other File".into(),
+            authors: "Other".into(),
+            names: "Other".into(),
+            year: "2020".into(),
+            file: "other.bib".into(),
+            line: 2,
+        });
+        let gen0 = l.generation;
+
+        // Inserting lines above `knuth1984` and adding `lamport1994` updates lines while
+        // preserving `knuth1984`'s parsed metadata and leaving `other.bib` untouched.
+        let edited = "% comment\n\n\n@book{knuth1984,\n  title = {The TeXbook}\n}\n\n@book{lamport1994,\n  title = {LaTeX}\n}\n";
+        assert!(l.sync_dirty_bib("refs.bib", edited));
+        assert_eq!(l.generation, gen0 + 1);
+        let knuth = l.cites.iter().find(|e| e.key == "knuth1984").unwrap();
+        assert_eq!(knuth.line, 4);
+        assert_eq!(knuth.title, "The TeXbook");
+        assert_eq!(knuth.authors, "Knuth, Donald and X");
+        let lamport = l.cites.iter().find(|e| e.key == "lamport1994").unwrap();
+        assert_eq!((lamport.file.as_str(), lamport.line), ("refs.bib", 8));
+        assert!(l.cites.iter().any(|e| e.file == "other.bib" && e.line == 2));
+
+        // Identical re-sync is a no-op (no generation churn).
+        assert!(!l.sync_dirty_bib("refs.bib", edited));
+        assert_eq!(l.generation, gen0 + 1);
+
+        // Removing `knuth1984` drops it from `refs.bib` while keeping `lamport1994`.
+        assert!(l.sync_dirty_bib("refs.bib", "@book{lamport1994,\n  title = {LaTeX}\n}\n"));
+        assert!(!l.cites.iter().any(|e| e.key == "knuth1984"));
+        let lamport = l.cites.iter().find(|e| e.key == "lamport1994").unwrap();
+        assert_eq!(lamport.line, 1);
     }
 }

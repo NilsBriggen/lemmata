@@ -50,6 +50,8 @@ pub enum Action {
     Report,
     /// "Save as template…" for this project's folder.
     SaveTemplate(String),
+    /// Switch directly to another project folder (`OV-11`).
+    SwitchProject(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,6 +196,146 @@ struct LiveMainScan {
     version: u64,
     chapters: Vec<String>,
     has_includeonly: bool,
+}
+
+/// Maximum entries retained in [`NavHistory`] back/forward stacks (`WF-2`).
+const NAV_HISTORY_CAP: usize = 100;
+
+/// One saved editor location in the bounded navigation history (`WF-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavLoc {
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 0-based char column on `line`.
+    pub col: usize,
+    /// 0-based char offset in the buffer (mapped through `Doc::journal` on edits).
+    pub offset: usize,
+}
+
+/// Bounded browser-style editor navigation history (`WF-2`).
+#[derive(Default, Debug)]
+pub struct NavHistory {
+    back: VecDeque<NavLoc>,
+    forward: Vec<NavLoc>,
+    /// Suppresses recording while replaying a back/forward step.
+    navigating: bool,
+}
+
+impl NavHistory {
+    pub fn record(&mut self, loc: NavLoc) {
+        if self.navigating || loc.file.is_empty() {
+            return;
+        }
+        if let Some(last) = self.back.back_mut()
+            && last.file == loc.file
+            && last.line == loc.line
+        {
+            *last = loc;
+            self.forward.clear();
+            return;
+        }
+        self.back.push_back(loc);
+        while self.back.len() > NAV_HISTORY_CAP {
+            self.back.pop_front();
+        }
+        self.forward.clear();
+    }
+
+    pub fn go_back(&mut self, current: Option<NavLoc>) -> Option<NavLoc> {
+        let target = loop {
+            let candidate = self.back.pop_back()?;
+            if current
+                .as_ref()
+                .is_some_and(|cur| cur.file == candidate.file && cur.line == candidate.line)
+            {
+                continue;
+            }
+            break candidate;
+        };
+        if let Some(cur) = current
+            && self
+                .forward
+                .last()
+                .is_none_or(|top| top.file != cur.file || top.line != cur.line)
+        {
+            self.forward.push(cur);
+            if self.forward.len() > NAV_HISTORY_CAP {
+                self.forward.remove(0);
+            }
+        }
+        Some(target)
+    }
+
+    pub fn go_forward(&mut self, current: Option<NavLoc>) -> Option<NavLoc> {
+        let target = loop {
+            let candidate = self.forward.pop()?;
+            if current
+                .as_ref()
+                .is_some_and(|cur| cur.file == candidate.file && cur.line == candidate.line)
+            {
+                continue;
+            }
+            break candidate;
+        };
+        if let Some(cur) = current
+            && self
+                .back
+                .back()
+                .is_none_or(|top| top.file != cur.file || top.line != cur.line)
+        {
+            self.back.push_back(cur);
+            while self.back.len() > NAV_HISTORY_CAP {
+                self.back.pop_front();
+            }
+        }
+        Some(target)
+    }
+
+    /// Maps stored offsets (and recomputes 1-based `line` and 0-based `col`) for `file` across
+    /// `journal` edits against the post-edit `doc` (`WF-2`).
+    pub fn map_edits(
+        &mut self,
+        file: &str,
+        journal: &[crate::editor::buffer::ChangeSet],
+        doc: &crate::editor::buffer::Doc,
+    ) {
+        if journal.is_empty() {
+            return;
+        }
+        let max_len = doc.len();
+        for loc in self.back.iter_mut().chain(self.forward.iter_mut()) {
+            if loc.file != file {
+                continue;
+            }
+            let mapped =
+                crate::editor::buffer::Doc::map_through(journal, loc.offset, 1).min(max_len);
+            loc.offset = mapped;
+            let n = doc.line_of(mapped);
+            loc.line = n + 1;
+            loc.col = mapped.saturating_sub(doc.line_start(n));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn back_len(&self) -> usize {
+        self.back.len()
+    }
+
+    #[cfg(test)]
+    pub fn forward_len(&self) -> usize {
+        self.forward.len()
+    }
 }
 
 pub struct Workspace {
@@ -375,6 +517,30 @@ pub struct Workspace {
     pub references: Option<Vec<(String, usize, usize, String)>>,
     /// Generation counter for off-thread LSP reference resolution (`BUG-163`).
     references_seq: u64,
+    /// Active row index in the References panel (`WF-1`).
+    pub references_selected: usize,
+    /// Scroll the selected row of the References panel into view on the next frame.
+    references_scroll: bool,
+    /// True while arrow/Enter keys drive the References panel (`WF-1`).
+    references_focused: bool,
+    /// Symbol `(kind, name)` shown in the References panel header (`WF-1`).
+    references_symbol: Option<(lemmata_project::symbols::Kind, String)>,
+    /// Pending LSP definition/references query `(file, 0-based line, 0-based col, is_refs)` so an
+    /// empty LSP answer falls back to offline resolution (`WF-1`).
+    pending_goto: Option<(String, usize, usize, bool)>,
+    /// Cached `\input`/`\include`/`\subfile` include graph of `info.main` for offline duplicate-label
+    /// tie-breaking without UI-thread disk I/O (`WF-1`).
+    target_include_graph: HashSet<String>,
+    /// Bounded editor back/forward navigation history (`WF-2`).
+    pub nav_history: NavHistory,
+    /// Recently opened projects mirrored from `App::recents` for `~` project switching (`OV-11`).
+    pub(super) recent_projects: Vec<crate::store::Recent>,
+    /// Pending project path chosen in the palette to emit `Action::SwitchProject` (`OV-11`).
+    pub(super) pending_switch_project: Option<String>,
+    /// Most-recently-used project files for palette MRU boost (cap 20, `WF-3`).
+    pub(super) recent_files: VecDeque<String>,
+    /// Most-recently-used command palette IDs for palette MRU boost (cap 15, `WF-3`).
+    pub(super) recent_commands: VecDeque<String>,
     /// Messages to texlab go through one task, so they arrive in the order they were made.
     lsp_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
@@ -553,6 +719,17 @@ impl Workspace {
             lsp: crate::lsp::Lsp::new(&root_for_lsp),
             references: None,
             references_seq: 0,
+            references_selected: 0,
+            references_scroll: false,
+            references_focused: false,
+            references_symbol: None,
+            pending_goto: None,
+            target_include_graph: HashSet::new(),
+            nav_history: NavHistory::default(),
+            recent_projects: Vec::new(),
+            pending_switch_project: None,
+            recent_files: VecDeque::new(),
+            recent_commands: VecDeque::new(),
             lsp_tx: None,
         };
         // Where you left off, or the main file.
@@ -628,6 +805,9 @@ impl Workspace {
         ws.ensure_history(backend);
         ws.refresh_git_status(backend);
         ws.pane.view.set_position(&ws.session_pdf);
+        ws.target_include_graph.insert(ws.info.main.clone());
+        ws.refresh_include_graph(backend);
+        ws.refresh_synctex_flag(backend);
         // The PDF on disk shows right away; it is only built again when something changed since.
         let seq = ws.build.seq;
         ws.spawn(backend, move |shell| Msg::Pdf {
@@ -635,6 +815,51 @@ impl Workspace {
             result: shell.read_pdf(),
         });
         ws
+    }
+
+    /// Updates the in-memory recent projects mirror used by `~` palette switching (`OV-11`).
+    pub fn set_recent_projects(&mut self, recents: &[crate::store::Recent]) {
+        if self.recent_projects.as_slice() != recents {
+            self.recent_projects = recents.to_vec();
+        }
+    }
+
+    /// Records `path` as most recently used in the workspace (cap 20, `WF-3`).
+    pub(super) fn record_recent_file(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.push_front(path.to_owned());
+        while self.recent_files.len() > 20 {
+            self.recent_files.pop_back();
+        }
+    }
+
+    /// Records command `id` as most recently run in the palette (cap 15, `WF-3`).
+    pub(super) fn record_recent_command(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.recent_commands.retain(|c| c != id);
+        self.recent_commands.push_front(id.to_owned());
+        while self.recent_commands.len() > 15 {
+            self.recent_commands.pop_back();
+        }
+    }
+
+    /// Opens Project Search and prefills it with the active single-line selection (`WF-4`).
+    pub(super) fn open_search_with_selection(&mut self, _backend: &Backend) {
+        let selected = self
+            .active
+            .as_deref()
+            .and_then(|p| self.editors.get(p))
+            .map(|ed| ed.selected_text())
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'));
+        self.open_search(None);
+        if let (Some(q), Some(search)) = (selected, &mut self.search) {
+            search.prefill_query(q);
+        }
     }
 
     fn read(&self, backend: &Backend, path: String) {
@@ -841,6 +1066,10 @@ impl Workspace {
                     if !self.editors.contains_key(&self.info.main) {
                         self.refresh_main_chapters_async(backend);
                     }
+                    self.target_include_graph.clear();
+                    self.target_include_graph.insert(self.info.main.clone());
+                    self.refresh_include_graph(backend);
+                    self.refresh_synctex_flag(backend);
                 }
                 self.refresh_lookups(backend, false);
                 if self.arxiv_preflight.is_some() {
@@ -892,6 +1121,21 @@ impl Workspace {
         self.total_words = analysis.outline.total_words;
         self.lookups.labels = analysis.labels;
         self.lookups.cites = analysis.cites;
+        // Preserve live entry line numbers for any dirty open `.bib` buffers (`WF-1`).
+        let dirty_bibs: Vec<(String, String)> = self
+            .editors
+            .iter()
+            .filter(|(p, _)| p.to_ascii_lowercase().ends_with(".bib") && self.buffers.is_dirty(p))
+            .map(|(p, ed)| (p.clone(), ed.doc.text()))
+            .collect();
+        for (p, text) in dirty_bibs {
+            self.lookups.sync_dirty_bib(&p, &text);
+        }
+        for h in &self.headings {
+            self.target_include_graph.insert(h.file.clone());
+        }
+        self.target_include_graph.insert(self.info.main.clone());
+        self.refresh_include_graph(backend);
         self.lookups.loaded_packages = analysis.loaded_packages.into_iter().collect();
         self.analysis_macro_text = analysis.macro_text;
         let has_dirty_preamble = self.buffers.is_dirty(&self.info.main)
@@ -1154,6 +1398,8 @@ impl Workspace {
                     if tree::is_tex(&path) {
                         self.sync_live_macros(&path);
                     }
+                    self.sync_dirty_bib_lookups(&path);
+                    self.sync_nav_history_edits();
                 }
             }
             Err(e) => {
@@ -1192,8 +1438,10 @@ impl Workspace {
                 self.unread_notices = (self.unread_notices + 1).min(99);
             }
         }
-        if self.notices.iter().any(|n| n.text == notice.text) {
-            return;
+        // BUG-165: replace an existing notice with identical text instead of dropping the newer
+        // one so updated `NoticeAction` payloads, `also`, `tone`, and fresh `at` timestamps survive.
+        if let Some(pos) = self.notices.iter().position(|n| n.text == notice.text) {
+            self.notices.remove(pos);
         }
         self.notices.push(notice);
         if self.notices.len() > 8 {
@@ -1227,23 +1475,38 @@ impl Workspace {
 
     /// Shows a file: its tab if it's open, otherwise it's read first.
     pub fn open_file(&mut self, backend: &Backend, path: &str) {
+        self.open_file_inner(backend, path, true);
+    }
+
+    fn open_file_inner(&mut self, backend: &Backend, path: &str, record_nav: bool) {
+        let switching = self.active.as_deref() != Some(path);
         if path.to_ascii_lowercase().ends_with(".tex") {
             self.last_tex_editor = Some(path.into());
         }
         if self.editors.contains_key(path) || self.viewers.contains_key(path) {
+            if record_nav && switching && self.restoring.is_none() {
+                self.sync_nav_history_edits();
+                self.record_nav_location();
+            }
             if !self.tabs.iter().any(|t| t == path) {
                 self.tabs.push(path.into());
             }
             self.active = Some(path.into());
+            self.record_recent_file(path);
             return;
         }
         if !tree::is_text_file(path) && !tree::is_viewer_file(path) {
             return;
         }
+        if record_nav && switching && self.restoring.is_none() {
+            self.sync_nav_history_edits();
+            self.record_nav_location();
+        }
         if !self.tabs.iter().any(|t| t == path) {
             self.tabs.push(path.into());
         }
         self.active = Some(path.into());
+        self.record_recent_file(path);
         self.load(backend, path);
     }
 
@@ -1262,7 +1525,10 @@ impl Workspace {
             }
             let active = self.active.clone().or_else(|| active.clone());
             self.tabs = merged;
-            self.active = active;
+            self.active = active.clone();
+            if let Some(a) = active {
+                self.record_recent_file(&a);
+            }
             self.pin_first();
             self.restoring = None;
         }
@@ -1280,8 +1546,442 @@ impl Workspace {
         self.open_file(backend, path);
     }
 
+    /// Current cursor position in the active open editor, for [`NavHistory`] (`WF-2`).
+    fn current_nav_loc(&self) -> Option<NavLoc> {
+        let file = self.active.as_ref()?;
+        let ed = self.editors.get(file)?;
+        let offset = ed.doc.selection.main().head;
+        let n = ed.doc.line_of(offset);
+        let col = offset.saturating_sub(ed.doc.line_start(n));
+        Some(NavLoc {
+            file: file.clone(),
+            line: n + 1,
+            col,
+            offset,
+        })
+    }
+
+    fn record_nav_location(&mut self) {
+        if let Some(loc) = self.current_nav_loc() {
+            self.nav_history.record(loc);
+        }
+    }
+
+    /// Maps every stored [`NavHistory`] offset/line/col through pending `Doc::journal` edits
+    /// for all open buffers (`WF-2`).
+    pub fn sync_nav_history_edits(&mut self) {
+        for (path, ed) in &mut self.editors {
+            if !ed.doc.journal.is_empty() {
+                view::flush_journal(ed);
+            }
+            if !ed.nav_journal.is_empty() {
+                let journal = std::mem::take(&mut ed.nav_journal);
+                self.nav_history.map_edits(path, &journal, &ed.doc);
+            }
+        }
+    }
+
+    /// Navigates backward in editor [`NavHistory`] (`WF-2`).
+    pub fn nav_back(&mut self, backend: &Backend) -> bool {
+        self.sync_nav_history_edits();
+        let current = self.current_nav_loc();
+        while let Some(target) = self.nav_history.go_back(current.clone()) {
+            if !self.editors.contains_key(&target.file)
+                && tree::find(&self.info.tree, &target.file).is_none()
+            {
+                continue;
+            }
+            self.nav_history.navigating = true;
+            self.goto_col(backend, &target.file, target.line, target.col);
+            self.nav_history.navigating = false;
+            return true;
+        }
+        false
+    }
+
+    /// Navigates forward in editor [`NavHistory`] (`WF-2`).
+    pub fn nav_forward(&mut self, backend: &Backend) -> bool {
+        self.sync_nav_history_edits();
+        let current = self.current_nav_loc();
+        while let Some(target) = self.nav_history.go_forward(current.clone()) {
+            if !self.editors.contains_key(&target.file)
+                && tree::find(&self.info.tree, &target.file).is_none()
+            {
+                continue;
+            }
+            self.nav_history.navigating = true;
+            self.goto_col(backend, &target.file, target.line, target.col);
+            self.nav_history.navigating = false;
+            return true;
+        }
+        false
+    }
+
+    /// Refreshes `.bib` entry lines in `self.lookups` when `path` is an open `.bib` buffer (`WF-1`).
+    fn sync_dirty_bib_lookups(&mut self, path: &str) {
+        if path.to_ascii_lowercase().ends_with(".bib")
+            && let Some(ed) = self.editors.get(path)
+        {
+            let text = ed.doc.text();
+            self.lookups.sync_dirty_bib(path, &text);
+        }
+    }
+
+    /// Computes the active target's `\input`/`\include`/`\subfile` include graph off-thread (`WF-1`).
+    fn refresh_include_graph(&self, backend: &Backend) {
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
+        let main_rel = self.info.main.clone();
+        let open_editors: HashMap<String, String> = self
+            .editors
+            .iter()
+            .filter(|(k, _)| tree::is_tex(k))
+            .map(|(k, e)| (k.clone(), e.doc.text()))
+            .collect();
+        let main_for_job = main_rel.clone();
+        Self::job(
+            backend,
+            move |_| {
+                collect_include_graph_with(&root, trusted, &main_for_job, |rel| {
+                    open_editors.get(rel).cloned()
+                })
+            },
+            move |ws, _, graph| {
+                if ws.info.main == main_rel {
+                    ws.target_include_graph = graph;
+                }
+            },
+        );
+    }
+
+    /// Live active target include graph combining the cached off-thread graph, headings, and any
+    /// open editor buffers (zero UI-thread disk I/O, `WF-1`).
+    fn active_include_graph(&self) -> HashSet<String> {
+        let mut graph = self.target_include_graph.clone();
+        graph.insert(self.info.main.clone());
+        for h in &self.headings {
+            graph.insert(h.file.clone());
+        }
+        // Overlay live `\input`/`\include`/`\subfile` edges from open editors in memory.
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(self.info.main.clone());
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            graph.insert(cur.clone());
+            if let Some(ed) = self.editors.get(&cur) {
+                for child in extract_include_targets(&ed.doc.text()) {
+                    if let Some(resolved) = crate::editor::hover::resolve_file(
+                        &child,
+                        Some(cur.as_str()),
+                        &[],
+                        &self.lookups.files,
+                        crate::editor::hover::INPUT_EXTS,
+                    ) {
+                        if graph.insert(resolved.clone()) {
+                            queue.push_back(resolved);
+                        }
+                    } else if graph.insert(child.clone()) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        graph
+    }
+
+    fn symbol_at_pos(
+        &self,
+        path: &str,
+        line_0based: usize,
+        col_0based: usize,
+    ) -> Option<(lemmata_project::symbols::Kind, String)> {
+        let ed = self.editors.get(path)?;
+        if line_0based >= ed.doc.line_count() {
+            return None;
+        }
+        let line_text = ed.doc.line(line_0based);
+        let is_bib = path.to_ascii_lowercase().ends_with(".bib");
+        rename::symbol_at(&line_text, col_0based, is_bib).or_else(|| {
+            if is_bib {
+                return None;
+            }
+            crate::editor::hover::target_at(&line_text, col_0based).and_then(|t| match t.kind {
+                crate::editor::hover::Kind::Ref => {
+                    Some((lemmata_project::symbols::Kind::Label, t.name))
+                }
+                crate::editor::hover::Kind::Cite => {
+                    Some((lemmata_project::symbols::Kind::Cite, t.name))
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Offline fallback for Go to Definition (`F12`) when texlab is absent or returns empty (`WF-1`).
+    /// Returns `true` if a target was resolved (jumped directly or opened the disambiguation picker).
+    pub fn offline_definition(
+        &mut self,
+        backend: &Backend,
+        path: &str,
+        line_0based: usize,
+        col_0based: usize,
+    ) -> bool {
+        let Some(line_text) = self
+            .editors
+            .get(path)
+            .filter(|ed| line_0based < ed.doc.line_count())
+            .map(|ed| ed.doc.line(line_0based))
+        else {
+            return false;
+        };
+        let is_bib = path.to_ascii_lowercase().ends_with(".bib");
+        let target = if is_bib {
+            None
+        } else {
+            crate::editor::hover::target_at(&line_text, col_0based).or_else(|| {
+                rename::symbol_at(&line_text, col_0based, false).map(|(kind, name)| {
+                    crate::editor::hover::Target {
+                        kind: match kind {
+                            lemmata_project::symbols::Kind::Label => {
+                                crate::editor::hover::Kind::Ref
+                            }
+                            lemmata_project::symbols::Kind::Cite => {
+                                crate::editor::hover::Kind::Cite
+                            }
+                        },
+                        name,
+                        extra_keys: Vec::new(),
+                        from: col_0based,
+                        to: col_0based,
+                    }
+                })
+            })
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        match target.kind {
+            crate::editor::hover::Kind::Ref => {
+                let matches: Vec<lemmata_project::extras::Label> = self
+                    .lookups
+                    .labels
+                    .iter()
+                    .filter(|l| l.label == target.name)
+                    .cloned()
+                    .collect();
+                if matches.is_empty() {
+                    return false;
+                }
+                if matches.len() == 1 {
+                    let m = &matches[0];
+                    self.goto(backend, &m.file, (m.line as usize).max(1));
+                    return true;
+                }
+                // Duplicate-label tie-breaking: active file > active target include graph > picker.
+                let in_active: Vec<lemmata_project::extras::Label> =
+                    matches.iter().filter(|l| l.file == path).cloned().collect();
+                if in_active.len() == 1 {
+                    let m = &in_active[0];
+                    self.goto(backend, &m.file, (m.line as usize).max(1));
+                    return true;
+                }
+                let graph = self.active_include_graph();
+                let in_graph: Vec<lemmata_project::extras::Label> = matches
+                    .iter()
+                    .filter(|l| graph.contains(&l.file))
+                    .cloned()
+                    .collect();
+                if in_graph.len() == 1 {
+                    let m = &in_graph[0];
+                    self.goto(backend, &m.file, (m.line as usize).max(1));
+                    return true;
+                }
+                let pick = if in_active.len() > 1 {
+                    in_active
+                } else if in_graph.len() > 1 {
+                    in_graph
+                } else {
+                    matches
+                };
+                let rows = pick
+                    .into_iter()
+                    .map(|l| {
+                        let preview = if !l.context.is_empty() {
+                            l.context
+                        } else if !l.snippet.is_empty() {
+                            l.snippet
+                        } else {
+                            format!("\\label{{{}}}", l.label)
+                        };
+                        (l.file, (l.line as usize).max(1), 0, preview)
+                    })
+                    .collect();
+                self.references = Some(rows);
+                self.references_selected = 0;
+                self.references_focused = true;
+                self.references_scroll = true;
+                self.references_symbol = Some((lemmata_project::symbols::Kind::Label, target.name));
+                true
+            }
+            crate::editor::hover::Kind::Cite => {
+                let exact: Vec<lemmata_bib::Entry> = self
+                    .lookups
+                    .cites
+                    .iter()
+                    .filter(|e| e.key == target.name)
+                    .cloned()
+                    .collect();
+                let matches = if !exact.is_empty() {
+                    exact
+                } else {
+                    self.lookups
+                        .cites
+                        .iter()
+                        .filter(|e| e.key.eq_ignore_ascii_case(&target.name))
+                        .cloned()
+                        .collect()
+                };
+                if matches.is_empty() {
+                    return false;
+                }
+                if matches.len() == 1 {
+                    let e = &matches[0];
+                    self.goto(backend, &e.file, (e.line as usize).max(1));
+                    return true;
+                }
+                let rows = matches
+                    .into_iter()
+                    .map(|e| {
+                        let preview = if e.title.is_empty() {
+                            format!("@{}{{{},}}", e.kind, e.key)
+                        } else {
+                            format!("{} — {}", e.key, e.title)
+                        };
+                        (e.file, (e.line as usize).max(1), 0, preview)
+                    })
+                    .collect();
+                self.references = Some(rows);
+                self.references_selected = 0;
+                self.references_focused = true;
+                self.references_scroll = true;
+                self.references_symbol = Some((lemmata_project::symbols::Kind::Cite, target.name));
+                true
+            }
+            crate::editor::hover::Kind::Input => {
+                let Some(f) = crate::editor::hover::resolve_file(
+                    &target.name,
+                    Some(path),
+                    &[],
+                    &self.lookups.files,
+                    crate::editor::hover::INPUT_EXTS,
+                ) else {
+                    return false;
+                };
+                self.open_file(backend, &f);
+                true
+            }
+            crate::editor::hover::Kind::Graphic => {
+                let Some(f) = crate::editor::hover::resolve_file(
+                    &target.name,
+                    Some(path),
+                    &self.lookups.graphicspaths,
+                    &self.lookups.files,
+                    crate::editor::hover::GRAPHIC_EXTS,
+                ) else {
+                    return false;
+                };
+                self.open_file(backend, &f);
+                true
+            }
+        }
+    }
+
+    /// Offline fallback for Find References (`Shift+F12`) via `rename::symbol_at` +
+    /// `shell.symbol_uses`, overlaying unsaved open editor buffers (`WF-1`).
+    pub fn offline_references(
+        &mut self,
+        backend: &Backend,
+        path: &str,
+        line_0based: usize,
+        col_0based: usize,
+    ) -> bool {
+        let Some((kind, name)) = self.symbol_at_pos(path, line_0based, col_0based) else {
+            return false;
+        };
+        self.references_seq = self.references_seq.wrapping_add(1);
+        let seq = self.references_seq;
+        let dirty_open: HashMap<String, String> = self
+            .editors
+            .iter()
+            .filter(|(p, _)| self.buffers.is_dirty(p))
+            .map(|(p, ed)| (p.clone(), ed.doc.text()))
+            .collect();
+        let name_for_cb = name.clone();
+        Self::job(
+            backend,
+            move |shell| {
+                let mut occs = shell.symbol_uses(kind, name.clone())?;
+                if !dirty_open.is_empty() {
+                    occs.retain(|o| !dirty_open.contains_key(&o.file));
+                    for (file, text) in &dirty_open {
+                        let is_bib = file.to_ascii_lowercase().ends_with(".bib");
+                        let is_tex = file.to_ascii_lowercase().ends_with(".tex");
+                        if !is_bib && !is_tex {
+                            continue;
+                        }
+                        for o in lemmata_project::symbols::scan_text(file, text, is_bib) {
+                            if o.kind == kind && o.name == name {
+                                occs.push(o);
+                            }
+                        }
+                    }
+                    occs.sort_by(|a, b| {
+                        a.file
+                            .cmp(&b.file)
+                            .then_with(|| a.line.cmp(&b.line))
+                            .then_with(|| a.col.cmp(&b.col))
+                    });
+                }
+                Ok::<_, String>(occs)
+            },
+            move |ws, _, res| {
+                if ws.references_seq != seq {
+                    return;
+                }
+                match res {
+                    Ok(occs) if occs.is_empty() => {
+                        ws.notice(
+                            format!("No references found for \"{name_for_cb}\"."),
+                            Tone::Info,
+                        );
+                    }
+                    Ok(occs) => {
+                        let rows = occs
+                            .into_iter()
+                            .map(|o| (o.file, (o.line as usize).max(1), o.col as usize, o.text))
+                            .collect();
+                        ws.references = Some(rows);
+                        ws.references_selected = 0;
+                        ws.references_focused = true;
+                        ws.references_scroll = true;
+                        ws.references_symbol = Some((kind, name_for_cb));
+                    }
+                    Err(e) => ws.notice(e, Tone::Error),
+                }
+            },
+        );
+        true
+    }
+
     /// Goes to a line and 0-based char column of a file, opening it first when needed.
     pub fn goto_col(&mut self, backend: &Backend, file: &str, line: usize, col: usize) {
+        self.sync_nav_history_edits();
+        if self.restoring.is_none() {
+            self.record_nav_location();
+        }
         match self.editors.get_mut(file) {
             Some(ed) => ed.goto_line_col(line, col),
             None => {
@@ -1293,7 +1993,11 @@ impl Workspace {
                 }
             }
         }
-        self.open_file(backend, file);
+        self.open_file_inner(backend, file, false);
+        if let Some(ed) = self.editors.get(file) {
+            self.cursor = (file.to_owned(), ed.cursor_line());
+            self.cursor_col = ed.cursor_col();
+        }
     }
 
     /// Goes to a line of a file, opening it first when needed.
@@ -1681,11 +2385,64 @@ impl Workspace {
             // Started for a project that has closed since.
             Msg::Apply(project, _) if project != self.project => {}
             Msg::Apply(_, f) => f(self, backend),
+            Msg::Event(lemmata_shell::Event::LspMessage { generation, body }) => {
+                if Some(generation) == self.lsp.generation {
+                    let (answer, replies) = self.lsp.on_message(&body);
+                    self.lsp_send(backend, replies);
+                    if let Some(a) = answer {
+                        match a {
+                            crate::lsp::Answer::Locations { references, places } => {
+                                let pending = if self
+                                    .pending_goto
+                                    .as_ref()
+                                    .is_some_and(|p| p.3 == references)
+                                {
+                                    self.pending_goto.take()
+                                } else {
+                                    None
+                                };
+                                if places.is_empty() {
+                                    if let Some((path, line, col, is_refs)) = pending {
+                                        if is_refs {
+                                            if !self.offline_references(backend, &path, line, col) {
+                                                self.notice(
+                                                    "No references found at cursor.",
+                                                    Tone::Info,
+                                                );
+                                            }
+                                        } else if !self
+                                            .offline_definition(backend, &path, line, col)
+                                        {
+                                            self.notice(
+                                                "No definition found at cursor.",
+                                                Tone::Info,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    if references {
+                                        self.references_selected = 0;
+                                        self.references_focused = true;
+                                        self.references_scroll = true;
+                                        if let Some((path, line, col, _)) = pending {
+                                            self.references_symbol =
+                                                self.symbol_at_pos(&path, line, col);
+                                        }
+                                    }
+                                    self.on_lsp(
+                                        backend,
+                                        crate::lsp::Answer::Locations { references, places },
+                                    );
+                                }
+                            }
+                            other => self.on_lsp(backend, other),
+                        }
+                    }
+                }
+            }
             msg @ (Msg::LspStarted(_)
             | Msg::LspLost(_)
-            | Msg::Event(
-                lemmata_shell::Event::LspMessage { .. } | lemmata_shell::Event::LspExit { .. },
-            )) => self.on_lsp_msg(backend, msg),
+            | Msg::Event(lemmata_shell::Event::LspExit { .. })) => self.on_lsp_msg(backend, msg),
             msg @ (Msg::SpellLoaded(..)
             | Msg::Dictionary(_)
             | Msg::SpellDownloaded(..)
@@ -1927,6 +2684,7 @@ impl Workspace {
             ("palette", palette::Kind::Commands),
             ("quick-open", palette::Kind::Files),
             ("goto-heading", palette::Kind::Headings),
+            ("goto-symbol", palette::Kind::Symbols),
         ] {
             if crate::shortcuts::consume(&ctx, id) {
                 self.open_palette(kind, settings);
@@ -1936,7 +2694,36 @@ impl Workspace {
             self.shortcut_sheet = Some(String::new());
         }
         if crate::shortcuts::consume(&ctx, "search") {
-            self.open_search(None);
+            self.open_search_with_selection(backend);
+        }
+        for (id, delta) in [("next-search-result", 1isize), ("prev-search-result", -1)] {
+            if crate::shortcuts::consume(&ctx, id)
+                && let Some((file, line, col, _)) =
+                    self.search.as_mut().and_then(|s| s.step_result(delta))
+            {
+                self.goto_col(backend, &file, line, col);
+            }
+        }
+        let (mouse_back, mouse_fwd) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.pointer.button_pressed(egui::PointerButton::Extra2),
+            )
+        });
+        let nav_back = crate::shortcuts::consume(&ctx, "nav-back") || mouse_back;
+        let nav_fwd = crate::shortcuts::consume(&ctx, "nav-forward") || mouse_fwd;
+        if nav_back {
+            if self.pane.is_hovered_or_focused() {
+                self.pane.view.nav_back();
+            } else {
+                self.nav_back(backend);
+            }
+        } else if nav_fwd {
+            if self.pane.is_hovered_or_focused() {
+                self.pane.view.nav_forward();
+            } else {
+                self.nav_forward(backend);
+            }
         }
         if crate::shortcuts::consume(&ctx, "sync") {
             self.sync_forward(backend);
@@ -1974,6 +2761,10 @@ impl Workspace {
         if std::mem::take(&mut self.pending_save_template) {
             action = Some(Action::SaveTemplate(self.root.clone()));
         }
+        if let Some(path) = self.pending_switch_project.take() {
+            action = Some(Action::SwitchProject(path));
+        }
+        self.sync_nav_history_edits();
         self.indent = Indent::from_setting(&settings.indent);
         self.apply_language(backend, settings);
         self.maybe_auto_sync_zotero(backend, settings);
@@ -2023,6 +2814,10 @@ impl Workspace {
         }
         if std::mem::take(&mut self.build.want_problems) {
             self.open_side(panels::SidePanel::Problems, backend, settings);
+            action = Some(Action::Settings);
+        }
+        if std::mem::take(&mut self.comments.want_sidebar) {
+            self.open_side(panels::SidePanel::Comments, backend, settings);
             action = Some(Action::Settings);
         }
 
@@ -2196,7 +2991,7 @@ impl Workspace {
                 false,
                 "Resize the file panel",
             ) {
-                Some(w) if w.is_nan() => {
+                widgets::SplitterChange::Reset => {
                     if wide_side {
                         settings.tool_sidebar_width = Settings::default().tool_sidebar_width;
                     } else {
@@ -2204,7 +2999,7 @@ impl Workspace {
                     }
                     action = Some(Action::Settings);
                 }
-                Some(w) => {
+                widgets::SplitterChange::Dragged(w) => {
                     if wide_side {
                         settings.tool_sidebar_width = w as f64;
                     } else {
@@ -2212,7 +3007,7 @@ impl Workspace {
                     }
                     action = Some(Action::Settings);
                 }
-                None => {}
+                widgets::SplitterChange::None => {}
             }
         }
         if show_pdf && show_editor {
@@ -2230,15 +3025,15 @@ impl Workspace {
                 true,
                 "Resize the PDF panel",
             ) {
-                Some(w) if w.is_nan() => {
+                widgets::SplitterChange::Reset => {
                     settings.pdf_width = Settings::default().pdf_width;
                     action = Some(Action::Settings);
                 }
-                Some(w) => {
+                widgets::SplitterChange::Dragged(w) => {
                     settings.pdf_width = w as f64;
                     action = Some(Action::Settings);
                 }
-                None => {}
+                widgets::SplitterChange::None => {}
             }
         }
         // Responsive overlay drawer at narrow window widths (<= 1000 px).
@@ -2314,15 +3109,19 @@ impl Workspace {
             }
             if !keep {
                 let ended = self.presentation.take().unwrap();
-                if ended.dirty_for_export
+                let rehearsal = ended.rehearsal_summary();
+                let has_export = ended.dirty_for_export
                     && (ended.store.annotated_slide_count() > 0
-                        || ended.store.has_any_custom_notes())
-                {
+                        || ended.store.has_any_custom_notes());
+                let has_rehearsal =
+                    rehearsal.total_secs > 0 && !rehearsal.top_over_budget(3).is_empty();
+                if has_export || has_rehearsal {
                     let include_notes = ended.store.has_any_custom_notes() || ended.has_any_notes;
                     self.post_present_export = Some(PostPresentExport {
                         bytes: ended.bytes(),
                         store: ended.export_store(),
                         include_notes,
+                        rehearsal: (rehearsal.total_secs > 0).then_some(rehearsal),
                     });
                 }
             }
@@ -2345,6 +3144,9 @@ impl Workspace {
         self.post_present_export_dialog(&ctx, p, backend);
         if let Some(a) = self.palette_ui(&ctx, p, backend, settings) {
             action = Some(a);
+        }
+        if let Some(path) = self.pending_switch_project.take() {
+            action = Some(Action::SwitchProject(path));
         }
         self.snapshot_dialog(&ctx, p, backend);
         if let Some(pal) = &mut self.symbols {
@@ -2462,12 +3264,14 @@ impl Workspace {
         }
         let status = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 30.0), rect.max);
         let mut body = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), status.top()));
-        // .cm-lsp-reference-panel: Find references' list, under the text.
+        // .cm-lsp-reference-panel: Find references' list, under the text (`WF-1`).
         if let Some(refs) = self.references.clone() {
             let row = 13.0 * 1.4;
+            let header_h = 24.0;
             let mut files = refs.iter().map(|r| &r.0).collect::<Vec<_>>();
             files.dedup();
-            let h = ((refs.len() + files.len()) as f32 * row + 6.0).min(120.0);
+            let body_h = ((refs.len() + files.len()) as f32 * row + 6.0).min(144.0);
+            let h = header_h + body_h;
             let panel = Rect::from_min_max(pos2(body.left(), body.bottom() - h), body.max);
             body.max.y = panel.top();
             ui.painter().rect_filled(panel, 0, p.surface_2);
@@ -2476,9 +3280,102 @@ impl Workspace {
                 panel.top() + 0.5,
                 Stroke::new(1.0, p.border),
             );
-            let mut c =
-                ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink2(vec2(6.0, 3.0))));
             let mut go = None;
+            let mut close_refs = false;
+            let mut trigger_rename = false;
+            if !refs.is_empty() {
+                self.references_selected = self.references_selected.min(refs.len() - 1);
+            } else {
+                self.references_selected = 0;
+            }
+
+            // Clicking inside the editor body outside the references panel returns arrow keys to
+            // the editor while leaving the panel open.
+            if ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pt| body.contains(pt) && !panel.contains(pt))
+            }) {
+                self.references_focused = false;
+            }
+
+            // 24 px header with title, Rename (F2) button, and close button.
+            let head = Rect::from_min_size(panel.min, vec2(panel.width(), header_h));
+            ui.painter().hline(
+                head.x_range(),
+                head.bottom() - 0.5,
+                Stroke::new(1.0, p.border),
+            );
+            let mut hc = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(head.shrink2(vec2(8.0, 0.0)))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            hc.spacing_mut().item_spacing.x = 6.0;
+            if Button::icon(icons::X, "Close references")
+                .size(widgets::Size::Sm)
+                .icon_size(13.0)
+                .show_icon(&mut hc, p)
+                .on_hover_text("Close (Esc)")
+                .clicked()
+            {
+                close_refs = true;
+            }
+            if Button::new("Rename (F2)")
+                .kind(Kind::Ghost)
+                .size(widgets::Size::Sm)
+                .show(&mut hc, p)
+                .clicked()
+            {
+                trigger_rename = true;
+            }
+            hc.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let title = match &self.references_symbol {
+                    Some((_, name)) if !name.is_empty() => {
+                        format!("References ({}) · {name}", refs.len())
+                    }
+                    _ => format!("References ({})", refs.len()),
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(title)
+                            .font(FontId::new(11.5, theme::font::sans_600()))
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                );
+            });
+
+            if !self.modal_open()
+                && !self.app_modal_open
+                && self.menu.is_none()
+                && self.references_focused
+                && !refs.is_empty()
+            {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    self.references_selected = (self.references_selected + 1) % refs.len();
+                    self.references_scroll = true;
+                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                {
+                    self.references_selected = if self.references_selected == 0 {
+                        refs.len() - 1
+                    } else {
+                        self.references_selected - 1
+                    };
+                    self.references_scroll = true;
+                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    && let Some((path, line, col, _)) = refs.get(self.references_selected)
+                {
+                    go = Some((path.clone(), *line, *col));
+                }
+            }
+
+            let list_rect = Rect::from_min_max(pos2(panel.left(), head.bottom()), panel.max);
+            let mut c =
+                ui.new_child(egui::UiBuilder::new().max_rect(list_rect.shrink2(vec2(6.0, 3.0))));
+            let selected = self.references_selected;
+            let want_scroll = std::mem::take(&mut self.references_scroll);
             egui::ScrollArea::vertical()
                 .id_salt("references")
                 .auto_shrink([false, false])
@@ -2498,12 +3395,13 @@ impl Workspace {
                             vec2(ui.available_width(), row),
                             egui::Sense::click(),
                         );
-                        if i == 0 {
-                            ui.painter().rect_filled(
-                                r,
-                                0,
-                                egui::Color32::from_rgba_unmultiplied(0x00, 0x77, 0xee, 0x44),
-                            );
+                        if i == selected {
+                            ui.painter().rect_filled(r, 0, p.accent_soft);
+                            if want_scroll {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, 0, p.surface_3);
                         }
                         let mut job = egui::text::LayoutJob::default();
                         let f = |c: egui::Color32| egui::TextFormat {
@@ -2527,6 +3425,8 @@ impl Workspace {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
+                            self.references_selected = i;
+                            self.references_focused = true;
                             go = Some((path.clone(), *line, *col));
                         }
                     }
@@ -2534,14 +3434,24 @@ impl Workspace {
             if let Some((path, line, col)) = go {
                 self.goto_col(backend, &path, line, col);
             }
-            if !self.modal_open()
-                && !self.app_modal_open
-                && self.menu.is_none()
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
+            if trigger_rename {
+                if let Some((kind, name)) = self
+                    .references_symbol
+                    .clone()
+                    .filter(|(_, n)| !n.is_empty())
+                {
+                    self.open_rename_symbol(backend, kind, name);
+                } else {
+                    self.open_rename(backend);
+                }
+            }
+            if close_refs {
                 self.references = None;
+                self.references_focused = false;
+                self.references_symbol = None;
             }
         }
+        let mut editor_consumed_escape = false;
         match self
             .active
             .clone()
@@ -2568,6 +3478,7 @@ impl Workspace {
                     ed.comments_key = key;
                 }
                 let conflict_operation = self.git_operation();
+                let prev_loc = self.current_nav_loc().filter(|l| l.file == path);
                 let ed = self.editors.get_mut(&path).unwrap();
                 ed.conflict_operation = conflict_operation;
                 if self.build.problem_focus.as_deref() == Some(path.as_str()) {
@@ -2585,9 +3496,11 @@ impl Workspace {
                     &self.lookups,
                     &mut self.checks,
                 );
+                editor_consumed_escape = out.consumed_escape;
                 let needs = out.needs_package.clone();
                 let comment_click = out.comment_click.clone();
                 let hover_search = out.hover_search.clone();
+                let hover_action = out.hover_action.clone();
                 let wrap_environment = out.wrap_environment;
                 let pasted_table = out.pasted_table.clone();
                 let pasted_image = out.pasted_image.clone();
@@ -2605,6 +3518,8 @@ impl Workspace {
                     out.server_code_actions,
                     out.apply_code_action,
                 );
+                let cur_line_after = ed.cursor_line();
+                let cur_col_after = ed.cursor_col();
                 let changed_now = out.changed.then(Instant::now);
                 if let Some(now) = changed_now {
                     self.buffers.edit(&path, now, Self::autosave_ms(settings));
@@ -2612,8 +3527,8 @@ impl Workspace {
                 if let Some(line) = out.cursor_line {
                     self.cursor = (path.clone(), line);
                 } else if self.cursor.0 != path {
-                    self.cursor = (path.clone(), ed.cursor_line());
-                    self.cursor_col = ed.cursor_col();
+                    self.cursor = (path.clone(), cur_line_after);
+                    self.cursor_col = cur_col_after;
                 }
                 if let Some(col) = out.cursor_col {
                     self.cursor_col = col;
@@ -2621,8 +3536,16 @@ impl Workspace {
                 if let Some(sel) = out.selection {
                     self.selection_words = if sel.is_empty() { 0 } else { count_words(&sel) };
                 }
+                self.sync_nav_history_edits();
+                if changed_now.is_none()
+                    && let Some(prev) = prev_loc
+                    && cur_line_after.abs_diff(prev.line) > 15
+                {
+                    self.nav_history.record(prev);
+                }
                 if let Some(now) = changed_now {
                     self.schedule_macro_sync(&path, now);
+                    self.sync_dirty_bib_lookups(&path);
                 }
                 if let Some(pkg) = needs {
                     self.needs_package(backend, pkg);
@@ -2648,6 +3571,15 @@ impl Workspace {
                     }
                     Some(crate::editor::hover::Search::Project(name)) => {
                         self.open_search(Some(name))
+                    }
+                    None => {}
+                }
+                match hover_action {
+                    Some(crate::editor::hover::HoverAction::Goto(file, line)) => {
+                        self.goto(backend, &file, line);
+                    }
+                    Some(crate::editor::hover::HoverAction::Open(file)) => {
+                        self.open_file(backend, &file);
                     }
                     None => {}
                 }
@@ -2756,25 +3688,42 @@ impl Workspace {
                     }
                 }
                 if let Some((line, col, references)) = lsp_asks.2 {
-                    let u = at(line, col);
-                    let asked = if references {
-                        self.lsp.references(&path, line, u)
+                    let is_bib = path.to_ascii_lowercase().ends_with(".bib");
+                    let asked = if is_bib {
+                        None
+                    } else if references {
+                        self.lsp.references(&path, line, at(line, col))
                     } else {
-                        self.lsp.definition(&path, line, u)
+                        self.lsp.definition(&path, line, at(line, col))
                     };
-                    // F12 needs texlab: say so rather than do nothing.
-                    if asked.is_none() {
-                        let why = match self.lsp.state {
-                            crate::lsp::State::Starting => "texlab is still starting",
-                            crate::lsp::State::Ready => "texlab hasn't read this file yet",
-                            _ => "texlab isn't running",
+                    if let Some(msg) = asked {
+                        self.pending_goto = Some((path.clone(), line, col, references));
+                        msgs.push(msg);
+                    } else {
+                        let handled = if references {
+                            self.offline_references(backend, &path, line, col)
+                        } else {
+                            self.offline_definition(backend, &path, line, col)
                         };
-                        self.notice(
-                            format!("{why}, so this can't be answered now. \"Go to a label or citation…\" in the command palette finds them by name."),
-                            Tone::Info,
-                        );
+                        if !handled {
+                            let why = match self.lsp.state {
+                                crate::lsp::State::Starting => "texlab is still starting",
+                                crate::lsp::State::Ready => {
+                                    "no matching definition or reference was found at the cursor"
+                                }
+                                _ => "texlab isn't running",
+                            };
+                            self.notice(
+                                format!(
+                                    "{why}. Press {} to go to a label or citation by name.",
+                                    crate::shortcuts::display(crate::shortcuts::keys_of(
+                                        "goto-symbol"
+                                    ))
+                                ),
+                                Tone::Info,
+                            );
+                        }
                     }
-                    msgs.extend(asked);
                 }
                 self.lsp_send(backend, msgs);
                 if let Some(direction) = out.next_problem {
@@ -2819,6 +3768,17 @@ impl Workspace {
             }
             // Still being read.
             None => {}
+        }
+        if !editor_consumed_escape
+            && self.references.is_some()
+            && !self.modal_open()
+            && !self.app_modal_open
+            && self.menu.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.references = None;
+            self.references_focused = false;
+            self.references_symbol = None;
         }
         if chrome::status_bar(
             &mut ui.new_child(egui::UiBuilder::new().max_rect(status)),
@@ -3072,29 +4032,57 @@ pub fn editor_style(ctx: &egui::Context, s: &Settings, focus: bool) -> view::Sty
     }
 }
 
-/// Offered after exiting presentation mode when the user drew annotations or edited notes.
+/// Offered after exiting presentation mode when the user drew annotations, edited notes, or
+/// completed a timed rehearsal (`WF-8`).
 pub struct PostPresentExport {
     pub bytes: std::sync::Arc<Vec<u8>>,
     pub store: crate::pdf::present::PresenterStore,
     pub include_notes: bool,
+    pub rehearsal: Option<crate::pdf::present::RehearsalSummary>,
+}
+
+fn format_rehearsal_secs(secs: u64) -> String {
+    if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 impl Workspace {
     /// "Present full screen": the built PDF, from the page on show.
     /// Speaker notes from `\note{...}` / `% NOTE:` across `\input`/`\include` files are gathered
     /// off-thread via [`Self::load_present_notes`] (`BUG-163`).
+    #[cfg(test)]
     pub fn present(&mut self, ctx: &egui::Context) {
+        self.present_mode(ctx, false);
+    }
+
+    fn present_mode(&mut self, ctx: &egui::Context, open_presenter: bool) {
         match self.pane.view.shown_bytes() {
             Some(bytes) => {
                 let page = self.pane.view.current_page.max(1);
                 let root = std::path::PathBuf::from(&self.info.root);
-                self.presentation = Some(crate::pdf::present::Presentation::with_project(
-                    ctx,
-                    bytes,
-                    page,
-                    Some(root),
-                    None,
-                ));
+                let mut pres = if root.as_os_str().is_empty() {
+                    crate::pdf::present::Presentation::new_with_console(
+                        ctx,
+                        bytes,
+                        page,
+                        open_presenter,
+                    )
+                } else {
+                    let mut p = crate::pdf::present::Presentation::with_project(
+                        ctx,
+                        bytes,
+                        page,
+                        Some(root),
+                        None,
+                    );
+                    p.presenter = open_presenter;
+                    p
+                };
+                pres.presenter = open_presenter;
+                self.presentation = Some(pres);
                 self.pending_present_notes = true;
             }
             None => self.notice(
@@ -3106,7 +4094,15 @@ impl Workspace {
 
     /// Starts presentation mode and immediately kicks off the off-thread speaker-note scan.
     pub(super) fn present_with(&mut self, ctx: &egui::Context, backend: &Backend) {
-        self.present(ctx);
+        self.present_mode(ctx, false);
+        if self.pending_present_notes {
+            self.load_present_notes(backend);
+        }
+    }
+
+    /// Starts presentation mode directly with the Presenter Console window open (`WF-8`).
+    pub(super) fn present_with_console(&mut self, ctx: &egui::Context, backend: &Backend) {
+        self.present_mode(ctx, true);
         if self.pending_present_notes {
             self.load_present_notes(backend);
         }
@@ -3140,10 +4136,8 @@ impl Workspace {
                     .unwrap_or_default()
             },
             |ws, _, notes| {
-                if !notes.is_empty()
-                    && let Some(pres) = &mut ws.presentation
-                {
-                    pres.tex_notes = notes;
+                if let Some(pres) = &mut ws.presentation {
+                    pres.set_tex_notes(notes);
                 }
             },
         );
@@ -3181,56 +4175,142 @@ impl Workspace {
             return;
         };
         let ann = state.store.annotated_slide_count();
+        let has_notes = state.store.has_any_custom_notes();
+        let has_export = ann > 0 || has_notes;
+        let top_slides = state
+            .rehearsal
+            .as_ref()
+            .map(|r| r.top_over_budget(3))
+            .unwrap_or_default();
+        let title = if has_export {
+            "Save annotated PDF?"
+        } else {
+            "Rehearsal summary"
+        };
         let summary = if ann > 0 {
             format!(
                 "You annotated {ann} slide{} during your presentation.",
                 if ann == 1 { "" } else { "s" }
             )
-        } else {
+        } else if has_notes {
             "You updated speaker notes during your presentation.".to_owned()
+        } else if let Some(r) = &state.rehearsal {
+            format!(
+                "Total rehearsal time: {}.",
+                format_rehearsal_secs(r.total_secs)
+            )
+        } else {
+            "Presentation finished.".to_owned()
         };
         let mut save = false;
         let mut dismiss = false;
+        let mut jump_slide: Option<usize> = None;
         let r = widgets::modal_with(
             ctx,
             p,
-            "Save annotated PDF?",
+            title,
             Some(&summary),
             480.0,
             |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
-                widgets::checkbox(
-                    ui,
-                    p,
-                    &mut state.include_notes,
-                    "Include speaker notes below each slide (handout layout)",
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "Your original .tex files are untouched. Annotations and speaker notes stay saved in .lemmata/presenter.json so you can also export later from the command palette.",
+                if !top_slides.is_empty() {
+                    let heading = if state
+                        .rehearsal
+                        .as_ref()
+                        .and_then(|r| r.target_minutes)
+                        .is_some_and(|m| m > 0)
+                    {
+                        "Top over-budget slides"
+                    } else {
+                        "Longest timed slides"
+                    };
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            egui::RichText::new(heading)
+                                .font(FontId::new(12.5, theme::font::sans_600()))
+                                .color(p.ink),
+                        );
+                        for &(page, actual, budget) in &top_slides {
+                            let label = if budget > 0 {
+                                format!(
+                                    "Slide {page} — {} (budget {})",
+                                    format_rehearsal_secs(actual),
+                                    format_rehearsal_secs(budget)
+                                )
+                            } else {
+                                format!("Slide {page} — {}", format_rehearsal_secs(actual))
+                            };
+                            if Button::new(&label)
+                                .kind(Kind::Ghost)
+                                .size(widgets::Size::Sm)
+                                .with_icon(icons::FILE_TEXT)
+                                .show(ui, p)
+                                .on_hover_text("Jump to slide source")
+                                .clicked()
+                            {
+                                jump_slide = Some(page);
+                            }
+                        }
+                    });
+                }
+                if has_export {
+                    widgets::checkbox(
+                        ui,
+                        p,
+                        &mut state.include_notes,
+                        "Include speaker notes below each slide (handout layout)",
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Your original .tex files are untouched. Annotations and speaker notes stay saved in .lemmata/presenter.json so you can also export later from the command palette.",
+                            )
+                            .size(12.5)
+                            .color(p.muted),
                         )
-                        .size(12.5)
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
+                        .wrap(),
+                    );
+                }
             },
             Some(&mut |ui: &mut Ui| {
-                if Button::new("Save PDF…")
+                if has_export {
+                    if Button::new("Save PDF…")
+                        .kind(Kind::Primary)
+                        .with_icon(crate::icons::DOWNLOAD)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if Button::new("Not now").show(ui, p).clicked() {
+                        dismiss = true;
+                    }
+                } else if Button::new("Done")
                     .kind(Kind::Primary)
-                    .with_icon(crate::icons::DOWNLOAD)
                     .show(ui, p)
                     .clicked()
                 {
-                    save = true;
-                }
-                if Button::new("Not now").show(ui, p).clicked() {
                     dismiss = true;
                 }
             }),
         );
-        if save {
+        if let Some(page) = jump_slide {
+            Self::job(
+                backend,
+                move |shell| shell.synctex_backward(page as u32, 72.0, 72.0),
+                |ws, b, res| {
+                    match res {
+                    Ok(Some(hit)) => ws.goto(b, &hit.path, hit.line as usize),
+                    Ok(None) => ws.notice(
+                        "No source location matches that slide. Compile with SyncTeX and try again.",
+                        Tone::Info,
+                    ),
+                    Err(e) => ws.notice(format!("Couldn't jump to slide source: {e}"), Tone::Info),
+                }
+                },
+            );
+        } else if save {
             let include_notes = state.include_notes;
             self.pending_annotated_export = Some((state.bytes, state.store));
             let what = crate::backend::Save::AnnotatedPdf { include_notes };
@@ -4532,6 +5612,91 @@ fn extract_live_preamble(
     None
 }
 
+/// Extracts uncommented `\input{...}`, `\include{...}`, and `\subfile{...}` target names from
+/// TeX source (`WF-1`).
+fn extract_include_targets(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut scanner = lemmata_project::CodeScanner::default();
+    for line in src.lines() {
+        let masked = scanner.mask_line(line);
+        let code = masked.as_ref();
+        for cmd in ["\\input{", "\\include{", "\\subfile{"] {
+            let mut rest = code;
+            while let Some(idx) = rest.find(cmd) {
+                rest = &rest[idx + cmd.len()..];
+                if let Some(end) = rest.find('}') {
+                    let target = rest[..end].trim();
+                    if !target.is_empty() {
+                        let child = if target.ends_with(".tex") {
+                            target.to_owned()
+                        } else {
+                            format!("{target}.tex")
+                        };
+                        out.push(child);
+                    }
+                    rest = &rest[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects the set of project-relative `.tex` files reachable from `main_rel` via
+/// `\input`/`\include`/`\subfile` without traversing outside untrusted projects (`WF-1`).
+fn collect_include_graph_with(
+    root: &std::path::Path,
+    trusted: bool,
+    main_rel: &str,
+    mut open_editor: impl FnMut(&str) -> Option<String>,
+) -> HashSet<String> {
+    fn walk(
+        root: &std::path::Path,
+        trusted: bool,
+        rel: &str,
+        depth: usize,
+        seen: &mut HashSet<String>,
+        open_editor: &mut impl FnMut(&str) -> Option<String>,
+    ) {
+        let rel = rel.trim();
+        if rel.is_empty() || depth > 12 || (!trusted && rel.contains('\\')) {
+            return;
+        }
+        let norm: std::path::PathBuf = std::path::Path::new(rel)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        let key = norm
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if !trusted && lemmata_env::fs::inside_rel(&key).is_none() {
+            return;
+        }
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        let Some(src) = open_editor(&key).or_else(|| {
+            lemmata_env::fs::read_project_text(root, trusted, &norm, lemmata_env::fs::TEXT_LIMIT)
+                .ok()
+        }) else {
+            return;
+        };
+        let parent = key.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        for child in extract_include_targets(&src) {
+            walk(root, trusted, &child, depth + 1, seen, open_editor);
+            if !parent.is_empty() && !child.starts_with('/') {
+                let rel_child = format!("{parent}/{child}");
+                walk(root, trusted, &rel_child, depth + 1, seen, open_editor);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    walk(root, trusted, main_rel, 0, &mut seen, &mut open_editor);
+    seen
+}
+
 /// Expands `\input{...}` / `\include{...}` recursively (cycle-safe), reading disk files through
 /// `lemmata_env::fs::read_project_text` so untrusted projects cannot traverse outside `root` or
 /// follow external symlinks (or trigger Windows UNC lookups).
@@ -5491,6 +6656,438 @@ mod tests {
         assert!(super::has_live_includeonly(
             "\\documentclass{book}\n\\includeonly {ch1}\n\\begin{document}\n\\end{document}\n"
         ));
+    }
+
+    fn mk_nav_workspace(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        eframe::egui::Context,
+        crate::backend::Backend,
+        super::Workspace,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        for (rel, content) in files {
+            let full = proj.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, content).unwrap();
+        }
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.restoring = None;
+        (tmp, ctx, backend, ws)
+    }
+
+    #[test]
+    fn bug165_push_notice_replaces_matching_text_preserving_latest_action_and_timestamp() {
+        let (_tmp, _ctx, _backend, mut ws) = mk_nav_workspace(&[(
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )]);
+        ws.notices.clear();
+
+        let old_time = std::time::Instant::now() - std::time::Duration::from_secs(7);
+        let mut first = super::Notice::new("Pasted as a table.", super::Tone::Info).action(
+            super::NoticeAction::PasteAsText("main.tex".into(), 10, "table1".into(), "raw1".into()),
+        );
+        first.at = old_time;
+        ws.push_notice(first);
+
+        let second = super::Notice::new("Pasted as a table.", super::Tone::Info)
+            .action(super::NoticeAction::PasteAsText(
+                "main.tex".into(),
+                42,
+                "table2".into(),
+                "raw2".into(),
+            ))
+            .also(super::NoticeAction::DraftOff);
+        ws.push_notice(second);
+
+        assert_eq!(ws.notices.len(), 1, "duplicate text must be deduplicated");
+        let kept = &ws.notices[0];
+        assert_eq!(
+            kept.action,
+            Some(super::NoticeAction::PasteAsText(
+                "main.tex".into(),
+                42,
+                "table2".into(),
+                "raw2".into(),
+            )),
+            "BUG-165: newer NoticeAction payload must replace the older one"
+        );
+        assert_eq!(kept.also, Some(super::NoticeAction::DraftOff));
+        assert!(
+            kept.at > old_time,
+            "BUG-165: replacement notice must refresh timestamp"
+        );
+    }
+
+    #[test]
+    fn wf1_offline_definition_tie_breaks_labels_jumps_citations_and_resolves_files() {
+        let main_tex = "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{figs/}}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\input{chapters/inc}\nSee \\ref{dup:active}, \\ref{dup:graph}, \\ref{dup:ambig}, \\cite{knuth84}, \\includegraphics{plot}.\n\\label{dup:active}\n\\end{document}\n";
+        let inc_tex =
+            "\\section{Included}\n\\label{dup:active}\n\\label{dup:graph}\n\\label{dup:ambig}\n";
+        let other_tex = "\\section{Unincluded}\n\\label{dup:graph}\n\\label{dup:ambig}\n";
+        let other2_tex = "\\section{Also Unincluded}\n\\label{dup:ambig}\n";
+        let refs_bib = "% header\n\n@book{knuth84,\n  author = {Knuth, Donald},\n  title = {The TeXbook},\n  year = {1984}\n}\n";
+        let (_tmp, _ctx, backend, mut ws) = mk_nav_workspace(&[
+            ("main.tex", main_tex),
+            ("chapters/inc.tex", inc_tex),
+            ("unused/other.tex", other_tex),
+            ("unused/other2.tex", other2_tex),
+            ("refs.bib", refs_bib),
+            ("figs/plot.png", "png"),
+        ]);
+
+        // Open `main.tex` in memory.
+        let mut ed = super::Editor::new(main_tex, true);
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+        ws.tabs = vec!["main.tex".into()];
+        ws.active = Some("main.tex".into());
+
+        // Line 5 (0-based): `\input{chapters/inc}` -> opens `chapters/inc.tex`.
+        assert!(ws.offline_definition(&backend, "main.tex", 5, 10));
+        assert_eq!(ws.active.as_deref(), Some("chapters/inc.tex"));
+
+        // Back to `main.tex`, line 6 (0-based):
+        ws.active = Some("main.tex".into());
+        let line6 = ws.editors["main.tex"].doc.line(6);
+
+        // 1. Duplicate label `dup:active` exists in `main.tex` AND `chapters/inc.tex` -> active file wins!
+        let col_active = line6.find("dup:active").unwrap() + 2;
+        assert!(ws.offline_definition(&backend, "main.tex", 6, col_active));
+        assert_eq!(ws.active.as_deref(), Some("main.tex"));
+        assert_eq!(ws.editors["main.tex"].cursor_line(), 8);
+
+        // 2. Duplicate label `dup:graph` exists in `chapters/inc.tex` (in include graph) AND `unused/other.tex` -> include graph wins!
+        let col_graph = line6.find("dup:graph").unwrap() + 2;
+        assert!(ws.offline_definition(&backend, "main.tex", 6, col_graph));
+        assert_eq!(ws.active.as_deref(), Some("chapters/inc.tex"));
+        assert_eq!(ws.pending_line.get("chapters/inc.tex").copied(), Some(3));
+
+        // 3. Ambiguous label `dup:ambig` when two unincluded files compete (remove inc's copy) -> opens `self.references` picker!
+        ws.active = Some("main.tex".into());
+        ws.lookups
+            .labels
+            .retain(|l| !(l.label == "dup:ambig" && l.file == "chapters/inc.tex"));
+        let col_ambig = line6.find("dup:ambig").unwrap() + 2;
+        ws.references = None;
+        assert!(ws.offline_definition(&backend, "main.tex", 6, col_ambig));
+        let picker = ws
+            .references
+            .as_ref()
+            .expect("expected disambiguation picker");
+        assert_eq!(picker.len(), 2);
+
+        // 4. Citation `knuth84` jumps directly to `refs.bib` line 3!
+        ws.active = Some("main.tex".into());
+        let col_cite = line6.find("knuth84").unwrap() + 2;
+        assert!(ws.offline_definition(&backend, "main.tex", 6, col_cite));
+        assert_eq!(ws.active.as_deref(), Some("refs.bib"));
+        assert_eq!(ws.pending_line.get("refs.bib").copied(), Some(3));
+
+        // 5. Dirty `.bib` edit shifts `knuth84` to line 6 -> offline F12 jumps to fresh line 6!
+        let shifted_bib = "\n\n\n\n\n@book{knuth84,\n  title = {The TeXbook}\n}\n";
+        let mut bib_ed = super::Editor::new(shifted_bib, false);
+        bib_ed.path = "refs.bib".into();
+        ws.editors.insert("refs.bib".into(), bib_ed);
+        ws.sync_dirty_bib_lookups("refs.bib");
+        ws.active = Some("main.tex".into());
+        assert!(ws.offline_definition(&backend, "main.tex", 6, col_cite));
+        assert_eq!(ws.active.as_deref(), Some("refs.bib"));
+        assert_eq!(ws.editors["refs.bib"].cursor_line(), 6);
+
+        // 6. `\includegraphics{plot}` resolves via `\graphicspath{{figs/}}` to `figs/plot.png`.
+        ws.active = Some("main.tex".into());
+        let col_img = line6.find("plot").unwrap() + 1;
+        assert!(ws.offline_definition(&backend, "main.tex", 6, col_img));
+        assert_eq!(ws.active.as_deref(), Some("figs/plot.png"));
+    }
+
+    #[test]
+    fn wf1_offline_references_finds_uses_across_disk_and_dirty_buffers() {
+        let main_tex = "\\documentclass{article}\n\\begin{document}\n\\label{sec:a}\nSee \\ref{sec:a}.\n\\end{document}\n";
+        let ch1_tex = "Also \\cref{sec:a} here.\n";
+        let (_tmp, _ctx, backend, mut ws) =
+            mk_nav_workspace(&[("main.tex", main_tex), ("ch1.tex", ch1_tex)]);
+        let settings = crate::store::Settings::default();
+
+        // Dirty buffer adds a second `\ref{sec:a}` in `main.tex` before saving.
+        let dirty_main = "\\documentclass{article}\n\\begin{document}\n\\label{sec:a}\nSee \\ref{sec:a} and \\eqref{sec:a}.\n\\end{document}\n";
+        let mut ed = super::Editor::new(dirty_main, true);
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+        ws.buffers.edit("main.tex", std::time::Instant::now(), 1000);
+        ws.active = Some("main.tex".into());
+
+        // Line 3 (0-based): `See \ref{sec:a} and \eqref{sec:a}.`
+        assert!(ws.offline_references(&backend, "main.tex", 3, 10));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.references.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for offline references"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let refs = ws.references.as_ref().unwrap();
+        // 3 in dirty `main.tex` (`\label`, `\ref`, `\eqref`) + 1 in `ch1.tex` (`\cref`).
+        assert_eq!(refs.len(), 4, "{refs:?}");
+        assert!(refs.iter().any(|r| r.0 == "ch1.tex" && r.1 == 1));
+        assert_eq!(
+            ws.references_symbol,
+            Some((lemmata_project::symbols::Kind::Label, "sec:a".into()))
+        );
+    }
+
+    #[test]
+    fn wf1_references_panel_supports_keyboard_navigation_and_rename_button() {
+        use egui_kittest::kittest::Queryable;
+
+        let main_tex = "\\documentclass{article}\n\\label{sec:a}\nline 3\n\\ref{sec:a}\n";
+        let ch1_tex = "ch1 line 1\n\\ref{sec:a}\n";
+        let (_tmp, _ctx, backend, mut ws) =
+            mk_nav_workspace(&[("main.tex", main_tex), ("ch1.tex", ch1_tex)]);
+        let settings = crate::store::Settings::default();
+
+        for (p, t) in [("main.tex", main_tex), ("ch1.tex", ch1_tex)] {
+            let mut ed = super::Editor::new(t, true);
+            ed.path = p.into();
+            ws.editors.insert(p.into(), ed);
+        }
+        ws.tabs = vec!["main.tex".into(), "ch1.tex".into()];
+        ws.active = Some("main.tex".into());
+        ws.references = Some(vec![
+            ("main.tex".into(), 2, 7, "\\label{sec:a}".into()),
+            ("ch1.tex".into(), 2, 5, "\\ref{sec:a}".into()),
+        ]);
+        ws.references_selected = 0;
+        ws.references_focused = true;
+        ws.references_symbol = Some((lemmata_project::symbols::Kind::Label, "sec:a".into()));
+
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 600.0],
+            crate::theme::LIGHT,
+            |ui,
+             (ws, backend, settings): &mut (
+                super::Workspace,
+                crate::backend::Backend,
+                crate::store::Settings,
+            )| {
+                ws.code_column(ui, &crate::theme::LIGHT, settings, backend);
+            },
+            (ws, backend, settings),
+        );
+        h.run_steps(2);
+
+        // ArrowDown selects row 1 (`ch1.tex:2`) and Enter jumps there!
+        h.key_press(eframe::egui::Key::ArrowDown);
+        h.run_steps(2);
+        assert_eq!(h.state().0.references_selected, 1);
+
+        h.key_press(eframe::egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().0.active.as_deref(), Some("ch1.tex"));
+        assert_eq!(h.state().0.editors["ch1.tex"].cursor_line(), 2);
+
+        // Clicking `Rename (F2)` opens the RenameSymbol modal!
+        h.get_by_label("Rename (F2)").click();
+        h.run_steps(2);
+        assert!(h.state().0.rename.is_some());
+    }
+
+    #[test]
+    fn wf1_references_rename_prefills_panel_symbol_and_escape_defers_to_editor_popup() {
+        use egui_kittest::kittest::Queryable;
+
+        let main_tex = "\\documentclass{article}\nPlain text without symbols\n\\cite{knuth84}\n";
+        let (_tmp, _ctx, backend, mut ws) = mk_nav_workspace(&[("main.tex", main_tex)]);
+        let settings = crate::store::Settings::default();
+
+        let mut ed = super::Editor::new(main_tex, true);
+        ed.path = "main.tex".into();
+        // Put cursor at line 1 col 0 (nowhere near `\cite{knuth84}`).
+        ed.goto_line_col(1, 0);
+        ws.editors.insert("main.tex".into(), ed);
+        ws.tabs = vec!["main.tex".into()];
+        ws.active = Some("main.tex".into());
+        ws.references = Some(vec![("main.tex".into(), 3, 0, "\\cite{knuth84}".into())]);
+        ws.references_selected = 0;
+        ws.references_focused = false;
+        ws.references_symbol = Some((lemmata_project::symbols::Kind::Cite, "knuth84".into()));
+
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 600.0],
+            crate::theme::LIGHT,
+            |ui,
+             (ws, backend, settings): &mut (
+                super::Workspace,
+                crate::backend::Backend,
+                crate::store::Settings,
+            )| {
+                ws.code_column(ui, &crate::theme::LIGHT, settings, backend);
+            },
+            (ws, backend, settings),
+        );
+        h.run_steps(2);
+
+        // Clicking `Rename (F2)` while cursor is at line 1 col 0 must still prefill the References
+        // panel symbol (`Cite`, `"knuth84"`), not an empty Label.
+        h.get_by_label("Rename (F2)").click();
+        h.run_steps(2);
+        {
+            let rename = h
+                .state()
+                .0
+                .rename
+                .as_ref()
+                .expect("Rename dialog should open");
+            assert_eq!(rename.kind, lemmata_project::symbols::Kind::Cite);
+            assert_eq!(rename.old, "knuth84");
+            assert_eq!(rename.new, "knuth84");
+        }
+        // Close Rename modal and open the editor Find popup (which focuses the search box) while
+        // the References panel stays open.
+        {
+            let ws = &mut h.state_mut().0;
+            ws.rename = None;
+            ws.editors.get_mut("main.tex").unwrap().search =
+                Some(crate::editor::search::Search::open(None, "", false));
+        }
+        h.run_steps(2);
+
+        // First Escape closes the editor's Find popup while keeping the References panel open.
+        h.key_press(eframe::egui::Key::Escape);
+        h.run_steps(2);
+        assert!(
+            h.state().0.editors["main.tex"].search.is_none(),
+            "first Escape should close the editor Find popup"
+        );
+        assert!(
+            h.state().0.references.is_some(),
+            "first Escape must not close References when an editor popup consumed it"
+        );
+
+        // Second Escape closes the References panel.
+        h.key_press(eframe::egui::Key::Escape);
+        h.run_steps(2);
+        assert!(
+            h.state().0.references.is_none(),
+            "second Escape should close the References panel"
+        );
+    }
+
+    #[test]
+    fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
+        let mut lines = String::from("\\documentclass{article}\n");
+        for i in 2..=40 {
+            lines.push_str(&format!("Line {i} content\n"));
+        }
+        let (_tmp, _ctx, backend, mut ws) =
+            mk_nav_workspace(&[("main.tex", &lines), ("b.tex", "B1\nB2\nB3\n")]);
+
+        let mut ed_a = super::Editor::new(&lines, true);
+        ed_a.path = "main.tex".into();
+        let mut ed_b = super::Editor::new("B1\nB2\nB3\n", true);
+        ed_b.path = "b.tex".into();
+        ws.editors.insert("main.tex".into(), ed_a);
+        ws.editors.insert("b.tex".into(), ed_b);
+        ws.tabs = vec!["main.tex".into(), "b.tex".into()];
+        ws.active = Some("main.tex".into());
+
+        // Start at main.tex line 10, col 5 -> goto_col to b.tex line 2 -> records main.tex:10:5.
+        ws.editors.get_mut("main.tex").unwrap().goto_line_col(10, 5);
+        ws.goto_col(&backend, "b.tex", 2, 1);
+        assert_eq!(ws.active.as_deref(), Some("b.tex"));
+        assert_eq!(ws.nav_history.back_len(), 1);
+
+        // Insert 3 new lines at the TOP of `main.tex` via `Doc::apply` (pushes to `Doc::journal`)
+        // AND flush through `editor::view::flush_journal` to verify `nav_journal` preserves edits!
+        {
+            let ed = ws.editors.get_mut("main.tex").unwrap();
+            let cs =
+                crate::editor::buffer::ChangeSet::new(vec![crate::editor::buffer::Change::insert(
+                    0,
+                    "New1\nNew2\nNew3\n",
+                )]);
+            let sel = ed.doc.selection.clone();
+            ed.doc
+                .apply(cs, sel, crate::editor::buffer::EditKind::Input);
+            crate::editor::view::flush_journal(ed);
+        }
+
+        // Navigating back maps the stored offset/line/col cleanly from line 10 -> line 13, col 5!
+        assert!(ws.nav_back(&backend));
+        assert_eq!(ws.active.as_deref(), Some("main.tex"));
+        assert_eq!(ws.editors["main.tex"].cursor_line(), 13);
+        assert_eq!(ws.editors["main.tex"].cursor_col(), 6); // 1-based col == 0-based 5 + 1
+        assert_eq!(ws.nav_history.forward_len(), 1);
+
+        // Navigating forward returns to `b.tex` line 2, col 1.
+        assert!(ws.nav_forward(&backend));
+        assert_eq!(ws.active.as_deref(), Some("b.tex"));
+        assert_eq!(ws.editors["b.tex"].cursor_line(), 2);
+
+        // Cap enforcement: recording 120 distinct locations caps `back` at 100.
+        let mut hist = super::NavHistory::default();
+        for i in 1..=120 {
+            hist.record(super::NavLoc {
+                file: "main.tex".into(),
+                line: i,
+                col: 0,
+                offset: i * 10,
+            });
+        }
+        assert_eq!(hist.back_len(), 100);
+        // Oldest retained entry should be line 21 (1..=20 evicted).
+        let mut popped = Vec::new();
+        while let Some(loc) = hist.go_back(None) {
+            popped.push(loc.line);
+        }
+        assert_eq!(popped.first().copied(), Some(120));
+        assert_eq!(popped.last().copied(), Some(21));
+
+        // Recent files cap (20) & recent commands cap (15) & recent projects mirror.
+        for i in 0..25 {
+            ws.record_recent_file(&format!("f{i}.tex"));
+        }
+        assert_eq!(ws.recent_files.len(), 20);
+        assert_eq!(ws.recent_files.front().map(String::as_str), Some("f24.tex"));
+
+        for i in 0..20 {
+            ws.record_recent_command(&format!("cmd-{i}"));
+        }
+        assert_eq!(ws.recent_commands.len(), 15);
+        assert_eq!(
+            ws.recent_commands.front().map(String::as_str),
+            Some("cmd-19")
+        );
+
+        let rec = vec![crate::store::Recent {
+            path: "/tmp/proj-a".into(),
+            last_opened: 1234.0,
+        }];
+        ws.set_recent_projects(&rec);
+        assert_eq!(ws.recent_projects, rec);
     }
 }
 

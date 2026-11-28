@@ -40,7 +40,11 @@ impl Fit {
         match v {
             serde_json::Value::String(s) if s == "width" => Some(Fit::Width),
             serde_json::Value::String(s) if s == "page" => Some(Fit::Page),
-            v => v.as_f64().map(|z| Fit::Zoom(z as f32)),
+            v => v
+                .as_f64()
+                .map(|z| z as f32)
+                .filter(|z| z.is_finite() && *z > 0.0)
+                .map(|z| Fit::Zoom(z.clamp(0.25, 4.0))),
         }
     }
 }
@@ -135,12 +139,35 @@ pub fn is_link_to_open(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")
 }
 
+/// Maximum entries kept in 2D PDF navigation history (`WF-6`).
+const NAV_HISTORY_CAP: usize = 50;
+/// Minimum 2D scroll distance (px) required before recording a navigation history entry (`WF-6`).
+const NAV_DEDUPE_PX: f32 = 4.0;
+/// Tooltip shown on disabled SyncTeX context menu items when `.synctex.gz` is absent (`WF-7`).
+pub const SYNCTEX_UNAVAILABLE_TOOLTIP: &str = "Build with SyncTeX to jump or comment from PDF";
+
+#[derive(Clone, Copy, Debug)]
+struct PdfContextMenu {
+    pos: egui::Pos2,
+    /// Page (1-based) and PDF-point coordinates under the right-click, if over a page.
+    page_point: Option<(usize, f32, f32)>,
+}
+
 /// What happened in the view that the pane acts on.
 #[derive(Debug)]
 pub enum Event {
     /// A double-click or Ctrl/Cmd-click: page (1-based) and point in PDF points from the top-left.
     SourceClick(usize, f32, f32),
+    /// Right-click "Add review comment…" on a PDF page (`WF-7`).
+    CommentAt {
+        page: usize,
+        x: f32,
+        y: f32,
+        quote: String,
+    },
     OpenUrl(String),
+    /// `Mod+L` while PDF view is focused: focus the toolbar page number input (`WF-6`).
+    FocusPageInput,
 }
 
 pub struct PdfView {
@@ -187,6 +214,9 @@ pub struct PdfView {
     client: Vec2,
     scroll_x: f32,
     scroll_y: f32,
+    /// 2D scroll history for PDF link/outline/SyncTeX/page jumps (`WF-6`).
+    nav_back: Vec<Vec2>,
+    nav_forward: Vec<Vec2>,
     /// Document anchor to keep stationary across a `set_fit` change or PDF reload.
     pending_anchor: Option<Anchor>,
     /// Applied on the next frame: an exact offset, or a smooth 2D scroll.
@@ -206,13 +236,21 @@ pub struct PdfView {
     /// 1-based, 0 when there is none.
     pub match_index: usize,
     searching: bool,
+    /// Jump to the first search match as soon as async decoration delivers hits (`BUG-089`).
+    pending_search_jump: bool,
     /// Where a text selection started and ended, each as (page, glyph); it can run over pages.
     selection: Option<((usize, usize), (usize, usize))>,
-    /// Right-click context menu anchor over the PDF.
-    context_menu: Option<egui::Pos2>,
+    /// Right-click context menu state over the PDF.
+    context_menu: Option<PdfContextMenu>,
     /// Ctrl+C waits for the text layers of selected pages that weren't loaded yet.
     copy_waiting: bool,
     png_wanted: bool,
+    /// Whether `.synctex.gz` is available for inverse SyncTeX jump/comment (`WF-7`).
+    has_synctex: bool,
+    /// Disabled by `Pane` while a modal, sheet, or toolbar menu is open above the PDF (`WF-6`).
+    pub allow_shortcuts: bool,
+    /// The egui widget id of the interactive PDF canvas, used to gate keyboard reading controls.
+    canvas_id: Option<egui::Id>,
     /// The pages have keyboard focus (Ctrl+F searches the PDF, Ctrl+C copies the selection).
     pub focused: bool,
     pub png: Option<Vec<u8>>,
@@ -264,6 +302,8 @@ impl PdfView {
             client: Vec2::ZERO,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             pending_anchor: None,
             jump: None,
             smooth_scroll: None,
@@ -276,10 +316,14 @@ impl PdfView {
             hits: Vec::new(),
             match_index: 0,
             searching: false,
+            pending_search_jump: false,
             selection: None,
             context_menu: None,
             copy_waiting: false,
             png_wanted: false,
+            has_synctex: true,
+            allow_shortcuts: true,
+            canvas_id: None,
             focused: false,
             png: None,
             id,
@@ -288,6 +332,109 @@ impl PdfView {
 
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn set_has_synctex(&mut self, has: bool) {
+        self.has_synctex = has;
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.searching
+    }
+
+    pub(super) fn shown_doc(&self) -> u64 {
+        self.shown
+    }
+
+    pub(super) fn ctx_frame(&self) -> u64 {
+        self.ctx.cumulative_frame_nr()
+    }
+
+    pub(super) fn pointer_in_rect(&self, rect: Rect) -> bool {
+        self.ctx
+            .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+            .is_some_and(|pos| rect.contains(pos))
+    }
+
+    pub(super) fn has_context_menu(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.copy_waiting = false;
+    }
+
+    /// The logical 2D scroll origin, accounting for an in-flight jump or smooth scroll.
+    fn current_nav_origin(&self) -> Vec2 {
+        match self.jump {
+            Some(Jump::Offset(o) | Jump::Smooth(o)) => o,
+            None => match self.smooth_scroll {
+                Some((_, _, _, to)) => to,
+                None => vec2(self.scroll_x, self.scroll_y),
+            },
+        }
+    }
+
+    fn push_nav_history(&mut self, from: Vec2, to: Vec2) {
+        if !from.x.is_finite() || !from.y.is_finite() || !to.x.is_finite() || !to.y.is_finite() {
+            return;
+        }
+        let target = if self.content.y > 0.0 {
+            let max = (self.content - self.client).max(Vec2::ZERO);
+            vec2(to.x.clamp(0.0, max.x), to.y.clamp(0.0, max.y))
+        } else {
+            to.max(Vec2::ZERO)
+        };
+        if (target - from).length() < NAV_DEDUPE_PX {
+            return;
+        }
+        self.nav_forward.clear();
+        if self
+            .nav_back
+            .last()
+            .is_some_and(|&last| (last - from).length() < NAV_DEDUPE_PX)
+        {
+            return;
+        }
+        if self.nav_back.len() >= NAV_HISTORY_CAP {
+            self.nav_back.remove(0);
+        }
+        self.nav_back.push(from);
+    }
+
+    pub fn can_nav_back(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    pub fn can_nav_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn nav_back(&mut self) -> bool {
+        let Some(target) = self.nav_back.pop() else {
+            return false;
+        };
+        let cur = self.current_nav_origin();
+        if self.nav_forward.len() >= NAV_HISTORY_CAP {
+            self.nav_forward.remove(0);
+        }
+        self.nav_forward.push(cur);
+        self.jump = Some(Jump::Smooth(target));
+        true
+    }
+
+    pub fn nav_forward(&mut self) -> bool {
+        let Some(target) = self.nav_forward.pop() else {
+            return false;
+        };
+        let cur = self.current_nav_origin();
+        if self.nav_back.len() >= NAV_HISTORY_CAP {
+            self.nav_back.remove(0);
+        }
+        self.nav_back.push(cur);
+        self.jump = Some(Jump::Smooth(target));
+        true
     }
 
     fn engine(&mut self) -> &mut Engine {
@@ -450,8 +597,8 @@ impl PdfView {
                             self.deco.clear();
                             self.search_text.clear();
                             self.decorating.clear();
-                            self.selection = None;
-                            self.copy_waiting = false;
+                            self.clear_selection();
+                            self.pending_search_jump = false;
                             if self.png_wanted {
                                 self.engine
                                     .as_ref()
@@ -525,8 +672,18 @@ impl PdfView {
                         self.search_text
                             .insert(page, folded_search_text(&text, map));
                         self.find_page(page);
+                        if self.pending_search_jump && !self.hits.is_empty() {
+                            self.pending_search_jump = false;
+                            let first = self
+                                .hits
+                                .iter()
+                                .position(|h| h.page + 1 >= self.current_page)
+                                .unwrap_or(0);
+                            self.step_to(first);
+                        }
                         if self.decorating.is_empty() {
                             self.searching = false;
+                            self.pending_search_jump = false;
                         }
                     }
                 }
@@ -723,7 +880,8 @@ impl PdfView {
             self.pending_anchor = None;
         }
         self.fit = match fit {
-            Fit::Zoom(z) => Fit::Zoom(z.clamp(0.25, 4.0)),
+            Fit::Zoom(z) if z.is_finite() => Fit::Zoom(z.clamp(0.25, 4.0)),
+            Fit::Zoom(_) => self.fit,
             f => f,
         };
     }
@@ -751,7 +909,10 @@ impl PdfView {
 
     pub fn goto_page(&mut self, n: usize) {
         if let Some(r) = self.rects.get(n.clamp(1, self.pages.len().max(1)) - 1) {
-            self.jump = Some(Jump::Smooth(vec2(self.scroll_x, r.top() - 12.0)));
+            let from = self.current_nav_origin();
+            let target = vec2(from.x, (r.top() - 12.0).max(0.0));
+            self.push_nav_history(from, target);
+            self.jump = Some(Jump::Smooth(target));
         }
     }
 
@@ -761,10 +922,10 @@ impl PdfView {
                 let (Some(r), Some(s)) = (self.rects.get(*index), self.scales.get(*index)) else {
                     return None;
                 };
-                self.jump = Some(Jump::Smooth(vec2(
-                    self.scroll_x,
-                    r.top() + top.unwrap_or(0.0) * s - 16.0,
-                )));
+                let from = self.current_nav_origin();
+                let target = vec2(from.x, (r.top() + top.unwrap_or(0.0) * s - 16.0).max(0.0));
+                self.push_nav_history(from, target);
+                self.jump = Some(Jump::Smooth(target));
                 None
             }
             Target::Url(u) => Some(u.clone()),
@@ -778,10 +939,17 @@ impl PdfView {
 
     pub fn set_position(&mut self, v: &serde_json::Value) {
         if let Some(f) = v.get("fit").and_then(Fit::from_json) {
-            self.fit = f;
+            self.fit = match f {
+                Fit::Zoom(z) if z.is_finite() => Fit::Zoom(z.clamp(0.25, 4.0)),
+                Fit::Zoom(_) => self.fit,
+                other => other,
+            };
         }
         if let Some(s) = v.get("scroll").and_then(|s| s.as_f64()) {
-            self.pending_ratio = Some((0.0, s as f32));
+            let s = s as f32;
+            if s.is_finite() {
+                self.pending_ratio = Some((0.0, s.clamp(0.0, 1.0)));
+            }
         }
     }
 
@@ -853,6 +1021,8 @@ impl PdfView {
             },
         ));
         if let Some(target) = target {
+            let from = self.current_nav_origin();
+            self.push_nav_history(from, target);
             self.jump = Some(Jump::Smooth(target));
             self.pending_box = false;
         } else {
@@ -882,9 +1052,20 @@ impl PdfView {
         self.query = query.to_owned();
         self.hits.clear();
         self.match_index = 0;
+        self.pending_search_jump = false;
         if query.trim().is_empty() || self.shown == 0 {
             self.searching = false;
             return;
+        }
+        // BUG-089: index already-decorated pages synchronously so they search immediately without
+        // dispatching redundant `Job::Decorate` work to hayro.
+        for n in 0..self.pages.len() {
+            if !self.search_text.contains_key(&n)
+                && let Some((glyphs, _)) = self.deco.get(&n)
+            {
+                let (text, map) = page_text(glyphs);
+                self.search_text.insert(n, folded_search_text(&text, map));
+            }
         }
         let mut missing: Vec<usize> = (0..self.pages.len())
             .filter(|n| !self.search_text.contains_key(n) && self.decorating.insert(*n))
@@ -899,10 +1080,14 @@ impl PdfView {
                 .send(Job::Decorate {
                     doc: self.shown,
                     page: n,
+                    epoch: None,
                 });
         }
         self.searching = !self.decorating.is_empty();
         self.find(query, jump);
+        if jump && self.hits.is_empty() && self.searching {
+            self.pending_search_jump = true;
+        }
     }
 
     fn find(&mut self, _query: &str, jump: bool) {
@@ -1014,6 +1199,33 @@ impl PdfView {
         self.hits.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_loaded_for_test(&mut self, pages: usize) {
+        self.engine = Some(Engine::new(self.ctx.clone()));
+        self.pages = vec![vec2(600.0, 800.0); pages];
+        self.shown = 1;
+        self.sent = 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn deliver_test_decoration(&mut self, page: usize, text: &str) {
+        let glyph = Glyph {
+            text: text.into(),
+            rect: Rect::from_min_size(pos2(20.0, 20.0), vec2(40.0, 12.0)),
+        };
+        self.engine
+            .as_ref()
+            .unwrap()
+            .done_sender()
+            .send(Done::Decorated {
+                doc: self.shown,
+                page,
+                glyphs: vec![glyph],
+                links: Vec::new(),
+            })
+            .unwrap();
+    }
+
     fn step_to(&mut self, index: usize) {
         if self.hits.is_empty() {
             return;
@@ -1027,6 +1239,7 @@ impl PdfView {
     }
 
     pub fn search_step(&mut self, dir: isize) {
+        self.pending_search_jump = false;
         let n = self.hits.len() as isize;
         if n > 0 {
             self.step_to((self.match_index as isize - 1 + dir).rem_euclid(n) as usize);
@@ -1039,6 +1252,7 @@ impl PdfView {
         self.search_text.clear();
         self.match_index = 0;
         self.searching = false;
+        self.pending_search_jump = false;
     }
 
     // ---- Drawing --------------------------------------------------------
@@ -1128,6 +1342,18 @@ impl PdfView {
             self.client = client;
         }
         self.relayout();
+        let mut keyboard_event = None;
+        let canvas_has_focus = self
+            .canvas_id
+            .is_some_and(|cid| ctx.memory(|m| m.has_focus(cid)));
+        if self.allow_shortcuts
+            && canvas_has_focus
+            && self.context_menu.is_none()
+            && !self.pages.is_empty()
+        {
+            self.handle_keyboard_nav(&ctx, &mut keyboard_event);
+            self.relayout();
+        }
         if let Some(n) = self.pending_page.take()
             && let Some(r) = self.rects.get(n.saturating_sub(1))
         {
@@ -1238,6 +1464,7 @@ impl PdfView {
             self.asked.retain(|(_, thumb)| *thumb);
         }
         let mut epoch = self.engine().epoch.load(Ordering::Relaxed);
+        let mut deco_epoch = self.engine().deco_epoch.load(Ordering::Relaxed);
 
         let mut exact: Option<Vec2> = None;
         let mut smooth_pos: Option<Vec2> = None;
@@ -1309,7 +1536,8 @@ impl PdfView {
             ui.spacing_mut().scroll.kinetic.rubber_band = false;
             ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
         }
-        let mut event = None;
+        let mut event = keyboard_event;
+        let mut viewport_origin = area.min;
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(area)
@@ -1317,6 +1545,7 @@ impl PdfView {
         );
         let out = scroll.show_viewport(&mut body_ui, |ui, viewport| {
             let origin = ui.max_rect().min;
+            viewport_origin = origin;
             let (resp_rect, resp) = ui.allocate_exact_size(self.content, Sense::click_and_drag());
             let _ = resp_rect;
             let near = viewport.expand2(vec2(0.0, viewport.height() * 0.5));
@@ -1344,6 +1573,14 @@ impl PdfView {
                 epoch = self.engine().epoch.fetch_add(1, Ordering::Relaxed) + 1;
                 self.asked.retain(|(_, thumb)| *thumb);
             }
+            // BUG-175: cancel stale off-screen non-search decorate jobs during fast scrolling.
+            if self.query.is_empty()
+                && !self.copy_waiting
+                && self.decorating.iter().any(|&page| !range.contains(&page))
+            {
+                deco_epoch = self.engine().deco_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                self.decorating.clear();
+            }
             for i in range {
                 #[cfg(test)]
                 PDF_PAGE_VISITS.fetch_add(1, Ordering::Relaxed);
@@ -1361,13 +1598,16 @@ impl PdfView {
             }
             for &i in on_screen.iter().chain(&around) {
                 if !self.deco.contains_key(&i) && self.decorating.insert(i) {
-                    self.engine
-                        .as_ref()
-                        .expect("a PDF is loaded")
-                        .send(Job::Decorate {
-                            doc: self.shown,
-                            page: i,
-                        });
+                    let engine = self.engine.as_ref().expect("a PDF is loaded");
+                    let job_epoch = self
+                        .query
+                        .is_empty()
+                        .then(|| (engine.deco_epoch.clone(), deco_epoch));
+                    engine.send(Job::Decorate {
+                        doc: self.shown,
+                        page: i,
+                        epoch: job_epoch,
+                    });
                 }
             }
             let painter = ui.painter();
@@ -1432,49 +1672,28 @@ impl PdfView {
             }
         }
         let resp = out.inner;
+        self.canvas_id = Some(resp.id);
         self.focused = resp.has_focus();
         if resp.has_focus()
             && self.selection.is_some()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.selection = None;
+            self.clear_selection();
             self.context_menu = None;
         }
         if resp.secondary_clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             resp.request_focus();
-            self.context_menu = Some(pos);
+            let c = pos - viewport_origin.to_vec2();
+            let page_point = self.rects.iter().position(|r| r.contains(c)).map(|i| {
+                let pt = (c - self.rects[i].min) / self.scales[i];
+                (i + 1, pt.x, pt.y)
+            });
+            self.context_menu = Some(PdfContextMenu { pos, page_point });
         }
-        if let Some(at) = self.context_menu {
-            let has_sel = self.selection.is_some();
-            let items = [
-                crate::widgets::MenuItem::new(crate::icons::COPY, "Copy").enabled(has_sel),
-                crate::widgets::MenuItem::plain("Select all").enabled(!self.pages.is_empty()),
-            ];
-            let anchor = Rect::from_min_size(at, Vec2::ZERO);
-            match crate::widgets::drop_menu(
-                &ctx,
-                p,
-                self.id.with("pdf-context-menu"),
-                anchor,
-                false,
-                &items,
-            ) {
-                crate::widgets::MenuResult::Open => {}
-                crate::widgets::MenuResult::Closed => self.context_menu = None,
-                crate::widgets::MenuResult::Clicked(0) => {
-                    self.context_menu = None;
-                    if has_sel {
-                        self.copy_waiting = true;
-                    }
-                }
-                crate::widgets::MenuResult::Clicked(1) => {
-                    self.context_menu = None;
-                    self.select_all();
-                }
-                crate::widgets::MenuResult::Clicked(_) => self.context_menu = None,
-            }
+        if let Some(menu) = self.context_menu {
+            self.show_context_menu(&ctx, p, menu, &mut event);
         }
         if resp.has_focus()
             && !self.pages.is_empty()
@@ -1488,9 +1707,13 @@ impl PdfView {
         {
             self.copy_waiting = true;
         }
-        if self.copy_waiting && !self.ask_selected_layers() {
-            self.copy_waiting = false;
-            ctx.copy_text(self.selected_text());
+        if self.copy_waiting {
+            if self.selection.is_none() {
+                self.copy_waiting = false;
+            } else if !self.ask_selected_layers() {
+                self.copy_waiting = false;
+                ctx.copy_text(self.selected_text());
+            }
         }
         if self.highlight.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -1552,6 +1775,7 @@ impl PdfView {
         // Selecting text: a drag that starts on a glyph, and runs on over the pages after it.
         if resp.drag_started() {
             self.selection = None;
+            self.copy_waiting = false;
             if let Some((i, pt)) = resp.interact_pointer_pos().and_then(at)
                 && let Some(g) = self.glyph_near(i, pt)
             {
@@ -1687,18 +1911,350 @@ impl PdfView {
             || (resp.clicked() && ui.input(|i| i.modifiers.command) && over_link.is_none());
         if sync {
             self.selection = None;
+            self.copy_waiting = false;
             if let Some((i, pt)) = resp.interact_pointer_pos().and_then(at) {
                 *event = Some(Event::SourceClick(i + 1, pt.x, pt.y));
             }
         } else if resp.clicked() {
             resp.request_focus();
             self.selection = None;
+            self.copy_waiting = false;
             if let Some(t) = over_link
                 && let Some(url) = self.goto_target(&t)
                 && is_link_to_open(&url)
             {
                 *event = Some(Event::OpenUrl(url));
             }
+        }
+    }
+
+    /// Gated keyboard reading controls when the PDF canvas has focus (`WF-6`).
+    fn handle_keyboard_nav(&mut self, ctx: &egui::Context, event: &mut Option<Event>) {
+        let step_page = (self.client.y * 0.9).max(120.0);
+        const LINE_STEP: f32 = 80.0;
+        enum KeyNav {
+            PageDown,
+            PageUp,
+            ScrollDown,
+            ScrollUp,
+            Home,
+            End,
+            ZoomIn,
+            ZoomOut,
+            ZoomReset,
+            FocusPage,
+        }
+        let act = ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+                || i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Equals,
+                )
+            {
+                Some(KeyNav::ZoomIn)
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus) {
+                Some(KeyNav::ZoomOut)
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0) {
+                Some(KeyNav::ZoomReset)
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::L) {
+                Some(KeyNav::FocusPage)
+            } else if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Space)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
+            {
+                Some(KeyNav::PageUp)
+            } else if !i.modifiers.shift
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            {
+                Some(KeyNav::PageDown)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                Some(KeyNav::ScrollDown)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                Some(KeyNav::ScrollUp)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                Some(KeyNav::Home)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                Some(KeyNav::End)
+            } else {
+                None
+            }
+        });
+        let Some(act) = act else { return };
+        let max_y = (self.content.y - self.client.y).max(0.0);
+        let cur = self.current_nav_origin();
+        match act {
+            KeyNav::PageDown => {
+                if self.fit == Fit::Page {
+                    let next = (self.current_page + 1).min(self.pages.len());
+                    if let Some(r) = self.rects.get(next.saturating_sub(1)) {
+                        self.jump = Some(Jump::Smooth(vec2(cur.x, (r.top() - 12.0).max(0.0))));
+                    }
+                } else {
+                    self.jump = Some(Jump::Smooth(vec2(cur.x, (cur.y + step_page).min(max_y))));
+                }
+            }
+            KeyNav::PageUp => {
+                if self.fit == Fit::Page {
+                    let prev = self.current_page.saturating_sub(1).max(1);
+                    if let Some(r) = self.rects.get(prev.saturating_sub(1)) {
+                        self.jump = Some(Jump::Smooth(vec2(cur.x, (r.top() - 12.0).max(0.0))));
+                    }
+                } else {
+                    self.jump = Some(Jump::Smooth(vec2(cur.x, (cur.y - step_page).max(0.0))));
+                }
+            }
+            KeyNav::ScrollDown => {
+                self.jump = Some(Jump::Smooth(vec2(cur.x, (cur.y + LINE_STEP).min(max_y))));
+            }
+            KeyNav::ScrollUp => {
+                self.jump = Some(Jump::Smooth(vec2(cur.x, (cur.y - LINE_STEP).max(0.0))));
+            }
+            KeyNav::Home => self.goto_page(1),
+            KeyNav::End => self.goto_page(self.pages.len()),
+            KeyNav::ZoomIn => self.zoom_by(1.15),
+            KeyNav::ZoomOut => self.zoom_by(1.0 / 1.15),
+            KeyNav::ZoomReset => self.set_fit(Fit::Width),
+            KeyNav::FocusPage => *event = Some(Event::FocusPageInput),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Right-click context menu over the PDF with SyncTeX jump/review-comment items (`WF-7`).
+    fn show_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        menu: PdfContextMenu,
+        event: &mut Option<Event>,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Act {
+            JumpToSource,
+            AddComment,
+            Copy,
+            SelectAll,
+        }
+        enum Row<'a> {
+            Item {
+                icon: Option<crate::icons::Icon>,
+                label: &'a str,
+                enabled: bool,
+                disabled_tooltip: Option<&'a str>,
+                act: Act,
+            },
+            Separator,
+        }
+        let has_sel = self.selection.is_some();
+        let mut rows: Vec<Row<'static>> = Vec::with_capacity(5);
+        if menu.page_point.is_some() {
+            let tip = (!self.has_synctex).then_some(SYNCTEX_UNAVAILABLE_TOOLTIP);
+            rows.push(Row::Item {
+                icon: Some(crate::icons::LOCATE),
+                label: "Jump to source",
+                enabled: self.has_synctex,
+                disabled_tooltip: tip,
+                act: Act::JumpToSource,
+            });
+            rows.push(Row::Item {
+                icon: Some(crate::icons::MESSAGE_SQUARE_PLUS),
+                label: "Add review comment…",
+                enabled: self.has_synctex,
+                disabled_tooltip: tip,
+                act: Act::AddComment,
+            });
+            rows.push(Row::Separator);
+        }
+        rows.push(Row::Item {
+            icon: Some(crate::icons::COPY),
+            label: "Copy",
+            enabled: has_sel,
+            disabled_tooltip: None,
+            act: Act::Copy,
+        });
+        rows.push(Row::Item {
+            icon: None,
+            label: "Select all",
+            enabled: !self.pages.is_empty(),
+            disabled_tooltip: None,
+            act: Act::SelectAll,
+        });
+
+        let id = self.id.with("pdf-context-menu");
+        let screen = ctx.content_rect();
+        let size_id = id.with("size");
+        let content_h: f32 = rows
+            .iter()
+            .map(|r| match r {
+                Row::Separator => 11.0,
+                Row::Item { .. } => 32.0,
+            })
+            .sum();
+        let size: Vec2 = ctx
+            .data(|d| d.get_temp(size_id))
+            .unwrap_or(vec2(220.0, content_h + 12.0));
+        let pos = pos2(
+            menu.pos.x.clamp(
+                screen.left() + 8.0,
+                (screen.right() - size.x - 8.0).max(screen.left() + 8.0),
+            ),
+            (menu.pos.y + 4.0).clamp(
+                screen.top() + 8.0,
+                (screen.bottom() - size.y - 8.0).max(screen.top() + 8.0),
+            ),
+        );
+        let seen_id = id.with("seen");
+        let frame = ctx.cumulative_frame_nr();
+        let seen: Option<u64> = ctx.data(|d| d.get_temp(seen_id));
+        let first = seen.is_none_or(|f| frame > f + 1);
+        ctx.data_mut(|d| d.insert_temp(seen_id, frame));
+
+        let font = egui::FontId::proportional(13.0);
+        let mut clicked: Option<Act> = None;
+        let area = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .constrain_to(screen.shrink(4.0))
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(crate::theme::R_LG)
+                    .shadow(p.shadow)
+                    .inner_margin(5)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.ctx().accesskit_node_builder(ui.scope_id(), |n| {
+                            n.set_role(egui::Role::Menu)
+                        });
+                        let lead = 25.0;
+                        let row_w = rows
+                            .iter()
+                            .map(|r| match r {
+                                Row::Item { label, .. } => {
+                                    let lw = ui.fonts_mut(|f| {
+                                        f.layout_no_wrap((*label).into(), font.clone(), p.ink)
+                                            .size()
+                                            .x
+                                    });
+                                    20.0 + lead + lw
+                                }
+                                Row::Separator => 0.0,
+                            })
+                            .fold(190.0f32, f32::max)
+                            .min((screen.width() - 32.0).max(160.0));
+                        for row in &rows {
+                            match row {
+                                Row::Separator => {
+                                    ui.add_space(5.0);
+                                    let y = ui.cursor().top();
+                                    ui.painter().hline(
+                                        (ui.max_rect().left() + 2.0)
+                                            ..=(ui.max_rect().left() + row_w - 2.0),
+                                        y,
+                                        Stroke::new(1.0, p.border),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                Row::Item {
+                                    icon,
+                                    label,
+                                    enabled,
+                                    disabled_tooltip,
+                                    act,
+                                } => {
+                                    let sense = if *enabled {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    };
+                                    let (rect, r) =
+                                        ui.allocate_exact_size(vec2(row_w, 32.0), sense);
+                                    r.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::MenuItem,
+                                            *enabled,
+                                            *label,
+                                        )
+                                    });
+                                    if *enabled && (r.hovered() || r.has_focus()) {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(crate::theme::R_SM),
+                                            p.surface_3,
+                                        );
+                                    }
+                                    let alpha = if *enabled { 1.0 } else { 0.5 };
+                                    let ink = p.ink.gamma_multiply(alpha);
+                                    let icon_ink = p.muted.gamma_multiply(alpha);
+                                    let x = rect.left() + 10.0;
+                                    if let Some(ic) = icon {
+                                        crate::icons::paint(
+                                            ui.painter(),
+                                            Rect::from_min_size(
+                                                pos2(x, rect.center().y - 7.5),
+                                                Vec2::splat(15.0),
+                                            ),
+                                            ic,
+                                            icon_ink,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        pos2(x + lead, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        *label,
+                                        font.clone(),
+                                        ink,
+                                    );
+                                    let r = if !enabled && let Some(tip) = disabled_tooltip {
+                                        r.on_hover_text(*tip)
+                                    } else if *enabled {
+                                        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    } else {
+                                        r
+                                    };
+                                    if *enabled && r.clicked() {
+                                        clicked = Some(*act);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+        ctx.data_mut(|d| d.insert_temp(size_id, area.response.rect.size()));
+        if let Some(act) = clicked {
+            self.context_menu = None;
+            match act {
+                Act::JumpToSource => {
+                    if let Some((page, x, y)) = menu.page_point {
+                        *event = Some(Event::SourceClick(page, x, y));
+                    }
+                }
+                Act::AddComment => {
+                    if let Some((page, x, y)) = menu.page_point {
+                        let quote = self.selected_text().trim().to_owned();
+                        *event = Some(Event::CommentAt { page, x, y, quote });
+                    }
+                }
+                Act::Copy => {
+                    if has_sel {
+                        self.copy_waiting = true;
+                    }
+                }
+                Act::SelectAll => self.select_all(),
+            }
+            return;
+        }
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let outside = !first
+            && ctx.input(|i| {
+                (i.pointer.primary_clicked() || i.pointer.secondary_clicked())
+                    && i.pointer
+                        .interact_pos()
+                        .is_none_or(|pt| !area.response.rect.contains(pt))
+            });
+        if esc || outside {
+            self.context_menu = None;
         }
     }
 
@@ -1745,6 +2301,7 @@ impl PdfView {
                 engine.send(Job::Decorate {
                     doc: self.shown,
                     page,
+                    epoch: None,
                 });
             }
         }
@@ -1773,7 +2330,7 @@ impl PdfView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     #[cfg(target_os = "linux")]
     fn pdf_threads() -> usize {
@@ -1965,7 +2522,9 @@ mod tests {
         assert_eq!(PDF_PAGE_TEXT_CALLS.with(|c| c.load(Ordering::Relaxed)), 0);
         assert!(view.search_text.is_empty());
         view.search("hit", false);
+        assert_eq!(view.hits.len(), 1);
         view.clear_search();
+        PDF_PAGE_TEXT_CALLS.with(|c| c.store(0, Ordering::Relaxed));
         decorate(&mut view, 1, 0, "hit");
         view.receive(&ctx);
         assert_eq!(PDF_PAGE_TEXT_CALLS.with(|c| c.load(Ordering::Relaxed)), 0);
@@ -2033,6 +2592,7 @@ mod tests {
         );
 
         view.clear_search();
+        view.clear_textures();
         view.search("hit", false);
         decorate(&mut view, 2, 0, "hit");
         view.receive(&ctx);
@@ -2930,5 +3490,420 @@ mod tests {
             ),
             _ => panic!("expected Jump::Smooth"),
         }
+    }
+
+    #[test]
+    fn wf6_nav_history_tracks_2d_jumps_dedupes_and_caps_at_50() {
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("wf6-nav"));
+        view.pages = vec![vec2(600.0, 800.0); 80];
+        view.shown = 1;
+        view.fit = Fit::Zoom(2.0);
+        view.client = vec2(600.0, 500.0);
+        view.relayout();
+        view.scroll_x = 120.0;
+        view.scroll_y = 40.0;
+
+        assert!(!view.can_nav_back());
+        assert!(!view.can_nav_forward());
+
+        // Jump via goto_page -> pushes initial 2D offset (120, 40).
+        view.goto_page(5);
+        assert!(view.can_nav_back());
+        assert!(!view.can_nav_forward());
+        assert_eq!(view.nav_back.len(), 1);
+        assert_eq!(view.nav_back[0], vec2(120.0, 40.0));
+
+        // Repeat jump to same page (< 4 px delta) -> deduped.
+        view.goto_page(5);
+        assert_eq!(view.nav_back.len(), 1);
+
+        // Jump via goto_target (outline/link) -> pushes page 5 offset.
+        view.goto_target(&Target::Page {
+            index: 9,
+            top: Some(100.0),
+        });
+        assert_eq!(view.nav_back.len(), 2);
+
+        // Jump via show_boxes -> pushes page 10 offset and adjusts horizontal target.
+        view.show_boxes(&ctx, 15, &[(450.0, 300.0, 80.0, 12.0)]);
+        assert_eq!(view.nav_back.len(), 3);
+
+        // Step back all the way and verify 2D origin (120, 40) is restored.
+        assert!(view.nav_back());
+        assert!(view.can_nav_forward());
+        assert!(view.nav_back());
+        assert!(view.nav_back());
+        assert!(!view.can_nav_back());
+        assert!(!view.nav_back());
+        match view.jump {
+            Some(Jump::Smooth(target)) => assert_eq!(target, vec2(120.0, 40.0)),
+            _ => panic!("expected Jump::Smooth back to 2D origin"),
+        }
+
+        // Step forward twice, then a fresh jump clears nav_forward.
+        assert!(view.nav_forward());
+        assert!(view.nav_forward());
+        assert!(view.can_nav_forward());
+        view.goto_page(30);
+        assert!(
+            !view.can_nav_forward(),
+            "fresh jump must clear forward history"
+        );
+
+        // Cap at NAV_HISTORY_CAP (50).
+        for page in 1..=70 {
+            view.goto_page(page);
+        }
+        assert_eq!(view.nav_back.len(), NAV_HISTORY_CAP);
+    }
+
+    #[test]
+    fn wf6_keyboard_reading_controls_are_gated_by_focus_and_shortcuts() {
+        let mut view = PdfView::new(&egui::Context::default(), egui::Id::unique("wf6-keys"));
+        view.pages = vec![vec2(600.0, 800.0); 10];
+        view.shown = 1;
+        view.fit = Fit::Zoom(1.0);
+        let emitted: Arc<std::sync::Mutex<Vec<Event>>> = Default::default();
+        let out = emitted.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([700.0, 500.0])
+            .build_ui_state(
+                move |ui, view: &mut PdfView| {
+                    if let Some(ev) = view.show(ui, &crate::theme::LIGHT) {
+                        out.lock().unwrap().push(ev);
+                    }
+                },
+                view,
+            );
+        h.run();
+
+        // While unfocused, keyboard controls must not move scroll or change zoom.
+        assert!(!h.state().focused);
+        let y0 = h.state().scroll_y;
+        h.key_press(egui::Key::PageDown);
+        h.key_press(egui::Key::End);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Equals);
+        h.run();
+        assert_eq!(h.state().scroll_y, y0);
+        assert_eq!(h.state().fit, Fit::Zoom(1.0));
+
+        // Click canvas to focus it.
+        let center = pos2(350.0, 250.0);
+        h.event(egui::Event::PointerMoved(center));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        assert!(h.state().focused);
+
+        // ArrowDown / ArrowUp smooth scroll.
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        let after_down = h.state().scroll_y;
+        assert!(after_down > y0 + 20.0, "ArrowDown should scroll down");
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        assert!(
+            h.state().scroll_y < after_down - 20.0,
+            "ArrowUp should scroll up"
+        );
+
+        // PageDown & Space scroll down; Shift+Space & PageUp scroll back up.
+        h.key_press(egui::Key::PageDown);
+        h.run();
+        let after_pgdn = h.state().scroll_y;
+        assert!(after_pgdn > 200.0, "PageDown should advance ~viewport");
+        h.key_press(egui::Key::Space);
+        h.run();
+        let after_space = h.state().scroll_y;
+        assert!(after_space > after_pgdn + 200.0, "Space should page down");
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Space);
+        h.run();
+        assert!(
+            h.state().scroll_y < after_space - 200.0,
+            "Shift+Space should page up"
+        );
+        h.key_press(egui::Key::PageUp);
+        h.run();
+        assert!(h.state().scroll_y < 20.0, "PageUp should return near top");
+
+        // End / Home jump to last / first page.
+        h.key_press(egui::Key::End);
+        h.run();
+        assert_eq!(h.state().current_page, 10, "End should jump to last page");
+        h.key_press(egui::Key::Home);
+        h.run();
+        assert_eq!(h.state().current_page, 1, "Home should jump to first page");
+
+        // Mod+= / Mod+- / Mod+0 zoom controls.
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Equals);
+        h.run();
+        let Fit::Zoom(zoomed_in) = h.state().fit else {
+            panic!("expected Fit::Zoom after Mod+=")
+        };
+        assert!(zoomed_in > 1.0, "Mod+= should zoom in, got {zoomed_in}");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Minus);
+        h.run();
+        let Fit::Zoom(zoomed_out) = h.state().fit else {
+            panic!("expected Fit::Zoom after Mod+-")
+        };
+        assert!(zoomed_out < zoomed_in, "Mod+- should zoom out");
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+        h.run();
+        assert_eq!(
+            h.state().fit,
+            Fit::Width,
+            "Mod+0 should reset to Fit::Width"
+        );
+
+        // Mod+L emits Event::FocusPageInput.
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::L);
+        h.run();
+        assert!(
+            emitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::FocusPageInput)),
+            "Mod+L should emit FocusPageInput"
+        );
+
+        // When allow_shortcuts is false (modal/menu open), keys are gated off.
+        h.state_mut().allow_shortcuts = false;
+        h.key_press(egui::Key::End);
+        h.run();
+        assert_eq!(
+            h.state().current_page,
+            1,
+            "allow_shortcuts=false must gate keyboard reading controls"
+        );
+    }
+
+    #[test]
+    fn wf7_context_menu_handles_synctex_enabled_and_disabled_tooltip() {
+        let mut view = PdfView::new(&egui::Context::default(), egui::Id::unique("wf7-ctx"));
+        view.pages = vec![vec2(400.0, 500.0)];
+        view.shown = 1;
+        view.fit = Fit::Zoom(1.0);
+        view.deco.insert(
+            0,
+            (
+                vec![
+                    glyph("H", 20.0),
+                    glyph("e", 25.0),
+                    glyph("l", 30.0),
+                    glyph("l", 35.0),
+                    glyph("o", 40.0),
+                ],
+                vec![],
+            ),
+        );
+        view.selection = Some(((0, 0), (0, 4)));
+
+        let emitted: Arc<std::sync::Mutex<Vec<Event>>> = Default::default();
+        let out = emitted.clone();
+        let p = crate::theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([700.0, 600.0])
+            .with_context_setup(move |ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, view: &mut PdfView| {
+                    if let Some(ev) = view.show(ui, &p) {
+                        out.lock().unwrap().push(ev);
+                    }
+                },
+                view,
+            );
+        h.run();
+
+        let page_pt = pos2(350.0, 200.0);
+        let right_click = |h: &mut egui_kittest::Harness<'_, PdfView>| {
+            h.event(egui::Event::PointerMoved(page_pt));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: page_pt,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+            }
+        };
+
+        // SyncTeX enabled: "Add review comment…" emits CommentAt with selected PDF text.
+        right_click(&mut h);
+        h.get_by_label("Add review comment…").click();
+        h.run();
+        assert!(
+            emitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::CommentAt { page: 1, quote, .. } if quote == "Hello")),
+            "expected CommentAt with selected quote 'Hello'"
+        );
+
+        // SyncTeX enabled: "Jump to source" emits SourceClick(1, x, y).
+        emitted.lock().unwrap().clear();
+        right_click(&mut h);
+        h.get_by_label("Jump to source").click();
+        h.run();
+        assert!(
+            emitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::SourceClick(1, ..))),
+            "expected SourceClick(1, ..)"
+        );
+
+        // SyncTeX disabled: both items are disabled, emit no events, and show clear tooltip on hover.
+        emitted.lock().unwrap().clear();
+        h.state_mut().set_has_synctex(false);
+        right_click(&mut h);
+        let jump_node = h.get_by_label("Jump to source");
+        let comment_node = h.get_by_label("Add review comment…");
+        assert!(
+            jump_node.accesskit_node().is_disabled(),
+            "Jump to source must be disabled when !has_synctex"
+        );
+        assert!(
+            comment_node.accesskit_node().is_disabled(),
+            "Add review comment… must be disabled when !has_synctex"
+        );
+        comment_node.hover();
+        h.run();
+        assert!(
+            h.query_by_label(SYNCTEX_UNAVAILABLE_TOOLTIP).is_some(),
+            "disabled SyncTeX menu item must show tooltip"
+        );
+        h.get_by_label("Add review comment…").click();
+        h.run();
+        assert!(
+            emitted.lock().unwrap().is_empty(),
+            "disabled menu items must not emit events"
+        );
+    }
+
+    #[test]
+    fn bug089_search_indexes_existing_deco_and_jumps_on_async_hit() {
+        let ctx = egui::Context::default();
+        let mut view = PdfView::new(&ctx, egui::Id::unique("bug-089"));
+        view.engine = Some(Engine::new(ctx.clone()));
+        view.pages = vec![vec2(600.0, 800.0); 3];
+        view.shown = 1;
+        view.sent = 1;
+        view.client = vec2(800.0, 600.0);
+        view.relayout();
+
+        // Page 0 already decorated before search starts.
+        view.deco.insert(0, (vec![glyph("alpha", 10.0)], vec![]));
+        view.search("alpha", true);
+        assert!(
+            !view.decorating.contains(&0),
+            "BUG-089: already-decorated page 0 must not be re-dispatched"
+        );
+        assert_eq!(view.match_count(), 1);
+        assert_eq!(view.match_index, 1, "BUG-089: initial hit must select #1");
+        assert!(view.jump.is_some(), "BUG-089: initial search must jump");
+
+        // Search a term only on undecorated page 2 -> pending_search_jump fires when page 2 arrives.
+        view.jump = None;
+        view.decorating.clear();
+        view.search("omega", true);
+        assert_eq!(view.match_count(), 0);
+        assert_eq!(view.match_index, 0);
+        assert!(view.is_searching());
+        assert!(view.pending_search_jump);
+
+        decorate(&mut view, 1, 1, "beta");
+        view.receive(&ctx);
+        assert!(view.is_searching());
+        assert!(view.pending_search_jump);
+
+        decorate(&mut view, 1, 2, "omega");
+        view.receive(&ctx);
+        assert!(!view.is_searching());
+        assert!(!view.pending_search_jump);
+        assert_eq!(view.match_count(), 1);
+        assert_eq!(
+            view.match_index, 1,
+            "BUG-089: first async hit must set match_index = 1 (not 0 of N)"
+        );
+        assert!(
+            view.jump.is_some(),
+            "BUG-089: first async hit must trigger jump"
+        );
+    }
+
+    #[test]
+    fn bug169_clearing_selection_cancels_copy_waiting_without_empty_copy() {
+        let mut view = PdfView::new(&egui::Context::default(), egui::Id::unique("bug-169"));
+        view.pages = vec![vec2(600.0, 800.0); 2];
+        view.shown = 1;
+        view.sent = 1;
+        view.selection = Some(((0, 0), (1, usize::MAX)));
+        view.copy_waiting = true;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([700.0, 500.0])
+            .build_ui_state(
+                |ui, view: &mut PdfView| {
+                    view.show(ui, &crate::theme::LIGHT);
+                },
+                view,
+            );
+        h.step();
+
+        // Click on the PDF canvas -> clears selection AND cancels copy_waiting without copying "".
+        let at = pos2(350.0, 250.0);
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        assert!(h.state().selection.is_none());
+        assert!(
+            !h.state().copy_waiting,
+            "BUG-169: clearing selection must cancel pending copy_waiting"
+        );
+    }
+
+    #[test]
+    fn bug171_set_position_validates_and_clamps_zoom_and_scroll() {
+        let mut view = PdfView::new(&egui::Context::default(), egui::Id::unique("bug-171"));
+        view.set_position(&serde_json::json!({ "fit": 0.0, "scroll": -5.0 }));
+        assert_eq!(view.fit, Fit::Width, "zero zoom must be rejected");
+        assert_eq!(view.pending_ratio, Some((0.0, 0.0)));
+
+        view.set_position(&serde_json::json!({ "fit": -2.5, "scroll": 42.0 }));
+        assert_eq!(view.fit, Fit::Width, "negative zoom must be rejected");
+        assert_eq!(view.pending_ratio, Some((0.0, 1.0)));
+
+        view.set_position(&serde_json::json!({ "fit": 0.01, "scroll": 0.35 }));
+        assert_eq!(view.fit, Fit::Zoom(0.25));
+        assert_eq!(view.pending_ratio, Some((0.0, 0.35)));
+
+        view.set_position(&serde_json::json!({ "fit": 99.0 }));
+        assert_eq!(view.fit, Fit::Zoom(4.0));
+
+        // Values that overflow f32 to infinity must be rejected cleanly.
+        view.pending_ratio = None;
+        view.set_position(&serde_json::json!({ "fit": 1e308, "scroll": 1e308 }));
+        assert_eq!(view.fit, Fit::Zoom(4.0));
+        assert_eq!(view.pending_ratio, None);
     }
 }

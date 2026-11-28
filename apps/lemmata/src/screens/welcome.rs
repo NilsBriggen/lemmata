@@ -1033,18 +1033,16 @@ fn theme_preview_card(
     selected: bool,
 ) -> egui::Response {
     let id = ui.make_persistent_id(("welcome-theme", key));
-    let hovered = if cfg!(test) || theme::ease_secs() == 0.0 {
+    let h = 136.0;
+    let (_, rect) = ui.allocate_space(vec2(width, h));
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
+    let hovered = if theme::ease_secs() == 0.0 {
         0.0
     } else {
-        ui.ctx().animate_bool_with_time(
-            id,
-            ui.ctx().read_response(id).is_some_and(|r| r.hovered()),
-            theme::ease_secs(),
-        )
+        ui.ctx()
+            .animate_bool_with_time(resp.id, resp.hovered(), theme::ease_secs())
     };
-    let h = 136.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
     let rect = rect.translate(vec2(0.0, -hovered * 2.0));
     let painter = ui.painter();
     let rad = CornerRadius::same(theme::R_LG);
@@ -1239,7 +1237,8 @@ fn step_workflow(ui: &mut Ui, p: &Palette, s: &mut Settings, action: &mut Option
                         vec![("auto", "Match the document's language")];
                     options.extend(LANGUAGES.iter().copied());
                     options.push(("off", "Off"));
-                    ui.allocate_ui(vec2(236.0, 32.0), |ui| {
+                    let ctl_w = ui.available_width().min(236.0);
+                    ui.allocate_ui(vec2(ctl_w, 32.0), |ui| {
                         changed |=
                             widgets::select(ui, p, "Spell check", &mut s.spell_default, &options);
                     });
@@ -1428,11 +1427,27 @@ fn step_start(ui: &mut Ui, p: &Palette, action: &mut Option<Action>) {
 
     ui.add_space(4.0);
     // Quiet secondary banner card for opening the example document.
-    let (ex_r, ex_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+    let avail_w = ui.available_width();
+    let text_w = (avail_w - 53.0 - 36.0).max(60.0);
+    let title_g = ui.painter().layout(
+        "New to LaTeX or Lemmata?".into(),
+        FontId::new(13.0, theme::font::sans_600()),
+        p.ink,
+        text_w,
+    );
+    let sub_g = ui.painter().layout(
+        "Open an example document to explore live compilation, citations and math.".into(),
+        FontId::proportional(12.0),
+        p.muted,
+        text_w,
+    );
+    let title_gap = title_g.size().y.max(18.0);
+    let ex_h = (12.0 + title_gap + sub_g.size().y + 8.0).max(54.0);
+    let (ex_r, ex_resp) = ui.allocate_exact_size(vec2(avail_w, ex_h), Sense::click());
     ex_resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, "Open an example document")
     });
-    let ex_hov = if cfg!(test) || theme::ease_secs() == 0.0 {
+    let ex_hov = if theme::ease_secs() == 0.0 {
         0.0
     } else {
         ui.ctx()
@@ -1449,19 +1464,15 @@ fn step_start(ui: &mut Ui, p: &Palette, action: &mut Option<Action>) {
     let ico = Rect::from_center_size(pos2(ex_r.left() + 26.0, ex_r.center().y), Vec2::splat(30.0));
     painter.rect_filled(ico, CornerRadius::same(theme::R), p.accent_soft);
     icons::paint(painter, ico.shrink(7.0), icons::SPARKLES, p.accent);
-    painter.text(
+    painter.galley(
         pos2(ico.right() + 12.0, ex_r.top() + 12.0),
-        Align2::LEFT_TOP,
-        "New to LaTeX or Lemmata?",
-        FontId::new(13.0, theme::font::sans_600()),
-        p.ink,
+        title_g,
+        Color32::PLACEHOLDER,
     );
-    painter.text(
-        pos2(ico.right() + 12.0, ex_r.top() + 30.0),
-        Align2::LEFT_TOP,
-        "Open an example document to explore live compilation, citations and math.",
-        FontId::proportional(12.0),
-        p.muted,
+    painter.galley(
+        pos2(ico.right() + 12.0, ex_r.top() + 12.0 + title_gap),
+        sub_g,
+        Color32::PLACEHOLDER,
     );
     icons::paint(
         painter,
@@ -1492,23 +1503,21 @@ fn start_tile(
     body: &str,
 ) -> egui::Response {
     let id = ui.make_persistent_id(("welcome-start-tile", title));
-    let hovered = if cfg!(test) || theme::ease_secs() == 0.0 {
-        0.0
-    } else {
-        ui.ctx().animate_bool_with_time(
-            id,
-            ui.ctx().read_response(id).is_some_and(|r| r.hovered()),
-            theme::ease_secs(),
-        )
-    };
     let body_galley = ui.painter().layout(
         body.into(),
         FontId::proportional(12.0),
         p.muted,
         (width - 28.0).max(40.0),
     );
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(width, height));
+    let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let hovered = if theme::ease_secs() == 0.0 {
+        0.0
+    } else {
+        ui.ctx()
+            .animate_bool_with_time(response.id, response.hovered(), theme::ease_secs())
+    };
     let rect = rect.translate(vec2(0.0, -hovered * 2.0));
     let painter = ui.painter();
     let rad = CornerRadius::same(theme::R_LG);
@@ -1583,5 +1592,124 @@ mod tests {
                 results.add(render(p, step, &format!("welcome-{}-{scheme}", step + 1)));
             }
         }
+    }
+
+    #[test]
+    fn bug071_theme_preview_card_and_start_tile_hover_animations_activate() {
+        use egui_kittest::kittest::Queryable;
+
+        #[derive(Default)]
+        struct HoverProbe {
+            card_id: Option<egui::Id>,
+            card_hovered: bool,
+            tile_id: Option<egui::Id>,
+            tile_hovered: bool,
+        }
+        let mut h = testing::cpu_harness_state(
+            [600.0, 420.0],
+            theme::LIGHT,
+            move |ui, probe: &mut HoverProbe| {
+                let r1 = theme_preview_card(
+                    ui,
+                    &theme::LIGHT,
+                    180.0,
+                    "dark",
+                    "Dark",
+                    "Easy on the eyes",
+                    false,
+                );
+                probe.card_id = Some(r1.id);
+                probe.card_hovered = r1.hovered();
+                let r2 = start_tile(
+                    ui,
+                    &theme::LIGHT,
+                    180.0,
+                    140.0,
+                    icons::PLUS,
+                    "New project",
+                    "Start from a template.",
+                );
+                probe.tile_id = Some(r2.id);
+                probe.tile_hovered = r2.hovered();
+            },
+            HoverProbe::default(),
+        );
+        theme::reduce_motion(&h.ctx, false);
+        h.run_steps(2);
+
+        let dark_rect = h.get_by_label("Dark").rect();
+        h.hover_at(dark_rect.center());
+        testing::advance_time_and_step(&mut h, 0.2);
+        let card_id = h.state().card_id.unwrap();
+        assert!(h.state().card_hovered);
+        assert!(
+            h.ctx.read_response(card_id).is_some_and(|r| r.hovered()),
+            "theme_preview_card must register its response under its animation id"
+        );
+        assert!(
+            h.ctx.animate_bool_with_time(card_id, true, 1.0) > 0.0,
+            "hovering theme_preview_card must drive its hover animation"
+        );
+
+        let tile_rect = h.get_by_label("New project").rect();
+        h.hover_at(tile_rect.center());
+        testing::advance_time_and_step(&mut h, 0.2);
+        let tile_id = h.state().tile_id.unwrap();
+        assert!(h.state().tile_hovered);
+        assert!(
+            h.ctx.read_response(tile_id).is_some_and(|r| r.hovered()),
+            "start_tile must register its response under its animation id"
+        );
+        assert!(
+            h.ctx.animate_bool_with_time(tile_id, true, 1.0) > 0.0,
+            "hovering start_tile must drive its hover animation"
+        );
+    }
+
+    #[test]
+    fn bug157_narrow_welcome_wraps_example_banner_and_fits_spell_select() {
+        use egui_kittest::kittest::Queryable;
+
+        // Step 3 (Workflow): spell check selector must stay inside the narrow card bounds.
+        let d = testing::detection();
+        let mut settings = Settings::default();
+        let mut step = 2usize;
+        let mut h = testing::cpu_harness_state(
+            [500.0, 660.0],
+            theme::LIGHT,
+            move |ui, _| {
+                show(ui, &theme::LIGHT, &d, &mut step, &mut settings);
+            },
+            (),
+        );
+        h.run_steps(2);
+        let sel_rect = h
+            .get_by_role_and_label(egui::Role::ComboBox, "Spell check")
+            .rect();
+        assert!(
+            sel_rect.right() <= 500.0 - 24.0,
+            "spell select {sel_rect:?} overflowed narrow welcome window"
+        );
+
+        // Step 4 (Start): example document banner wraps its subtitle onto multiple lines.
+        let d2 = testing::detection();
+        let mut settings2 = Settings::default();
+        let mut step2 = 3usize;
+        let mut h2 = testing::cpu_harness_state(
+            [460.0, 660.0],
+            theme::LIGHT,
+            move |ui, _| {
+                show(ui, &theme::LIGHT, &d2, &mut step2, &mut settings2);
+            },
+            (),
+        );
+        h2.run_steps(2);
+        let banner = h2.get_by_label("Open an example document").rect();
+        assert!(
+            banner.height() > 54.0,
+            "narrow example banner should expand to wrap subtitle, got height {}",
+            banner.height()
+        );
+        assert!(banner.right() <= 460.0 - 24.0);
     }
 }

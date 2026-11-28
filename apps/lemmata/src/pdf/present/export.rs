@@ -563,7 +563,7 @@ fn crop_to_jpeg(
 
 /// Simple word wrapper for Type1 Helvetica (avg glyph width ~0.52 * font_size).
 /// Splits single unbreakable tokens longer than `max_chars` (such as URLs) so text never
-/// overflows the notes card or PDF MediaBox.
+/// overflows the notes card or PDF MediaBox. Accounts for expanded ASCII math fallbacks (`BUG-180`).
 fn wrap_pdf_lines(text: &str, max_width: f32, font_size: f32) -> Vec<String> {
     let max_chars = ((max_width.max(0.0) / (font_size * 0.52)).floor() as usize).max(8);
     let mut out = Vec::new();
@@ -574,32 +574,46 @@ fn wrap_pdf_lines(text: &str, max_width: f32, font_size: f32) -> Vec<String> {
             continue;
         }
         let mut line = String::new();
+        let mut line_w = 0usize;
         for word in trimmed.split_whitespace() {
-            let word_len = word.chars().count();
-            if word_len > max_chars {
+            let word_w = pdf_display_width(word);
+            if word_w > max_chars {
                 if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
+                    line_w = 0;
                 }
                 let mut chunk = String::new();
+                let mut chunk_w = 0usize;
                 for ch in word.chars() {
-                    chunk.push(ch);
-                    if chunk.chars().count() >= max_chars {
+                    let cw = pdf_char_width(ch);
+                    if !chunk.is_empty() && chunk_w + cw > max_chars {
                         out.push(std::mem::take(&mut chunk));
+                        chunk_w = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_w += cw;
+                    if chunk_w >= max_chars {
+                        out.push(std::mem::take(&mut chunk));
+                        chunk_w = 0;
                     }
                 }
                 if !chunk.is_empty() {
                     line = chunk;
+                    line_w = chunk_w;
                 }
                 continue;
             }
             if line.is_empty() {
                 line.push_str(word);
-            } else if line.chars().count() + 1 + word_len <= max_chars {
+                line_w = word_w;
+            } else if line_w + 1 + word_w <= max_chars {
                 line.push(' ');
                 line.push_str(word);
+                line_w += 1 + word_w;
             } else {
                 out.push(std::mem::take(&mut line));
                 line.push_str(word);
+                line_w = word_w;
             }
         }
         if !line.is_empty() {
@@ -609,41 +623,217 @@ fn wrap_pdf_lines(text: &str, max_width: f32, font_size: f32) -> Vec<String> {
     out
 }
 
-/// Escapes a string into PDF literal string syntax encoded in WinAnsi (CP1252) with clean ASCII
-/// fallbacks for common typographic characters.
-fn pdf_escape_winansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let mapped = match ch {
-            '—' | '–' => '-',
-            '“' | '”' => '"',
-            '‘' | '’' => '\'',
-            '…' => {
-                out.push_str("...");
-                continue;
-            }
-            '•' => '*',
-            '→' => {
-                out.push_str("->");
-                continue;
-            }
-            '←' => {
-                out.push_str("<-");
-                continue;
-            }
-            c if (c as u32) < 0x20 => ' ',
-            c if (c as u32) <= 0x7e => c,
-            c if (0xa0..=0xff).contains(&(c as u32)) => c,
-            _ => '?',
-        };
-        match mapped {
+/// Maps a Unicode scalar to its exact WinAnsiEncoding (Windows-1252) byte (`0x20..=0xFF`),
+/// including the 27 typographic glyphs in `0x80..=0x9F` (`€`, `™`, `–`, `—`, curly quotes,
+/// `…`, `•`, etc.) supported natively by Type1 Helvetica `/WinAnsiEncoding` (`BUG-180`).
+fn winansi_byte(ch: char) -> Option<u8> {
+    let code = ch as u32;
+    if (0x20..=0x7E).contains(&code) || (0xA0..=0xFF).contains(&code) {
+        return Some(code as u8);
+    }
+    match ch {
+        '€' => Some(0x80),
+        '‚' => Some(0x82),
+        'ƒ' => Some(0x83),
+        '„' => Some(0x84),
+        '…' => Some(0x85),
+        '†' => Some(0x86),
+        '‡' => Some(0x87),
+        'ˆ' => Some(0x88),
+        '‰' => Some(0x89),
+        'Š' => Some(0x8A),
+        '‹' => Some(0x8B),
+        'Œ' => Some(0x8C),
+        'Ž' => Some(0x8E),
+        '‘' => Some(0x91),
+        '’' => Some(0x92),
+        '“' => Some(0x93),
+        '”' => Some(0x94),
+        '•' => Some(0x95),
+        '–' => Some(0x96),
+        '—' => Some(0x97),
+        '˜' => Some(0x98),
+        '™' => Some(0x99),
+        'š' => Some(0x9A),
+        '›' => Some(0x9B),
+        'œ' => Some(0x9C),
+        'ž' => Some(0x9E),
+        'Ÿ' => Some(0x9F),
+        _ => None,
+    }
+}
+
+/// Readable ASCII fallbacks for common Greek letters, arrows, relations, and math/set symbols
+/// that have no glyph in WinAnsiEncoding (`BUG-180`).
+fn math_ascii_fallback(ch: char) -> Option<&'static str> {
+    match ch {
+        // Lowercase Greek
+        'α' => Some("alpha"),
+        'β' => Some("beta"),
+        'γ' => Some("gamma"),
+        'δ' => Some("delta"),
+        'ε' | 'ϵ' => Some("eps"),
+        'ζ' => Some("zeta"),
+        'η' => Some("eta"),
+        'θ' | 'ϑ' => Some("theta"),
+        'ι' => Some("iota"),
+        'κ' => Some("kappa"),
+        'λ' => Some("lambda"),
+        'μ' => Some("mu"),
+        'ν' => Some("nu"),
+        'ξ' => Some("xi"),
+        'π' | 'ϖ' => Some("pi"),
+        'ρ' | 'ϱ' => Some("rho"),
+        'σ' | 'ς' => Some("sigma"),
+        'τ' => Some("tau"),
+        'υ' => Some("upsilon"),
+        'φ' | 'ϕ' => Some("phi"),
+        'χ' => Some("chi"),
+        'ψ' => Some("psi"),
+        'ω' => Some("omega"),
+        // Uppercase Greek
+        'Γ' => Some("Gamma"),
+        'Δ' => Some("Delta"),
+        'Θ' => Some("Theta"),
+        'Λ' => Some("Lambda"),
+        'Ξ' => Some("Xi"),
+        'Π' => Some("Pi"),
+        'Σ' => Some("Sigma"),
+        'Υ' => Some("Upsilon"),
+        'Φ' => Some("Phi"),
+        'Ψ' => Some("Psi"),
+        'Ω' => Some("Omega"),
+        // Arrows
+        '→' | '⟶' => Some("->"),
+        '←' | '⟵' => Some("<-"),
+        '↔' | '⟷' => Some("<->"),
+        '⇒' | '⟹' => Some("=>"),
+        '⇐' | '⟸' => Some("<="),
+        '⇔' | '⟺' => Some("<=>"),
+        '↦' => Some("|->"),
+        '↑' => Some("^"),
+        '↓' => Some("v"),
+        // Relations & operators
+        '≤' | '⩽' => Some("<="),
+        '≥' | '⩾' => Some(">="),
+        '≠' => Some("!="),
+        '≈' => Some("~="),
+        '≡' => Some("=="),
+        '∼' | '∝' => Some("~"),
+        '≪' => Some("<<"),
+        '≫' => Some(">>"),
+        '−' | '‐' | '‑' | '‒' => Some("-"),
+        '∓' => Some("-/+"),
+        '⋅' | '∗' => Some("*"),
+        '∘' => Some("o"),
+        '⊗' => Some("(x)"),
+        '⊕' => Some("(+)"),
+        '√' => Some("sqrt"),
+        '∞' => Some("inf"),
+        '∑' => Some("sum"),
+        '∏' => Some("prod"),
+        '∫' => Some("int"),
+        '∂' => Some("d"),
+        '∇' => Some("grad"),
+        // Sets & logic
+        '∈' => Some("in"),
+        '∉' => Some("not in"),
+        '⊂' => Some("subset"),
+        '⊆' => Some("subseteq"),
+        '⊃' => Some("supset"),
+        '⊇' => Some("supseteq"),
+        '∪' => Some("U"),
+        '∩' => Some("cap"),
+        '∅' => Some("{}"),
+        '∀' => Some("forall"),
+        '∃' => Some("exists"),
+        '∧' => Some("and"),
+        '∨' => Some("or"),
+        '⊢' => Some("|-"),
+        '⊨' => Some("|="),
+        // Blackboard bold & primes/misc
+        'ℝ' => Some("R"),
+        'ℕ' => Some("N"),
+        'ℤ' => Some("Z"),
+        'ℚ' => Some("Q"),
+        'ℂ' => Some("C"),
+        '𝔼' => Some("E"),
+        'ℙ' => Some("P"),
+        '′' => Some("'"),
+        '″' => Some("''"),
+        '⁰' => Some("^0"),
+        '⁴' => Some("^4"),
+        '⁵' => Some("^5"),
+        '⁶' => Some("^6"),
+        '⁷' => Some("^7"),
+        '⁸' => Some("^8"),
+        '⁹' => Some("^9"),
+        'ⁿ' => Some("^n"),
+        '₀' => Some("_0"),
+        '₁' => Some("_1"),
+        '₂' => Some("_2"),
+        '₃' => Some("_3"),
+        '₄' => Some("_4"),
+        '₅' => Some("_5"),
+        '₆' => Some("_6"),
+        '₇' => Some("_7"),
+        '₈' => Some("_8"),
+        '₉' => Some("_9"),
+        'ᵢ' => Some("_i"),
+        '✓' | '✔' => Some("[x]"),
+        '✗' | '✘' => Some("[ ]"),
+        '\u{2002}' | '\u{2003}' | '\u{2009}' | '\u{202F}' => Some(" "),
+        _ => None,
+    }
+}
+
+fn pdf_char_width(ch: char) -> usize {
+    if winansi_byte(ch).is_some() {
+        1
+    } else if let Some(fb) = math_ascii_fallback(ch) {
+        fb.len()
+    } else {
+        1
+    }
+}
+
+fn pdf_display_width(s: &str) -> usize {
+    s.chars().map(pdf_char_width).sum()
+}
+
+fn push_pdf_ascii_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
             '(' => out.push_str("\\("),
             ')' => out.push_str("\\)"),
             '\\' => out.push_str("\\\\"),
-            c if (c as u32) <= 0x7e => out.push(c),
-            c => {
-                let _ = write!(out, "\\{:03o}", c as u32);
+            c => out.push(c),
+        }
+    }
+}
+
+/// Escapes a string into PDF literal string syntax encoded in WinAnsi (CP1252), properly
+/// mapping all `0x80..=0x9F` & `0xA0..=0xFF` glyphs and falling back to readable ASCII for
+/// common Greek/math symbols instead of `'?'` (`BUG-180`).
+fn pdf_escape_winansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if let Some(byte) = winansi_byte(ch) {
+            match byte {
+                b'(' => out.push_str("\\("),
+                b')' => out.push_str("\\)"),
+                b'\\' => out.push_str("\\\\"),
+                0x20..=0x7E => out.push(byte as char),
+                b => {
+                    let _ = write!(out, "\\{b:03o}");
+                }
             }
+        } else if let Some(fb) = math_ascii_fallback(ch) {
+            push_pdf_ascii_escaped(&mut out, fb);
+        } else if (ch as u32) < 0x20 {
+            out.push(' ');
+        } else {
+            out.push('?');
         }
     }
     out
@@ -1006,5 +1196,47 @@ mod tests {
         // Zero-sized or truncated raster buffers return Err in crop_to_jpeg without panicking.
         assert!(crop_to_jpeg(&[], 0, 0, 0.0, 1.0).is_err());
         assert!(crop_to_jpeg(&[0u8; 4], 2, 2, 0.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn winansi_0x80_0x9f_and_math_fallbacks_avoid_question_marks() {
+        // WinAnsi 0x80..=0x9F glyphs map to their exact CP1252 octal byte escapes (`BUG-180`).
+        assert_eq!(pdf_escape_winansi("€10™"), "\\20010\\231");
+        assert_eq!(pdf_escape_winansi("a–b—c"), "a\\226b\\227c");
+        assert_eq!(pdf_escape_winansi("‘hi’ “yo”"), "\\221hi\\222 \\223yo\\224");
+        assert_eq!(pdf_escape_winansi("a… • b"), "a\\205 \\225 b");
+
+        // Latin-1 math/punctuation stays exact WinAnsi (0xA0..=0xFF).
+        assert_eq!(
+            pdf_escape_winansi("x ± y × z · w"),
+            "x \\261 y \\327 z \\267 w"
+        );
+
+        // Common Greek letters, arrows, relations, and set symbols get clean ASCII fallbacks.
+        let math = "α + β → γ, x ≤ y ≥ z ≠ 0, ∑ x_i ∈ ℝ, ∞, a ⋅ b − c";
+        let escaped = pdf_escape_winansi(math);
+        assert!(!escaped.contains('?'), "unexpected '?' in {escaped}");
+        assert!(escaped.contains("alpha + beta -> gamma"));
+        assert!(escaped.contains("x <= y >= z != 0"));
+        assert!(escaped.contains("sum x_i in R"));
+        assert!(escaped.contains("inf"));
+        assert!(escaped.contains("a * b - c"));
+
+        // End-to-end Handout PDF export with math + WinAnsi notes reloads cleanly in hayro
+        // without emitting '?' placeholders for mapped symbols.
+        let src_pdf = single_page_pdf(362.0, 272.0);
+        let mut notes = BTreeMap::new();
+        notes.insert(
+            1,
+            "Budget €50™ — check α ≤ β → ∞, ∑_{i} x_i ∈ ℝ, x ≠ 0, “exact”".to_owned(),
+        );
+        let out =
+            export_annotated_pdf(&src_pdf, &BTreeMap::new(), &notes, &[], true, false).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\\20050\\231"));
+        assert!(text.contains("alpha <= beta -> inf"));
+        assert!(text.contains("sum"));
+        assert!(!text.contains("(?"), "no fallback '?' expected");
+        assert!(Pdf::new(Arc::new(out)).is_ok());
     }
 }

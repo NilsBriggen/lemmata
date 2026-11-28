@@ -113,6 +113,12 @@ pub struct NewProject {
     pub initial: String,
     previews: HashMap<String, Option<egui::TextureHandle>>,
     focused: bool,
+    /// Monotonic revision bumped whenever `templates` is replaced or trimmed (`BUG-148`).
+    templates_rev: u64,
+    /// Cache key for `filtered_indices`: `(templates_rev, templates.len(), shown, query)`.
+    filtered_key: Option<(u64, usize, Option<String>, String)>,
+    /// Indices into `templates` matching the active category/query, avoiding per-frame cloning.
+    filtered_indices: Vec<usize>,
 }
 
 impl NewProject {
@@ -131,7 +137,55 @@ impl NewProject {
             initial,
             previews: HashMap::new(),
             focused: false,
+            templates_rev: 0,
+            filtered_key: None,
+            filtered_indices: Vec::new(),
         }
+    }
+
+    fn ensure_filtered(&mut self) {
+        let needs_rebuild = match &self.filtered_key {
+            Some((rev, len, shown, query)) => {
+                *rev != self.templates_rev
+                    || *len != self.templates.len()
+                    || *shown != self.shown
+                    || *query != self.query
+            }
+            None => true,
+        };
+        if !needs_rebuild {
+            return;
+        }
+        let q = self.query.trim().to_lowercase();
+        self.filtered_indices.clear();
+        if !q.is_empty() {
+            for (i, t) in self.templates.iter().enumerate() {
+                if t.name.to_lowercase().contains(&q)
+                    || t.description.to_lowercase().contains(&q)
+                    || t.category.to_lowercase().contains(&q)
+                {
+                    self.filtered_indices.push(i);
+                }
+            }
+        } else if let Some(cat) = self.shown.as_deref() {
+            for (i, t) in self.templates.iter().enumerate() {
+                if Self::cat_of(t) == cat {
+                    self.filtered_indices.push(i);
+                }
+            }
+        } else {
+            for (i, t) in self.templates.iter().enumerate() {
+                if Self::cat_of(t) != FOLDER {
+                    self.filtered_indices.push(i);
+                }
+            }
+        }
+        self.filtered_key = Some((
+            self.templates_rev,
+            self.templates.len(),
+            self.shown.clone(),
+            self.query.clone(),
+        ));
     }
 
     fn cat_of(t: &Template) -> &str {
@@ -167,6 +221,8 @@ impl NewProject {
     /// The list arrived (or changed): choose the linked template, or the first one.
     pub fn set_templates(&mut self, templates: Vec<Template>, first: bool) {
         self.templates = templates;
+        self.templates_rev = self.templates_rev.wrapping_add(1);
+        self.filtered_key = None;
         let linked = self
             .templates
             .iter()
@@ -195,6 +251,8 @@ impl NewProject {
     /// After deleting a template: leave an emptied category and fall back to another choice.
     pub fn removed(&mut self, id: &str) {
         self.templates.retain(|t| t.id != id);
+        self.templates_rev = self.templates_rev.wrapping_add(1);
+        self.filtered_key = None;
         self.previews.remove(id);
         if let Some(c) = &self.shown
             && self.in_cat(c).is_empty()
@@ -633,28 +691,10 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
 }
 
 fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Option<Action>) {
-    let q = st.query.trim().to_lowercase();
-    let list: Vec<Template> = if !q.is_empty() {
-        st.templates
-            .iter()
-            .filter(|t| {
-                t.name.to_lowercase().contains(&q)
-                    || t.description.to_lowercase().contains(&q)
-                    || t.category.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect()
-    } else if let Some(cat) = st.shown.as_deref() {
-        st.in_cat(cat).into_iter().cloned().collect()
-    } else {
-        st.templates
-            .iter()
-            .filter(|t| NewProject::cat_of(t) != FOLDER)
-            .cloned()
-            .collect()
-    };
+    st.ensure_filtered();
+    let q_empty = st.query.trim().is_empty();
 
-    if st.shown.as_deref() == Some(FOLDER) && q.is_empty() {
+    if st.shown.as_deref() == Some(FOLDER) && q_empty {
         ui.label(
             egui::RichText::new(
                 "Templates with a publisher's own class, for submitting to their journals and conferences.",
@@ -664,10 +704,10 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
         );
     }
 
-    if list.is_empty() && !st.online_loading {
+    if st.filtered_indices.is_empty() && !st.online_loading {
         ui.add_space(16.0);
         ui.label(
-            egui::RichText::new(if !q.is_empty() {
+            egui::RichText::new(if !q_empty {
                 format!("No templates match “{}”.", st.query)
             } else {
                 "No templates in this category.".into()
@@ -679,10 +719,14 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
     let w = ui.available_width() - 4.0;
     let cols = (((w + 12.0) / 184.0).floor() as usize).max(1);
     let cw = (w - 12.0 * (cols as f32 - 1.0)) / cols as f32;
-    for row in list.chunks(cols) {
+    let templates = &st.templates;
+    let previews = &mut st.previews;
+    let chosen = &mut st.chosen;
+    for row in st.filtered_indices.chunks(cols) {
         let descs: Vec<_> = row
             .iter()
-            .map(|t| {
+            .map(|&idx| {
+                let t = &templates[idx];
                 let d = if t.description.is_empty() && t.user {
                     "Your template"
                 } else {
@@ -701,9 +745,10 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
         ui.horizontal(|ui| {
             ui.add_space(2.0);
             ui.spacing_mut().item_spacing.x = 12.0;
-            for (t, desc) in row.iter().zip(descs) {
+            for (&idx, desc) in row.iter().zip(descs) {
+                let t = &templates[idx];
                 let (rect, r) = ui.allocate_exact_size(Vec2::new(cw, h), Sense::click());
-                let on = st.chosen == t.id;
+                let on = *chosen == t.id;
                 r.widget_info(|| {
                     egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, &t.name)
                 });
@@ -731,17 +776,12 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
                 let thumb =
                     Rect::from_min_size(rect.min + Vec2::splat(8.0), Vec2::new(cw - 16.0, 108.0));
                 painter.rect_filled(thumb, CornerRadius::same(theme::R_SM), p.surface_2);
-                match preview(ui.ctx(), &mut st.previews, t) {
+                match preview(ui.ctx(), previews, t) {
                     Some(tex) => {
                         let [tw, th] = tex.size().map(|v| v as f32);
-                        let uv_h = ((thumb.height() / thumb.width()) * tw / th).min(1.0);
+                        let uv = widgets::cover_top_uv([tw, th], thumb.size());
                         painter.rect_filled(thumb, CornerRadius::same(theme::R_SM), Color32::WHITE);
-                        painter.image(
-                            tex.id(),
-                            thumb,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, uv_h)),
-                            Color32::WHITE,
-                        );
+                        painter.image(tex.id(), thumb, uv, Color32::WHITE);
                     }
                     None => {
                         // Crisp miniature page silhouette for templates without a PNG preview.
@@ -802,7 +842,7 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
                     .galley(pos2(rect.left() + 10.0, y + 20.0), desc, p.muted);
                 widgets::focus_ring(ui, &r, rect, p, theme::R_MD);
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    st.chosen = t.id.clone();
+                    *chosen = t.id.clone();
                 }
                 if t.user {
                     let del = Rect::from_min_size(
@@ -1983,5 +2023,41 @@ mod tests {
             (st.chosen.as_str(), st.shown.as_deref()),
             ("online:preprint", Some("Papers"))
         );
+    }
+
+    #[test]
+    fn bug148_gallery_grid_uses_cached_indices_and_invalidates_on_changes() {
+        let mut st = NewProject::new("/p".into(), String::new());
+        st.set_templates(
+            vec![
+                t("article", "Article", "Papers", false),
+                t("slides", "Beamer Slides", "Presentations", false),
+                t("online:ieee", "IEEE", FOLDER, false),
+            ],
+            true,
+        );
+        st.ensure_filtered();
+        // Default view hides publisher folder templates.
+        assert_eq!(st.filtered_indices, vec![0, 1]);
+        let key_after_first = st.filtered_key.clone();
+        // Calling again with identical state is a cache hit.
+        st.ensure_filtered();
+        assert_eq!(st.filtered_key, key_after_first);
+
+        // Filtering by query narrows indices without mutating `templates`.
+        st.query = "beamer".into();
+        st.ensure_filtered();
+        assert_eq!(st.filtered_indices, vec![1]);
+
+        // Clearing query and selecting category switches indices cleanly.
+        st.query.clear();
+        st.show_cat(FOLDER);
+        st.ensure_filtered();
+        assert_eq!(st.filtered_indices, vec![2]);
+
+        // Removing a template bumps revision and refreshes indices.
+        st.removed("online:ieee");
+        st.ensure_filtered();
+        assert_eq!(st.filtered_indices, vec![0, 1]);
     }
 }

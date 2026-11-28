@@ -111,6 +111,7 @@ pub struct State {
     editing: Option<Editing>,
     project_menu: Option<(String, Rect)>,
     folder_menu: Option<(String, Rect)>,
+    compact_menu: Option<Rect>,
     moving: Option<String>,
     pub deleting: Option<Deleting>,
     undo: Option<Undo>,
@@ -131,6 +132,11 @@ impl State {
     pub fn clear_thumbs(&mut self) {
         self.thumbs.clear();
         self.pending.clear();
+    }
+
+    /// Whether any floating library toast (undo delete, template saved, bulk import) is visible.
+    pub fn has_toast(&self) -> bool {
+        self.toast.is_some() || self.template_note.is_some() || self.undo.is_some()
     }
 
     /// New and imported projects land in the folder being looked at.
@@ -490,6 +496,18 @@ fn compact_bar_ui(
     );
     bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        let more = Button::icon(icons::ELLIPSIS, "More actions")
+            .kind(Kind::Ghost)
+            .size(Size::Sm)
+            .show_icon(ui, p)
+            .on_hover_text("More actions");
+        if more.clicked() {
+            st.compact_menu = if st.compact_menu.is_some() {
+                None
+            } else {
+                Some(more.rect)
+            };
+        }
         if Button::icon(icons::SETTINGS, "Preferences")
             .kind(Kind::Ghost)
             .size(Size::Sm)
@@ -692,50 +710,6 @@ fn rail_ui(ui: &mut Ui, p: &Palette, st: &mut State, c: &mut Ctx, action: &mut O
             ] {
                 if widgets::side_row(ui, p, Some(icon), None, label, false, None).clicked() {
                     *action = Some(act);
-                }
-            }
-
-            let note_font = FontId::proportional(12.0);
-            if let Some((note, _)) = &st.template_note {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    widgets::paragraph(
-                        ui,
-                        note,
-                        note_font.clone(),
-                        p.muted,
-                        1.45,
-                        ui.available_width() - 6.0,
-                    );
-                });
-            }
-            if let Some(u) = &st.undo {
-                ui.add_space(8.0);
-                let mut undo = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(6.0);
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(
-                        egui::RichText::new(format!("Folder “{}” deleted · ", u.name))
-                            .font(note_font.clone())
-                            .color(p.muted),
-                    );
-                    undo = ui
-                        .add(
-                            egui::Label::new(
-                                egui::RichText::new("Undo")
-                                    .font(note_font.clone())
-                                    .color(p.accent_text)
-                                    .underline(),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked();
-                });
-                if undo {
-                    st.undo_requested = true;
                 }
             }
         });
@@ -1102,14 +1076,9 @@ fn continue_writing_row(
                 Some(tex) => {
                     let [tw, th] = tex.size().map(|v| v as f32);
                     let inner = thumb_r.shrink(1.0);
-                    let uv_h = ((inner.height() / inner.width()) * tw / th).min(1.0);
+                    let uv = widgets::cover_top_uv([tw, th], inner.size());
                     painter.rect_filled(inner, CornerRadius::same(3), Color32::WHITE);
-                    painter.image(
-                        tex.id(),
-                        inner,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, uv_h)),
-                        Color32::WHITE,
-                    );
+                    painter.image(tex.id(), inner, uv, Color32::WHITE);
                 }
                 None => {
                     let inner = thumb_r.shrink(1.0);
@@ -1575,11 +1544,10 @@ fn thumb_mini(
     }
     match thumb(ui, st, c, path) {
         Some(tex) => {
-            // object-fit: cover; object-position: top
+            // object-fit: cover; object-position: top center
             let [w, h] = tex.size().map(|v| v as f32);
             let inner = rect.shrink(1.0);
-            let visible_h = (inner.height() / inner.width()) * w / h;
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, visible_h.min(1.0)));
+            let uv = widgets::cover_top_uv([w, h], inner.size());
             painter.image(tex.id(), inner, uv, Color32::WHITE);
         }
         None => icons::paint(
@@ -1624,17 +1592,15 @@ fn grid(
     };
     for (i, f) in folders.iter().enumerate() {
         let rect = cell(i);
-        let r = ui.interact(
-            rect,
-            ui.make_persistent_id(("folder-card", &f.id)),
-            Sense::click(),
-        );
+        let id = ui.make_persistent_id(("folder-card", &f.id));
+        let r = ui.interact(rect, id, Sense::click());
         let drop =
             egui::DragAndDrop::has_payload_of_type::<Dragged>(ui.ctx()) && r.contains_pointer();
         let lift = card_frame(
             ui,
             &painter,
             p,
+            id,
             rect,
             r.hovered(),
             drop,
@@ -1673,11 +1639,8 @@ fn grid(
     }
     for (j, rec) in shown.iter().enumerate() {
         let rect = cell(folders.len() + j);
-        let r = ui.interact(
-            rect,
-            ui.make_persistent_id(("project-card", &rec.path)),
-            Sense::click_and_drag(),
-        );
+        let id = ui.make_persistent_id(("project-card", &rec.path));
+        let r = ui.interact(rect, id, Sense::click_and_drag());
         r.dnd_set_drag_payload(Dragged(rec.path.clone()));
         let tex = if ui.is_rect_visible(rect) {
             thumb(ui, st, c, &rec.path)
@@ -1688,6 +1651,7 @@ fn grid(
             ui,
             &painter,
             p,
+            id,
             rect,
             r.hovered() && !r.dragged(),
             false,
@@ -1699,13 +1663,13 @@ fn grid(
                     pos2(thumb.center().x - page_w / 2.0, thumb.top() + 16.0),
                     pos2(thumb.center().x + page_w / 2.0, thumb.bottom()),
                 );
-                painter.add(p.shadow_card.as_shape(page, 0));
                 match &tex {
                     Some(t) => {
                         let [tw, th] = t.size().map(|v| v as f32);
                         let full_h = page.width() * th / tw;
                         let uv_h = (page.height() / full_h).min(1.0);
                         let page = page.with_max_y(page.top() + full_h.min(page.height()));
+                        painter.add(p.shadow_card.as_shape(page, 0));
                         painter.rect_filled(page, 0, Color32::WHITE);
                         painter.image(
                             t.id(),
@@ -1715,6 +1679,7 @@ fn grid(
                         );
                     }
                     None => {
+                        painter.add(p.shadow_card.as_shape(page, 0));
                         let page_bg = if p.dark { p.surface } else { Color32::WHITE };
                         let title_bar = if p.dark {
                             p.faint
@@ -1790,21 +1755,21 @@ fn grid(
 }
 
 /// `.open`: a card with a 210 px picture area, lifting 1 px with a shadow on hover. Returns where it was drawn.
+#[allow(clippy::too_many_arguments)]
 fn card_frame(
     ui: &Ui,
     painter: &egui::Painter,
     p: &Palette,
+    id: egui::Id,
     rect: Rect,
     hovered: bool,
     drop: bool,
     picture: impl FnOnce(&egui::Painter, Rect),
 ) -> Rect {
-    let t = ui.ctx().animate_bool_with_time(
-        ui.scope_id()
-            .with(("lift", rect.min.x as i32, rect.min.y as i32)),
-        hovered,
-        0.15,
-    );
+    let ease = theme::ease_secs();
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("lift"), hovered, ease);
     let rect = rect.translate(Vec2::new(0.0, -t));
     if t > 0.0 {
         let mut shadow = p.shadow;
@@ -1991,30 +1956,142 @@ fn overlays(
             }
         }
     }
+    if let Some(anchor) = st.compact_menu {
+        let all_on = st.view == View::Root && !st.recent_only;
+        let recent_on = st.view == View::Root && st.recent_only;
+        let items = [
+            MenuItem::new(icons::LAYOUT_GRID, "All projects").hint(if all_on {
+                "current"
+            } else {
+                ""
+            }),
+            MenuItem::new(icons::HISTORY, "Recent").hint(if recent_on { "current" } else { "" }),
+            MenuItem::Separator,
+            MenuItem::new(icons::FOLDER_OPEN, "Open folder…"),
+            MenuItem::new(icons::GIT_BRANCH, "Clone a repository…"),
+            MenuItem::new(icons::FILE_ARCHIVE, "Import from Overleaf…"),
+            MenuItem::new(icons::SPARKLES, "Example document"),
+            MenuItem::Separator,
+            MenuItem::new(icons::SETTINGS, "Preferences"),
+            MenuItem::new(icons::SPARKLES, "Show welcome screen"),
+        ];
+        match widgets::drop_menu(
+            ctx,
+            p,
+            egui::Id::unique("library-compact-menu"),
+            anchor,
+            true,
+            &items,
+        ) {
+            MenuResult::Open => {}
+            MenuResult::Closed => st.compact_menu = None,
+            MenuResult::Clicked(i) => {
+                st.compact_menu = None;
+                match i {
+                    0 => {
+                        st.view = View::Root;
+                        st.recent_only = false;
+                    }
+                    1 => {
+                        st.view = View::Root;
+                        st.recent_only = true;
+                    }
+                    3 => *action = Some(Action::OpenFolder),
+                    4 => *action = Some(Action::Clone),
+                    5 => *action = Some(Action::Import),
+                    6 => *action = Some(Action::Example),
+                    8 => *action = Some(Action::Preferences),
+                    9 => *action = Some(Action::Welcome),
+                    _ => {}
+                }
+            }
+        }
+    }
     folder_name_dialog(ctx, p, st, c, action);
     move_dialog(ctx, p, st, c, action);
     delete_dialog(ctx, p, st, action);
-    if let Some((note, _)) = st.toast.clone() {
+    if st.has_toast() {
         let screen = ctx.content_rect();
-        let mut dismiss = false;
+        let undo_name = st.undo.as_ref().map(|u| u.name.clone());
+        let template_note = st.template_note.as_ref().map(|(n, _)| n.clone());
+        let toast_note = st.toast.as_ref().map(|(n, _)| n.clone());
+        let mut undo_clicked = false;
+        let mut dismiss_undo = false;
+        let mut dismiss_template = false;
+        let mut dismiss_toast = false;
         egui::Area::new(egui::Id::unique("library-toast"))
             .order(egui::Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
             .fixed_pos(pos2(screen.center().x, screen.bottom() - 20.0))
             .show(ctx, |ui| {
                 ui.set_max_width((screen.width() * 0.9).min(560.0));
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(theme::R_LG)
-                    .shadow(p.shadow)
-                    .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 8,
-                        top: 8,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let toast_frame = || {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(theme::R_LG)
+                        .shadow(p.shadow)
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 8,
+                            top: 8,
+                            bottom: 8,
+                        })
+                };
+                if let Some(name) = undo_name {
+                    toast_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            icons::show(ui, icons::TRASH, 15.0, p.muted);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("Folder “{name}” deleted"))
+                                        .color(p.ink),
+                                )
+                                .wrap(),
+                            );
+                            if Button::new("Undo")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .ink(p.accent_text)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                undo_clicked = true;
+                            }
+                            if Button::icon(icons::X, "Dismiss undo notice")
+                                .size(Size::Sm)
+                                .icon_size(14.0)
+                                .show_icon(ui, p)
+                                .clicked()
+                            {
+                                dismiss_undo = true;
+                            }
+                        });
+                    });
+                }
+                if let Some(note) = template_note {
+                    toast_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            icons::show(ui, icons::CIRCLE_CHECK, 16.0, p.ok);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&note).color(p.ink)).wrap(),
+                            );
+                            if Button::icon(icons::X, "Dismiss template notice")
+                                .size(Size::Sm)
+                                .icon_size(14.0)
+                                .show_icon(ui, p)
+                                .clicked()
+                            {
+                                dismiss_template = true;
+                            }
+                        });
+                    });
+                }
+                if let Some(note) = toast_note {
+                    toast_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             icons::show(ui, icons::CIRCLE_CHECK, 16.0, p.ok);
@@ -2027,12 +2104,21 @@ fn overlays(
                                 .show_icon(ui, p)
                                 .clicked()
                             {
-                                dismiss = true;
+                                dismiss_toast = true;
                             }
                         });
                     });
+                }
             });
-        if dismiss {
+        if undo_clicked {
+            st.undo_requested = true;
+        } else if dismiss_undo {
+            st.undo = None;
+        }
+        if dismiss_template {
+            st.template_note = None;
+        }
+        if dismiss_toast {
             st.toast = None;
         }
     }
@@ -2058,11 +2144,14 @@ fn folder_name_dialog(
     let mut cancel = false;
     let can = !ed.name.trim().is_empty();
     let confirm = if ed.id.is_some() { "Rename" } else { "Create" };
-    let r = widgets::modal(
+    let r = widgets::modal_placed_with_id(
         ctx,
         p,
+        "library-folder-name",
         title,
+        None,
         380.0,
+        false,
         |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let input = widgets::text_input(ui, p, &mut ed.name, "Folder name", false);
@@ -2135,11 +2224,14 @@ fn move_dialog(
     let current = c.groups.members.get(&path).cloned();
     let mut chosen: Option<Option<String>> = None;
     let mut new_folder = false;
-    let r = widgets::modal(
+    let r = widgets::modal_placed_with_id(
         ctx,
         p,
+        "library-move-project",
         &format!("Move {}", name_of(&path)),
+        None,
         380.0,
+        false,
         |ui| {
             let max_h = (ctx.content_rect().height() * 0.55).clamp(140.0, 360.0);
             egui::ScrollArea::vertical()
@@ -2223,11 +2315,14 @@ fn delete_dialog(ctx: &egui::Context, p: &Palette, st: &mut State, action: &mut 
     let error = d.error.clone();
     let mut go = false;
     let mut cancel = false;
-    let r = widgets::modal(
+    let r = widgets::modal_placed_with_id(
         ctx,
         p,
+        "library-delete-project",
         &format!("Delete {}?", name_of(&path)),
+        None,
         460.0,
+        false,
         |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.label(egui::RichText::new("This moves the folder and everything in it to your system's trash. You can restore it from there.").color(p.muted));
@@ -2494,5 +2589,132 @@ mod snapshots {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bug070_compact_library_overflow_menu_and_floating_undo_toast_are_reachable() {
+        let now = 1_800_000_000_000.0;
+        let recents = testing::recents(now);
+        let mut groups = Groups::default();
+        let fid = groups.create("Research", None).unwrap();
+        let mut st = State::default();
+        let mut action_log: Vec<Action> = Vec::new();
+        {
+            let mut settings = Settings::default();
+            let mut c = Ctx {
+                recents: &recents,
+                groups: &mut groups,
+                settings: &mut settings,
+                error: None,
+                no_main_in: None,
+                thumbnail: std::sync::Arc::new(|_| None),
+                now_ms: now,
+            };
+            let mut act = None;
+            remove_group(&mut st, &mut c, &fid, &mut act);
+            assert!(st.undo.is_some());
+            assert!(c.groups.groups.is_empty());
+        }
+        struct CompactState {
+            st: State,
+            groups: Groups,
+            settings: Settings,
+            actions: Vec<Action>,
+        }
+        let mut h = testing::cpu_harness_state(
+            [620.0, 560.0],
+            theme::LIGHT,
+            move |ui, s: &mut CompactState| {
+                let mut c = Ctx {
+                    recents: &recents,
+                    groups: &mut s.groups,
+                    settings: &mut s.settings,
+                    error: None,
+                    no_main_in: None,
+                    thumbnail: std::sync::Arc::new(|_| None),
+                    now_ms: now,
+                };
+                if let Some(a) = show(ui, &theme::LIGHT, &mut s.st, &mut c) {
+                    s.actions.push(a);
+                }
+            },
+            CompactState {
+                st,
+                groups,
+                settings: Settings::default(),
+                actions: std::mem::take(&mut action_log),
+            },
+        );
+        h.run_steps(2);
+        // Floating Undo toast is visible at compact width (< 760 px) and restores the folder.
+        assert!(h.query_by_label("Undo").is_some());
+        h.get_by_label("Undo").click();
+        h.run_steps(2);
+        assert_eq!(h.state().groups.groups.len(), 1);
+        assert!(h.state().actions.contains(&Action::Groups));
+
+        // Overflow menu exposes Clone, Import, Open folder, Recent/All, Preferences, Welcome.
+        h.get_by_label("More actions").click();
+        h.run_steps(2);
+        for label in [
+            "All projects",
+            "Recent",
+            "Open folder…",
+            "Clone a repository…",
+            "Import from Overleaf…",
+            "Example document",
+            "Show welcome screen",
+        ] {
+            assert!(
+                h.query_by_label(label).is_some(),
+                "compact overflow menu missing {label}"
+            );
+        }
+        h.get_by_label("Clone a repository…").click();
+        h.run_steps(2);
+        assert!(h.state().actions.contains(&Action::Clone));
+    }
+
+    #[test]
+    fn bug152_card_frame_uses_stable_id_and_respects_reduce_motion() {
+        struct FrameState {
+            y: f32,
+            hovered: bool,
+            lift_y: f32,
+        }
+        let mut h = testing::cpu_harness_state(
+            [400.0, 400.0],
+            theme::LIGHT,
+            move |ui, s: &mut FrameState| {
+                let id = ui.make_persistent_id(("project-card", "/tmp/paper"));
+                let rect = Rect::from_min_size(pos2(20.0, s.y), Vec2::new(200.0, 260.0));
+                let painter = ui.painter().clone();
+                let drawn = card_frame(
+                    ui,
+                    &painter,
+                    &theme::LIGHT,
+                    id,
+                    rect,
+                    s.hovered,
+                    false,
+                    |_, _| {},
+                );
+                s.lift_y = rect.top() - drawn.top();
+            },
+            FrameState {
+                y: 20.0,
+                hovered: true,
+                lift_y: 0.0,
+            },
+        );
+        theme::reduce_motion(&h.ctx, true);
+        h.run_steps(1);
+        // With Reduce Motion on (`ease_secs() == 0.0`), hover snaps immediately with zero tween.
+        assert!((h.state().lift_y - 1.0).abs() < 1e-4);
+        // Scrolling to a new y coordinate keeps the exact same stable animation ID.
+        h.state_mut().y = 95.0;
+        h.run_steps(1);
+        assert!((h.state().lift_y - 1.0).abs() < 1e-4);
+        theme::reduce_motion(&h.ctx, false);
     }
 }

@@ -24,6 +24,7 @@ static BIB: LazyLock<Regex> =
 
 /// The label or citation key at character `col` of `line`, if any.
 pub fn symbol_at(line: &str, col: usize, is_bib: bool) -> Option<(SymbolKind, String)> {
+    let col_char = col;
     // Regex offsets are bytes; the cursor is in characters.
     let col = line.char_indices().nth(col).map_or(line.len(), |(b, _)| b);
     if is_bib {
@@ -31,11 +32,7 @@ pub fn symbol_at(line: &str, col: usize, is_bib: bool) -> Option<(SymbolKind, St
         return (col >= c.start() && col <= c.end())
             .then(|| (SymbolKind::Cite, c.as_str().to_owned()));
     }
-    let before = &line[..col];
-    if before
-        .char_indices()
-        .any(|(i, c)| c == '%' && !before[..i].ends_with('\\'))
-    {
+    if crate::editor::commands::comment_start(line).is_some_and(|c| col_char >= c) {
         return None;
     }
     let scan =
@@ -88,9 +85,9 @@ fn can_rename(old: &str, new: &str, has_uses: bool, busy: bool) -> bool {
 }
 
 pub struct RenameSymbol {
-    kind: SymbolKind,
-    old: String,
-    new: String,
+    pub(super) kind: SymbolKind,
+    pub(super) old: String,
+    pub(super) new: String,
     /// The uses of `old` as last looked up, for the name they were looked up for.
     uses: Vec<Occurrence>,
     looked_up: Option<(SymbolKind, String)>,
@@ -98,6 +95,13 @@ pub struct RenameSymbol {
     error: Option<String>,
     pub(super) busy: bool,
     focus: bool,
+}
+
+/// Whether `path` refers to a BibTeX `.bib` file (case-insensitive, `BUG-167`).
+fn is_bib_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
 }
 
 impl Workspace {
@@ -110,10 +114,17 @@ impl Workspace {
             symbol_at(
                 &ed.doc.line(n),
                 head - ed.doc.line_start(n),
-                path.ends_with(".bib"),
+                is_bib_path(&path),
             )
         });
         let (kind, name) = at.unwrap_or((SymbolKind::Label, String::new()));
+        self.open_rename_symbol(backend, kind, name);
+    }
+
+    /// Opens the Rename Symbol dialog prefilled with an explicit `(kind, name)` — used by the
+    /// References panel `Rename (F2)` button (`WF-1`) so it always targets the symbol displayed in
+    /// the panel header regardless of cursor position.
+    pub fn open_rename_symbol(&mut self, backend: &Backend, kind: SymbolKind, name: String) {
         self.rename = Some(RenameSymbol {
             kind,
             old: name.clone(),
@@ -442,5 +453,35 @@ mod tests {
         assert!(!can_rename("sec:intro", "sec:new", true, true));
         assert!(can_rename("sec:intro", "sec:overview", true, false));
         assert!(can_rename(" sec:intro ", " sec:overview ", true, false));
+    }
+
+    #[test]
+    fn bug167_comment_detection_handles_escaped_backslashes_and_case_insensitive_bib() {
+        let at = |line: &str, needle: &str| {
+            let col = line[..line.find(needle).unwrap()].chars().count() + 1;
+            symbol_at(line, col, false)
+        };
+        // Even backslash count before `%` means `%` starts a comment (line break `\\`).
+        assert_eq!(at(r"foo \\ % \ref{sec:a}", "sec:a"), None);
+        assert_eq!(at(r"foo \\% \ref{sec:a}", "sec:a"), None);
+        assert_eq!(at("café \\\\ % \\ref{sec:a}", "sec:a"), None);
+        // Odd backslash count before `%` means `%` is escaped, so symbols after it are live.
+        assert_eq!(
+            at(r"50\% \ref{sec:a}", "sec:a"),
+            Some((SymbolKind::Label, "sec:a".into()))
+        );
+        assert_eq!(
+            at(r"50\\\% \ref{sec:a}", "sec:a"),
+            Some((SymbolKind::Label, "sec:a".into()))
+        );
+        assert_eq!(
+            at("café \\% \\ref{sec:a}", "sec:a"),
+            Some((SymbolKind::Label, "sec:a".into()))
+        );
+        // `.bib` detection is case-insensitive.
+        assert!(is_bib_path("REFS.BIB"));
+        assert!(is_bib_path("bib/Refs.Bib"));
+        assert!(is_bib_path("refs.bib"));
+        assert!(!is_bib_path("main.tex"));
     }
 }

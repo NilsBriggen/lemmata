@@ -130,6 +130,8 @@ pub struct Comments {
     pub broken: Option<String>,
     /// Optional author name (seeded off-thread from `git config user.name`, `OV-10`).
     pub author: Option<String>,
+    /// Set by `add_comment_with_quote` so `Workspace::show` opens the Comments sidebar (`WF-7`).
+    pub(super) want_sidebar: bool,
     /// Serialized per-thread disk write/delete queue so earlier writes never overtake newer ones.
     saving: bool,
     pending_ops: VecDeque<CommentOp>,
@@ -324,6 +326,7 @@ impl Workspace {
         if settings.sidebar_open && !self.focus_mode && self.side_panel == panel {
             settings.sidebar_open = false;
             self.comments.draft = None;
+            self.comments.want_sidebar = false;
             true
         } else {
             self.open_side(panel, backend, settings)
@@ -507,6 +510,31 @@ impl Workspace {
         }
     }
 
+    /// Opens the Comments panel, jumps to `(file, line)`, and prefills a comment draft with an
+    /// optional quote from the PDF (`WF-7`).
+    pub(super) fn add_comment_with_quote(
+        &mut self,
+        backend: &Backend,
+        file: String,
+        line: usize,
+        quote: String,
+    ) {
+        let line = line.max(1);
+        let trimmed = quote.trim();
+        let draft_quote: String = if trimmed.is_empty() {
+            String::new()
+        } else {
+            trimmed.chars().take(2000).collect()
+        };
+        self.goto(backend, &file, line);
+        self.comments.draft = Some((file, line, draft_quote));
+        self.comments.ui.clear_draft();
+        self.comments.want_sidebar = true;
+        self.side_panel = SidePanel::Comments;
+        self.side_panel_loaded = true;
+        self.focus_mode = false;
+    }
+
     /// Goes to a thread's text.
     pub fn show_thread(&mut self, backend: &Backend, t: &review::Thread) {
         self.comments.active = Some(t.id.clone());
@@ -682,6 +710,7 @@ impl Workspace {
         backend: &Backend,
         _settings: &mut crate::store::Settings,
     ) {
+        self.comments.want_sidebar = false;
         let draft = self.comments.draft.clone();
         let active = self.comments.active.clone();
         let actions = self.comments.ui.show(
@@ -3473,5 +3502,67 @@ mod tests {
         }
         h.run_steps(2);
         assert!(h.query_by_label("Abort sync").is_none());
+    }
+
+    #[test]
+    fn wf7_add_comment_with_quote_opens_comments_jumps_and_prefills_quote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nLine 3\nLine 4\nLine 5\nTheorem statement.\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.focus_mode = true;
+        ws.side_panel = SidePanel::Files;
+
+        // With selected PDF quote: opens Comments, jumps to line 6, prefills trimmed quote.
+        ws.add_comment_with_quote(
+            &backend,
+            "main.tex".into(),
+            6,
+            "  Theorem statement.  ".into(),
+        );
+        assert_eq!(ws.side_panel, SidePanel::Comments);
+        assert!(!ws.focus_mode);
+        assert!(ws.comments.want_sidebar);
+        assert_eq!(ws.active.as_deref(), Some("main.tex"));
+        assert_eq!(
+            ws.comments.draft,
+            Some(("main.tex".into(), 6, "Theorem statement.".into()))
+        );
+
+        // Submitting the draft creates a Thread carrying the PDF quote.
+        ws.apply_review_actions(
+            &ctx,
+            &backend,
+            vec![review::Action::Add("Tighten proof hypothesis".into())],
+        );
+        assert_eq!(ws.comments.threads.len(), 1);
+        assert_eq!(ws.comments.threads[0].file, "main.tex");
+        assert_eq!(ws.comments.threads[0].line, 6);
+        assert_eq!(ws.comments.threads[0].quote, "Theorem statement.");
+        assert_eq!(ws.comments.threads[0].body, "Tighten proof hypothesis");
+
+        // Empty quote creates a whole-line draft (empty quote string).
+        ws.add_comment_with_quote(&backend, "main.tex".into(), 4, "   ".into());
+        assert_eq!(
+            ws.comments.draft,
+            Some(("main.tex".into(), 4, String::new()))
+        );
     }
 }

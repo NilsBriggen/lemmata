@@ -199,12 +199,61 @@ pub enum StageTool {
 
 /// One entry in the presentation's logical slide sequence: either a compiled PDF page or an
 /// inserted blank whiteboard slide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeckItem {
     /// 0-based page index into the compiled PDF.
     Pdf(usize),
     /// Unique 1-based identifier into `PresenterStore::whiteboards`.
     Whiteboard(usize),
+}
+
+/// Persisted timing analytics from a presentation rehearsal (`WF-8`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RehearsalSummary {
+    pub total_secs: u64,
+    pub target_minutes: Option<u32>,
+    pub slide_secs: BTreeMap<usize, u64>,
+}
+
+impl RehearsalSummary {
+    /// Returns up to `limit` slides as `(page_1based, actual_secs, budget_secs)`:
+    /// - When `target_minutes` is `Some(m)` with `m > 0`, computes a per-slide budget
+    ///   `m * 60 / slide_count` and returns slides exceeding that budget sorted by worst
+    ///   overrun (`actual_secs - budget_secs`) descending.
+    /// - When `target_minutes` is `None` (or `Some(0)`), returns the longest timed slides
+    ///   (`actual_secs > 0`) sorted by `actual_secs` descending with `budget_secs == 0`.
+    pub fn top_over_budget(&self, limit: usize) -> Vec<(usize, u64, u64)> {
+        if limit == 0 || self.slide_secs.is_empty() {
+            return Vec::new();
+        }
+        let target_secs = self
+            .target_minutes
+            .filter(|&m| m > 0)
+            .map(|m| u64::from(m) * 60);
+        let mut rows: Vec<(usize, u64, u64)> = if let Some(total_budget) = target_secs {
+            let count = self.slide_secs.len().max(1) as u64;
+            let budget = (total_budget / count).max(1);
+            self.slide_secs
+                .iter()
+                .filter_map(|(&page, &actual)| (actual > budget).then_some((page, actual, budget)))
+                .collect()
+        } else {
+            self.slide_secs
+                .iter()
+                .filter_map(|(&page, &actual)| (actual > 0).then_some((page, actual, 0)))
+                .collect()
+        };
+        rows.sort_by(|a, b| {
+            let over_a = a.1.saturating_sub(a.2);
+            let over_b = b.1.saturating_sub(b.2);
+            over_b
+                .cmp(&over_a)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        rows.truncate(limit);
+        rows
+    }
 }
 
 /// High-contrast ink colors readable on both light and dark Beamer themes.
@@ -385,6 +434,15 @@ pub struct PresenterStore {
     /// Inserted blank whiteboard slides (ordered by insertion, anchored after a PDF page).
     #[serde(default)]
     pub whiteboards: Vec<WhiteboardSlide>,
+    /// Persisted unswapped fullscreen state of the presenter console window (`WF-8`).
+    #[serde(default)]
+    pub presenter_fullscreen: bool,
+    /// Persisted unswapped inner size `[width, height]` of the presenter console window (`WF-8`).
+    #[serde(default)]
+    pub presenter_inner_size: Option<[f32; 2]>,
+    /// Rehearsal timing analytics from the most recent timed session (`WF-8`).
+    #[serde(default)]
+    pub last_rehearsal: Option<RehearsalSummary>,
     /// True if an existing `.lemmata/presenter.json` failed to parse; prevents silent overwrite.
     #[serde(skip)]
     pub load_failed: bool,
@@ -411,6 +469,9 @@ impl Default for PresenterStore {
             notes: BTreeMap::new(),
             annotations: BTreeMap::new(),
             whiteboards: Vec::new(),
+            presenter_fullscreen: false,
+            presenter_inner_size: None,
+            last_rehearsal: None,
             load_failed: false,
         }
     }
@@ -436,6 +497,10 @@ impl PresenterStore {
         store.split_y = store.split_y.clamp(0.22, 0.72);
         store.notes_width = store.notes_width.clamp(0.16, 0.40);
         store.next_width = store.next_width.clamp(0.14, 0.36);
+        store.presenter_inner_size = store.presenter_inner_size.and_then(|[w, h]| {
+            (w.is_finite() && h.is_finite() && w >= 320.0 && h >= 240.0)
+                .then(|| [w.clamp(480.0, 7680.0), h.clamp(320.0, 4320.0)])
+        });
         store
     }
 
@@ -451,7 +516,9 @@ impl PresenterStore {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        std::fs::write(path, body).map_err(|e| e.to_string())
+        lemmata_env::fs::write_atomic(&path, body.as_bytes())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn annotated_slide_count(&self) -> usize {
@@ -807,5 +874,85 @@ mod tests {
         }
         assert_eq!(fit_scale(400.0, 200.0, -10.0, 200.0), 0.0);
         assert_eq!(fit_scale(400.0, 200.0, f32::NAN, 200.0), 0.0);
+    }
+
+    #[test]
+    fn rehearsal_summary_top_over_budget_with_and_without_target() {
+        let mut slide_secs = BTreeMap::new();
+        slide_secs.insert(1, 80);
+        slide_secs.insert(2, 260);
+        slide_secs.insert(3, 150);
+        slide_secs.insert(4, 195);
+        slide_secs.insert(5, 0);
+
+        // With 10 min target (600 s) across 5 slides -> 120 s/slide budget.
+        let with_target = RehearsalSummary {
+            total_secs: 685,
+            target_minutes: Some(10),
+            slide_secs: slide_secs.clone(),
+        };
+        // Slides exceeding 120 s: slide 2 (+140), slide 4 (+75), slide 3 (+30).
+        assert_eq!(
+            with_target.top_over_budget(3),
+            vec![(2, 260, 120), (4, 195, 120), (3, 150, 120)]
+        );
+        assert_eq!(
+            with_target.top_over_budget(2),
+            vec![(2, 260, 120), (4, 195, 120)]
+        );
+        assert!(with_target.top_over_budget(0).is_empty());
+
+        // When every slide stays within budget, no slides are flagged as over budget.
+        let on_pace = RehearsalSummary {
+            total_secs: 180,
+            target_minutes: Some(10),
+            slide_secs: BTreeMap::from([(1, 60), (2, 120), (3, 0)]),
+        };
+        assert!(on_pace.top_over_budget(3).is_empty());
+
+        // Without a target duration, returns top longest non-zero slides with budget == 0.
+        let no_target = RehearsalSummary {
+            total_secs: 685,
+            target_minutes: None,
+            slide_secs,
+        };
+        assert_eq!(
+            no_target.top_over_budget(3),
+            vec![(2, 260, 0), (4, 195, 0), (3, 150, 0)]
+        );
+        assert_eq!(no_target.top_over_budget(10).len(), 4); // slide 5 (0 s) excluded
+    }
+
+    #[test]
+    fn presenter_store_persists_window_geometry_and_rehearsal_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rehearsal = RehearsalSummary {
+            total_secs: 420,
+            target_minutes: Some(10),
+            slide_secs: BTreeMap::from([(1, 100), (2, 320)]),
+        };
+        let store = PresenterStore {
+            presenter_fullscreen: true,
+            presenter_inner_size: Some([1440.0, 900.0]),
+            last_rehearsal: Some(rehearsal.clone()),
+            ..PresenterStore::default()
+        };
+        store.save(tmp.path()).unwrap();
+
+        let loaded = PresenterStore::load(tmp.path());
+        assert!(loaded.presenter_fullscreen);
+        assert_eq!(loaded.presenter_inner_size, Some([1440.0, 900.0]));
+        assert_eq!(loaded.last_rehearsal, Some(rehearsal));
+
+        // Corrupt/out-of-bounds presenter_inner_size is safely sanitized on load.
+        let path = tmp.path().join(PRESENTER_FILE);
+        std::fs::write(&path, r#"{"presenter_inner_size":[0.0,-10.0]}"#).unwrap();
+        assert_eq!(PresenterStore::load(tmp.path()).presenter_inner_size, None);
+
+        std::fs::write(&path, r#"{"presenter_inner_size":[99999.0,500.0]}"#).unwrap();
+        assert_eq!(
+            PresenterStore::load(tmp.path()).presenter_inner_size,
+            Some([7680.0, 500.0])
+        );
     }
 }

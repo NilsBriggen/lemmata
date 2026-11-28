@@ -981,36 +981,85 @@ impl Workspace {
         }
     }
 
-    /// Show this line in the PDF (Ctrl+J, "Go to PDF").
-    pub fn sync_forward(&mut self, backend: &Backend) {
-        let Some(path) = self.active.clone() else {
-            return;
-        };
-        let Some((line, col, lines)) = self.editors.get(&path).map(|e| {
-            let line = e.cursor_line();
-            let col = e.cursor_col().saturating_sub(1);
-            let lines: Vec<String> = (0..e.doc.line_count()).map(|i| e.doc.line(i)).collect();
-            (line, col, lines)
-        }) else {
-            return;
-        };
-        if self.buffers.is_dirty(&path) {
+    /// Checks off-thread whether a usable SyncTeX file exists for the active build target and
+    /// updates `self.pane.set_has_synctex(...)` without per-frame UI-thread `stat()` (`WF-7`).
+    pub(super) fn refresh_synctex_flag(&self, backend: &Backend) {
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
+        let outdir = self.info.config.outdir.clone();
+        let main = self.info.main.clone();
+        let stem = std::path::Path::new(&main)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main")
+            .to_owned();
+        Self::job(
+            backend,
+            move |_| {
+                let out_dir = root.join(outdir.trim_start_matches("./"));
+                let exists = |ext: &str| {
+                    let path = out_dir.join(format!("{stem}.{ext}"));
+                    lemmata_env::fs::may_read(&root, trusted, &path)
+                        && std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+                };
+                exists("synctex.gz")
+                    || exists("synctex")
+                    || exists("last-good.synctex.gz")
+                    || exists("last-good.synctex")
+            },
+            |ws, _, has| ws.pane.set_has_synctex(has),
+        );
+    }
+
+    /// Forward SyncTeX from an arbitrary `(file, 1-based line)` — used by the Outline context menu
+    /// (`WF-5`) and `sync_forward`.
+    pub(super) fn show_in_pdf_at(&mut self, backend: &Backend, file: &str, line: usize) {
+        self.sync_forward_at(backend, file, line, None);
+    }
+
+    fn sync_forward_at(&mut self, backend: &Backend, file: &str, line: usize, col: Option<usize>) {
+        let line = line.max(1);
+        if self.buffers.is_dirty(file) {
             self.notice(UNBUILT_EDITS, Tone::Info);
         }
-        let fallback_line = math_or_tabular_fallback_line(&lines, line);
+        let lines: Option<Vec<String>> = self
+            .editors
+            .get(file)
+            .map(|e| (0..e.doc.line_count()).map(|i| e.doc.line(i)).collect());
+        let fallback_line = lines
+            .as_deref()
+            .and_then(|ls| math_or_tabular_fallback_line(ls, line));
         let preferred_page = self
             .pane
             .has_pdf()
             .then_some(self.pane.view.current_page as u32)
             .filter(|&p| p > 0);
-        self.build.pending_sync_pause = beamer_pause_count(&lines, line, Some(col));
+        self.build.pending_sync_pause = lines
+            .as_deref()
+            .and_then(|ls| beamer_pause_count(ls, line, col));
         let hint = lemmata_synctex::ForwardHint {
             fallback_line,
             preferred_page,
         };
+        let path = file.to_owned();
         self.spawn(backend, move |shell| {
             Msg::Synced(shell.synctex_forward_hint(path, line as u32, 0, hint))
         });
+    }
+
+    /// Show this line in the PDF (Ctrl+J, "Go to PDF").
+    pub fn sync_forward(&mut self, backend: &Backend) {
+        let Some(path) = self.active.clone() else {
+            return;
+        };
+        let Some((line, col)) = self
+            .editors
+            .get(&path)
+            .map(|e| (e.cursor_line(), e.cursor_col().saturating_sub(1)))
+        else {
+            return;
+        };
+        self.sync_forward_at(backend, &path, line, Some(col));
     }
 
     fn export_name(&self, what: Save) -> String {
@@ -1178,6 +1227,45 @@ impl Workspace {
                         Msg::SourceHit(shell.synctex_backward(page as u32, x as f64, y as f64))
                     });
                 }
+                PaneAction::CommentAt { page, x, y, quote } => {
+                    Self::job(
+                        backend,
+                        move |shell| shell.synctex_backward(page as u32, x as f64, y as f64),
+                        move |ws, b, res| {
+                            match res {
+                            Ok(Some(hit)) => {
+                                if !is_editable_source(
+                                    &hit.path,
+                                    hit.inside_project,
+                                    &ws.info.config.outdir,
+                                ) {
+                                    ws.notice(
+                                        "That text comes from a generated or system file, not from your project.",
+                                        Tone::Info,
+                                    );
+                                } else {
+                                    if ws.buffers.is_dirty(&hit.path) {
+                                        ws.notice(UNBUILT_EDITS, Tone::Info);
+                                    }
+                                    ws.add_comment_with_quote(
+                                        b,
+                                        hit.path,
+                                        hit.line as usize,
+                                        quote,
+                                    );
+                                }
+                            }
+                            Ok(None) => ws.notice(
+                                "No source location matches this PDF position. Compile with SyncTeX and try again.",
+                                Tone::Info,
+                            ),
+                            Err(e) => {
+                                ws.notice(format!("Couldn't locate source for comment: {e}"), Tone::Info);
+                            }
+                        }
+                        },
+                    );
+                }
                 PaneAction::OpenUrl(url) => {
                     self.spawn(backend, move |shell| Msg::Done(shell.open_url(url)));
                 }
@@ -1201,6 +1289,7 @@ impl Workspace {
                     self.spawn(backend, |shell| Msg::Done(shell.open_pdf_externally()));
                 }
                 PaneAction::Present => self.present_with(ctx, backend),
+                PaneAction::PresentConsole => self.present_with_console(ctx, backend),
                 PaneAction::Layout(l) => {
                     settings.pdf_layout = l.into();
                     settings_changed = true;
@@ -1314,6 +1403,7 @@ impl Workspace {
                         let has_display_pdf = o.display_pdf().is_some();
                         let ok = o.status == Status::Success;
                         self.build.outcome = Some(o);
+                        self.refresh_synctex_flag(backend);
                         if wrote {
                             self.spawn(backend, move |shell| Msg::Pdf {
                                 seq,
@@ -1408,7 +1498,26 @@ impl Workspace {
             Msg::Pdf {
                 seq,
                 result: Ok(bytes),
-            } if seq == self.build.seq => self.pane.view.load(bytes),
+            } if seq == self.build.seq => {
+                if self.presentation.is_some() {
+                    let pdf_arc = std::sync::Arc::new(bytes.clone());
+                    let ctx = backend.ctx().clone();
+                    let drift = self.presentation.as_mut().and_then(|pres| {
+                        let existing_notes: HashMap<usize, String> = pres
+                            .tex_notes
+                            .iter()
+                            .map(|(&k, v)| (k, v.clone()))
+                            .collect();
+                        pres.reload_pdf(&ctx, pdf_arc, existing_notes)
+                    });
+                    if let Some(msg) = drift {
+                        self.notice(msg, Tone::Info);
+                    }
+                    self.load_present_notes(backend);
+                }
+                self.pane.view.load(bytes);
+                self.refresh_synctex_flag(backend);
+            }
             // No PDF has been built yet, or an older read answered late.
             Msg::Pdf { .. } => {}
             Msg::Synced(Ok(boxes)) => {
@@ -1449,6 +1558,7 @@ impl Workspace {
             Msg::SourceHit(Err(e)) => self.notice(format!("Couldn't jump to the source: {e}"), Tone::Info),
             Msg::Log(id, log) => self.pane.problems.set_log(id, log),
             Msg::Cleaned(Ok(n)) => {
+                self.pane.set_has_synctex(false);
                 self.notice(if n > 0 { "Cleared the cached files." } else { "Nothing to clear." }, Tone::Ok);
                 self.after_saving(backend, settings, |ws, _| ws.build_soon(false, false));
             }

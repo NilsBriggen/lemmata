@@ -57,6 +57,29 @@ pub struct App {
     /// Leaving the project (the window, the library, another project): the saving or asking
     /// dialog's title, and what happens after.
     leaving: Option<(&'static str, Leaving)>,
+    /// Results of app-level filesystem tasks dispatched off the UI thread (`BUG-158`).
+    task_tx: std::sync::mpsc::Sender<AppTask>,
+    task_rx: std::sync::mpsc::Receiver<AppTask>,
+}
+
+/// Results of app-level background filesystem work dispatched via `Backend::spawn` (`BUG-158`).
+enum AppTask {
+    MainCreated(String, Result<(), String>),
+    CreatedTrustChecked {
+        path: std::path::PathBuf,
+        safe_root: Option<String>,
+    },
+    ExampleTrustChecked {
+        dir: std::path::PathBuf,
+        safe_root: Option<String>,
+    },
+}
+
+/// Checks on a background thread whether a freshly created/example project is safe to auto-trust.
+fn check_made_safe(dir: &std::path::Path) -> Option<String> {
+    let p = lemmata_project::Project::open(dir).ok()?;
+    (!lemmata_project::runs_programs(&p.root, &p.config))
+        .then(|| p.root.to_string_lossy().into_owned())
 }
 
 /// What runs once the window has closed: an installed update (main.rs starts it).
@@ -98,7 +121,7 @@ enum Leaving {
 
 /// The dialog open over the welcome or the library.
 enum Dialog {
-    NewProject(dialogs::NewProject),
+    NewProject(Box<dialogs::NewProject>),
     Clone(dialogs::Clone),
     Import(dialogs::Import),
     SaveTemplate(dialogs::SaveTemplate),
@@ -156,6 +179,7 @@ impl App {
         }
         let tex_dir = settings.tex_dir.clone();
         backend.spawn(move |shell| Msg::Tex(shell.tex_status(tex_dir)));
+        let (task_tx, task_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             recents: Recents::load(&dirs),
             groups: Groups::load(&dirs),
@@ -193,6 +217,8 @@ impl App {
             update_checked: None,
             quit: Quit::No,
             leaving: None,
+            task_tx,
+            task_rx,
         };
         app.started = true;
         app.start();
@@ -238,15 +264,32 @@ impl App {
             .spawn(move |shell| Msg::Tex(shell.tex_status(dir)));
     }
 
-    /// A project Lemmata just made from a template is trusted, unless the template brought something
-    /// that runs programs (a template can be saved from any project).
-    fn trust_if_made_safe(&mut self, dir: &std::path::Path) {
-        if let Ok(p) = lemmata_project::Project::open(dir)
-            && !lemmata_project::runs_programs(&p.root, &p.config)
-        {
-            self.settings
-                .set_trust(&p.root.to_string_lossy(), Some(true));
+    /// Persists trust for a project that an off-thread `check_made_safe` check confirmed runs no programs.
+    fn apply_safe_trust(&mut self, safe_root: Option<String>) {
+        if let Some(root) = safe_root {
+            self.settings.set_trust(&root, Some(true));
             self.settings.save(&self.dirs);
+        }
+    }
+
+    fn on_app_task(&mut self, task: AppTask) {
+        match task {
+            AppTask::MainCreated(dir, Ok(())) => {
+                self.no_main_in = None;
+                self.open_error = None;
+                self.open_project(dir);
+            }
+            AppTask::MainCreated(_, Err(e)) => {
+                self.open_error = Some(e);
+            }
+            AppTask::CreatedTrustChecked { path, safe_root } => {
+                self.apply_safe_trust(safe_root);
+                self.added(vec![path.to_string_lossy().into_owned()]);
+            }
+            AppTask::ExampleTrustChecked { dir, safe_root } => {
+                self.apply_safe_trust(safe_root);
+                self.open_project(dir.to_string_lossy().into_owned());
+            }
         }
     }
 
@@ -341,6 +384,9 @@ impl App {
     }
 
     fn open_clone_dialog(&mut self, url: String) {
+        if matches!(self.dialog, Some(Dialog::Trust(_))) {
+            self.open_file_after = None;
+        }
         let probe = std::sync::Arc::new(std::sync::Mutex::new(None));
         let probe_bg = probe.clone();
         let shell = self.backend.shell.clone();
@@ -358,10 +404,13 @@ impl App {
     }
 
     fn open_new_project(&mut self, initial: String) {
-        self.dialog = Some(Dialog::NewProject(dialogs::NewProject::new(
+        if matches!(self.dialog, Some(Dialog::Trust(_))) {
+            self.open_file_after = None;
+        }
+        self.dialog = Some(Dialog::NewProject(Box::new(dialogs::NewProject::new(
             self.default_parent(),
             initial,
-        )));
+        ))));
         // The list on disk first, then the collection's templates arrive in the background.
         self.backend
             .spawn(|shell| Msg::Templates(shell.list_templates(), None));
@@ -423,8 +472,12 @@ impl App {
             (Msg::Created(r), Some(Dialog::NewProject(st))) => match r {
                 Ok(path) => {
                     self.dialog = None;
-                    self.trust_if_made_safe(&path);
-                    self.added(vec![path.to_string_lossy().into_owned()]);
+                    let tx = self.task_tx.clone();
+                    self.backend.spawn(move |_| {
+                        let safe_root = check_made_safe(&path);
+                        let _ = tx.send(AppTask::CreatedTrustChecked { path, safe_root });
+                        Msg::Done(Ok(()))
+                    });
                 }
                 Err(e) => {
                     st.busy = false;
@@ -528,10 +581,10 @@ impl App {
             // The job goes on and its result has nowhere to go once the dialog is gone.
             // Cloning can still be cancelled while busy: if it finishes, `cloned_after_cancel`
             // adds it to the library without opening it.
+            (dialogs::Action::Close, Dialog::NewProject(st)) if st.busy => {}
             (
                 dialogs::Action::Close,
-                Dialog::NewProject(dialogs::NewProject { busy: true, .. })
-                | Dialog::Import(dialogs::Import { busy: true, .. })
+                Dialog::Import(dialogs::Import { busy: true, .. })
                 | Dialog::SaveTemplate(dialogs::SaveTemplate { busy: true, .. }),
             ) => {}
             (dialogs::Action::Close, Dialog::Trust(_)) => {
@@ -711,6 +764,11 @@ impl App {
             }
             Msg::Picked(Pick::ProjectFolder, Some(dir)) => {
                 let dir = dir.to_string_lossy().into_owned();
+                self.welcome = None;
+                if !self.settings.first_run_done {
+                    self.settings.first_run_done = true;
+                    self.settings.save(&self.dirs);
+                }
                 // A project already in the library stays in its folder.
                 let known = self.recents.0.iter().any(|r| r.path == dir)
                     || self.groups.members.contains_key(&dir);
@@ -796,8 +854,12 @@ impl App {
                 }
             }
             Msg::Example(Ok(dir)) => {
-                self.trust_if_made_safe(&dir);
-                self.open_project(dir.to_string_lossy().into_owned());
+                let tx = self.task_tx.clone();
+                self.backend.spawn(move |_| {
+                    let safe_root = check_made_safe(&dir);
+                    let _ = tx.send(AppTask::ExampleTrustChecked { dir, safe_root });
+                    Msg::Done(Ok(()))
+                });
             }
             Msg::Example(Err(e)) => self.open_error = Some(e),
             Msg::Event(Event::OpenRequest(r)) => {
@@ -808,11 +870,16 @@ impl App {
                 self.welcome = None;
                 self.handle_request(r);
             }
-            Msg::Done(Err(e)) => match &mut self.project {
-                Some(ws) => ws.notice(e, workspace::Tone::Error),
-                // No project yet (one that is opening): the start screen shows it.
-                None => self.open_error = Some(e),
-            },
+            Msg::Done(Err(e)) => {
+                if self.checking && (self.tex.is_none() || self.project.is_none()) {
+                    self.checking = false;
+                }
+                match &mut self.project {
+                    Some(ws) => ws.notice(e, workspace::Tone::Error),
+                    // No project yet (one that is opening): the start screen shows it.
+                    None => self.open_error = Some(e),
+                }
+            }
             Msg::Event(_) | Msg::Done(Ok(())) => {}
             // Answers for a project that has closed since.
             Msg::FileRead(..)
@@ -911,7 +978,7 @@ impl App {
         }
         let Some(t) = &mut self.update else { return };
         let bottom_offset = if self.project.as_ref().is_some_and(|w| !w.notices.is_empty())
-            || self.library.toast.is_some()
+            || self.library.has_toast()
         {
             64.0
         } else {
@@ -1283,11 +1350,14 @@ impl App {
         let (files, error) = (files.clone(), error.clone());
         let title = self.leaving.as_ref().map_or(LEAVE_PROJECT, |(t, _)| *t);
         let mut choice = None;
-        let r = widgets::modal(
+        let r = widgets::modal_placed_with_id(
             ctx,
             &p,
+            "app-closing-modal",
             title,
+            None,
             480.0,
+            false,
             |ui| {
                 let text = match &error {
                     Some(e) => format!("These files could not be saved: {e}"),
@@ -1515,11 +1585,12 @@ impl App {
                     .spawn(move |shell| Msg::Trashed(p.clone(), shell.trash_project(p)));
             }
             A::CreateMain(dir) => {
-                if let Err(e) = self.backend.shell.create_main(dir.clone()) {
-                    self.open_error = Some(e);
-                } else {
-                    self.open_project(dir);
-                }
+                let tx = self.task_tx.clone();
+                self.backend.spawn(move |shell| {
+                    let res = shell.create_main(dir.clone());
+                    let _ = tx.send(AppTask::MainCreated(dir, res));
+                    Msg::Done(Ok(()))
+                });
             }
             A::Settings => self.save_settings(ctx),
             A::Groups => self.groups.save(&self.dirs),
@@ -1635,6 +1706,9 @@ impl eframe::App for App {
         while let Ok(msg) = self.backend.rx.try_recv() {
             self.on_msg(&ctx, msg);
         }
+        while let Ok(task) = self.task_rx.try_recv() {
+            self.on_app_task(task);
+        }
         self.reconcile_stuck_writes(&ctx);
         if self
             .settings_dirty
@@ -1692,7 +1766,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         // From here a new launch is no longer handed to this window.
-        crate::instance::release(&crate::store::Dirs::system().cache);
+        crate::instance::release(&self.dirs.cache);
         self.flush_settings();
         #[cfg(target_os = "linux")]
         if let Some(p) = &mut self.pinches {
@@ -1712,8 +1786,9 @@ impl App {
         let ui = &mut ui;
 
         // A first launch waits for TeX detection before the welcome or the TeX setup replaces the
-        // window: an empty library with live buttons would show meanwhile.
-        if self.welcome.is_some() && self.project.is_none() && self.tex.is_none() {
+        // window: an empty library with live buttons would show meanwhile. If detection failed or
+        // panicked (`!self.checking`), fall through so the error and library are visible (`BUG-069`).
+        if self.welcome.is_some() && self.project.is_none() && self.tex.is_none() && self.checking {
             ui.centered_and_justified(|ui| {
                 let r = ui
                     .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover())
@@ -1739,10 +1814,7 @@ impl App {
                     match a {
                         welcome::Action::Done => self.finish_welcome(&ctx, false),
                         welcome::Action::Example => self.finish_welcome(&ctx, true),
-                        welcome::Action::OpenFolder => {
-                            self.welcome = None;
-                            self.backend.pick(Pick::ProjectFolder);
-                        }
+                        welcome::Action::OpenFolder => self.backend.pick(Pick::ProjectFolder),
                         welcome::Action::Import => self.backend.pick(Pick::OverleafZip),
                         welcome::Action::Settings => self.save_settings(&ctx),
                         welcome::Action::NewProject => self.open_new_project(String::new()),
@@ -1808,9 +1880,15 @@ impl App {
             if became_ready && !ws.pdf_current {
                 ws.build_soon(false, false);
             }
+            ws.set_recent_projects(&self.recents.0);
             match ws.show(ui, &p, &mut self.settings, &self.backend) {
                 Some(workspace::Action::Library) => {
                     self.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})))
+                }
+                Some(workspace::Action::SwitchProject(path)) => {
+                    if self.project.as_ref().is_none_or(|ws| ws.root != path) {
+                        self.open_project(path);
+                    }
                 }
                 Some(workspace::Action::Settings) => self.save_settings(&ctx),
                 Some(workspace::Action::Preferences) => self.open_prefs(),
@@ -5316,7 +5394,7 @@ pub(crate) mod tests {
             }
         }
         let _keys = DefaultKeys;
-        h.state_mut().project.as_mut().unwrap().shortcut_sheet = Some(String::new());
+        h.state_mut().project.as_mut().unwrap().shortcut_sheet = Some("reopen".into());
         h.run_steps(2);
         h.get_by_label("Keys for Reopen the last closed tab")
             .click();
@@ -6967,6 +7045,214 @@ engine = "xelatex"
         assert!(
             ws.buffers.is_dirty("main.tex"),
             "symbol palette insert must mark active buffer dirty in the same frame"
+        );
+    }
+
+    #[test]
+    fn bug068_cancelling_trust_dialog_does_not_leak_open_file_after_to_next_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj_untrusted = tmp.path().join("untrusted_a");
+        let proj_trusted = tmp.path().join("trusted_b");
+        for dir in [&proj_untrusted, &proj_trusted] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("main.tex"),
+                "\\documentclass{article}\n\\begin{document}\nMain\n\\end{document}\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("sec.tex"), "\\section{Secret}\n").unwrap();
+        }
+        let d = dirs(tmp.path());
+        let mut settings = Settings {
+            first_run_done: true,
+            last_seen_version: env!("CARGO_PKG_VERSION").into(),
+            ..Settings::default()
+        };
+        settings.set_trust(&canonical_str(&proj_trusted), Some(true));
+        settings.save(&d);
+        let mut h = app(tmp.path());
+        h.run_steps(2);
+
+        // Opening an untrusted project with a pending `open_file_after` shows Dialog::Trust.
+        h.state_mut().open_file_after = Some("sec.tex".into());
+        h.state_mut()
+            .open_project_as(proj_untrusted.to_string_lossy().into_owned(), None);
+        wait_for(&mut h, "trust dialog visible", |h| {
+            matches!(h.state().dialog, Some(Dialog::Trust(_)))
+                && h.query_by_label("Open restricted").is_some()
+        });
+        // Cancelling the Trust dialog must clear `open_file_after`.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().dialog.is_none());
+        assert!(h.state().open_file_after.is_none());
+
+        // Opening another trusted project must open its `main.tex`, NOT the leaked `sec.tex`.
+        h.state_mut()
+            .open_project(proj_trusted.to_string_lossy().into_owned());
+        wait_for(&mut h, "trusted project opened", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .is_some_and(|ws| ws.editors.contains_key("main.tex"))
+        });
+        assert_eq!(
+            h.state().project.as_ref().unwrap().active.as_deref(),
+            Some("main.tex")
+        );
+    }
+
+    #[test]
+    fn bug069_tex_status_panic_exits_first_run_spinner_and_shows_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = app(tmp.path());
+        // Wait for the real startup `tex_status` probe to finish so it cannot race our test.
+        wait_for(&mut h, "initial tex probe drained", |h| {
+            h.state().tex.is_some()
+        });
+        // Simulate fresh-install waiting state before `Msg::Tex` arrives, then a background panic.
+        {
+            let a = h.state_mut();
+            a.welcome = Some(0);
+            a.project = None;
+            a.tex = None;
+            a.onboarding = None;
+            a.checking = true;
+            let ctx = a.backend.ctx().clone();
+            a.on_msg(&ctx, Msg::Done(Err(crate::backend::PANIC_MESSAGE.into())));
+        }
+        h.run_steps(2);
+        assert!(
+            !h.state().checking,
+            "checking must clear so the startup spinner exits"
+        );
+        assert_eq!(
+            h.state().open_error.as_deref(),
+            Some(crate::backend::PANIC_MESSAGE)
+        );
+        assert!(
+            h.query_by_label_contains("internal error").is_some(),
+            "library error banner must be visible instead of hanging on the spinner"
+        );
+    }
+
+    #[test]
+    fn bug072_cancelling_open_folder_from_welcome_keeps_welcome_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let mut h = app(tmp.path());
+        {
+            let a = h.state_mut();
+            a.welcome = Some(3);
+            a.settings.first_run_done = false;
+            a.tex = Some(lemmata_shell::TexStatus {
+                detection: crate::testing::detection(),
+                os: lemmata_tex::os::OsInfo {
+                    family: lemmata_tex::os::Family::Arch,
+                    name: "Linux".into(),
+                },
+                instructions: Default::default(),
+            });
+            a.checking = false;
+        }
+        h.run_steps(2);
+        // Cancelling the native folder picker sends `Picked(ProjectFolder, None)` -> Welcome stays.
+        let ctx = h.state().backend.ctx().clone();
+        h.state_mut()
+            .on_msg(&ctx, Msg::Picked(Pick::ProjectFolder, None));
+        h.run_steps(2);
+        assert_eq!(h.state().welcome, Some(3));
+        assert!(!h.state().settings.first_run_done);
+
+        // Picking an actual folder dismisses Welcome and marks first-run done.
+        h.state_mut()
+            .on_msg(&ctx, Msg::Picked(Pick::ProjectFolder, Some(proj)));
+        h.run_steps(2);
+        assert!(h.state().welcome.is_none());
+        assert!(h.state().settings.first_run_done);
+    }
+
+    #[test]
+    fn bug158_on_exit_releases_app_dirs_cache_and_create_main_runs_off_ui_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_proj = tmp.path().join("no_main_yet");
+        std::fs::create_dir_all(&empty_proj).unwrap();
+        let d = dirs(tmp.path());
+        let mut settings = Settings {
+            first_run_done: true,
+            last_seen_version: env!("CARGO_PKG_VERSION").into(),
+            ..Settings::default()
+        };
+        settings.set_trust(&canonical_str(&empty_proj), Some(true));
+        settings.save(&d);
+        let mut h = app(tmp.path());
+        h.run_steps(2);
+
+        // Trigger CreateMain: it must dispatch asynchronously via `backend.spawn`, then open.
+        let ctx = h.state().backend.ctx().clone();
+        h.state_mut().on_library(
+            &ctx,
+            library::Action::CreateMain(empty_proj.to_string_lossy().into_owned()),
+        );
+        wait_for(&mut h, "main.tex created and project opened", |h| {
+            empty_proj.join("main.tex").exists()
+                && h.state()
+                    .project
+                    .as_ref()
+                    .is_some_and(|ws| ws.info.name == "no_main_yet")
+        });
+
+        // `on_exit` must flush settings and release `self.dirs.cache` (not `Dirs::system().cache`).
+        let ctx = h.state().backend.ctx().clone();
+        h.state_mut().save_settings(&ctx);
+        assert!(h.state().settings_dirty.is_some());
+        eframe::App::on_exit(h.state_mut());
+        assert!(h.state().settings_dirty.is_none());
+    }
+
+    #[test]
+    fn ov11_switch_project_saves_dirty_project_before_opening_recent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project_a) = minimal_project(tmp.path(), true, "");
+        let project_b = tmp.path().join("paper_b");
+        std::fs::create_dir_all(&project_b).unwrap();
+        std::fs::write(
+            project_b.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nProject B\n\\end{document}\n",
+        )
+        .unwrap();
+        let b_str = project_b.to_string_lossy().into_owned();
+        {
+            let a = h.state_mut();
+            a.settings.set_trust(&canonical_str(&project_b), Some(true));
+            a.settings.autosave_ms = 60_000.0;
+            a.recents.remember(&b_str, now_ms() - 10_000.0);
+        }
+        h.run_steps(2);
+        // Dirty project A, then trigger project switching to B.
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        h.get_by_label("Text of main.tex")
+            .type_text("% saved before switch");
+        h.run_steps(2);
+        h.state_mut().open_project(b_str);
+        wait_for(&mut h, "switched to paper_b", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .is_some_and(|ws| ws.info.name == "paper_b" && ws.editors.contains_key("main.tex"))
+        });
+        assert!(
+            std::fs::read_to_string(project_a.join("main.tex"))
+                .unwrap()
+                .contains("% saved before switch"),
+            "switching projects must flush unsaved edits in the outgoing project"
         );
     }
 }

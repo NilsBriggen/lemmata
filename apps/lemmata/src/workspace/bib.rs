@@ -2193,6 +2193,7 @@ mod tests {
                 names: authors.into(),
                 year: year.into(),
                 file: "refs.bib".into(),
+                line: 1,
             },
             line: 1,
             doi: String::new(),
@@ -2260,6 +2261,7 @@ mod tests {
                 names: String::new(),
                 year: "2026".into(),
                 file: "refs.bib".into(),
+                line: 1,
             }],
             files: vec!["refs.bib".into()],
             ..Default::default()

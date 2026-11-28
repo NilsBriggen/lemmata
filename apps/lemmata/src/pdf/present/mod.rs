@@ -7,9 +7,9 @@ pub mod export;
 mod stage;
 
 pub use data::{
-    DeckItem, PenColor, PresenterStore, Region, ScreenMode, StageTool, StrokePath, StrokeSize,
-    Timer, WhiteboardSlide, clamp_page, extract_tex_notes, fit_scale, from_norm, has_notes_page,
-    region_size, regions_swapped, to_norm,
+    DeckItem, PenColor, PresenterStore, Region, RehearsalSummary, ScreenMode, StageTool,
+    StrokePath, StrokeSize, Timer, WhiteboardSlide, clamp_page, extract_tex_notes, fit_scale,
+    from_norm, has_notes_page, region_size, regions_swapped, to_norm,
 };
 pub use export::export_annotated_pdf;
 
@@ -19,11 +19,12 @@ use eframe::egui::{
     self, Color32, Pos2, Rect, TextureHandle, Ui, ViewportBuilder, ViewportCommand, ViewportId,
     pos2, vec2,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Action emitted by `Presentation` for the parent `Workspace` to execute (e.g. exporting an
 /// annotated PDF via the native save dialog during or after a presentation).
@@ -38,12 +39,113 @@ fn scale_key(scale: f32) -> u32 {
 }
 
 /// Maximum rendered texture sizes kept per page: covers audience stage, presenter stage,
-/// next-slide card, Beamer second-screen notes card, and filmstrip/overview thumbnails at once.
-pub(crate) const MAX_RENDERED_SIZES_PER_PAGE: usize = 5;
+/// next-slide card, Beamer second-screen notes card, filmstrip/overview thumbnails, and zoom lens
+/// simultaneously (`BUG-178`).
+pub(crate) const MAX_RENDERED_SIZES_PER_PAGE: usize = 6;
+
+/// Debounce delay before persisting dirty presenter state to disk (`BUG-090`).
+pub(crate) const STORE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Global GPU texture byte budget for rendered presentation pages and thumbnails (256 MiB),
 /// matching `PdfView::bound_textures` so Overview and Filmstrip cannot grow VRAM unboundedly.
 pub(crate) const MAX_TEX_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DeckCacheKey {
+    pdf_pages: usize,
+    wb_len: usize,
+    wb_hash: u64,
+}
+
+#[derive(Default)]
+struct DeckCache {
+    key: DeckCacheKey,
+    valid: bool,
+    items: Arc<[DeckItem]>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+/// Per-slide undo entry supporting both single-stroke undo and restoring cleared annotations
+/// (`BUG-091`).
+#[derive(Clone, Debug)]
+pub(crate) enum StrokeUndoOp {
+    Added,
+    Cleared(Vec<StrokePath>),
+}
+
+/// Applies `Palette` styling locally to a single `Ui` without mutating the shared global
+/// `egui::Context` theme (`BUG-088`).
+pub(crate) fn apply_local_palette_style(ui: &mut Ui, p: &Palette) {
+    let mut style = (**ui.style()).clone();
+    let mut visuals = if p.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = p.app;
+    visuals.window_fill = p.surface;
+    visuals.extreme_bg_color = p.surface;
+    visuals.faint_bg_color = p.surface_2;
+    visuals.code_bg_color = p.surface_3;
+    visuals.override_text_color = Some(p.ink);
+    visuals.hyperlink_color = p.accent;
+    visuals.selection.bg_fill = p.selection();
+    visuals.selection.stroke = egui::Stroke::new(1.0, p.ink);
+    visuals.error_fg_color = p.error;
+    visuals.warn_fg_color = p.warn;
+    visuals.window_stroke = egui::Stroke::new(1.0, p.border);
+    visuals.window_corner_radius = egui::CornerRadius::same(theme::R_LG);
+    visuals.menu_corner_radius = egui::CornerRadius::same(theme::R_LG);
+    visuals.window_shadow = p.shadow_lg;
+    visuals.popup_shadow = p.shadow;
+
+    let w = &mut visuals.widgets;
+    for (state, fill, stroke) in [
+        (&mut w.inactive, p.surface, p.border_strong),
+        (&mut w.hovered, p.surface_2, p.faint),
+        (&mut w.active, p.surface_3, p.faint),
+        (&mut w.open, p.surface_3, p.border_strong),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = egui::Stroke::new(1.0, stroke);
+        state.fg_stroke = egui::Stroke::new(1.0, p.ink);
+        state.corner_radius = egui::CornerRadius::same(theme::R);
+        state.expansion = 0.0;
+    }
+    w.noninteractive.bg_fill = p.surface;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border);
+    w.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.ink);
+    w.noninteractive.corner_radius = egui::CornerRadius::same(theme::R);
+
+    style.visuals = visuals;
+    ui.set_style(style);
+}
+
+/// Synchronously reads PDF page dimensions via `hayro` (without rendering) so `reload_pdf` can
+/// immediately detect slide-count drift and clamp page indices (`WF-8`).
+fn parse_pdf_page_sizes(bytes: &[u8]) -> Option<Vec<egui::Vec2>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let buf = Arc::new(bytes.to_vec());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let pdf = hayro::hayro_syntax::Pdf::new(buf).ok()?;
+        let pages = pdf.pages();
+        Some(
+            pages
+                .iter()
+                .map(|p| {
+                    let (w, h) = p.render_dimensions();
+                    vec2(w, h)
+                })
+                .collect(),
+        )
+    }))
+    .ok()
+    .flatten()
+}
 
 pub struct Presentation {
     engine: Engine,
@@ -51,15 +153,17 @@ pub struct Presentation {
     pub(crate) bytes: Arc<Vec<u8>>,
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) sizes: Vec<egui::Vec2>,
+    /// Cached logical deck invalidated only when PDF page count or whiteboards change (`BUG-174`).
+    deck_cache: RefCell<DeckCache>,
     /// 1-based slide number -> active section title from PDF outline bookmarks.
     pub(crate) sections: BTreeMap<usize, String>,
     pub(crate) error: Option<String>,
     /// 1-based current slide shown in presenter (and audience unless frozen).
     pub page: usize,
     start: usize,
-    /// When `Some(p)`, the audience screen stays locked on 1-based slide `p` while the presenter
-    /// can browse freely.
-    pub frozen_page: Option<usize>,
+    /// When `Some(item)`, the audience screen stays locked on that logical `DeckItem` while the
+    /// presenter browses freely — immune to whiteboard insert/delete index shifts (`BUG-087`).
+    pub frozen_page: Option<DeckItem>,
     /// True when at least one page in the deck has Beamer second-screen speaker notes.
     pub(crate) has_any_notes: bool,
     /// Rendered pages by (page, scale in 1/16 px per point), with when each was last drawn.
@@ -72,8 +176,16 @@ pub struct Presentation {
     frame: u64,
     asked: HashSet<(usize, u32)>,
     pub presenter: bool,
+    /// When true (with `presenter == true`), renders the Presenter Console in the main viewport
+    /// and the Audience stage in the secondary viewport without toggling OS fullscreen (`WF-8`).
+    pub swapped_viewports: bool,
     pub(crate) presenter_fullscreen: bool,
     pub(crate) presenter_fullscreen_dirty: bool,
+    /// Two-step compositor placement phase for the secondary viewport (`0` unmapped, `1` mapped at
+    /// saved `inner_size`, `2` settled).
+    pub(crate) secondary_placement_step: u8,
+    /// Step-2 size restore after exiting fullscreen on the unswapped secondary viewport.
+    pub(crate) secondary_restore_size_pending: bool,
     /// Audience screen blanking mode (`B` blackout, `W` whiteout).
     pub screen: ScreenMode,
     /// Backwards-compatible mirror of `screen == ScreenMode::Blackout`.
@@ -86,7 +198,7 @@ pub struct Presentation {
     pub(crate) target_menu_open: bool,
     /// Save-annotated-PDF popover open.
     pub(crate) export_menu_open: bool,
-    /// View layout customization popover open (Speaker notes, Next slide, Filmstrip).
+    /// View layout customization popover open (Speaker notes, Next slide, Filmstrip, Swap).
     pub(crate) view_menu_open: bool,
     /// Section / appendix quick-jump popover open.
     pub(crate) sections_menu_open: bool,
@@ -95,6 +207,12 @@ pub struct Presentation {
     pub(crate) slide_jump_text: String,
     /// Inline speaker-notes editor open in presenter Notes card.
     pub(crate) editing_notes: bool,
+    /// Separate draft buffer while editing speaker notes so cancelling unchanged never shadows
+    /// future `.tex` `\note{}` updates (`BUG-177`).
+    pub(crate) notes_draft: String,
+    pub(crate) notes_draft_slide: Option<usize>,
+    pub(crate) notes_draft_initial: String,
+    pub(crate) notes_draft_dirty: bool,
     /// Active stage tool (`L` laser, `S` spotlight, `Z` zoom, `D` pen, `U` highlighter).
     pub tool: StageTool,
     pub pen_color: PenColor,
@@ -102,6 +220,8 @@ pub struct Presentation {
     pub(crate) active_stroke: Option<StrokePath>,
     /// Starting normalized UV of the active stroke (for `Shift`-straight line snapping).
     pub(crate) stroke_anchor_uv: Option<[f32; 2]>,
+    /// Per-slide undo stack (supports single-stroke undo and restoring `Shift+C` clears, `BUG-091`).
+    pub(crate) stroke_undo: HashMap<DeckItem, Vec<StrokeUndoOp>>,
     /// Live laser / spotlight / zoom position in normalized slide coordinates + recent trail.
     pub(crate) pointer_uv: Option<[f32; 2]>,
     pub(crate) pointer_at: Option<Instant>,
@@ -113,8 +233,9 @@ pub struct Presentation {
     pub(crate) timer: Timer,
     /// When the presenter entered the current slide (for per-slide duration readout).
     pub(crate) slide_entered_at: Instant,
-    /// Cumulative rehearsal seconds spent on each 1-based slide while the timer was running.
-    pub(crate) slide_timings: BTreeMap<usize, f64>,
+    /// Cumulative rehearsal seconds spent on each logical `DeckItem` while the timer was running
+    /// (`BUG-087`).
+    pub(crate) slide_timings: BTreeMap<DeckItem, f64>,
     /// Set when `go()` navigates to a new slide so the horizontal filmstrip centers it once.
     pub(crate) filmstrip_scroll_pending: bool,
     /// Persistent presenter settings, per-slide notes, and per-slide annotations.
@@ -122,19 +243,40 @@ pub struct Presentation {
     /// Read-only `.tex` `\note{...}` / `% NOTE:` fallback notes (never persisted unless edited).
     pub(crate) tex_notes: BTreeMap<usize, String>,
     pub(crate) store_dirty: bool,
+    /// Timestamp when `store_dirty` was set, used to debounce disk writes (`BUG-090`).
+    pub(crate) store_dirty_since: Option<Instant>,
+    /// Visible presenter banner error when loading or saving `.lemmata/presenter.json` fails
+    /// (`BUG-090`).
+    pub(crate) store_error: Option<String>,
+    pub(crate) store_save_failed: bool,
     /// True if annotations or notes were modified during this presentation since last PDF export.
     pub dirty_for_export: bool,
-    /// Transient in-presenter status banner (e.g. "Saved annotated PDF").
+    /// Transient in-presenter status banner (e.g. "Saved annotated PDF" or slide-count drift).
     pub(crate) status_toast: Option<(String, Instant)>,
     /// Pending actions for Workspace to handle on this frame.
     pending_actions: Vec<PresentAction>,
+    /// Previous PDF page count saved when `reload_pdf` awaits async `Done::Loaded`.
+    reload_prev_pdf_pages: Option<usize>,
+    /// True once initial PDF dimensions have been loaded so subsequent reloads preserve `page`.
+    initial_loaded: bool,
     entered: bool,
 }
 
 impl Presentation {
     #[cfg(test)]
     pub fn new(ctx: &egui::Context, bytes: Arc<Vec<u8>>, start: usize) -> Self {
-        Self::with_project(ctx, bytes, start, None, None)
+        Self::new_with_console(ctx, bytes, start, false)
+    }
+
+    pub fn new_with_console(
+        ctx: &egui::Context,
+        bytes: Arc<Vec<u8>>,
+        start: usize,
+        open_presenter: bool,
+    ) -> Self {
+        let mut p = Self::with_project(ctx, bytes, start, None, None);
+        p.presenter = open_presenter;
+        p
     }
 
     pub fn with_project(
@@ -154,6 +296,11 @@ impl Presentation {
             .as_deref()
             .map(PresenterStore::load)
             .unwrap_or_default();
+        let store_error = store.load_failed.then(|| {
+            "Could not parse .lemmata/presenter.json — changes won't overwrite the existing file."
+                .to_owned()
+        });
+        let presenter_fullscreen = store.presenter_fullscreen;
         let tex_notes = tex_source_notes.unwrap_or_default();
         Presentation {
             engine,
@@ -161,6 +308,7 @@ impl Presentation {
             bytes,
             project_root,
             sizes: Vec::new(),
+            deck_cache: RefCell::new(DeckCache::default()),
             sections: BTreeMap::new(),
             error: None,
             page: start.max(1),
@@ -173,8 +321,11 @@ impl Presentation {
             frame: 0,
             asked: HashSet::new(),
             presenter: false,
-            presenter_fullscreen: false,
+            swapped_viewports: false,
+            presenter_fullscreen,
             presenter_fullscreen_dirty: false,
+            secondary_placement_step: 0,
+            secondary_restore_size_pending: false,
             screen: ScreenMode::Normal,
             blackout: false,
             overview: false,
@@ -186,10 +337,15 @@ impl Presentation {
             editing_slide_jump: false,
             slide_jump_text: String::new(),
             editing_notes: false,
+            notes_draft: String::new(),
+            notes_draft_slide: None,
+            notes_draft_initial: String::new(),
+            notes_draft_dirty: false,
             tool: StageTool::None,
             pen_color: PenColor::Crimson,
             active_stroke: None,
             stroke_anchor_uv: None,
+            stroke_undo: HashMap::new(),
             pointer_uv: None,
             pointer_at: None,
             pointer_source: None,
@@ -203,10 +359,157 @@ impl Presentation {
             store,
             tex_notes,
             store_dirty: false,
+            store_dirty_since: None,
+            store_error,
+            store_save_failed: false,
             dirty_for_export: false,
             status_toast: None,
             pending_actions: Vec::new(),
+            reload_prev_pdf_pages: None,
+            initial_loaded: false,
             entered: false,
+        }
+    }
+
+    /// Replaces extracted `.tex` speaker notes (even when `notes` is empty so deleted `\note{...}`
+    /// entries clear) and refreshes an unedited open notes draft when the slide has no custom note
+    /// override (`WF-8`).
+    pub fn set_tex_notes(&mut self, notes: BTreeMap<usize, String>) {
+        self.tex_notes = notes;
+        if self.editing_notes
+            && !self.notes_draft_dirty
+            && let Some(pdf_num) = self.notes_draft_slide
+            && !self.store.notes.contains_key(&pdf_num)
+        {
+            let updated = self.tex_notes.get(&pdf_num).cloned().unwrap_or_default();
+            self.notes_draft = updated.clone();
+            self.notes_draft_initial = updated;
+        }
+    }
+
+    /// Reloads PDF bytes and unedited `.tex` speaker notes during an active presentation (`WF-8`),
+    /// preserving current `page` (clamped if total shrank), `timer`, `annotations`, and
+    /// `whiteboards`. Returns `Some(drift_warning)` and shows a presenter toast when the total PDF
+    /// page count changes.
+    pub fn reload_pdf(
+        &mut self,
+        ctx: &egui::Context,
+        bytes: Arc<Vec<u8>>,
+        tex_notes: HashMap<usize, String>,
+    ) -> Option<String> {
+        let old_pdf_pages = self.sizes.len();
+        let old_item = self.deck_item(self.page);
+
+        self.bytes = bytes.clone();
+        self.set_tex_notes(tex_notes.into_iter().collect());
+
+        self.error = None;
+        self.tex.clear();
+        self.asked.clear();
+        self.doc = self.engine.next_doc();
+        self.engine.send(Job::Load {
+            doc: self.doc,
+            bytes: bytes.clone(),
+        });
+
+        let warning = if let Some(new_sizes) = parse_pdf_page_sizes(&bytes) {
+            let new_pdf_pages = new_sizes.len();
+            self.has_any_notes = new_sizes.iter().any(|s| has_notes_page(s.x, s.y));
+            self.sizes = new_sizes;
+            self.invalidate_deck_cache();
+            self.initial_loaded = true;
+            self.reload_prev_pdf_pages = None;
+            self.preserve_position_after_reload(old_item);
+            if old_pdf_pages > 0 && new_pdf_pages != old_pdf_pages {
+                let msg = format!(
+                    "Slide count changed ({old_pdf_pages} → {new_pdf_pages} pages) — check annotations & speaker notes."
+                );
+                self.set_status(msg.clone());
+                Some(msg)
+            } else {
+                None
+            }
+        } else {
+            self.reload_prev_pdf_pages = Some(old_pdf_pages);
+            None
+        };
+
+        ctx.request_repaint();
+        warning
+    }
+
+    fn preserve_position_after_reload(&mut self, old_item: Option<DeckItem>) {
+        let new_pdf_pages = self.sizes.len();
+        if let Some(DeckItem::Pdf(idx)) = self.frozen_page {
+            if new_pdf_pages == 0 {
+                self.frozen_page = None;
+            } else if idx >= new_pdf_pages {
+                self.frozen_page = Some(DeckItem::Pdf(new_pdf_pages - 1));
+            }
+        }
+        let new_total = self.total();
+        if let Some(item) = old_item
+            && let Some(pos) = self.deck_index_for_item(item)
+        {
+            self.page = pos;
+        } else {
+            self.page = self.page.clamp(1, new_total.max(1));
+        }
+    }
+
+    /// Builds a rehearsal timing summary for this presentation session (`WF-8`).
+    pub fn rehearsal_summary(&self) -> RehearsalSummary {
+        let mut slide_secs = BTreeMap::new();
+        for idx in 0..self.sizes.len() {
+            let secs = self.slide_elapsed_item(DeckItem::Pdf(idx)).floor() as u64;
+            slide_secs.insert(idx + 1, secs);
+        }
+        for &item in self.slide_timings.keys() {
+            if let DeckItem::Pdf(idx) = item {
+                let secs = self.slide_elapsed_item(item).floor() as u64;
+                slide_secs.entry(idx + 1).or_insert(secs);
+            }
+        }
+        let sum_slides: u64 = slide_secs.values().copied().sum();
+        let timer_secs = self.timer.elapsed().floor() as u64;
+        RehearsalSummary {
+            total_secs: timer_secs.max(sum_slides),
+            target_minutes: self.store.target_minutes,
+            slide_secs,
+        }
+    }
+
+    pub(crate) fn record_rehearsal_summary(&mut self) {
+        self.record_current_slide_time();
+        let summary = self.rehearsal_summary();
+        let has_timing = summary.total_secs > 0 || summary.slide_secs.values().any(|&s| s > 0);
+        if has_timing && self.store.last_rehearsal.as_ref() != Some(&summary) {
+            self.store.last_rehearsal = Some(summary);
+            self.mark_store_dirty();
+        }
+    }
+
+    /// Swaps which viewport renders the Audience stage vs. the Presenter Console without toggling
+    /// OS fullscreen on either viewport (`WF-8`).
+    pub fn toggle_swap_viewports(&mut self) {
+        if !self.presenter {
+            self.set_status("Open Presenter Console (P) to swap screens");
+            return;
+        }
+        self.swapped_viewports = !self.swapped_viewports;
+        self.set_status(if self.swapped_viewports {
+            "Swapped audience & presenter screens (X)"
+        } else {
+            "Restored audience & presenter screens (X)"
+        });
+    }
+
+    pub(crate) fn toggle_presenter_fullscreen(&mut self) {
+        self.presenter_fullscreen = !self.presenter_fullscreen;
+        self.presenter_fullscreen_dirty = true;
+        if !self.swapped_viewports {
+            self.store.presenter_fullscreen = self.presenter_fullscreen;
+            self.mark_store_dirty();
         }
     }
 
@@ -281,16 +584,77 @@ impl Presentation {
                 .is_some_and(|s| !s.trim().is_empty())
     }
 
+    fn deck_cache_key(&self) -> DeckCacheKey {
+        let wb_len = self.store.whiteboards.len();
+        let wb_hash = if wb_len == 0 {
+            0
+        } else {
+            let mut h = DefaultHasher::new();
+            for wb in &self.store.whiteboards {
+                wb.id.hash(&mut h);
+                wb.after_pdf_page.hash(&mut h);
+            }
+            h.finish()
+        };
+        DeckCacheKey {
+            pdf_pages: self.sizes.len(),
+            wb_len,
+            wb_hash,
+        }
+    }
+
+    fn ensure_deck_cache(&self) {
+        let key = self.deck_cache_key();
+        {
+            let cache = self.deck_cache.borrow();
+            if cache.valid && cache.key == key {
+                return;
+            }
+        }
+        let items: Arc<[DeckItem]> = self.store.build_deck(self.sizes.len()).into();
+        let mut cache = self.deck_cache.borrow_mut();
+        cache.items = items;
+        cache.key = key;
+        cache.valid = true;
+        #[cfg(test)]
+        {
+            cache.rebuilds += 1;
+        }
+    }
+
+    pub(crate) fn invalidate_deck_cache(&self) {
+        self.deck_cache.borrow_mut().valid = false;
+    }
+
     /// Ordered logical deck interleaving PDF pages and inserted blank whiteboard slides.
-    pub(crate) fn deck_items(&self) -> Vec<DeckItem> {
-        self.store.build_deck(self.sizes.len())
+    /// Cached in `deck_cache` so per-slide loops never re-allocate (`BUG-174`).
+    pub(crate) fn deck_items(&self) -> Arc<[DeckItem]> {
+        self.ensure_deck_cache();
+        Arc::clone(&self.deck_cache.borrow().items)
     }
 
     /// 1-based lookup into the logical deck.
     pub(crate) fn deck_item(&self, slide_num: usize) -> Option<DeckItem> {
-        slide_num
-            .checked_sub(1)
-            .and_then(|idx| self.deck_items().into_iter().nth(idx))
+        let idx = slide_num.checked_sub(1)?;
+        self.ensure_deck_cache();
+        self.deck_cache.borrow().items.get(idx).copied()
+    }
+
+    /// Maps any logical `DeckItem` to its current 1-based position in the deck (`BUG-087`).
+    pub(crate) fn deck_index_for_item(&self, item: DeckItem) -> Option<usize> {
+        self.ensure_deck_cache();
+        self.deck_cache
+            .borrow()
+            .items
+            .iter()
+            .position(|&it| it == item)
+            .map(|i| i + 1)
+    }
+
+    /// Current 1-based deck index of `frozen_page`, if frozen and still in the deck (`BUG-087`).
+    pub(crate) fn frozen_deck_page(&self) -> Option<usize> {
+        self.frozen_page
+            .and_then(|item| self.deck_index_for_item(item))
     }
 
     pub(crate) fn current_pdf_page(&self) -> Option<usize> {
@@ -310,16 +674,15 @@ impl Presentation {
     /// Maps a 1-based PDF page number to its 1-based position in the logical deck.
     pub(crate) fn deck_index_for_pdf_page(&self, pdf_page_1based: usize) -> Option<usize> {
         let target = pdf_page_1based.checked_sub(1)?;
-        self.deck_items()
-            .into_iter()
-            .position(|it| it == DeckItem::Pdf(target))
-            .map(|i| i + 1)
+        self.deck_index_for_item(DeckItem::Pdf(target))
     }
 
     /// Inserts a fresh blank whiteboard slide immediately after the current slide, switches to it,
     /// and arms the Pen tool so the presenter can start writing at once.
     pub(crate) fn insert_whiteboard_after_current(&mut self) {
         self.finish_active_stroke();
+        self.commit_editing_notes();
+        self.record_current_slide_time();
         let after_pdf_page = match self.deck_item(self.page) {
             Some(DeckItem::Pdf(idx)) => idx + 1,
             Some(DeckItem::Whiteboard(id)) => self
@@ -335,12 +698,11 @@ impl Presentation {
             grid: false,
             strokes: Vec::new(),
         });
+        self.invalidate_deck_cache();
         let new_slide = self
-            .deck_items()
-            .into_iter()
-            .position(|it| it == DeckItem::Whiteboard(id))
-            .map_or(self.page, |i| i + 1);
-        self.store_dirty = true;
+            .deck_index_for_item(DeckItem::Whiteboard(id))
+            .unwrap_or(self.page);
+        self.mark_store_dirty();
         self.dirty_for_export = true;
         self.overview = false;
         self.view_menu_open = false;
@@ -351,18 +713,34 @@ impl Presentation {
         self.set_status("Added blank whiteboard slide");
     }
 
-    /// Removes an inserted whiteboard slide cleanly and keeps the active page clamped.
+    /// Removes an inserted whiteboard slide cleanly while preserving frozen slide & timing
+    /// identities (`BUG-087`).
     pub(crate) fn remove_whiteboard(&mut self, id: usize) {
         self.finish_active_stroke();
+        self.commit_editing_notes();
+        self.record_current_slide_time();
+        let cur_item = self.deck_item(self.page);
         let before_len = self.store.whiteboards.len();
         self.store.whiteboards.retain(|w| w.id != id);
         if self.store.whiteboards.len() != before_len {
-            let new_total = self.total();
-            self.page = self.page.min(new_total.max(1));
-            if let Some(fp) = self.frozen_page {
-                self.frozen_page = Some(fp.min(new_total.max(1)));
+            self.invalidate_deck_cache();
+            let removed_item = DeckItem::Whiteboard(id);
+            if self.frozen_page == Some(removed_item) {
+                self.frozen_page = None;
             }
-            self.store_dirty = true;
+            self.slide_timings.remove(&removed_item);
+            self.stroke_undo.remove(&removed_item);
+            let new_total = self.total();
+            if let Some(item) = cur_item
+                && item != removed_item
+                && let Some(pos) = self.deck_index_for_item(item)
+            {
+                self.page = pos;
+            } else {
+                self.page = self.page.min(new_total.max(1));
+            }
+            self.slide_entered_at = Instant::now();
+            self.mark_store_dirty();
             self.dirty_for_export = true;
             self.set_status("Removed whiteboard slide");
         }
@@ -371,7 +749,7 @@ impl Presentation {
     pub(crate) fn toggle_whiteboard_grid(&mut self, id: usize) {
         if let Some(wb) = self.store.whiteboard_mut(id) {
             wb.grid = !wb.grid;
-            self.store_dirty = true;
+            self.mark_store_dirty();
             self.dirty_for_export = true;
         }
     }
@@ -391,26 +769,41 @@ impl Presentation {
         }
     }
 
+    pub(crate) fn can_undo_slide(&self, slide_num: usize) -> bool {
+        self.has_strokes_on_slide(slide_num)
+            || self
+                .deck_item(slide_num)
+                .is_some_and(|it| self.stroke_undo.get(&it).is_some_and(|ops| !ops.is_empty()))
+    }
+
     fn commit_stroke_on_slide(&mut self, slide_num: usize, stroke: StrokePath) {
         if stroke.points.is_empty() {
             return;
         }
-        match self.deck_item(slide_num) {
-            Some(DeckItem::Pdf(idx)) => {
+        let Some(item) = self.deck_item(slide_num) else {
+            return;
+        };
+        match item {
+            DeckItem::Pdf(idx) => {
                 self.store
                     .annotations
                     .entry(idx + 1)
                     .or_default()
                     .push(stroke);
             }
-            Some(DeckItem::Whiteboard(id)) => {
+            DeckItem::Whiteboard(id) => {
                 if let Some(wb) = self.store.whiteboard_mut(id) {
                     wb.strokes.push(stroke);
+                } else {
+                    return;
                 }
             }
-            None => return,
         }
-        self.store_dirty = true;
+        self.stroke_undo
+            .entry(item)
+            .or_default()
+            .push(StrokeUndoOp::Added);
+        self.mark_store_dirty();
         self.dirty_for_export = true;
     }
 
@@ -453,12 +846,15 @@ impl Presentation {
         }
     }
 
-    /// Flushes elapsed seconds on `self.page` into `slide_timings` while the timer is running.
+    /// Flushes elapsed seconds on `self.page` into `slide_timings` (keyed by `DeckItem`, `BUG-087`)
+    /// while the timer is running.
     pub(crate) fn record_current_slide_time(&mut self) {
         if self.timer.running {
             let dt = self.slide_entered_at.elapsed().as_secs_f64();
-            if dt > 0.0 {
-                *self.slide_timings.entry(self.page).or_insert(0.0) += dt;
+            if dt > 0.0
+                && let Some(item) = self.deck_item(self.page)
+            {
+                *self.slide_timings.entry(item).or_insert(0.0) += dt;
             }
         }
         self.slide_entered_at = Instant::now();
@@ -476,14 +872,20 @@ impl Presentation {
         self.slide_entered_at = Instant::now();
     }
 
-    /// Total seconds spent on 1-based deck `slide_num` during this session.
-    pub(crate) fn slide_elapsed(&self, slide_num: usize) -> f64 {
-        let saved = self.slide_timings.get(&slide_num).copied().unwrap_or(0.0);
-        if slide_num == self.page && self.timer.running {
+    /// Total seconds spent on a logical `DeckItem` during this session (`BUG-087`).
+    pub(crate) fn slide_elapsed_item(&self, item: DeckItem) -> f64 {
+        let saved = self.slide_timings.get(&item).copied().unwrap_or(0.0);
+        if self.deck_item(self.page) == Some(item) && self.timer.running {
             saved + self.slide_entered_at.elapsed().as_secs_f64()
         } else {
             saved
         }
+    }
+
+    /// Total seconds spent on 1-based deck `slide_num` during this session.
+    pub(crate) fn slide_elapsed(&self, slide_num: usize) -> f64 {
+        self.deck_item(slide_num)
+            .map_or(0.0, |item| self.slide_elapsed_item(item))
     }
 
     /// Top `limit` slides by cumulative rehearsal time (only includes slides with >= 1s).
@@ -524,16 +926,76 @@ impl Presentation {
         let next = !self.notes_visible();
         self.store.show_notes = Some(next);
         if !next {
-            self.editing_notes = false;
+            self.commit_editing_notes();
         }
-        self.store_dirty = true;
+        self.mark_store_dirty();
+    }
+
+    /// Enters inline speaker-notes edit mode using a separate draft buffer so entering and
+    /// cancelling unchanged never writes to `store.notes` or shadows `.tex` `\note{}` (`BUG-177`).
+    pub(crate) fn begin_editing_notes(&mut self, pdf_num: usize) {
+        let initial = self
+            .store
+            .notes
+            .get(&pdf_num)
+            .or_else(|| self.tex_notes.get(&pdf_num))
+            .cloned()
+            .unwrap_or_default();
+        self.editing_notes = true;
+        self.notes_draft = initial.clone();
+        self.notes_draft_initial = initial;
+        self.notes_draft_slide = Some(pdf_num);
+        self.notes_draft_dirty = false;
+    }
+
+    /// Commits the speaker-notes draft buffer to `store.notes` ONLY if modified, then leaves
+    /// edit mode (`BUG-177`).
+    pub(crate) fn commit_editing_notes(&mut self) {
+        if self.editing_notes {
+            if self.notes_draft_dirty
+                && self.notes_draft != self.notes_draft_initial
+                && let Some(pdf_num) = self.notes_draft_slide
+            {
+                let has_tex = self
+                    .tex_notes
+                    .get(&pdf_num)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if self.notes_draft.trim().is_empty() && !has_tex {
+                    self.store.notes.remove(&pdf_num);
+                } else {
+                    self.store.notes.insert(pdf_num, self.notes_draft.clone());
+                }
+                self.mark_store_dirty();
+                self.dirty_for_export = true;
+            }
+            self.editing_notes = false;
+            self.notes_draft.clear();
+            self.notes_draft_initial.clear();
+            self.notes_draft_slide = None;
+            self.notes_draft_dirty = false;
+        }
+    }
+
+    /// Reverts the slide's speaker note back to its `.tex` `\note{}` fallback and exits edit mode.
+    pub(crate) fn reset_editing_note_to_tex(&mut self, pdf_num: usize) {
+        if self.store.notes.remove(&pdf_num).is_some() {
+            self.mark_store_dirty();
+        }
+        self.editing_notes = false;
+        self.notes_draft.clear();
+        self.notes_draft_initial.clear();
+        self.notes_draft_slide = None;
+        self.notes_draft_dirty = false;
     }
 
     /// Closes the presenter console viewport and resets all presenter-only transient states.
     pub(crate) fn close_presenter_console(&mut self) {
+        self.commit_editing_notes();
         self.presenter = false;
+        self.swapped_viewports = false;
+        self.secondary_placement_step = 0;
+        self.secondary_restore_size_pending = false;
         self.shortcuts_open = false;
-        self.editing_notes = false;
         self.editing_slide_jump = false;
         self.target_menu_open = false;
         self.export_menu_open = false;
@@ -585,7 +1047,7 @@ impl Presentation {
 
     /// The slide currently displayed on the audience screen (respects Freeze).
     pub fn audience_page(&self) -> usize {
-        self.frozen_page
+        self.frozen_deck_page()
             .unwrap_or(self.page)
             .clamp(1, self.total().max(1))
     }
@@ -597,8 +1059,10 @@ impl Presentation {
             .is_some_and(|p| self.tex.keys().any(|k| k.0 + 1 == p))
     }
 
+    /// Total logical slides matching `PresenterStore::build_deck(self.sizes.len())` (`BUG-170`).
     pub fn total(&self) -> usize {
-        self.sizes.len() + self.store.whiteboards.len()
+        self.ensure_deck_cache();
+        self.deck_cache.borrow().items.len()
     }
 
     pub(crate) fn set_screen(&mut self, mode: ScreenMode) {
@@ -628,7 +1092,7 @@ impl Presentation {
         if self.frozen_page.is_some() {
             self.frozen_page = None;
         } else {
-            self.frozen_page = Some(self.page);
+            self.frozen_page = self.deck_item(self.page);
         }
     }
 
@@ -662,11 +1126,11 @@ impl Presentation {
         if self.tool == StageTool::Highlighter {
             if self.store.highlighter_size != size {
                 self.store.highlighter_size = size;
-                self.store_dirty = true;
+                self.mark_store_dirty();
             }
         } else if self.store.pen_size != size {
             self.store.pen_size = size;
-            self.store_dirty = true;
+            self.mark_store_dirty();
         }
     }
 
@@ -675,50 +1139,87 @@ impl Presentation {
         self.set_active_stroke_size(next);
     }
 
+    /// Undoes the last stroke OR restores annotations cleared via `Shift+C` on this slide
+    /// (`BUG-091`).
     pub(crate) fn undo_stroke(&mut self) {
-        match self.deck_item(self.page) {
-            Some(DeckItem::Pdf(idx)) => {
-                let slide = idx + 1;
-                if let Some(list) = self.store.annotations.get_mut(&slide)
-                    && list.pop().is_some()
-                {
-                    if list.is_empty() {
-                        self.store.annotations.remove(&slide);
+        let Some(item) = self.deck_item(self.page) else {
+            return;
+        };
+        let op = self.stroke_undo.get_mut(&item).and_then(Vec::pop);
+        if self.stroke_undo.get(&item).is_some_and(Vec::is_empty) {
+            self.stroke_undo.remove(&item);
+        }
+        match op {
+            Some(StrokeUndoOp::Cleared(restored)) => {
+                match item {
+                    DeckItem::Pdf(idx) => {
+                        self.store
+                            .annotations
+                            .entry(idx + 1)
+                            .or_default()
+                            .extend(restored);
                     }
-                    self.store_dirty = true;
-                    self.dirty_for_export = true;
+                    DeckItem::Whiteboard(id) => {
+                        if let Some(wb) = self.store.whiteboard_mut(id) {
+                            wb.strokes.extend(restored);
+                        }
+                    }
                 }
+                self.mark_store_dirty();
+                self.dirty_for_export = true;
+                self.set_status("Restored cleared annotations");
             }
-            Some(DeckItem::Whiteboard(id)) => {
-                if let Some(wb) = self.store.whiteboard_mut(id)
-                    && wb.strokes.pop().is_some()
-                {
-                    self.store_dirty = true;
-                    self.dirty_for_export = true;
+            Some(StrokeUndoOp::Added) | None => match item {
+                DeckItem::Pdf(idx) => {
+                    let slide = idx + 1;
+                    if let Some(list) = self.store.annotations.get_mut(&slide)
+                        && list.pop().is_some()
+                    {
+                        if list.is_empty() {
+                            self.store.annotations.remove(&slide);
+                        }
+                        self.mark_store_dirty();
+                        self.dirty_for_export = true;
+                    }
                 }
-            }
-            None => {}
+                DeckItem::Whiteboard(id) => {
+                    if let Some(wb) = self.store.whiteboard_mut(id)
+                        && wb.strokes.pop().is_some()
+                    {
+                        self.mark_store_dirty();
+                        self.dirty_for_export = true;
+                    }
+                }
+            },
         }
     }
 
+    /// Clears all strokes on the current slide and records them in `stroke_undo` so `Ctrl+Z` /
+    /// `Cmd+Z` restores them cleanly (`BUG-091`).
     pub(crate) fn clear_slide_strokes(&mut self) {
-        match self.deck_item(self.page) {
-            Some(DeckItem::Pdf(idx)) => {
-                if self.store.annotations.remove(&(idx + 1)).is_some() {
-                    self.store_dirty = true;
-                    self.dirty_for_export = true;
-                }
-            }
-            Some(DeckItem::Whiteboard(id)) => {
-                if let Some(wb) = self.store.whiteboard_mut(id)
-                    && !wb.strokes.is_empty()
-                {
-                    wb.strokes.clear();
-                    self.store_dirty = true;
-                    self.dirty_for_export = true;
-                }
-            }
-            None => {}
+        let Some(item) = self.deck_item(self.page) else {
+            return;
+        };
+        let removed = match item {
+            DeckItem::Pdf(idx) => self
+                .store
+                .annotations
+                .remove(&(idx + 1))
+                .unwrap_or_default(),
+            DeckItem::Whiteboard(id) => self
+                .store
+                .whiteboard_mut(id)
+                .map(|wb| std::mem::take(&mut wb.strokes))
+                .unwrap_or_default(),
+        };
+        if !removed.is_empty() {
+            self.stroke_undo
+                .entry(item)
+                .or_default()
+                .push(StrokeUndoOp::Cleared(removed));
+            self.mark_store_dirty();
+            self.dirty_for_export = true;
+            self.set_status("Cleared slide annotations · Ctrl+Z to undo");
         }
     }
 
@@ -734,25 +1235,80 @@ impl Presentation {
         }
     }
 
-    pub(crate) fn flush_store(&mut self) {
-        if self.store_dirty {
+    /// Marks presenter store dirty and arms the debounce timer (`BUG-090`).
+    pub(crate) fn mark_store_dirty(&mut self) {
+        self.store_dirty = true;
+        if self.store_dirty_since.is_none() {
+            self.store_dirty_since = Some(Instant::now());
+        }
+    }
+
+    /// Debounced per-frame save (`BUG-090`): waits `STORE_FLUSH_DEBOUNCE` (400 ms) before writing
+    /// atomically to disk, requesting a repaint so saves still complete after drags/typing stop.
+    pub(crate) fn flush_store_debounced(&mut self, ctx: Option<&egui::Context>) {
+        if !self.store_dirty {
+            return;
+        }
+        let since = *self.store_dirty_since.get_or_insert_with(Instant::now);
+        let elapsed = since.elapsed();
+        if elapsed < STORE_FLUSH_DEBOUNCE {
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_after(STORE_FLUSH_DEBOUNCE.saturating_sub(elapsed));
+            }
+            return;
+        }
+        self.flush_store_now();
+    }
+
+    /// Immediately writes dirty presenter state atomically via `PresenterStore::save`, surfacing
+    /// any I/O or `load_failed` error in `self.store_error` (`BUG-090`).
+    pub(crate) fn flush_store_now(&mut self) {
+        if !self.store_dirty && !self.store_save_failed {
+            return;
+        }
+        let summary = self.rehearsal_summary();
+        if summary.total_secs > 0 || summary.slide_secs.values().any(|&s| s > 0) {
+            self.store.last_rehearsal = Some(summary);
+        }
+        let Some(root) = self.project_root.clone() else {
             self.store_dirty = false;
-            if let Some(root) = &self.project_root {
-                let _ = self.store.save(root);
+            self.store_dirty_since = None;
+            self.store_save_failed = false;
+            return;
+        };
+        match self.store.save(&root) {
+            Ok(()) => {
+                self.store_dirty = false;
+                self.store_dirty_since = None;
+                self.store_save_failed = false;
+                self.store_error = None;
+            }
+            Err(e) => {
+                self.store_dirty = false;
+                self.store_dirty_since = None;
+                self.store_save_failed = !self.store.load_failed;
+                self.store_error = Some(format!("Could not save presenter settings: {e}"));
             }
         }
+    }
+
+    /// Immediately records rehearsal analytics and flushes presenter state to disk (exit/export).
+    pub(crate) fn flush_store(&mut self) {
+        self.commit_editing_notes();
+        self.record_rehearsal_summary();
+        self.flush_store_now();
     }
 
     /// Navigates to 1-based deck slide `to`, starting the timer on the first slide change.
     pub(crate) fn go(&mut self, to: f64) {
         self.finish_active_stroke();
+        self.commit_editing_notes();
         let target = clamp_page(to, self.total());
         if target != self.page {
             self.record_current_slide_time();
             self.page = target;
             self.slide_entered_at = Instant::now();
             self.filmstrip_scroll_pending = true;
-            self.editing_notes = false;
             self.editing_slide_jump = false;
             if self.timer.started.is_none() {
                 self.timer.toggle();
@@ -774,21 +1330,55 @@ impl Presentation {
         while let Ok(d) = self.engine.rx.try_recv() {
             match d {
                 Done::Loaded {
+                    doc,
                     result: Ok((sizes, outline)),
-                    ..
                 } => {
+                    if doc != self.doc {
+                        continue;
+                    }
+                    let old_item = self.deck_item(self.page);
                     self.has_any_notes = sizes.iter().any(|s| has_notes_page(s.x, s.y));
                     self.sizes = sizes;
+                    self.invalidate_deck_cache();
                     self.sections = index_outline(&outline);
-                    let start_pdf = clamp_page(self.start as f64, self.sizes.len());
-                    self.page = self
-                        .deck_index_for_pdf_page(start_pdf)
-                        .unwrap_or_else(|| clamp_page(self.start as f64, self.total()));
+                    if let Some(prev_pages) = self.reload_prev_pdf_pages.take() {
+                        self.initial_loaded = true;
+                        self.preserve_position_after_reload(old_item);
+                        let new_pages = self.sizes.len();
+                        if prev_pages > 0 && new_pages != prev_pages {
+                            self.set_status(format!(
+                                "Slide count changed ({prev_pages} → {new_pages} pages) — check annotations & speaker notes."
+                            ));
+                        }
+                    } else if self.initial_loaded {
+                        self.preserve_position_after_reload(old_item);
+                    } else {
+                        self.initial_loaded = true;
+                        let start_pdf = clamp_page(self.start as f64, self.sizes.len());
+                        self.page = self
+                            .deck_index_for_pdf_page(start_pdf)
+                            .unwrap_or_else(|| clamp_page(self.start as f64, self.total()));
+                    }
                 }
-                Done::Loaded { result: Err(e), .. } => self.error = Some(e),
-                Done::Rendered {
-                    page, scale, image, ..
+                Done::Loaded {
+                    doc,
+                    result: Err(e),
                 } => {
+                    if doc != self.doc {
+                        continue;
+                    }
+                    self.error = Some(e);
+                }
+                Done::Rendered {
+                    doc,
+                    page,
+                    scale,
+                    image,
+                    ..
+                } => {
+                    if doc != self.doc {
+                        continue;
+                    }
                     let key = (page, scale_key(scale));
                     self.asked.remove(&key);
                     let t = ctx.load_texture(
@@ -800,7 +1390,8 @@ impl Presentation {
                     self.tex.insert(key, (t, self.frame));
 
                     // Keep up to MAX_RENDERED_SIZES_PER_PAGE sizes per page (audience, presenter,
-                    // next card, Beamer notes card, filmstrip/overview) to avoid eviction thrash.
+                    // next card, Beamer notes card, filmstrip/overview, zoom lens) to avoid
+                    // eviction thrash (`BUG-178`).
                     let mut sizes: Vec<_> = self
                         .tex
                         .iter()
@@ -826,6 +1417,7 @@ impl Presentation {
                                 DeckItem::Whiteboard(_) => None,
                             })
                     };
+                    let frozen_deck = self.frozen_deck_page();
 
                     if !self.overview && !self.store.filmstrip {
                         // Keep PDF pages corresponding to the deck window around current (page ± 2)
@@ -838,7 +1430,7 @@ impl Presentation {
                                 keep_pages.insert(p);
                             }
                         }
-                        if let Some(fp) = self.frozen_page {
+                        if let Some(fp) = frozen_deck {
                             let frz_start = fp.saturating_sub(1).max(1);
                             let frz_end = fp.saturating_add(1).min(deck_len);
                             for s in frz_start..=frz_end {
@@ -859,7 +1451,7 @@ impl Presentation {
                     // slide, frozen slide, and next slide so active slides are never evicted.
                     let exempt_pages = [
                         deck_pdf(self.page),
-                        self.frozen_page.and_then(deck_pdf),
+                        frozen_deck.and_then(deck_pdf),
                         deck_pdf(self.page.saturating_add(1)),
                         deck_pdf(self.audience_page()),
                     ];
@@ -1405,6 +1997,7 @@ impl Presentation {
             let k = fit_scale(rw, rh, slide_rect.width(), slide_rect.height());
             let hi_scale = (k * zoom * ui.ctx().pixels_per_point()).clamp(0.5, 6.0);
             let key = (page_idx, scale_key(hi_scale));
+            self.frame = self.frame.saturating_add(1);
             if !self.tex.contains_key(&key) && self.asked.insert(key) {
                 self.engine.send(Job::Render {
                     doc: self.doc,
@@ -1415,13 +2008,16 @@ impl Presentation {
                     thumb: false,
                 });
             }
-            if let Some(t) = self.tex.get(&key).map(|(t, _)| t).or_else(|| {
-                self.tex
-                    .iter()
-                    .filter(|(k, _)| k.0 == page_idx)
-                    .max_by_key(|(k, _)| k.1)
-                    .map(|(_, (t, _))| t)
-            }) {
+            if let Some((t, used)) = self.tex.get_mut(&key) {
+                *used = self.frame;
+                tex_and_region = Some((t.id(), rx / size.x, rw / size.x));
+            } else if let Some((_, (t, used))) = self
+                .tex
+                .iter_mut()
+                .filter(|(k, _)| k.0 == page_idx)
+                .max_by_key(|(k, _)| k.1)
+            {
+                *used = self.frame;
                 tex_and_region = Some((t.id(), rx / size.x, rw / size.x));
             }
         }
@@ -1500,20 +2096,45 @@ impl Presentation {
     /// Returns `false` when the presentation has ended.
     pub fn show(&mut self, ctx: &egui::Context, pal: &Palette) -> bool {
         self.receive(ctx);
+        let mut main_toggled_fullscreen = false;
         if !self.entered {
             self.entered = true;
+            main_toggled_fullscreen = true;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
         }
-        let mut keep = self.keys(ctx, false);
-        stage::audience_ui(self, ctx, pal, &mut keep);
+        let swapped = self.presenter && self.swapped_viewports;
+        let mut keep = if swapped {
+            let eff_pal = self.effective_palette(pal);
+            let mut k = self.keys(ctx, true);
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("presentation-swapped-console"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    apply_local_palette_style(&mut child, eff_pal);
+                    if !self.presenter_ui(&mut child, pal) {
+                        k = false;
+                    }
+                });
+            k
+        } else {
+            let mut k = self.keys(ctx, false);
+            stage::audience_ui(self, ctx, pal, &mut k);
+            k
+        };
 
         if self.presenter && keep {
-            keep = self.presenter_window(ctx, pal);
+            keep = self.secondary_window(ctx, pal, swapped, main_toggled_fullscreen);
+        } else if !self.presenter {
+            self.secondary_placement_step = 0;
+            self.secondary_restore_size_pending = false;
         }
-        self.flush_store();
+        self.flush_store_debounced(Some(ctx));
 
         if self.presenter {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         if !keep {
             self.finish_active_stroke();
@@ -1523,35 +2144,107 @@ impl Presentation {
         keep
     }
 
-    /// The presenter's independent window. Returns `false` when the presentation should end.
-    fn presenter_window(&mut self, ctx: &egui::Context, pal: &Palette) -> bool {
+    /// The secondary presentation viewport (Presenter Console normally, or Audience stage when
+    /// `swapped_viewports` is active). Uses two-step compositor placement and local `ui.set_style`
+    /// (`WF-8`, `BUG-088`). Returns `false` when the presentation should end.
+    fn secondary_window(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        swapped: bool,
+        main_toggled_fullscreen: bool,
+    ) -> bool {
         let mut keep = true;
+        let initial_size = self.store.presenter_inner_size.unwrap_or([1240.0, 780.0]);
+        let title = if swapped {
+            "Lemmata audience view"
+        } else {
+            "Lemmata presenter view"
+        };
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("presenter"),
             ViewportBuilder::default()
-                .with_title("Lemmata presenter view")
-                .with_inner_size([1240.0, 780.0]),
+                .with_title(title)
+                .with_inner_size(initial_size),
             |ctx, _| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     self.close_presenter_console();
                     return;
                 }
-                if self.presenter_fullscreen_dirty {
+                // Two-step compositor placement (`WF-8`): let the OS map the window at its saved
+                // `inner_size` first, then apply fullscreen on a subsequent frame — and never
+                // toggle OS fullscreen on both viewports in the same frame.
+                if self.secondary_placement_step == 0 {
+                    self.secondary_placement_step = 1;
+                    if self.presenter_fullscreen {
+                        ctx.request_repaint();
+                    }
+                } else if self.secondary_placement_step == 1 {
+                    if !main_toggled_fullscreen {
+                        self.secondary_placement_step = 2;
+                        self.presenter_fullscreen_dirty = false;
+                        if self.presenter_fullscreen {
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                        }
+                    } else {
+                        ctx.request_repaint();
+                    }
+                } else if self.presenter_fullscreen_dirty && !main_toggled_fullscreen {
                     self.presenter_fullscreen_dirty = false;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.presenter_fullscreen));
+                    if !self.presenter_fullscreen && self.store.presenter_inner_size.is_some() {
+                        self.secondary_restore_size_pending = true;
+                        ctx.request_repaint();
+                    }
+                } else if self.secondary_restore_size_pending {
+                    self.secondary_restore_size_pending = false;
+                    if let Some([w, h]) = self.store.presenter_inner_size {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
+                    }
                 }
-                let eff_pal = self.effective_palette(pal);
-                theme::apply(ctx, eff_pal);
-                if !self.keys(ctx, true) {
-                    keep = false;
-                }
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(eff_pal.app))
-                    .show(ctx, |ui| {
-                        if !self.presenter_ui(ui, pal) {
-                            keep = false;
-                        }
+
+                // Persist unswapped presenter viewport `inner_size` once placement has settled.
+                if !swapped
+                    && !self.presenter_fullscreen
+                    && !self.presenter_fullscreen_dirty
+                    && !self.secondary_restore_size_pending
+                    && self.secondary_placement_step >= 2
+                    && let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                    && rect.width().is_finite()
+                    && rect.height().is_finite()
+                    && rect.width() >= 320.0
+                    && rect.height() >= 240.0
+                {
+                    let cur = [rect.width(), rect.height()];
+                    let changed = self.store.presenter_inner_size.is_none_or(|prev| {
+                        (prev[0] - cur[0]).abs() > 2.0 || (prev[1] - cur[1]).abs() > 2.0
                     });
+                    if changed {
+                        self.store.presenter_inner_size = Some(cur);
+                        self.mark_store_dirty();
+                    }
+                }
+
+                if swapped {
+                    let mut k = self.keys(ctx, false);
+                    stage::audience_ui(self, ctx, pal, &mut k);
+                    if !k {
+                        keep = false;
+                    }
+                } else {
+                    let eff_pal = self.effective_palette(pal);
+                    if !self.keys(ctx, true) {
+                        keep = false;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(eff_pal.app))
+                        .show(ctx, |ui| {
+                            apply_local_palette_style(ui, eff_pal);
+                            if !self.presenter_ui(ui, pal) {
+                                keep = false;
+                            }
+                        });
+                }
             },
         );
         keep
@@ -1559,6 +2252,10 @@ impl Presentation {
 
     /// Renders the presenter console inside `ui`. Returns `false` when the user ends the show.
     pub(crate) fn presenter_ui(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
+        let eff_pal = self.effective_palette(pal);
+        if eff_pal.dark != ui.visuals().dark_mode {
+            apply_local_palette_style(ui, eff_pal);
+        }
         stage::presenter_ui(self, ui, pal)
     }
 
@@ -1570,7 +2267,7 @@ impl Presentation {
         if self.editing_notes
             && (self.overview || !self.notes_visible() || self.current_slide_has_beamer_notes())
         {
-            self.editing_notes = false;
+            self.commit_editing_notes();
         }
         // When typing inside inline speaker notes or slide-jump text box, Escape or Cmd/Ctrl+Enter
         // exits editing cleanly.
@@ -1581,7 +2278,7 @@ impl Presentation {
                         && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
             });
             if exit {
-                self.editing_notes = false;
+                self.commit_editing_notes();
                 self.editing_slide_jump = false;
             }
             return true;
@@ -1643,6 +2340,7 @@ impl Presentation {
         let mut toggle_pen = false;
         let mut toggle_highlighter = false;
         let mut insert_whiteboard = false;
+        let mut toggle_swap_viewports = false;
         let mut stroke_size_delta: isize = 0;
         let mut clear_strokes = false;
         let mut undo_stroke = false;
@@ -1697,6 +2395,9 @@ impl Presentation {
             if i.consume_key(Modifiers::NONE, Key::K) {
                 insert_whiteboard = true;
             }
+            if i.consume_key(Modifiers::NONE, Key::X) {
+                toggle_swap_viewports = true;
+            }
             if i.consume_key(Modifiers::NONE, Key::L) {
                 toggle_laser = true;
             }
@@ -1720,7 +2421,8 @@ impl Presentation {
                     stroke_size_delta = 1;
                 }
             }
-            if i.consume_key(Modifiers::NONE, Key::C) {
+            // Require Shift+C so a stray unmodified C tap never wipes slide ink (`BUG-091`).
+            if i.consume_key(Modifiers::SHIFT, Key::C) {
                 clear_strokes = true;
             }
             if i.consume_key(Modifiers::NONE, Key::Questionmark)
@@ -1809,19 +2511,22 @@ impl Presentation {
         if toggle_overview {
             self.overview = !self.overview;
             if self.overview {
-                self.editing_notes = false;
+                self.commit_editing_notes();
                 self.editing_slide_jump = false;
             }
         }
         if toggle_filmstrip {
             self.store.filmstrip = !self.store.filmstrip;
-            self.store_dirty = true;
+            self.mark_store_dirty();
         }
         if toggle_notes {
             self.toggle_notes_panel();
         }
         if insert_whiteboard {
             self.insert_whiteboard_after_current();
+        }
+        if toggle_swap_viewports {
+            self.toggle_swap_viewports();
         }
         if toggle_shortcuts {
             self.shortcuts_open = !self.shortcuts_open;
@@ -1888,6 +2593,13 @@ impl Presentation {
             self.reset_timer();
         }
         keep
+    }
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        self.finish_active_stroke();
+        self.flush_store();
     }
 }
 
@@ -2393,7 +3105,7 @@ mod tests {
         );
         // While Pen is active + slide frozen, clicking the stage must NOT advance slides behind
         // the frozen audience screen (PRES-14).
-        h.state_mut().0.as_mut().unwrap().frozen_page = Some(2);
+        h.state_mut().0.as_mut().unwrap().frozen_page = Some(DeckItem::Pdf(1));
         let stage_pt = pos2(900.0, 300.0);
         h.input_mut()
             .events
@@ -2581,7 +3293,7 @@ mod tests {
                                     );
                                 }
                                 if mode == 6 {
-                                    pr.frozen_page = Some(2);
+                                    pr.frozen_page = Some(DeckItem::Pdf(1));
                                     pr.tool = StageTool::Laser;
                                     pr.tex_notes.insert(1, "# Intro\n- Key point".into());
                                     pr.tex_notes.insert(2, "Transition to results".into());
@@ -2650,12 +3362,18 @@ mod tests {
         h.state_mut().as_mut().unwrap().toggle_freeze();
         h.state_mut().as_mut().unwrap().go(2.0);
         h.run_steps(2);
-        assert_eq!(h.state().as_ref().unwrap().frozen_page, Some(1));
+        assert_eq!(
+            h.state().as_ref().unwrap().frozen_page,
+            Some(DeckItem::Pdf(0))
+        );
         assert!(h.state().as_ref().unwrap().filmstrip_scroll_pending);
         h.get_by_label("Show this slide to the audience while staying frozen")
             .click();
         h.run_steps(2);
-        assert_eq!(h.state().as_ref().unwrap().frozen_page, Some(2));
+        assert_eq!(
+            h.state().as_ref().unwrap().frozen_page,
+            Some(DeckItem::Pdf(1))
+        );
 
         // Overview + Enter closes overview cleanly onto the selected slide.
         let mut h_ov = crate::testing::cpu_harness_state(
@@ -2822,8 +3540,8 @@ mod tests {
         // Rehearsal per-slide timings track cumulative time and slowest_slides ranks them.
         {
             let p = h.state_mut().as_mut().unwrap();
-            p.slide_timings.insert(1, 14.0);
-            p.slide_timings.insert(3, 42.0);
+            p.slide_timings.insert(DeckItem::Pdf(0), 14.0);
+            p.slide_timings.insert(DeckItem::Pdf(2), 42.0);
             let top = p.slowest_slides(2);
             assert_eq!(top[0].0, 3);
             assert_eq!(top[1].0, 1);
@@ -3066,7 +3784,7 @@ mod tests {
             }
             // Current slide = deck 6 (Pdf 2), next slide = deck 7 (Pdf 3), frozen = deck 10 (Pdf 6).
             p.page = 6;
-            p.frozen_page = Some(10);
+            p.frozen_page = Some(DeckItem::Pdf(6));
             assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(2)));
             assert_eq!(p.deck_item(p.page + 1), Some(DeckItem::Pdf(3)));
             assert_eq!(p.deck_item(10), Some(DeckItem::Pdf(6)));
@@ -3191,7 +3909,7 @@ mod tests {
                     if p.page < p.total() {
                         let _ = p.draw_deck_item(ui, rect, p.page + 1);
                     }
-                    if let Some(fp) = p.frozen_page {
+                    if let Some(fp) = p.frozen_deck_page() {
                         let _ = p.draw_deck_item(ui, rect, fp);
                     }
                 }
@@ -3230,7 +3948,7 @@ mod tests {
         {
             let p = h.state_mut().as_mut().unwrap();
             p.go(8.0);
-            p.frozen_page = Some(4);
+            p.frozen_page = Some(DeckItem::Pdf(0));
             assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(3)));
             assert_eq!(p.deck_item(p.page + 1), Some(DeckItem::Pdf(4)));
             assert_eq!(p.deck_item(4), Some(DeckItem::Pdf(0)));
@@ -3357,5 +4075,809 @@ mod tests {
             assert_eq!(p.page, 7);
             assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(3)));
         }
+    }
+
+    fn minimal_pdf_bytes(num_pages: usize) -> Vec<u8> {
+        // Minimal valid PDF 1.4 with `num_pages` 362x272 Beamer-sized pages.
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        let mut push_obj = |body: &[u8]| -> usize {
+            offsets.push(out.len());
+            let id = offsets.len() - 1;
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+            id
+        };
+        let pages_id = 1usize;
+        // Reserve slot 1 by writing pages after we know kids.
+        let mut page_ids = Vec::with_capacity(num_pages);
+        // Build objects starting at id 2, then rewrite with exact offsets.
+        let mut objs: Vec<Vec<u8>> = vec![Vec::new()]; // index 0 -> id 1 (Pages)
+        for _ in 0..num_pages {
+            let content = b"q 1 1 1 rg 0 0 362 272 re f Q";
+            let content_obj = format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                std::str::from_utf8(content).unwrap()
+            )
+            .into_bytes();
+            objs.push(content_obj);
+            let content_id = objs.len();
+            let page_obj = format!(
+                "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 362 272] /Contents {content_id} 0 R >>"
+            )
+            .into_bytes();
+            objs.push(page_obj);
+            page_ids.push(objs.len());
+        }
+        let kids: String = page_ids
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        objs[0] = format!("<< /Type /Pages /Count {num_pages} /Kids [{kids}] >>").into_bytes();
+        objs.push(format!("<< /Type /Catalog /Pages {pages_id} 0 R >>").into_bytes());
+        let catalog_id = objs.len();
+        for body in &objs {
+            push_obj(body);
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root {catalog_id} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn deck_item_freeze_and_timings_invariant_across_whiteboard_insert_delete() {
+        let ctx = egui::Context::default();
+        let mut p = test_presentation(&ctx);
+        // Freeze audience on slide 3 (DeckItem::Pdf(2)) and record timings on Pdf(0) and Pdf(2).
+        p.page = 3;
+        p.toggle_freeze();
+        assert_eq!(p.frozen_page, Some(DeckItem::Pdf(2)));
+        assert_eq!(p.audience_page(), 3);
+        p.slide_timings.insert(DeckItem::Pdf(0), 12.0);
+        p.slide_timings.insert(DeckItem::Pdf(2), 45.0);
+
+        // Browse back to slide 1 and insert a whiteboard after slide 1.
+        // Deck becomes [Pdf(0), Wb(1), Pdf(1), Pdf(2)].
+        p.page = 1;
+        p.insert_whiteboard_after_current();
+        let wb_id = p
+            .current_whiteboard_id()
+            .expect("on newly inserted whiteboard");
+        assert_eq!(p.total(), 4);
+        assert_eq!(p.frozen_page, Some(DeckItem::Pdf(2)));
+        assert_eq!(
+            p.audience_page(),
+            4,
+            "frozen Pdf(2) must follow its shifted deck position 4"
+        );
+        assert_eq!(p.slide_elapsed(4), 45.0);
+        assert_eq!(p.slide_elapsed(1), 12.0);
+
+        // Remove the whiteboard: frozen Pdf(2) returns to deck 3 and timings remain intact.
+        p.remove_whiteboard(wb_id);
+        assert_eq!(p.total(), 3);
+        assert_eq!(p.frozen_page, Some(DeckItem::Pdf(2)));
+        assert_eq!(p.audience_page(), 3);
+        assert_eq!(p.slide_elapsed(3), 45.0);
+
+        // Freezing on a whiteboard and then deleting that whiteboard clears `frozen_page`.
+        p.page = 1;
+        p.insert_whiteboard_after_current();
+        let wb2 = p.current_whiteboard_id().unwrap();
+        p.frozen_page = None;
+        p.toggle_freeze();
+        assert_eq!(p.frozen_page, Some(DeckItem::Whiteboard(wb2)));
+        p.remove_whiteboard(wb2);
+        assert_eq!(p.frozen_page, None);
+    }
+
+    #[test]
+    fn dark_stage_applies_local_ui_style_without_mutating_global_context() {
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1180.0, 740.0])
+            .with_theme(egui::Theme::Light)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, &crate::theme::LIGHT);
+            })
+            .build_ui_state(
+                |ui, state: &mut (Option<Presentation>, bool, Color32)| {
+                    let p = state.0.get_or_insert_with(|| {
+                        let mut pr = test_presentation(ui.ctx());
+                        pr.store.force_dark = true;
+                        pr.view_menu_open = true;
+                        pr
+                    });
+                    p.presenter_ui(ui, &crate::theme::LIGHT);
+                    state.1 = ui.visuals().dark_mode;
+                    state.2 = ui.visuals().panel_fill;
+                },
+                (None, false, Color32::TRANSPARENT),
+            );
+        assert_eq!(h.ctx.theme(), egui::Theme::Light);
+        h.run_steps(2);
+        let (_, dark_inside_presenter, panel_fill) = *h.state();
+        assert!(
+            dark_inside_presenter,
+            "presenter UI should render with dark visuals when force_dark is set"
+        );
+        assert_eq!(panel_fill, crate::theme::DARK.app);
+        assert_eq!(
+            h.ctx.theme(),
+            egui::Theme::Light,
+            "BUG-088: global egui::Context theme must remain Light when presenter uses Dark stage"
+        );
+        assert!(
+            !h.ctx.global_style().visuals.dark_mode,
+            "BUG-088: global Light style visuals must remain untouched"
+        );
+    }
+
+    #[test]
+    fn debounced_atomic_flush_drop_and_visible_save_error_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let path = tmp.path().join(data::PRESENTER_FILE);
+
+        {
+            let mut p = Presentation::with_project(
+                &ctx,
+                Arc::new(Vec::new()),
+                1,
+                Some(tmp.path().to_path_buf()),
+                None,
+            );
+            p.sizes = vec![vec2(362.0, 272.0); 2];
+            p.store.target_minutes = Some(15);
+            p.mark_store_dirty();
+            // Within the 400 ms debounce window, debounced flush must NOT hit disk yet.
+            p.flush_store_debounced(Some(&ctx));
+            assert!(
+                !path.exists(),
+                "BUG-090: flush_store_debounced should wait for debounce"
+            );
+
+            // Simulate elapsed debounce interval -> writes atomically to disk.
+            p.store_dirty_since =
+                Some(Instant::now() - STORE_FLUSH_DEBOUNCE - Duration::from_millis(20));
+            p.flush_store_debounced(Some(&ctx));
+            assert!(
+                path.exists(),
+                "BUG-090: debounced flush should write after debounce"
+            );
+            assert!(!p.store_dirty);
+            assert!(p.store_error.is_none());
+
+            // Dirty change + rehearsal timing flushes immediately on Drop (`BUG-090` + `WF-8`).
+            p.store.filmstrip = true;
+            p.slide_timings.insert(DeckItem::Pdf(0), 75.0);
+            p.mark_store_dirty();
+        }
+        let reloaded = PresenterStore::load(tmp.path());
+        assert!(
+            reloaded.filmstrip,
+            "Drop must flush dirty store immediately"
+        );
+        assert_eq!(
+            reloaded.last_rehearsal.as_ref().map(|r| r.total_secs),
+            Some(75)
+        );
+
+        // Malformed presenter.json surfaces a visible error banner and refuses to overwrite.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_lemmata = bad_dir.path().join(".lemmata");
+        std::fs::create_dir_all(&bad_lemmata).unwrap();
+        std::fs::write(bad_lemmata.join("presenter.json"), "{ invalid json").unwrap();
+        let mut h = crate::testing::cpu_harness_state(
+            [1180.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let p = state.get_or_insert_with(|| {
+                    let mut pr = Presentation::with_project(
+                        ui.ctx(),
+                        Arc::new(Vec::new()),
+                        1,
+                        Some(bad_dir.path().to_path_buf()),
+                        None,
+                    );
+                    pr.sizes = vec![vec2(362.0, 272.0); 2];
+                    pr
+                });
+                p.presenter_ui(ui, &crate::theme::LIGHT);
+            },
+            None,
+        );
+        h.run_steps(2);
+        assert!(h.state().as_ref().unwrap().store_error.is_some());
+        assert!(
+            h.query_by_label("Dismiss save error").is_some(),
+            "BUG-090: presenter UI should display error banner when store load/save fails"
+        );
+    }
+
+    #[test]
+    fn bare_c_is_ignored_while_shift_c_clears_and_ctrl_z_restores() {
+        let mut h = crate::testing::cpu_harness_state(
+            [1180.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let p = state.get_or_insert_with(|| {
+                    let mut pr = test_presentation(ui.ctx());
+                    pr.commit_stroke_on_slide(
+                        1,
+                        StrokePath {
+                            color: PenColor::Crimson,
+                            width: 0.005,
+                            highlighter: false,
+                            points: vec![[0.1, 0.1], [0.3, 0.3]],
+                        },
+                    );
+                    pr.commit_stroke_on_slide(
+                        1,
+                        StrokePath {
+                            color: PenColor::Sky,
+                            width: 0.005,
+                            highlighter: false,
+                            points: vec![[0.4, 0.4], [0.6, 0.6]],
+                        },
+                    );
+                    pr
+                });
+                p.keys(ui.ctx(), true);
+                p.presenter_ui(ui, &crate::theme::LIGHT);
+            },
+            None,
+        );
+        h.step();
+        assert_eq!(h.state().as_ref().unwrap().store.annotations[&1].len(), 2);
+
+        // Bare C must NOT clear annotations (`BUG-091`).
+        h.key_press(egui::Key::C);
+        h.step();
+        assert_eq!(
+            h.state().as_ref().unwrap().store.annotations[&1].len(),
+            2,
+            "unmodified C key must never wipe slide annotations"
+        );
+
+        // Shift+C clears annotations and records them in the per-slide undo stack.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::C);
+        h.step();
+        assert!(
+            !h.state().as_ref().unwrap().has_strokes_on_slide(1),
+            "Shift+C should clear slide annotations"
+        );
+        assert!(
+            h.state().as_ref().unwrap().can_undo_slide(1),
+            "Undo should remain available immediately after clearing"
+        );
+
+        // Ctrl+Z / Cmd+Z restores the cleared strokes.
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.step();
+        assert_eq!(
+            h.state().as_ref().unwrap().store.annotations[&1].len(),
+            2,
+            "Ctrl+Z must restore cleared annotations"
+        );
+
+        // A second Ctrl+Z undoes the last single stroke.
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.step();
+        assert_eq!(h.state().as_ref().unwrap().store.annotations[&1].len(), 1);
+    }
+
+    #[test]
+    fn wf8_new_with_console_swap_viewports_and_reload_pdf_drift() {
+        let ctx = egui::Context::default();
+        let pdf_3 = Arc::new(minimal_pdf_bytes(3));
+        let pdf_2 = Arc::new(minimal_pdf_bytes(2));
+
+        let p_plain = Presentation::new(&ctx, pdf_3.clone(), 1);
+        assert!(!p_plain.presenter);
+
+        let mut p = Presentation::new_with_console(&ctx, pdf_3.clone(), 1, true);
+        assert!(p.presenter);
+        p.sizes = vec![vec2(362.0, 272.0); 3];
+        p.initial_loaded = true;
+        p.page = 3;
+        p.timer.toggle();
+        p.store.notes.insert(1, "Edited custom note".into());
+        p.tex_notes.insert(1, "Old tex note 1".into());
+        p.tex_notes.insert(2, "Old tex note 2".into());
+        p.commit_stroke_on_slide(
+            1,
+            StrokePath {
+                color: PenColor::Amber,
+                width: 0.006,
+                highlighter: false,
+                points: vec![[0.2, 0.2], [0.5, 0.5]],
+            },
+        );
+        p.store.whiteboards.push(WhiteboardSlide {
+            id: 1,
+            after_pdf_page: 1,
+            grid: true,
+            strokes: Vec::new(),
+        });
+        p.invalidate_deck_cache();
+        // Deck is [Pdf(0), Wb(1), Pdf(1), Pdf(2)]; stand on Pdf(2) at deck index 4.
+        p.page = 4;
+
+        // Reloading with a 2-page PDF returns drift warning, shows toast, clamps page, preserves
+        // timer/annotations/whiteboards/edited notes, and refreshes unedited `.tex` notes.
+        let mut new_tex = HashMap::new();
+        new_tex.insert(1, "New tex note 1".into());
+        new_tex.insert(2, "Updated tex note 2".into());
+        let warning = p.reload_pdf(&ctx, pdf_2.clone(), new_tex);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains('3') && w.contains('2')),
+            "expected slide-count drift warning, got {warning:?}"
+        );
+        assert!(
+            p.status_toast.is_some(),
+            "drift toast should appear in presenter console"
+        );
+        assert_eq!(p.sizes.len(), 2);
+        assert_eq!(p.total(), 3, "2 PDF pages + 1 preserved whiteboard");
+        assert_eq!(p.page, 3, "page should clamp to new deck total");
+        assert!(p.timer.running, "timer must stay running across reload_pdf");
+        assert_eq!(
+            p.store.annotations[&1].len(),
+            1,
+            "annotations must survive reload_pdf"
+        );
+        assert_eq!(
+            p.store.whiteboards.len(),
+            1,
+            "whiteboards must survive reload_pdf"
+        );
+        assert_eq!(p.effective_note(1), Some("Edited custom note"));
+        assert_eq!(p.effective_note(3), Some("Updated tex note 2"));
+
+        // Reloading with identical page count returns None.
+        let no_drift = p.reload_pdf(&ctx, pdf_2, HashMap::new());
+        assert!(no_drift.is_none());
+
+        // Swapping viewports via `X` toggles role without setting presenter_fullscreen_dirty, and
+        // toggling fullscreen while swapped does NOT overwrite persisted `store.presenter_fullscreen`.
+        assert!(!p.swapped_viewports);
+        p.presenter_fullscreen_dirty = false;
+        p.toggle_presenter_fullscreen();
+        assert!(p.store.presenter_fullscreen);
+        p.presenter_fullscreen_dirty = false;
+
+        let mut h = crate::testing::cpu_harness_state(
+            [1180.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let pr = state.get_or_insert_with(|| {
+                    let mut x = test_presentation(ui.ctx());
+                    x.presenter = true;
+                    x.store.presenter_fullscreen = true;
+                    x.presenter_fullscreen = true;
+                    x
+                });
+                pr.keys(ui.ctx(), true);
+                pr.presenter_ui(ui, &crate::theme::LIGHT);
+            },
+            None,
+        );
+        h.step();
+        h.key_press(egui::Key::X);
+        h.step();
+        {
+            let pr = h.state().as_ref().unwrap();
+            assert!(
+                pr.swapped_viewports,
+                "X key should toggle swapped_viewports"
+            );
+            assert!(
+                !pr.presenter_fullscreen_dirty,
+                "swapping viewports must not toggle OS fullscreen"
+            );
+        }
+        // Toggling fullscreen while swapped must not overwrite unswapped `store.presenter_fullscreen`.
+        h.state_mut()
+            .as_mut()
+            .unwrap()
+            .toggle_presenter_fullscreen();
+        assert!(h.state().as_ref().unwrap().store.presenter_fullscreen);
+
+        // Rehearsal summary reflects slide timings and target duration.
+        {
+            let pr = h.state_mut().as_mut().unwrap();
+            pr.store.target_minutes = Some(3);
+            pr.slide_timings.insert(DeckItem::Pdf(0), 20.0);
+            pr.slide_timings.insert(DeckItem::Pdf(1), 130.0);
+            pr.slide_timings.insert(DeckItem::Pdf(2), 30.0);
+            let summary = pr.rehearsal_summary();
+            assert_eq!(summary.total_secs, 180);
+            assert_eq!(summary.target_minutes, Some(3));
+            assert_eq!(summary.top_over_budget(3), vec![(2, 130, 60)]);
+            pr.flush_store();
+            assert_eq!(pr.store.last_rehearsal, Some(summary));
+        }
+    }
+
+    #[test]
+    fn total_matches_build_deck_before_load_and_deck_cache_avoids_loop_rebuilds() {
+        let ctx = egui::Context::default();
+        let mut p = Presentation::new(&ctx, Arc::new(Vec::new()), 1);
+        // Whiteboards with after_pdf_page >= 1 are omitted by build_deck(0); total() must agree (`BUG-170`).
+        p.store.whiteboards.push(WhiteboardSlide {
+            id: 1,
+            after_pdf_page: 2,
+            grid: false,
+            strokes: Vec::new(),
+        });
+        assert_eq!(p.store.build_deck(0).len(), 0);
+        assert_eq!(p.total(), 0);
+
+        p.store.whiteboards.push(WhiteboardSlide {
+            id: 2,
+            after_pdf_page: 0,
+            grid: false,
+            strokes: Vec::new(),
+        });
+        assert_eq!(p.store.build_deck(0).len(), 1);
+        assert_eq!(p.total(), 1);
+
+        // Rendering Overview and Filmstrip across 60 slides must reuse cached Vec<DeckItem> (`BUG-174`).
+        let mut h = crate::testing::cpu_harness_state(
+            [1200.0, 760.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let pr = state.get_or_insert_with(|| {
+                    let mut x = Presentation::new(ui.ctx(), Arc::new(Vec::new()), 1);
+                    x.sizes = vec![vec2(362.0, 272.0); 60];
+                    x.overview = true;
+                    x.store.filmstrip = true;
+                    x
+                });
+                pr.presenter_ui(ui, &crate::theme::LIGHT);
+            },
+            None,
+        );
+        h.run_steps(4);
+        assert_eq!(
+            h.state().as_ref().unwrap().deck_cache.borrow().rebuilds,
+            1,
+            "BUG-174: deck_items must be built once and cached across overview/filmstrip frames"
+        );
+    }
+
+    #[test]
+    fn audience_hud_suppressed_while_pointer_tools_drag_into_bottom_bar() {
+        for tool in [
+            StageTool::Laser,
+            StageTool::Spotlight,
+            StageTool::Zoom,
+            StageTool::Pen,
+            StageTool::Highlighter,
+        ] {
+            let mut h = crate::testing::cpu_harness_state(
+                [1200.0, 740.0],
+                crate::theme::DARK,
+                move |ui, state: &mut (Option<Presentation>, bool)| {
+                    let p = state.0.get_or_insert_with(|| {
+                        let mut pr = test_presentation(ui.ctx());
+                        pr.tool = tool;
+                        pr
+                    });
+                    stage::audience_ui(p, ui.ctx(), &crate::theme::DARK, &mut state.1);
+                },
+                (None, true),
+            );
+            h.run_steps(2);
+
+            // Start pressing on the slide center, then drag into the bottom HUD region.
+            let start = pos2(600.0, 370.0);
+            let bottom_hud = pos2(600.0, 740.0 - 32.0);
+            h.input_mut().events.push(egui::Event::PointerMoved(start));
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+
+            h.input_mut()
+                .events
+                .push(egui::Event::PointerMoved(bottom_hud));
+            h.step();
+            assert!(
+                h.query_by_label("Presenter").is_none(),
+                "BUG-176: audience HUD must stay suppressed while {tool:?} drags near bottom"
+            );
+            {
+                let p = h.state().0.as_ref().unwrap();
+                let active = p.pointer_uv.is_some() || p.active_stroke.is_some();
+                assert!(
+                    active,
+                    "BUG-176: {tool:?} must remain active when dragging over bottom HUD area"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notes_edit_uses_draft_buffer_so_unchanged_cancel_never_shadows_tex_notes() {
+        let mut h = crate::testing::cpu_harness_state(
+            [1180.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let p = state.get_or_insert_with(|| {
+                    let mut pr = test_presentation(ui.ctx());
+                    pr.tex_notes.insert(1, "Original tex note".into());
+                    pr
+                });
+                p.keys(ui.ctx(), true);
+                p.presenter_ui(ui, &crate::theme::LIGHT);
+            },
+            None,
+        );
+        h.run_steps(2);
+
+        // Enter edit mode via "Edit" button.
+        h.get_by_label("Edit").click();
+        h.run_steps(2);
+        {
+            let p = h.state().as_ref().unwrap();
+            assert!(p.editing_notes);
+            assert_eq!(p.notes_draft, "Original tex note");
+            assert!(
+                !p.store.notes.contains_key(&1),
+                "BUG-177: entering edit mode must not eagerly write into store.notes"
+            );
+        }
+
+        // Press Esc without making any edits.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        {
+            let p = h.state_mut().as_mut().unwrap();
+            assert!(!p.editing_notes);
+            assert!(
+                !p.store.notes.contains_key(&1),
+                "BUG-177: cancelling unchanged must not shadow future .tex notes"
+            );
+            assert!(!p.store_dirty);
+            // Future .tex update flows through cleanly.
+            p.tex_notes.insert(1, "Updated from .tex rebuild".into());
+            assert_eq!(p.effective_note(1), Some("Updated from .tex rebuild"));
+        }
+
+        // Entering edit mode and actually modifying the draft commits to `store.notes`.
+        h.get_by_label("Edit").click();
+        h.run_steps(2);
+        {
+            let p = h.state_mut().as_mut().unwrap();
+            p.notes_draft.push_str(" (edited)");
+            p.notes_draft_dirty = true;
+        }
+        h.get_by_label("Done").click();
+        h.run_steps(2);
+        {
+            let p = h.state().as_ref().unwrap();
+            assert!(!p.editing_notes);
+            assert_eq!(
+                p.store.notes.get(&1).map(String::as_str),
+                Some("Updated from .tex rebuild (edited)")
+            );
+            assert!(p.store_dirty);
+        }
+    }
+
+    #[test]
+    fn zoom_lens_updates_last_used_and_keeps_six_rendered_sizes_per_page() {
+        assert_eq!(MAX_RENDERED_SIZES_PER_PAGE, 6);
+        let img_32 = || egui::ColorImage::filled([32, 32], Color32::WHITE);
+
+        let mut h = crate::testing::cpu_harness_state(
+            [1200.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let p = state.get_or_insert_with(|| {
+                    let mut pr = test_presentation(ui.ctx());
+                    pr.tool = StageTool::Zoom;
+                    pr.pointer_uv = Some([0.5, 0.5]);
+                    pr.pointer_at = Some(Instant::now());
+                    pr.pointer_source = Some("presenter-stage");
+                    pr
+                });
+                p.receive(ui.ctx());
+                let slide_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+                p.paint_overlays(ui, slide_rect, 1, true);
+            },
+            None,
+        );
+        h.step();
+
+        // Capture the scale requested by paint_zoom_lens on page 0.
+        let zoom_key = {
+            let p = h.state().as_ref().unwrap();
+            *p.asked
+                .iter()
+                .find(|k| k.0 == 0)
+                .expect("paint_zoom_lens should request a high-res scale")
+        };
+
+        // Deliver the zoom texture first (oldest timestamp), then 5 other scales (total 6).
+        {
+            let p = h.state().as_ref().unwrap();
+            let tx = p.engine.done_sender();
+            tx.send(Done::Rendered {
+                doc: p.doc,
+                page: 0,
+                scale: zoom_key.1 as f32 / 16.0,
+                dark: false,
+                thumb: false,
+                image: img_32(),
+            })
+            .unwrap();
+            for s in [0.5_f32, 0.75, 1.0, 1.25, 1.5] {
+                if scale_key(s) == zoom_key.1 {
+                    continue;
+                }
+                tx.send(Done::Rendered {
+                    doc: p.doc,
+                    page: 0,
+                    scale: s,
+                    dark: false,
+                    thumb: false,
+                    image: img_32(),
+                })
+                .unwrap();
+            }
+        }
+        // Step runs receive() (keeps all 6) and paint_overlays() (paint_zoom_lens touches zoom_key's last_used!).
+        h.step();
+        let zoom_used_after_paint = {
+            let p = h.state().as_ref().unwrap();
+            assert_eq!(
+                p.tex.len(),
+                6,
+                "BUG-178: all 6 rendered sizes must stay cached"
+            );
+            p.tex[&zoom_key].1
+        };
+        let min_other_used = h
+            .state()
+            .as_ref()
+            .unwrap()
+            .tex
+            .iter()
+            .filter(|&(k, _)| *k != zoom_key)
+            .map(|(_, (_, u))| *u)
+            .min()
+            .unwrap();
+        assert!(
+            zoom_used_after_paint > min_other_used,
+            "BUG-178: paint_zoom_lens must bump last_used on cache hit"
+        );
+
+        // Delivering a 7th scale evicts the oldest OTHER scale while preserving the active zoom texture.
+        {
+            let p = h.state().as_ref().unwrap();
+            p.engine
+                .done_sender()
+                .send(Done::Rendered {
+                    doc: p.doc,
+                    page: 0,
+                    scale: 1.75,
+                    dark: false,
+                    thumb: false,
+                    image: img_32(),
+                })
+                .unwrap();
+        }
+        h.step();
+        let p = h.state().as_ref().unwrap();
+        assert_eq!(p.tex.len(), 6);
+        assert!(
+            p.tex.contains_key(&zoom_key),
+            "BUG-178: active zoom lens texture must not be evicted"
+        );
+    }
+
+    #[test]
+    fn wf8_swap_key_ignored_while_presenter_console_closed() {
+        let mut h = crate::testing::cpu_harness_state(
+            [1180.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let pr = state.get_or_insert_with(|| test_presentation(ui.ctx()));
+                pr.keys(ui.ctx(), false);
+            },
+            None,
+        );
+        h.step();
+        assert!(!h.state().as_ref().unwrap().presenter);
+        assert!(!h.state().as_ref().unwrap().swapped_viewports);
+
+        // Pressing X on the audience viewport while Presenter Console is closed must not arm
+        // `swapped_viewports` for a subsequent P press.
+        h.key_press(egui::Key::X);
+        h.step();
+        {
+            let pr = h.state().as_ref().unwrap();
+            assert!(
+                !pr.swapped_viewports,
+                "X must not arm swapped_viewports while presenter console is closed"
+            );
+            assert_eq!(
+                pr.status_toast.as_ref().map(|(s, _)| s.as_str()),
+                Some("Open Presenter Console (P) to swap screens")
+            );
+        }
+
+        // Opening Presenter Console with P later must open unswapped.
+        h.key_press(egui::Key::P);
+        h.step();
+        {
+            let pr = h.state().as_ref().unwrap();
+            assert!(pr.presenter);
+            assert!(!pr.swapped_viewports);
+        }
+    }
+
+    #[test]
+    fn wf8_set_tex_notes_clears_deleted_notes_and_syncs_unedited_draft() {
+        let ctx = egui::Context::default();
+        let mut p = test_presentation(&ctx);
+        p.tex_notes.insert(1, "Initial note".into());
+        p.tex_notes.insert(2, "Second note".into());
+        p.editing_notes = true;
+        p.notes_draft_slide = Some(1);
+        p.notes_draft = "Initial note".into();
+        p.notes_draft_initial = "Initial note".into();
+        p.notes_draft_dirty = false;
+
+        // Updating `.tex` notes refreshes an unedited open draft.
+        let mut updated = BTreeMap::new();
+        updated.insert(1, "Rebuilt note".into());
+        p.set_tex_notes(updated);
+        assert_eq!(p.effective_note(1), Some("Rebuilt note"));
+        assert_eq!(p.effective_note(2), None);
+        assert_eq!(p.notes_draft, "Rebuilt note");
+        assert_eq!(p.notes_draft_initial, "Rebuilt note");
+
+        // Passing an empty map clears all deleted `\note{...}` entries and empties unedited draft.
+        p.set_tex_notes(BTreeMap::new());
+        assert!(p.tex_notes.is_empty());
+        assert_eq!(p.effective_note(1), None);
+        assert_eq!(p.notes_draft, "");
+        assert_eq!(p.notes_draft_initial, "");
+
+        // A dirty draft being typed by the user must NOT be clobbered by async `.tex` refresh.
+        p.notes_draft = "In-progress user edit".into();
+        p.notes_draft_dirty = true;
+        let mut rebuilt = BTreeMap::new();
+        rebuilt.insert(1, "Background rebuild note".into());
+        p.set_tex_notes(rebuilt);
+        assert_eq!(
+            p.tex_notes.get(&1).map(String::as_str),
+            Some("Background rebuild note")
+        );
+        assert_eq!(p.notes_draft, "In-progress user edit");
     }
 }

@@ -7,13 +7,13 @@ pub mod zotero;
 
 use biblatex::{Bibliography, ChunksExt};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub key: String,
     pub kind: String,
@@ -25,6 +25,9 @@ pub struct Entry {
     pub year: String,
     /// The .bib file, relative to the project root.
     pub file: String,
+    /// 1-based line number of the `@type{key,` entry in `file` (0 if unknown).
+    #[serde(default)]
+    pub line: u32,
 }
 
 /// Live LaTeX code with comments and verbatim blocks/commands masked out.
@@ -183,6 +186,10 @@ pub fn cited_keys(project: &lemmata_project::Project) -> Vec<String> {
 /// a looping `@string` stands for its own name, and a looping or too deep entry loses its
 /// `crossref` and `xdata`; the rest of the file reads as usual.
 pub fn parse_bib(src: &str) -> Result<Bibliography, String> {
+    parse_bib_with_lines(src).map(|(bib, _)| bib)
+}
+
+fn parse_bib_with_lines(src: &str) -> Result<(Bibliography, HashMap<String, u32>), String> {
     const MAX_DEPTH: usize = 64;
     let (mut depth, mut deepest) = (0usize, 0usize);
     let b = src.as_bytes();
@@ -333,7 +340,19 @@ pub fn parse_bib(src: &str) -> Result<Bibliography, String> {
             }
         }
     }
-    Bibliography::from_raw(raw).map_err(|e| e.to_string())
+    let mut entry_lines: HashMap<String, u32> = HashMap::with_capacity(raw.entries.len());
+    for e in &raw.entries {
+        let mut at = e.span.start.min(src.len());
+        while at < src.len() && src.as_bytes()[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let line = (src[..at].bytes().filter(|&b| b == b'\n').count() + 1) as u32;
+        entry_lines
+            .entry(e.v.key.v.to_ascii_lowercase())
+            .or_insert(line);
+    }
+    let bib = Bibliography::from_raw(raw).map_err(|e| e.to_string())?;
+    Ok((bib, entry_lines))
 }
 
 /// Maximum expanded byte size allowed for a single `@string` / entry field (1 MiB).
@@ -473,6 +492,25 @@ fn audit_graph(graph: &HashMap<String, NodeSpec>, max_depth: usize, max_size: us
     GraphAudit { bad, safe_sizes }
 }
 
+/// Parses every entry in `src` (associated with `file`), populating each entry's 1-based `line`.
+/// A file that doesn't parse as a whole (a duplicate key, an unknown `@string`) is read entry by
+/// entry, so one bad entry doesn't hide the rest.
+pub fn parse_entries(src: &str, file: &str) -> Vec<Entry> {
+    match parse_bib_with_lines(src) {
+        Ok((bib, lines)) => bib
+            .iter()
+            .map(|e| {
+                let line = lines.get(&e.key.to_ascii_lowercase()).copied().unwrap_or(1);
+                make_entry(e, file, line)
+            })
+            .collect(),
+        Err(_) => manage::parse_spans(src)
+            .iter()
+            .map(|(s, e)| manage::entry_of(s, e, file))
+            .collect(),
+    }
+}
+
 /// Every entry in the given .bib files. A file that doesn't parse as a whole (a duplicate key,
 /// an unknown `@string`) is read entry by entry, so one bad entry doesn't hide the rest.
 /// When `!trusted`, files that escape `root` (including external symlinks) are skipped.
@@ -487,19 +525,12 @@ pub fn entries(root: &Path, trusted: bool, files: &[String]) -> Vec<Entry> {
         ) else {
             continue;
         };
-        match parse_bib(&src) {
-            Ok(bib) => out.extend(bib.iter().map(|e| make_entry(e, file))),
-            Err(_) => out.extend(
-                manage::parse_spans(&src)
-                    .iter()
-                    .map(|(s, e)| manage::entry_of(s, e, file)),
-            ),
-        }
+        out.extend(parse_entries(&src, file));
     }
     out
 }
 
-fn make_entry(e: &biblatex::Entry, file: &str) -> Entry {
+fn make_entry(e: &biblatex::Entry, file: &str, line: u32) -> Entry {
     let field = |k: &str| e.get(k).map(|c| c.format_verbatim()).unwrap_or_default();
     let year = {
         let y = field("year");
@@ -522,6 +553,7 @@ fn make_entry(e: &biblatex::Entry, file: &str) -> Entry {
         names,
         year,
         file: file.to_string(),
+        line,
     }
 }
 
@@ -1419,5 +1451,33 @@ mod tests {
             rx.recv().unwrap(),
             "/10.1002/(SICI)1097-4571%231%3Fv=2%2550%20ok"
         );
+    }
+
+    #[test]
+    fn wf1_entry_line_numbers_populated_for_valid_crlf_and_fallback_bib() {
+        // Whole-file parse path (including comments, @string, and CRLF).
+        let src = "% header comment\r\n@string{jfm = {J. Fluid Mech.}}\r\n\r\n@article{knuth1984,\r\n  author = {Knuth, Donald},\r\n  title = {The TeXbook},\r\n  year = {1984}\r\n}\r\n\r\n  @book{lamport1994,\r\n    title = {LaTeX}\r\n  }\r\n";
+        let got = parse_entries(src, "refs.bib");
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].key.as_str(), got[0].line), ("knuth1984", 4));
+        assert_eq!((got[1].key.as_str(), got[1].line), ("lamport1994", 10));
+
+        // Per-entry fallback path (duplicate key forces manage::parse_spans).
+        let dup = "% note\n@article{a,\n  title = {One}\n}\n\n@article{a,\n  title = {Two}\n}\n@misc{b, journal = unknownstring}\n";
+        let fallback = parse_entries(dup, "dup.bib");
+        assert_eq!(
+            fallback
+                .iter()
+                .map(|e| (e.key.as_str(), e.line))
+                .collect::<Vec<_>>(),
+            vec![("a", 2), ("a", 6), ("b", 9)]
+        );
+
+        // `#[serde(default)]` deserializes legacy JSON lacking `line` as 0.
+        let legacy: Entry = serde_json::from_str(
+            r#"{"key":"k","kind":"misc","title":"T","authors":"","names":"","year":"2020","file":"r.bib"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.line, 0);
     }
 }

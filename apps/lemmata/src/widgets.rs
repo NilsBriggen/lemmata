@@ -409,7 +409,7 @@ pub enum ChipTone {
 }
 
 impl ChipTone {
-    fn soft_colors(self, p: &Palette) -> (Color32, Color32) {
+    pub(crate) fn soft_colors(self, p: &Palette) -> (Color32, Color32) {
         match self {
             ChipTone::Ok => (p.ok_soft, p.ok),
             ChipTone::Warn => (p.warn_soft, p.warn),
@@ -430,16 +430,26 @@ impl ChipTone {
 
 /// `.sw`: a 36×20 toggle switch with a 16 px sliding knob, used in Settings.
 pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
-    if r.clicked() {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), sense);
+    if enabled && r.clicked() {
         *value = !*value;
     }
-    r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, true, *value, label));
+    r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, enabled, *value, label));
     if ui.is_rect_visible(rect) {
         let t = ui
             .ctx()
             .animate_bool_with_time(r.id, *value, theme::ease_secs());
-        let track = p.border_strong.lerp_to_gamma(p.accent, t);
+        let alpha = if enabled { 1.0 } else { 0.5 };
+        let track = p
+            .border_strong
+            .lerp_to_gamma(p.accent, t)
+            .gamma_multiply(alpha);
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(10), track);
         let knob_x = rect.left() + 10.0 + t * 16.0;
@@ -447,12 +457,18 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Respon
         painter.circle_filled(
             center + Vec2::new(0.0, 1.0),
             8.0,
-            Color32::from_black_alpha(52),
+            Color32::from_black_alpha(52).gamma_multiply(alpha),
         );
-        painter.circle_filled(center, 8.0, Color32::WHITE);
-        focus_ring(ui, &r, rect, p, 10);
+        painter.circle_filled(center, 8.0, Color32::WHITE.gamma_multiply(alpha));
+        if enabled {
+            focus_ring(ui, &r, rect, p, 10);
+        }
     }
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        r
+    }
 }
 
 /// `.chip` / `.pill` / `.badge-st`: compact rounded status tag.
@@ -946,40 +962,55 @@ fn field_label_id() -> egui::Id {
 
 /// `.check`: a 15 px box in the accent colour and its label; the whole row toggles.
 pub fn checkbox(ui: &mut Ui, p: &Palette, value: &mut bool, text: &str) -> Response {
+    let enabled = ui.is_enabled();
+    let alpha = if enabled { 1.0 } else { 0.5 };
+    let ink = p.ink.gamma_multiply(alpha);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.into(), FontId::proportional(13.0), p.ink);
+        .layout_no_wrap(text.into(), FontId::proportional(13.0), ink);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, r) = ui.allocate_exact_size(
         Vec2::new(15.0 + 8.0 + galley.size().x, 18.0f32.max(galley.size().y)),
-        Sense::click(),
+        sense,
     );
-    if r.clicked() {
+    if enabled && r.clicked() {
         *value = !*value;
     }
-    r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, true, *value, text));
+    r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, enabled, *value, text));
     let bx = Rect::from_min_size(
         egui::pos2(rect.left(), rect.center().y - 7.5),
         Vec2::splat(15.0),
     );
     if *value {
         ui.painter()
-            .rect_filled(bx, CornerRadius::same(3), p.accent);
-        icons::paint(ui.painter(), bx.shrink(2.0), icons::CHECK, p.accent_ink);
+            .rect_filled(bx, CornerRadius::same(3), p.accent.gamma_multiply(alpha));
+        icons::paint(
+            ui.painter(),
+            bx.shrink(2.0),
+            icons::CHECK,
+            p.accent_ink.gamma_multiply(alpha),
+        );
     } else {
         ui.painter().rect(
             bx,
             CornerRadius::same(3),
-            p.surface,
-            Stroke::new(1.0, p.faint),
+            p.surface.gamma_multiply(alpha),
+            Stroke::new(1.0, p.faint.gamma_multiply(alpha)),
             StrokeKind::Inside,
         );
     }
     ui.painter().galley(
         egui::pos2(bx.right() + 8.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        p.ink,
+        ink,
     );
-    focus_ring(ui, &r, bx, p, 3);
+    if enabled {
+        focus_ring(ui, &r, bx, p, 3);
+    }
     r
 }
 
@@ -1085,7 +1116,93 @@ pub fn column<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     inner.unwrap()
 }
 
-/// CSS `radial-gradient(rx ry at center, color, transparent stop)`, drawn as a fan of triangles.
+/// `object-fit: cover; object-position: top center` UV rectangle so neither portrait nor
+/// landscape images (e.g. 16:9 Beamer slides) are distorted when filling `rect_size` (`BUG-153`).
+pub fn cover_top_uv(tex_size: [f32; 2], rect_size: Vec2) -> Rect {
+    let [tw, th] = tex_size;
+    let (rw, rh) = (rect_size.x, rect_size.y);
+    if tw <= 0.0 || th <= 0.0 || rw <= 0.0 || rh <= 0.0 {
+        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let tex_aspect = tw / th;
+    let rect_aspect = rw / rh;
+    if tex_aspect > rect_aspect {
+        let uv_w = (rect_aspect / tex_aspect).clamp(0.0, 1.0);
+        let pad = (1.0 - uv_w) * 0.5;
+        Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else {
+        let uv_h = (tex_aspect / rect_aspect).clamp(0.0, 1.0);
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, uv_h))
+    }
+}
+
+/// Bounded cache of rasterized radial-glow textures keyed by `(size_px, color, radius_key)` (`BUG-149`).
+#[derive(Clone, Default)]
+struct RadialGlowCache {
+    entries: std::collections::HashMap<(u32, [u8; 4], u32), egui::TextureHandle>,
+}
+
+const MAX_RADIAL_GLOW_CACHE: usize = 16;
+
+fn radial_glow_cache_id() -> egui::Id {
+    egui::Id::unique("radial-glow-tex-cache")
+}
+
+fn radial_glow_texture(
+    ctx: &egui::Context,
+    size_px: u32,
+    color: Color32,
+    radius_key: u32,
+) -> egui::TextureHandle {
+    let key = (size_px, color.to_array(), radius_key);
+    let cache_id = radial_glow_cache_id();
+    if let Some(tex) = ctx.data(|d| {
+        d.get_temp::<RadialGlowCache>(cache_id)
+            .and_then(|c| c.entries.get(&key).cloned())
+    }) {
+        return tex;
+    }
+    let n = size_px as usize;
+    let mut rgba = Vec::with_capacity(n * n * 4);
+    let inv = 2.0 / n as f32;
+    for y in 0..n {
+        let v = (y as f32 + 0.5) * inv - 1.0;
+        for x in 0..n {
+            let u = (x as f32 + 0.5) * inv - 1.0;
+            let d = (u * u + v * v).sqrt();
+            let c = if d < 1.0 {
+                color.gamma_multiply(1.0 - d)
+            } else {
+                Color32::TRANSPARENT
+            };
+            rgba.extend_from_slice(&c.to_array());
+        }
+    }
+    let img = egui::ColorImage::from_rgba_premultiplied([n, n], &rgba);
+    let tex = ctx.load_texture(
+        format!(
+            "radial-glow:{size_px}:{:02x}{:02x}{:02x}{:02x}:{radius_key}",
+            color.r(),
+            color.g(),
+            color.b(),
+            color.a()
+        ),
+        img,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| {
+        let mut cache = d.get_temp::<RadialGlowCache>(cache_id).unwrap_or_default();
+        if cache.entries.len() >= MAX_RADIAL_GLOW_CACHE {
+            cache.entries.clear();
+        }
+        cache.entries.insert(key, tex.clone());
+        d.insert_temp(cache_id, cache);
+    });
+    tex
+}
+
+/// CSS `radial-gradient(rx ry at center, color, transparent stop)`, rendered from a cached
+/// radial texture instead of rebuilding a 4,096-triangle CPU mesh every frame (`BUG-149`).
 pub fn radial_glow(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -1093,31 +1210,26 @@ pub fn radial_glow(
     color: Color32,
     stop: f32,
 ) {
-    const SEGMENTS: usize = 64;
-    const RINGS: usize = 32;
-    let mut mesh = egui::Mesh::default();
-    let ring = |k: usize| k as f32 / RINGS as f32 * stop;
-    let fade = |t: f32| color.gamma_multiply(1.0 - (t / stop).clamp(0.0, 1.0));
-    for r in 0..=RINGS {
-        let t = ring(r);
-        for i in 0..SEGMENTS {
-            let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            mesh.colored_vertex(
-                center + Vec2::new(a.cos() * radii.x, a.sin() * radii.y) * t,
-                fade(t),
-            );
-        }
+    if stop <= 0.0 || radii.x <= 0.0 || radii.y <= 0.0 || color.a() == 0 {
+        return;
     }
-    for r in 0..RINGS as u32 {
-        for i in 0..SEGMENTS as u32 {
-            let n = SEGMENTS as u32;
-            let (a, b) = (r * n + i, r * n + (i + 1) % n);
-            let (c, d) = (a + n, b + n);
-            mesh.add_triangle(a, b, c);
-            mesh.add_triangle(b, d, c);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
+    let size = Vec2::new(radii.x * stop * 2.0, radii.y * stop * 2.0);
+    let max_dim = size.x.max(size.y);
+    let size_px = if max_dim <= 64.0 {
+        32
+    } else if max_dim <= 256.0 {
+        64
+    } else {
+        128
+    };
+    let radius_key = (stop.clamp(0.0, 10.0) * 1000.0).round() as u32;
+    let tex = radial_glow_texture(painter.ctx(), size_px, color, radius_key);
+    painter.image(
+        tex.id(),
+        Rect::from_center_size(center, size),
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 /// `.input`: 32 px tall, 10 px padding, `--border-strong`, accent border and a soft glow on focus.
@@ -1403,7 +1515,24 @@ pub fn modal_editing<R>(
     body: impl FnOnce(&mut Ui) -> R,
     footer: Option<&mut dyn FnMut(&mut Ui)>,
 ) -> ModalResponse {
-    modal_full(ctx, p, title, subtitle, width, false, false, body, footer)
+    modal_editing_with_id(ctx, p, title, title, subtitle, width, body, footer)
+}
+
+/// Like `modal_editing`, keyed by a stable `id_salt` independent of `title` (`BUG-150`).
+#[allow(clippy::too_many_arguments)]
+pub fn modal_editing_with_id<R>(
+    ctx: &egui::Context,
+    p: &Palette,
+    id_salt: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+    footer: Option<&mut dyn FnMut(&mut Ui)>,
+) -> ModalResponse {
+    modal_full(
+        ctx, p, id_salt, title, subtitle, width, false, false, body, footer,
+    )
 }
 
 /// `top`: `.backdrop.top`, the panel near the top (11 % down) instead of centred, for dialogs
@@ -1419,13 +1548,32 @@ pub fn modal_placed<R>(
     body: impl FnOnce(&mut Ui) -> R,
     footer: Option<&mut dyn FnMut(&mut Ui)>,
 ) -> ModalResponse {
-    modal_full(ctx, p, title, subtitle, width, top, true, body, footer)
+    modal_placed_with_id(ctx, p, title, title, subtitle, width, top, body, footer)
+}
+
+/// Like `modal_placed`, keyed by a stable `id_salt` independent of `title` (`BUG-150`).
+#[allow(clippy::too_many_arguments)]
+pub fn modal_placed_with_id<R>(
+    ctx: &egui::Context,
+    p: &Palette,
+    id_salt: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    width: f32,
+    top: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+    footer: Option<&mut dyn FnMut(&mut Ui)>,
+) -> ModalResponse {
+    modal_full(
+        ctx, p, id_salt, title, subtitle, width, top, true, body, footer,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn modal_full<R>(
     ctx: &egui::Context,
     p: &Palette,
+    id_salt: &str,
     title: &str,
     subtitle: Option<&str>,
     width: f32,
@@ -1436,11 +1584,11 @@ fn modal_full<R>(
 ) -> ModalResponse {
     let screen = ctx.content_rect();
     let any_popup_open = egui::Popup::is_any_open(ctx);
-    let entered_id = egui::Id::unique(("modal-entered", title));
-    let restore_id = egui::Id::unique(("modal-restore", title));
+    let entered_id = egui::Id::unique(("modal-entered", id_salt));
+    let restore_id = egui::Id::unique(("modal-restore", id_salt));
     // Closed by a footer button the caller handled: the dialog was not drawn since, so this is a
     // new opening (first focus, and the focus to return to, are taken again).
-    let seen_id = egui::Id::unique(("modal-seen", title));
+    let seen_id = egui::Id::unique(("modal-seen", id_salt));
     let pass = ctx.cumulative_pass_nr();
     let drawn_just_before = ctx.data_mut(|d| {
         let last = d.get_temp::<u64>(seen_id);
@@ -1464,7 +1612,7 @@ fn modal_full<R>(
     };
     let mut closed = false;
     // The backdrop: rgba(12, 17, 22, .42) over everything, swallowing clicks.
-    let backdrop = egui::Area::new(egui::Id::unique(("modal-backdrop", title)))
+    let backdrop = egui::Area::new(egui::Id::unique(("modal-backdrop", id_salt)))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -1474,8 +1622,8 @@ fn modal_full<R>(
             r
         });
     let width = width.min(screen.width() - 48.0);
-    let chrome_id = egui::Id::unique(("modal-chrome-h", title));
-    let body_h_id = egui::Id::unique(("modal-body-h", title));
+    let chrome_id = egui::Id::unique(("modal-chrome-h", id_salt));
+    let body_h_id = egui::Id::unique(("modal-body-h", id_salt));
     let has_footer = footer.is_some();
     let chrome_h: f32 = ctx
         .data(|d| d.get_temp(chrome_id))
@@ -1489,7 +1637,7 @@ fn modal_full<R>(
     };
     let body_max_h = (max_modal_h - chrome_h - 32.0).max(120.0);
     let needs_scroll = prev_body_h > body_max_h + 1.0;
-    let area = egui::Area::new(egui::Id::unique(("modal", title)))
+    let area = egui::Area::new(egui::Id::unique(("modal", id_salt)))
         .kind(egui::UiKind::Modal)
         .order(egui::Order::Foreground)
         .constrain_to(screen.shrink(8.0))
@@ -1569,7 +1717,7 @@ fn modal_full<R>(
                     .show(ui, |ui| {
                         if needs_scroll {
                             let out = egui::ScrollArea::vertical()
-                                .id_salt(("modal-body", title))
+                                .id_salt(("modal-body", id_salt))
                                 .max_height(body_max_h)
                                 .min_scrolled_height(body_max_h)
                                 .scroll_bar_visibility(
@@ -2041,6 +2189,14 @@ pub fn drop_menu(
     result
 }
 
+/// Outcome of a `splitter` interaction for one frame (`BUG-155`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SplitterChange {
+    None,
+    Dragged(f32),
+    Reset,
+}
+
 /// Splitter.svelte: a 6 px handle over the edge between two panes; an accent line on hover and
 /// while dragging, double-click resets. Returns the new size when it changed.
 #[allow(clippy::too_many_arguments)]
@@ -2055,7 +2211,7 @@ pub fn splitter(
     max: f32,
     after: bool,
     label: &str,
-) -> Option<f32> {
+) -> SplitterChange {
     let rect = egui::Rect::from_x_y_ranges((x - 3.0)..=(x + 3.0), y_range);
     let r = ui.interact(rect, id, Sense::click_and_drag());
     r.widget_info(|| {
@@ -2083,7 +2239,7 @@ pub fn splitter(
         if step != 0.0 {
             let next = (size + if after { -step } else { step }).clamp(min, max);
             if next != size {
-                return Some(next);
+                return SplitterChange::Dragged(next);
             }
         }
     }
@@ -2093,16 +2249,16 @@ pub fn splitter(
             .rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), 0, p.accent);
     }
     if r.double_clicked() {
-        return Some(f32::NAN);
+        return SplitterChange::Reset;
     }
     if r.dragged() {
         let dx = r.drag_delta().x;
         let next = (size + if after { -dx } else { dx }).clamp(min, max);
         if next != size {
-            return Some(next);
+            return SplitterChange::Dragged(next);
         }
     }
-    None
+    SplitterChange::None
 }
 
 #[cfg(test)]
@@ -2482,5 +2638,239 @@ mod tests {
     #[test]
     fn gallery_dark() {
         gallery(theme::DARK).snapshot("gallery_dark");
+    }
+
+    #[test]
+    fn bug149_radial_glow_caches_texture_across_frames() {
+        let p = theme::LIGHT;
+        let breath = std::sync::Arc::new(std::sync::Mutex::new(1.0f32));
+        let breath_ui = breath.clone();
+        let color = std::sync::Arc::new(std::sync::Mutex::new(Palette::mix(p.accent, 13.0)));
+        let color_ui = color.clone();
+        let mut h = Harness::builder()
+            .with_size([400.0, 300.0])
+            .with_context_setup(theme::install_fonts)
+            .build_ui(move |ui| {
+                let b = *breath_ui.lock().unwrap();
+                let c = *color_ui.lock().unwrap();
+                radial_glow(
+                    ui.painter(),
+                    egui::pos2(200.0, 0.0),
+                    Vec2::new(1240.0 * b, 520.0 * b),
+                    c,
+                    0.72,
+                );
+            });
+        for b in [1.0, 0.96, 0.92, 0.98] {
+            *breath.lock().unwrap() = b;
+            h.run_steps(1);
+        }
+        let cached_count = h.ctx.data(|d| {
+            d.get_temp::<RadialGlowCache>(radial_glow_cache_id())
+                .map_or(0, |c| c.entries.len())
+        });
+        assert_eq!(
+            cached_count, 1,
+            "breathing glow should reuse one cached texture across frames"
+        );
+        *color.lock().unwrap() = Palette::mix(theme::DARK.accent, 13.0);
+        h.run_steps(1);
+        let cached_count = h.ctx.data(|d| {
+            d.get_temp::<RadialGlowCache>(radial_glow_cache_id())
+                .map_or(0, |c| c.entries.len())
+        });
+        assert_eq!(cached_count, 2);
+    }
+
+    #[test]
+    fn bug150_modal_with_id_preserves_focus_restore_across_title_changes() {
+        let p = theme::LIGHT;
+        let title = std::sync::Arc::new(std::sync::Mutex::new("Step 1".to_owned()));
+        let title_ui = title.clone();
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open_ui = open.clone();
+        let mut initially_focused = false;
+        let mut h = Harness::builder()
+            .with_size([640.0, 480.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui(move |ui| {
+                let opener = Button::new("Opener").show(ui, &p);
+                if !initially_focused {
+                    opener.request_focus();
+                    initially_focused = true;
+                }
+                if opener.clicked() {
+                    open_ui.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if open_ui.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = title_ui.lock().unwrap().clone();
+                    let mut done = false;
+                    let r = modal_editing_with_id(
+                        ui.ctx(),
+                        &p,
+                        "dynamic-wizard",
+                        &t,
+                        None,
+                        360.0,
+                        |ui| {
+                            let _ = Button::new("Inner").show(ui, &p);
+                        },
+                        Some(&mut |ui| {
+                            if Button::new("Finish").show(ui, &p).clicked() {
+                                done = true;
+                            }
+                        }),
+                    );
+                    if r.closed || done {
+                        open_ui.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        h.run();
+        h.get_by_label("Opener").click();
+        h.run();
+        let opener_focus = h.ctx.data(|d| {
+            d.get_temp::<Option<egui::Id>>(egui::Id::unique(("modal-restore", "dynamic-wizard")))
+                .flatten()
+        });
+        assert!(opener_focus.is_some());
+        // Focus an inner button, then change the display title while the modal stays open.
+        h.get_by_label("Inner").click();
+        h.run();
+        *title.lock().unwrap() = "Step 2".to_owned();
+        h.run();
+        // Saved restore target must still be the original opener, NOT "Inner".
+        let after_title_change = h.ctx.data(|d| {
+            d.get_temp::<Option<egui::Id>>(egui::Id::unique(("modal-restore", "dynamic-wizard")))
+                .flatten()
+        });
+        assert_eq!(after_title_change, opener_focus);
+        h.get_by_label("Finish").click();
+        h.run();
+        h.run();
+        assert_eq!(h.ctx.memory(|m| m.focused()), opener_focus);
+    }
+
+    #[test]
+    fn bug151_disabled_switch_and_checkbox_ignore_clicks_and_expose_disabled_a11y() {
+        let p = theme::LIGHT;
+        let sw_val = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cb_val = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sw_ui = sw_val.clone();
+        let cb_ui = cb_val.clone();
+        let mut h = Harness::builder()
+            .with_size([420.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui(move |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let mut s = sw_ui.load(std::sync::atomic::Ordering::Relaxed);
+                    switch(ui, &p, &mut s, "Dark PDF pages");
+                    sw_ui.store(s, std::sync::atomic::Ordering::Relaxed);
+
+                    let mut c = cb_ui.load(std::sync::atomic::Ordering::Relaxed);
+                    checkbox(ui, &p, &mut c, "Disabled option");
+                    cb_ui.store(c, std::sync::atomic::Ordering::Relaxed);
+                });
+            });
+        h.run();
+        assert!(
+            h.get_by_label("Dark PDF pages")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            h.get_by_label("Disabled option")
+                .accesskit_node()
+                .is_disabled()
+        );
+        h.get_by_label("Dark PDF pages").click();
+        h.get_by_label("Disabled option").click();
+        h.run();
+        assert!(!sw_val.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(cb_val.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn bug153_cover_top_uv_preserves_aspect_for_landscape_and_portrait() {
+        // 16:9 Beamer slide in a 74x104 portrait hero card: symmetric horizontal crop, full height.
+        let uv = cover_top_uv([1600.0, 900.0], Vec2::new(74.0, 104.0));
+        assert!((uv.top() - 0.0).abs() < 1e-6 && (uv.bottom() - 1.0).abs() < 1e-6);
+        assert!(uv.left() > 0.25 && (uv.left() + uv.right() - 1.0).abs() < 1e-6);
+        let sampled_aspect = (uv.width() * 1600.0) / (uv.height() * 900.0);
+        assert!((sampled_aspect - 74.0 / 104.0).abs() < 1e-4);
+
+        // 16:9 Beamer slide in a 160x108 New Project preview card: also crops horizontally.
+        let uv_tpl = cover_top_uv([1600.0, 900.0], Vec2::new(160.0, 108.0));
+        assert!((uv_tpl.bottom() - 1.0).abs() < 1e-6 && uv_tpl.left() > 0.05);
+        let sampled_tpl = (uv_tpl.width() * 1600.0) / (uv_tpl.height() * 900.0);
+        assert!((sampled_tpl - 160.0 / 108.0).abs() < 1e-4);
+
+        // Portrait A4 page in a wider 160x108 card: full width, top-anchored vertical crop.
+        let uv_a4 = cover_top_uv([595.0, 842.0], Vec2::new(160.0, 108.0));
+        assert!((uv_a4.left() - 0.0).abs() < 1e-6 && (uv_a4.right() - 1.0).abs() < 1e-6);
+        assert!((uv_a4.top() - 0.0).abs() < 1e-6 && uv_a4.bottom() < 0.6);
+    }
+
+    #[test]
+    fn bug155_splitter_returns_typed_change_without_nan_sentinel() {
+        let p = theme::LIGHT;
+        let last = std::sync::Arc::new(std::sync::Mutex::new(SplitterChange::None));
+        let last_ui = last.clone();
+        let mut h = Harness::builder()
+            .with_size([400.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui(move |ui| {
+                let change = splitter(
+                    ui,
+                    &p,
+                    egui::Id::unique("test-splitter"),
+                    200.0,
+                    egui::Rangef::new(0.0, 200.0),
+                    200.0,
+                    100.0,
+                    300.0,
+                    false,
+                    "Resize sidebar",
+                );
+                if change != SplitterChange::None {
+                    *last_ui.lock().unwrap() = change;
+                }
+            });
+        h.run();
+        // Focus the splitter and nudge via keyboard -> SplitterChange::Dragged(216.0).
+        h.get_by_label("Resize sidebar").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(*last.lock().unwrap(), SplitterChange::Dragged(216.0));
+        // Double-click the splitter -> SplitterChange::Reset.
+        *last.lock().unwrap() = SplitterChange::None;
+        let pos = egui::pos2(200.0, 100.0);
+        h.hover_at(pos);
+        h.step();
+        let mut t = h.ctx.input(|i| i.time);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                t += 0.03;
+                h.input_mut().time = Some(t);
+                h.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.step();
+            }
+        }
+        assert_eq!(*last.lock().unwrap(), SplitterChange::Reset);
     }
 }

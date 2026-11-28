@@ -291,11 +291,66 @@ enum FontSlot {
     Missing(std::time::Instant),
 }
 
-type FontCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, FontSlot>>>;
+/// Maximum number of system font lookups retained in `font_cache` (`BUG-154`).
+const MAX_FONT_CACHE_ENTRIES: usize = 32;
+
+struct BoundedFontCache {
+    entries: std::collections::HashMap<String, (u64, FontSlot)>,
+    clock: u64,
+    cap: usize,
+}
+
+impl BoundedFontCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clock: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut FontSlot> {
+        if let Some((used, slot)) = self.entries.get_mut(key) {
+            self.clock = self.clock.wrapping_add(1);
+            *used = self.clock;
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: String, slot: FontSlot) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = (now, slot);
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            // Prefer evicting settled entries (Found/Missing) over an in-flight Loading entry.
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, (_, s))| !matches!(s, FontSlot::Loading))
+                .min_by_key(|(_, (used, _))| *used)
+                .or_else(|| self.entries.iter().min_by_key(|(_, (used, _))| *used))
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else { break };
+            self.entries.remove(&victim);
+        }
+        self.entries.insert(key, (now, slot));
+    }
+}
+
+type FontCache = std::sync::Arc<std::sync::Mutex<BoundedFontCache>>;
 
 fn font_cache() -> &'static FontCache {
     static CACHE: std::sync::OnceLock<FontCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default())))
+    CACHE.get_or_init(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(BoundedFontCache::new(
+            MAX_FONT_CACHE_ENTRIES,
+        )))
+    })
 }
 
 /// The system font currently installed into `ctx`'s `FontDefinitions`, and the pass it was installed.
@@ -312,6 +367,7 @@ fn installed_font_id() -> egui::Id {
 /// The editor's font for the Font setting: Plex Mono ("plex"), the system's monospace ("system"),
 /// or a named font when it is installed, with Plex Mono behind it for missing glyphs.
 pub fn editor_family(ctx: &egui::Context, setting: &str) -> FontFamily {
+    let setting = setting.trim();
     let pass = ctx.cumulative_pass_nr();
     let installed: InstalledFont = ctx
         .data(|d| d.get_temp(installed_font_id()))
@@ -328,12 +384,12 @@ pub fn editor_family(ctx: &egui::Context, setting: &str) -> FontFamily {
     }
     let state = {
         let mut map = font_cache().lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(setting) {
+        match map.get_mut(setting).cloned() {
             Some(FontSlot::Missing(at)) if at.elapsed() >= std::time::Duration::from_secs(30) => {
                 map.insert(setting.to_owned(), FontSlot::Loading);
                 None
             }
-            Some(slot) => Some(slot.clone()),
+            Some(slot) => Some(slot),
             None => {
                 map.insert(setting.to_owned(), FontSlot::Loading);
                 None
@@ -387,17 +443,136 @@ pub fn editor_family(ctx: &egui::Context, setting: &str) -> FontFamily {
     }
 }
 
+/// Escapes a font family name for a Fontconfig `fc-match` pattern (`BUG-154`).
+#[cfg(any(target_os = "linux", test))]
+fn fontconfig_query(family: &str) -> Option<String> {
+    let family = family.trim();
+    if family.is_empty() {
+        return None;
+    }
+    if family == "system" {
+        return Some("monospace:weight=regular:slant=roman:width=normal".to_owned());
+    }
+    let mut escaped = String::with_capacity(family.len() + 36);
+    for ch in family.chars() {
+        if matches!(ch, '\\' | '-' | ':' | ',') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push_str(":weight=regular:slant=roman:width=normal");
+    Some(escaped)
+}
+
+/// Scans `dirs` for the best matching regular face of `family`, rejecting blank/punctuation-only
+/// queries and ranking Regular faces above Bold/Italic/Condensed variants (`BUG-154`).
+fn find_font_in_dirs(family: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let family = family.trim();
+    if family.is_empty() {
+        return None;
+    }
+    let want: String = family
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    const STRONG_VARIANT: &[&str] = &[
+        "bold",
+        "italic",
+        "oblique",
+        "slant",
+        "condensed",
+        "narrow",
+        "compressed",
+        "expanded",
+        "extended",
+        "semibold",
+        "demibold",
+        "extrabold",
+        "ultrabold",
+        "black",
+        "heavy",
+        "thin",
+        "hairline",
+        "ultralight",
+        "extralight",
+    ];
+    const MILD_VARIANT: &[&str] = &["light", "medium", "book", "demi"];
+
+    let mut best: Option<((u8, usize, String), std::path::PathBuf)> = None;
+    for dir in dirs {
+        let Ok(list) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for f in list.flatten() {
+            let path = f.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !["ttf", "otf", "ttc"].contains(&ext.as_str()) {
+                continue;
+            }
+            let stem: String = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase();
+            if stem.is_empty() {
+                continue;
+            }
+            // Consolas is consola.ttf: the name may drop its last letter.
+            let prefix_match = stem.starts_with(&want);
+            let short_match = want.starts_with(&stem) && stem.len() + 1 >= want.len();
+            if !(prefix_match || short_match) {
+                continue;
+            }
+            let rest = stem.strip_prefix(&want).unwrap_or("");
+            let has_strong = STRONG_VARIANT.iter().any(|kw| rest.contains(kw));
+            let has_mild = MILD_VARIANT.iter().any(|kw| rest.contains(kw));
+            let rank = if stem == want
+                || rest == "regular"
+                || rest == "roman"
+                || rest == "normal"
+                || short_match
+            {
+                0
+            } else if !has_strong && !has_mild && rest.ends_with("regular") {
+                1
+            } else if !has_strong && !has_mild {
+                2
+            } else if !has_strong {
+                3
+            } else {
+                4
+            };
+            let key = (rank, stem.len(), path.to_string_lossy().into_owned());
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// Where a font family's regular face is on this computer, if anywhere.
 fn find_system_font(family: &str) -> Option<std::path::PathBuf> {
+    let family = family.trim();
+    if family.is_empty() {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     {
-        let query = if family == "system" {
-            "monospace"
-        } else {
-            family
-        };
+        let query = fontconfig_query(family)?;
         let out = std::process::Command::new("fc-match")
-            .args(["-f", "%{file}\n%{family}", query])
+            .args(["-f", "%{file}\n%{family}", &query])
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -416,11 +591,6 @@ fn find_system_font(family: &str) -> Option<std::path::PathBuf> {
             "system" => "Consolas",
             f => f,
         };
-        let want: String = family
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-            .to_lowercase();
         let mut dirs: Vec<std::path::PathBuf> = vec![
             "/System/Library/Fonts".into(),
             "/Library/Fonts".into(),
@@ -432,49 +602,7 @@ fn find_system_font(family: &str) -> Option<std::path::PathBuf> {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(std::path::Path::new(&local).join("Microsoft\\Windows\\Fonts"));
         }
-        let mut best: Option<(u8, std::path::PathBuf)> = None;
-        for dir in dirs {
-            let Ok(list) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for f in list.flatten() {
-                let path = f.path();
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if !["ttf", "otf", "ttc"].contains(&ext.as_str()) {
-                    continue;
-                }
-                let stem: String = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect::<String>()
-                    .to_lowercase();
-                // Consolas is consola.ttf: the name may drop its last letter.
-                if !(stem.starts_with(&want)
-                    || want.starts_with(&stem) && stem.len() + 1 >= want.len())
-                {
-                    continue;
-                }
-                let rank = if stem == want
-                    || stem == format!("{want}regular")
-                    || want.starts_with(&stem)
-                {
-                    0
-                } else {
-                    1
-                };
-                if best.as_ref().is_none_or(|(r, _)| rank < *r) {
-                    best = Some((rank, path));
-                }
-            }
-        }
-        best.map(|(_, p)| p)
+        find_font_in_dirs(family, &dirs)
     }
 }
 
@@ -661,5 +789,62 @@ mod tests {
                 assert!(r >= 4.5, "{theme}: {fg_n} on {bg_n} = {r:.2}:1 (< 4.5)");
             }
         }
+    }
+
+    #[test]
+    fn bug154_find_system_font_rejects_whitespace_and_prefers_regular_faces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        for name in [
+            "JetBrainsMono-Bold.ttf",
+            "JetBrainsMono-Italic.ttf",
+            "JetBrainsMono-Condensed.ttf",
+            "JetBrainsMono-Light.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "consolab.ttf",
+            "consolai.ttf",
+            "consola.ttf",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let dirs = [dir.clone()];
+        assert_eq!(find_font_in_dirs("", &dirs), None);
+        assert_eq!(find_font_in_dirs("   \t ", &dirs), None);
+        assert_eq!(find_font_in_dirs("---", &dirs), None);
+        assert_eq!(find_system_font("   "), None);
+        assert_eq!(fontconfig_query("   "), None);
+        assert_eq!(
+            fontconfig_query("system").as_deref(),
+            Some("monospace:weight=regular:slant=roman:width=normal")
+        );
+        assert_eq!(
+            fontconfig_query("JetBrains Mono").as_deref(),
+            Some("JetBrains Mono:weight=regular:slant=roman:width=normal")
+        );
+        assert_eq!(
+            find_font_in_dirs("JetBrains Mono", &dirs),
+            Some(dir.join("JetBrainsMono-Regular.ttf"))
+        );
+        assert_eq!(
+            find_font_in_dirs("Consolas", &dirs),
+            Some(dir.join("consola.ttf"))
+        );
+    }
+
+    #[test]
+    fn bug154_bounded_font_cache_evicts_least_recently_used() {
+        let mut cache = BoundedFontCache::new(3);
+        let missing = || FontSlot::Missing(std::time::Instant::now());
+        cache.insert("a".into(), missing());
+        cache.insert("b".into(), missing());
+        cache.insert("c".into(), missing());
+        // Touch "a" so "b" becomes the least recently used entry.
+        assert!(cache.get_mut("a").is_some());
+        cache.insert("d".into(), missing());
+        assert_eq!(cache.entries.len(), 3);
+        assert!(cache.entries.contains_key("a"));
+        assert!(!cache.entries.contains_key("b"));
+        assert!(cache.entries.contains_key("c"));
+        assert!(cache.entries.contains_key("d"));
     }
 }

@@ -17,6 +17,8 @@ use std::collections::HashSet;
 
 #[cfg(test)]
 static PDF_THUMB_WIDGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static PDF_OUTLINE_WIDGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What the pane needs to know about the build.
 pub struct Build<'a> {
@@ -49,6 +51,13 @@ pub enum Action {
     /// Open or close the raw TeX log view in the PDF card.
     RawLog(bool),
     SourceClick(usize, f32, f32),
+    /// Right-click "Add review comment…" on a PDF page (`WF-7`).
+    CommentAt {
+        page: usize,
+        x: f32,
+        y: f32,
+        quote: String,
+    },
     OpenUrl(String),
     Goto(String, usize),
     AddPackage(String),
@@ -59,6 +68,8 @@ pub enum Action {
     Export,
     OpenExternally,
     Present,
+    /// Launch presentation directly with the dual-window Presenter Console open (`WF-8`).
+    PresentConsole,
     Layout(&'static str),
     /// Opens the log through the backend; answered with `set_log`.
     ReadLog,
@@ -76,13 +87,22 @@ enum Side {
 #[derive(Clone, PartialEq)]
 enum Menu {
     Zoom(Rect),
+    Present(Rect),
     More(Rect),
+}
+
+struct FlatOutlineRow {
+    path: Vec<usize>,
+    depth: usize,
+    has_children: bool,
+    open: bool,
 }
 
 pub struct Pane {
     pub view: PdfView,
     pub problems: Problems,
     page_input: String,
+    focus_page: bool,
     search_open: bool,
     focus_search: bool,
     search_focused: bool,
@@ -95,9 +115,15 @@ pub struct Pane {
     query_at: Option<f64>,
     side: Option<Side>,
     outline_closed: HashSet<Vec<usize>>,
+    outline_rows: Vec<FlatOutlineRow>,
+    outline_key: Option<(u64, usize, usize, u64)>,
+    outline_rev: u64,
     menu: Option<Menu>,
     /// The page whose thumbnail was last scrolled into view.
     thumb_page: usize,
+    /// Last drawn PDF pane rect & frame for hover/focus navigation dispatch (`WF-6`).
+    last_rect: Option<Rect>,
+    last_drawn_frame: Option<u64>,
     /// Set by `Workspace` to `false` when a modal, sheet, or menu is open above the pane.
     pub allow_shortcuts: bool,
 }
@@ -108,6 +134,7 @@ impl Pane {
             view: PdfView::new(ctx, egui::Id::unique("pdf-view")),
             problems: Problems::default(),
             page_input: String::new(),
+            focus_page: false,
             search_open: false,
             focus_search: false,
             search_focused: false,
@@ -119,14 +146,36 @@ impl Pane {
             query_at: None,
             side: None,
             outline_closed: HashSet::new(),
+            outline_rows: Vec::new(),
+            outline_key: None,
+            outline_rev: 0,
             menu: None,
             thumb_page: 0,
+            last_rect: None,
+            last_drawn_frame: None,
             allow_shortcuts: true,
         }
     }
 
     pub fn has_pdf(&self) -> bool {
         self.view.page_count() > 0
+    }
+
+    pub fn set_has_synctex(&mut self, has: bool) {
+        self.view.set_has_synctex(has);
+    }
+
+    pub fn is_hovered_or_focused(&self) -> bool {
+        let stale = self
+            .last_drawn_frame
+            .is_some_and(|f| self.view.ctx_frame().saturating_sub(f) > 1);
+        if stale {
+            return false;
+        }
+        if self.view.focused || self.search_focused {
+            return true;
+        }
+        self.last_rect.is_some_and(|r| self.view.pointer_in_rect(r))
     }
 
     pub fn open_search(&mut self) {
@@ -147,6 +196,8 @@ impl Pane {
         ui.painter().rect_filled(rect, 0, p.pdf_ground);
         let ctx = ui.ctx().clone();
         let has_pdf = self.has_pdf();
+        self.last_drawn_frame = Some(ctx.cumulative_frame_nr());
+        self.last_rect = (!b.raw_log_open && has_pdf).then_some(rect);
 
         // Ctrl+F while the PDF (or its search bar) has focus searches the PDF, not the editor.
         if self.allow_shortcuts
@@ -155,6 +206,18 @@ impl Pane {
         {
             out.push(Action::RawLog(false));
             self.open_search();
+        }
+        // Mod+L while the PDF has focus focuses the page number input on the same frame (`WF-6`).
+        if self.allow_shortcuts
+            && !b.raw_log_open
+            && has_pdf
+            && self.pages_in_bar
+            && self.menu.is_none()
+            && !self.view.has_context_menu()
+            && self.view_focused(&ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+        {
+            self.focus_page = true;
         }
         if self.allow_shortcuts
             && self.search_open
@@ -318,6 +381,7 @@ impl Pane {
             body.min.y = r.bottom();
         }
 
+        self.view.allow_shortcuts = self.allow_shortcuts && self.menu.is_none();
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body));
         if b.raw_log_open {
             // Not drawn, so it can't tell that it lost focus: Ctrl+F is the raw log's own meanwhile.
@@ -331,8 +395,15 @@ impl Pane {
                 Some(super::view::Event::SourceClick(n, x, y)) => {
                     out.push(Action::SourceClick(n, x, y));
                 }
+                Some(super::view::Event::CommentAt { page, x, y, quote }) => {
+                    out.push(Action::CommentAt { page, x, y, quote });
+                }
                 Some(super::view::Event::OpenUrl(url)) => out.push(Action::OpenUrl(url)),
-                None => {}
+                Some(super::view::Event::FocusPageInput) if self.pages_in_bar => {
+                    self.focus_page = true;
+                    ctx.request_repaint();
+                }
+                Some(super::view::Event::FocusPageInput) | None => {}
             }
         } else {
             self.view.show(&mut c, p);
@@ -350,18 +421,20 @@ impl Pane {
 
     fn bar(&mut self, ui: &mut Ui, p: &Palette, b: &Build, out: &mut Vec<Action>) {
         let width = ui.max_rect().width() + 16.0;
+        let has_nav = self.view.can_nav_back() || self.view.can_nav_forward();
+        let eff_w = width - if has_nav { 60.0 } else { 0.0 };
         // Progressive collapse based on actual control widths (instead of hiding everything at 660 px):
         // - > 580 px: full bar (-/+ zoom, Outline, Thumbnails, Present, External, Export, Search)
         // - 521..=580 px: drop -/+ zoom buttons (zoom dropdown stays); keep all 6 right-hand icons
         // - 451..=520 px: move Outline, Thumbnails, External into `More`, keep Present on the bar
         // - 406..=450 px: move Present into `More` as well
         // - <= 405 px: also move page arrows into `More`
-        self.zoom_btns_in_bar = width > 580.0;
-        self.side_btns_in_bar = width > 520.0;
-        self.present_in_bar = width > 450.0;
-        self.pages_in_bar = width > 405.0;
+        self.zoom_btns_in_bar = eff_w > 580.0;
+        self.side_btns_in_bar = eff_w > 520.0;
+        self.present_in_bar = eff_w > 450.0;
+        self.pages_in_bar = eff_w > 405.0;
         let show_more = !self.side_btns_in_bar || !self.present_in_bar || !self.pages_in_bar;
-        ui.spacing_mut().item_spacing.x = if width <= 620.0 { 6.0 } else { 10.0 };
+        ui.spacing_mut().item_spacing.x = if eff_w <= 620.0 { 6.0 } else { 10.0 };
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let errors = b
                 .diagnostics
@@ -435,13 +508,33 @@ impl Pane {
             if !self.has_pdf() {
                 return;
             }
-            // Thin vertical divider between issues chip and pager.
+            // Thin vertical divider between issues chip and navigation/pager.
             let (vr, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
             ui.painter().rect_filled(vr, 0, p.border);
+            if has_nav {
+                group(ui, |ui| {
+                    if ghost(ui, p, icons::ARROW_LEFT, "Navigate back", 15.0)
+                        .enabled(self.view.can_nav_back())
+                        .show_icon(ui, p)
+                        .on_hover_text("Navigate back")
+                        .clicked()
+                    {
+                        self.view.nav_back();
+                    }
+                    if ghost(ui, p, icons::ARROW_RIGHT, "Navigate forward", 15.0)
+                        .enabled(self.view.can_nav_forward())
+                        .show_icon(ui, p)
+                        .on_hover_text("Navigate forward")
+                        .clicked()
+                    {
+                        self.view.nav_forward();
+                    }
+                });
+            }
             let n = self.view.page_count();
             let cur = self.view.current_page;
             if self.pages_in_bar {
-                let box_w = if width <= 480.0 { 30.0 } else { 38.0 };
+                let box_w = if eff_w <= 480.0 { 30.0 } else { 38.0 };
                 group(ui, |ui| {
                     if ghost(ui, p, icons::CHEVRON_LEFT, "Previous page", 16.0)
                         .enabled(cur > 1)
@@ -523,13 +616,14 @@ impl Pane {
                 {
                     out.push(Action::OpenExternally);
                 }
-                if self.present_in_bar
-                    && ghost(ui, p, icons::PRESENTATION, "Present full screen", 15.0)
+                if self.present_in_bar {
+                    let pr = ghost(ui, p, icons::PRESENTATION, "Present full screen", 15.0)
+                        .on(matches!(self.menu, Some(Menu::Present(_))))
                         .show_icon(ui, p)
-                        .on_hover_text("Present full screen")
-                        .clicked()
-                {
-                    out.push(Action::Present);
+                        .on_hover_text("Present");
+                    if pr.clicked() {
+                        self.menu = toggle(&self.menu, Menu::Present(pr.rect));
+                    }
                 }
                 if self.side_btns_in_bar {
                     let thumbs = self.side == Some(Side::Thumbs);
@@ -588,6 +682,9 @@ impl Pane {
             .response;
         ui.ctx()
             .accesskit_node_builder(r.id, |n| n.set_label("Page"));
+        if std::mem::take(&mut self.focus_page) {
+            r.request_focus();
+        }
         let focused = r.has_focus();
         // The placeholder is the current page in ink, faint while typing (egui greys hints).
         if self.page_input.is_empty() {
@@ -648,21 +745,25 @@ impl Pane {
             {
                 self.view.search_step(-1);
             }
+            let searching = self.query_at.is_some() || self.view.is_searching();
             let text = if self.query.trim().is_empty() {
                 String::new()
             } else if count > 0 {
-                format!("{} of {count}", self.view.match_index)
+                if self.view.match_index > 0 {
+                    format!("{} of {count}", self.view.match_index)
+                } else {
+                    format!("{count} match{}", if count == 1 { "" } else { "es" })
+                }
+            } else if searching {
+                "Searching…".into()
             } else {
                 "No matches".into()
             };
-            let (r, _) = ui.allocate_exact_size(vec2(64.0, 20.0), Sense::hover());
-            ui.painter().text(
-                r.right_center(),
-                egui::Align2::RIGHT_CENTER,
-                text,
-                FontId::proportional(12.0),
-                p.muted,
-            );
+            if !text.is_empty() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).size(12.0).color(p.muted)).extend(),
+                );
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 icons::show(ui, icons::SEARCH, 14.0, p.muted);
                 let fill = ui.painter().add(egui::Shape::Noop);
@@ -745,21 +846,121 @@ impl Pane {
                 .show(ui);
             return None;
         }
+        let key = (
+            self.view.shown_doc(),
+            self.view.outline.as_ptr() as usize,
+            self.view.outline.len(),
+            self.outline_rev,
+        );
+        if self.outline_key != Some(key) {
+            self.outline_rows.clear();
+            let mut path = Vec::new();
+            flatten_outline(
+                &self.view.outline,
+                &mut path,
+                &self.outline_closed,
+                &mut self.outline_rows,
+            );
+            self.outline_key = Some(key);
+        }
         let mut go = None;
-        egui::ScrollArea::vertical()
-            .id_salt("pdf-outline")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                outline_nodes(
-                    ui,
-                    p,
-                    &self.view.outline,
-                    &mut Vec::new(),
-                    &mut self.outline_closed,
-                    &mut go,
-                );
-            });
+        let mut toggled: Option<(Vec<usize>, bool)> = None;
+        let total_rows = self.outline_rows.len();
+        let rows = &self.outline_rows;
+        let outline = &self.view.outline;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("pdf-outline")
+                .auto_shrink([false, false])
+                .show_rows(ui, 22.0, total_rows, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in range {
+                        let item = &rows[idx];
+                        let Some(n) = outline_node_at(outline, &item.path) else {
+                            continue;
+                        };
+                        #[cfg(test)]
+                        PDF_OUTLINE_WIDGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (row, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        let row = row.with_min_x(row.left() + item.depth as f32 * 14.0);
+                        let twist = Rect::from_min_size(row.min, vec2(18.0, 22.0));
+                        if item.has_children {
+                            let r = ui.interact(
+                                twist,
+                                ui.scope_id().with(("twist", item.path.as_slice())),
+                                Sense::click(),
+                            );
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    if item.open { "Collapse" } else { "Expand" },
+                                )
+                            });
+                            let angle = if item.open {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            };
+                            icons::paint_rotated(
+                                ui.painter(),
+                                Rect::from_center_size(twist.center(), vec2(12.0, 12.0)),
+                                icons::CHEVRON_RIGHT,
+                                p.muted,
+                                angle,
+                            );
+                            if r.clicked() {
+                                toggled = Some((item.path.clone(), item.open));
+                            }
+                        }
+                        let title =
+                            Rect::from_min_max(pos2(twist.right() + 2.0, row.top()), row.max);
+                        let r = ui.interact(
+                            title,
+                            ui.scope_id().with(("title", item.path.as_slice())),
+                            Sense::click(),
+                        );
+                        r.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &n.title)
+                        });
+                        if r.hovered() {
+                            ui.painter().rect_filled(
+                                title,
+                                CornerRadius::same(theme::R_SM),
+                                p.accent_soft,
+                            );
+                        }
+                        let g = ui.painter().layout_no_wrap(
+                            n.title.clone(),
+                            FontId::proportional(12.5),
+                            p.ink,
+                        );
+                        let clip = ui.painter().with_clip_rect(title.shrink2(vec2(6.0, 0.0)));
+                        clip.galley(
+                            pos2(title.left() + 6.0, title.center().y - g.size().y / 2.0),
+                            g,
+                            p.ink,
+                        );
+                        let r = r.on_hover_text(&n.title);
+                        if r.clicked() {
+                            go = n.target.clone();
+                        }
+                    }
+                });
+        });
+        if let Some((path, was_open)) = toggled {
+            if was_open {
+                self.outline_closed.insert(path);
+            } else {
+                self.outline_closed.remove(&path);
+            }
+            self.outline_rev = self.outline_rev.wrapping_add(1);
+        }
         if let Some(t) = go
             && let Some(url) = self.view.goto_target(&t)
             && super::view::is_link_to_open(&url)
@@ -903,6 +1104,25 @@ impl Pane {
                     }
                 }
             }
+            Menu::Present(anchor) => {
+                let items = [
+                    MenuItem::new(icons::PRESENTATION, "Present full screen"),
+                    MenuItem::new(icons::MONITOR, "Present with Presenter Console"),
+                ];
+                match widgets::drop_menu(ctx, p, id, anchor, true, &items) {
+                    MenuResult::Open => {}
+                    MenuResult::Closed => self.menu = None,
+                    MenuResult::Clicked(0) => {
+                        self.menu = None;
+                        out.push(Action::Present);
+                    }
+                    MenuResult::Clicked(1) => {
+                        self.menu = None;
+                        out.push(Action::PresentConsole);
+                    }
+                    MenuResult::Clicked(_) => self.menu = None,
+                }
+            }
             Menu::More(anchor) => {
                 #[derive(Clone, Copy)]
                 enum MoreAct {
@@ -911,6 +1131,7 @@ impl Pane {
                     Outline,
                     Thumbs,
                     Present,
+                    PresentConsole,
                     External,
                     PrevPage,
                     NextPage,
@@ -950,6 +1171,11 @@ impl Pane {
                         items.push(MenuItem::new(icons::PRESENTATION, "Present full screen"));
                         actions.push(Some(MoreAct::Present));
                     }
+                    items.push(MenuItem::new(
+                        icons::MONITOR,
+                        "Present with Presenter Console",
+                    ));
+                    actions.push(Some(MoreAct::PresentConsole));
                     if !self.side_btns_in_bar {
                         items.push(MenuItem::new(
                             icons::EXTERNAL_LINK,
@@ -985,6 +1211,7 @@ impl Pane {
                                 MoreAct::Outline => self.toggle_side(Side::Outline),
                                 MoreAct::Thumbs => self.toggle_side(Side::Thumbs),
                                 MoreAct::Present => out.push(Action::Present),
+                                MoreAct::PresentConsole => out.push(Action::PresentConsole),
                                 MoreAct::External => out.push(Action::OpenExternally),
                                 MoreAct::PrevPage => {
                                     self.view.goto_page(cur.saturating_sub(1).max(1))
@@ -1002,7 +1229,9 @@ impl Pane {
 fn toggle(cur: &Option<Menu>, next: Menu) -> Option<Menu> {
     let same = matches!(
         (cur, &next),
-        (Some(Menu::Zoom(_)), Menu::Zoom(_)) | (Some(Menu::More(_)), Menu::More(_))
+        (Some(Menu::Zoom(_)), Menu::Zoom(_))
+            | (Some(Menu::Present(_)), Menu::Present(_))
+            | (Some(Menu::More(_)), Menu::More(_))
     );
     if same { None } else { Some(next) }
 }
@@ -1019,83 +1248,38 @@ fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn outline_nodes(
-    ui: &mut Ui,
-    p: &Palette,
+fn flatten_outline(
     nodes: &[OutlineNode],
     path: &mut Vec<usize>,
-    closed: &mut HashSet<Vec<usize>>,
-    go: &mut Option<super::engine::Target>,
+    closed: &HashSet<Vec<usize>>,
+    out: &mut Vec<FlatOutlineRow>,
 ) {
     for (i, n) in nodes.iter().enumerate() {
         path.push(i);
         let depth = path.len() - 1;
+        let has_children = !n.children.is_empty();
         let open = !closed.contains(path);
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-        let row = row.with_min_x(row.left() + depth as f32 * 14.0);
-        let twist = Rect::from_min_size(row.min, vec2(18.0, 22.0));
-        if !n.children.is_empty() {
-            let r = ui.interact(
-                twist,
-                ui.scope_id().with(("twist", path.clone())),
-                Sense::click(),
-            );
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Button,
-                    true,
-                    if open { "Collapse" } else { "Expand" },
-                )
-            });
-            let angle = if open {
-                std::f32::consts::FRAC_PI_2
-            } else {
-                0.0
-            };
-            icons::paint_rotated(
-                ui.painter(),
-                Rect::from_center_size(twist.center(), vec2(12.0, 12.0)),
-                icons::CHEVRON_RIGHT,
-                p.muted,
-                angle,
-            );
-            if r.clicked() {
-                if open {
-                    closed.insert(path.clone());
-                } else {
-                    closed.remove(path);
-                }
-            }
-        }
-        let title = Rect::from_min_max(pos2(twist.right() + 2.0, row.top()), row.max);
-        let r = ui.interact(
-            title,
-            ui.scope_id().with(("title", path.clone())),
-            Sense::click(),
-        );
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &n.title));
-        if r.hovered() {
-            ui.painter()
-                .rect_filled(title, CornerRadius::same(theme::R_SM), p.accent_soft);
-        }
-        let g = ui
-            .painter()
-            .layout_no_wrap(n.title.clone(), FontId::proportional(12.5), p.ink);
-        let clip = ui.painter().with_clip_rect(title.shrink2(vec2(6.0, 0.0)));
-        clip.galley(
-            pos2(title.left() + 6.0, title.center().y - g.size().y / 2.0),
-            g,
-            p.ink,
-        );
-        let r = r.on_hover_text(&n.title);
-        if r.clicked() {
-            *go = n.target.clone();
-        }
-        if open && !n.children.is_empty() {
-            outline_nodes(ui, p, &n.children, path, closed, go);
+        out.push(FlatOutlineRow {
+            path: path.clone(),
+            depth,
+            has_children,
+            open,
+        });
+        if open && has_children {
+            flatten_outline(&n.children, path, closed, out);
         }
         path.pop();
     }
+}
+
+fn outline_node_at<'a>(mut nodes: &'a [OutlineNode], path: &[usize]) -> Option<&'a OutlineNode> {
+    let mut current = None;
+    for &idx in path {
+        let node = nodes.get(idx)?;
+        current = Some(node);
+        nodes = &node.children;
+    }
+    current
 }
 
 /// `.empty`: what the pane says before there is a PDF. True when "Show logs" was clicked.
@@ -1382,5 +1566,312 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wf6_pane_nav_buttons_hover_focus_and_mod_l() {
+        use egui_kittest::kittest::Queryable;
+
+        for w in [700.0, 560.0, 480.0, 420.0, 340.0] {
+            let mut h = crate::testing::cpu_harness_state(
+                [w, 420.0],
+                crate::theme::LIGHT,
+                |ui, pane: &mut Option<Pane>| {
+                    let pane = pane.get_or_insert_with(|| {
+                        let mut pn = Pane::new(ui.ctx());
+                        pn.view.pages = vec![vec2(600.0, 800.0); 12];
+                        pn.view.current_page = 1;
+                        pn
+                    });
+                    let b = Build {
+                        diagnostics: &[],
+                        building: false,
+                        note: None,
+                        failed: false,
+                        status: None,
+                        pdf_freshness: PdfFreshness::Fresh,
+                        id: 0,
+                        problems_open: false,
+                        raw_log_open: false,
+                        source: &|_, _, _| Vec::new(),
+                    };
+                    pane.show(ui, &crate::theme::LIGHT, &b);
+                },
+                None,
+            );
+            h.run_steps(2);
+            // Initially hidden when no history exists.
+            assert!(h.query_by_label("Navigate back").is_none(), "w={w}");
+            assert!(h.query_by_label("Navigate forward").is_none(), "w={w}");
+
+            // Trigger a jump -> conditional < / > buttons appear without overlapping toolbar controls.
+            h.state_mut().as_mut().unwrap().view.goto_page(6);
+            h.run_steps(2);
+            assert!(h.query_by_label("Navigate back").is_some(), "w={w}");
+            assert!(h.query_by_label("Navigate forward").is_some(), "w={w}");
+            crate::testing::assert_ui_geometry(&h, &format!("pdf bar with nav w={w}"));
+        }
+
+        // Verify hover/focus tracking, nav button clicks, and Mod+L focusing page box.
+        let mut h = crate::testing::cpu_harness_state(
+            [700.0, 460.0],
+            crate::theme::LIGHT,
+            |ui, pane: &mut Option<Pane>| {
+                let pane = pane.get_or_insert_with(|| {
+                    let mut pn = Pane::new(ui.ctx());
+                    pn.view.pages = vec![vec2(600.0, 800.0); 12];
+                    pn.view.current_page = 1;
+                    pn
+                });
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: None,
+                    pdf_freshness: PdfFreshness::Fresh,
+                    id: 0,
+                    problems_open: false,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                pane.show(ui, &crate::theme::LIGHT, &b);
+            },
+            None,
+        );
+        h.run_steps(2);
+        assert!(!h.state().as_ref().unwrap().is_hovered_or_focused());
+
+        // Hover inside pane rect -> is_hovered_or_focused() is true.
+        h.event(egui::Event::PointerMoved(pos2(350.0, 220.0)));
+        h.step();
+        assert!(h.state().as_ref().unwrap().is_hovered_or_focused());
+
+        // Jump to page 8, click Navigate back, then click Navigate forward.
+        h.state_mut().as_mut().unwrap().view.goto_page(8);
+        h.run();
+        assert!(h.state().as_ref().unwrap().view.can_nav_back());
+        h.get_by_label("Navigate back").click();
+        h.run();
+        assert!(h.state().as_ref().unwrap().view.can_nav_forward());
+        h.get_by_label("Navigate forward").click();
+        h.run();
+        assert!(h.state().as_ref().unwrap().view.can_nav_back());
+
+        // Focus PDF canvas, press Mod+L -> focuses the Page number input.
+        let pt = pos2(350.0, 260.0);
+        h.event(egui::Event::PointerMoved(pt));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: pt,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        assert!(h.state().as_ref().unwrap().view.focused);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::L);
+        h.run();
+        h.get_by_label("Page").type_text("4");
+        h.run();
+        assert_eq!(h.state().as_ref().unwrap().page_input, "4");
+    }
+
+    #[test]
+    fn wf8_present_menus_expose_present_console_action() {
+        use egui_kittest::kittest::Queryable;
+
+        // Wide bar: Present icon opens Present menu containing Present with Presenter Console.
+        let mut h = crate::testing::cpu_harness_state(
+            [680.0, 420.0],
+            crate::theme::LIGHT,
+            |ui, (pane, actions): &mut (Option<Pane>, Vec<Action>)| {
+                let pane = pane.get_or_insert_with(|| {
+                    let mut pn = Pane::new(ui.ctx());
+                    pn.view.pages = vec![vec2(600.0, 800.0); 4];
+                    pn
+                });
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: None,
+                    pdf_freshness: PdfFreshness::Fresh,
+                    id: 0,
+                    problems_open: false,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                actions.extend(pane.show(ui, &crate::theme::LIGHT, &b));
+            },
+            (None, Vec::new()),
+        );
+        h.run_steps(2);
+        h.get_by_label("Present full screen").click();
+        h.run_steps(2);
+        h.get_by_label("Present with Presenter Console").click();
+        h.run_steps(2);
+        assert!(
+            h.state()
+                .1
+                .iter()
+                .any(|a| matches!(a, Action::PresentConsole)),
+            "WF-8: wide Present menu must emit Action::PresentConsole"
+        );
+
+        // Narrow bar (<= 450 px): More menu also exposes Present with Presenter Console.
+        let mut h2 = crate::testing::cpu_harness_state(
+            [420.0, 420.0],
+            crate::theme::LIGHT,
+            |ui, (pane, actions): &mut (Option<Pane>, Vec<Action>)| {
+                let pane = pane.get_or_insert_with(|| {
+                    let mut pn = Pane::new(ui.ctx());
+                    pn.view.pages = vec![vec2(600.0, 800.0); 4];
+                    pn
+                });
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: None,
+                    pdf_freshness: PdfFreshness::Fresh,
+                    id: 0,
+                    problems_open: false,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                actions.extend(pane.show(ui, &crate::theme::LIGHT, &b));
+            },
+            (None, Vec::new()),
+        );
+        h2.run_steps(2);
+        h2.get_by_label("More").click();
+        h2.run_steps(2);
+        h2.get_by_label("Present with Presenter Console").click();
+        h2.run_steps(2);
+        assert!(
+            h2.state()
+                .1
+                .iter()
+                .any(|a| matches!(a, Action::PresentConsole)),
+            "WF-8: narrow More menu must emit Action::PresentConsole"
+        );
+    }
+
+    #[test]
+    fn bug089_search_row_shows_searching_while_in_flight() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = crate::testing::cpu_harness_state(
+            [560.0, 320.0],
+            crate::theme::LIGHT,
+            |ui, pane: &mut Option<Pane>| {
+                let pane = pane.get_or_insert_with(|| {
+                    let mut pn = Pane::new(ui.ctx());
+                    pn.view.seed_loaded_for_test(3);
+                    pn.open_search();
+                    pn.query = "theorem".into();
+                    pn.view.search("theorem", true);
+                    pn
+                });
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: None,
+                    pdf_freshness: PdfFreshness::Fresh,
+                    id: 0,
+                    problems_open: false,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                pane.show(ui, &crate::theme::LIGHT, &b);
+            },
+            None,
+        );
+        h.run_steps(2);
+        assert!(
+            h.query_by_label("Searching…").is_some(),
+            "BUG-089: must display 'Searching…' while async search is in flight"
+        );
+        assert!(
+            h.query_by_label("No matches").is_none(),
+            "BUG-089: must not flash 'No matches' while search is in flight"
+        );
+
+        // When the first hit arrives asynchronously, search jumps to #1 and shows "1 of 1" (never "0 of 1").
+        h.state_mut()
+            .as_mut()
+            .unwrap()
+            .view
+            .deliver_test_decoration(1, "theorem");
+        h.run_steps(2);
+        assert!(
+            h.query_by_label("1 of 1").is_some(),
+            "BUG-089: must display '1 of 1' once first hit arrives"
+        );
+        assert!(
+            h.query_by_label("0 of 1").is_none(),
+            "BUG-089: must never display '0 of 1'"
+        );
+    }
+
+    #[test]
+    fn bug182_outline_viewport_culling_limits_widgets_for_large_trees() {
+        use egui_kittest::kittest::Queryable;
+
+        let p = crate::theme::LIGHT;
+        let mut pane = Pane::new(&egui::Context::default());
+        pane.view.pages = vec![vec2(600.0, 800.0); 100];
+        pane.view.outline = (0..300)
+            .map(|c| OutlineNode {
+                title: format!("Chapter {c}"),
+                target: Some(super::super::engine::Target::Page {
+                    index: c % 100,
+                    top: None,
+                }),
+                children: (0..4)
+                    .map(|s| OutlineNode {
+                        title: format!("Section {c}.{s}"),
+                        target: Some(super::super::engine::Target::Page {
+                            index: c % 100,
+                            top: Some(s as f32 * 50.0),
+                        }),
+                        children: Vec::new(),
+                    })
+                    .collect(),
+            })
+            .collect(); // 1,500 total visible bookmark rows!
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([220.0, 400.0])
+            .with_context_setup(move |ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, pane: &mut Pane| {
+                    pane.outline(ui, &p);
+                },
+                pane,
+            );
+        h.run();
+        assert_eq!(h.state().outline_rows.len(), 1_500);
+        PDF_OUTLINE_WIDGETS.store(0, std::sync::atomic::Ordering::Relaxed);
+        h.step();
+        let laid_out = PDF_OUTLINE_WIDGETS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            laid_out > 0 && laid_out < 60,
+            "BUG-182: expected viewport-culled outline (<60 rows), laid out {laid_out} of 1500"
+        );
+
+        // Collapsing Chapter 0 hides its 4 children cleanly.
+        h.get_all_by_label("Collapse").next().unwrap().click();
+        h.run();
+        assert_eq!(h.state().outline_rows.len(), 1_496);
     }
 }

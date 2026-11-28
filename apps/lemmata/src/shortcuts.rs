@@ -47,6 +47,36 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Navigation",
     ),
     s(
+        "goto-symbol",
+        "Mod-t",
+        "Go to label or citation",
+        "Navigation",
+    ),
+    s(
+        "nav-back",
+        if MAC { "Ctrl--" } else { "Alt-[" },
+        "Go back",
+        "Navigation",
+    ),
+    s(
+        "nav-forward",
+        if MAC { "Ctrl-Shift--" } else { "Alt-]" },
+        "Go forward",
+        "Navigation",
+    ),
+    s(
+        "next-search-result",
+        "F4",
+        "Next search result",
+        "Navigation",
+    ),
+    s(
+        "prev-search-result",
+        "Shift-F4",
+        "Previous search result",
+        "Navigation",
+    ),
+    s(
         "reopen-tab",
         "Mod-Shift-t",
         "Reopen the last closed tab",
@@ -241,6 +271,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Mouse",
     ),
     s("present-view", "P", "Open presenter console", "Presenting"),
+    s(
+        "present-swap",
+        "X",
+        "Swap audience and presenter screens",
+        "Presenting",
+    ),
     s("present-overview", "G", "Slide overview grid", "Presenting"),
     s(
         "present-filmstrip",
@@ -248,12 +284,20 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "Toggle slide filmstrip",
         "Presenting",
     ),
+    s("present-notes", "N", "Toggle speaker notes", "Presenting"),
     s(
-        "present-blackout",
-        "B",
-        "Blackout audience screen",
+        "present-whiteboard",
+        "K",
+        "Insert blank whiteboard slide",
         "Presenting",
     ),
+    Shortcut {
+        id: "present-blackout",
+        keys: "B",
+        alt: Some("."),
+        label: "Blackout audience screen",
+        group: "Presenting",
+    },
     s(
         "present-whiteout",
         "W",
@@ -263,15 +307,59 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s("present-freeze", "F", "Freeze audience slide", "Presenting"),
     s("present-laser", "L", "Laser pointer", "Presenting"),
     s("present-spotlight", "S", "Spotlight cursor", "Presenting"),
+    s("present-zoom", "Z", "Zoom lens", "Presenting"),
     s("present-pen", "D", "Draw slide annotations", "Presenting"),
     s(
+        "present-highlighter",
+        "U",
+        "Translucent highlighter",
+        "Presenting",
+    ),
+    s(
+        "present-stroke-down",
+        "[",
+        "Smaller pen or highlighter stroke",
+        "Presenting",
+    ),
+    s(
+        "present-stroke-up",
+        "]",
+        "Larger pen or highlighter stroke",
+        "Presenting",
+    ),
+    s(
         "present-clear",
-        "C",
+        "Shift-C",
         "Clear slide annotations",
+        "Presenting",
+    ),
+    s(
+        "present-undo",
+        "Mod-z",
+        "Undo stroke or clear",
         "Presenting",
     ),
     s("present-timer", "T", "Start or pause timer", "Presenting"),
     s("present-reset", "R", "Reset timer", "Presenting"),
+    Shortcut {
+        id: "present-help",
+        keys: "H",
+        alt: Some("?"),
+        label: "Presenter shortcuts help",
+        group: "Presenting",
+    },
+    s(
+        "present-next-section",
+        "Shift-ArrowRight",
+        "Next section",
+        "Presenting",
+    ),
+    s(
+        "present-prev-section",
+        "Shift-ArrowLeft",
+        "Previous section",
+        "Presenting",
+    ),
 ];
 
 /// Keys the user chose instead of the default (Preferences → the shortcut sheet), by id. An
@@ -511,6 +599,7 @@ fn split(spec: &str) -> Vec<&str> {
 fn key_of(name: &str) -> Option<Key> {
     Some(match name {
         "/" => Key::Slash,
+        "?" => Key::Questionmark,
         "[" => Key::OpenBracket,
         "]" => Key::CloseBracket,
         "\\" => Key::Backslash,
@@ -865,5 +954,163 @@ mod tests {
         if !MAC {
             assert!(!pressed("quick-fix", linux_ctrl, Key::Period));
         }
+    }
+
+    /// True iff some concrete `(Modifiers, Key)` press simultaneously matches BOTH `a` and `b`.
+    fn specs_clash_for(a: &str, b: &str, mac: bool) -> bool {
+        let candidates = |spec: &str| -> Vec<(Modifiers, Key)> {
+            let Some((m, k)) = parse_for(spec, mac) else {
+                return Vec::new();
+            };
+            let mut out = vec![(m, k)];
+            match k {
+                Key::Slash => out.push((m, Key::Questionmark)),
+                Key::OpenBracket => out.push((m, Key::OpenCurlyBracket)),
+                Key::CloseBracket => out.push((m, Key::CloseCurlyBracket)),
+                _ => {}
+            }
+            out
+        };
+        candidates(a)
+            .into_iter()
+            .chain(candidates(b))
+            .any(|(m, k)| matches_spec_for(a, m, k, mac) && matches_spec_for(b, m, k, mac))
+    }
+
+    #[test]
+    fn shortcuts_have_unique_ids_valid_specs_and_no_same_scope_collisions() {
+        let mut ids = std::collections::HashSet::new();
+        for sc in SHORTCUTS {
+            assert!(ids.insert(sc.id), "duplicate shortcut id: {}", sc.id);
+        }
+
+        // Scope buckets where bindings compete simultaneously.
+        let scope_of = |sc: &Shortcut| -> &'static str {
+            match sc.group {
+                "Project" | "Navigation" | "Writing" | "Editing" => "global-editor",
+                "PDF" if sc.id == "sync" => "global-editor",
+                "PDF" => "pdf",
+                "Files" => "files",
+                "Presenting" => "presenting",
+                "Mouse" => "mouse",
+                other => panic!("unexpected shortcut group: {other}"),
+            }
+        };
+
+        for mac in [false, true] {
+            let mut by_scope: std::collections::HashMap<&'static str, Vec<(&'static str, String)>> =
+                std::collections::HashMap::new();
+            for sc in SHORTCUTS {
+                let mut entries: Vec<String> = Vec::new();
+                // Verify both platform variants of nav-back / nav-forward regardless of host OS.
+                let primary = match sc.id {
+                    "nav-back" => {
+                        if mac {
+                            "Ctrl--"
+                        } else {
+                            "Alt-["
+                        }
+                    }
+                    "nav-forward" => {
+                        if mac {
+                            "Ctrl-Shift--"
+                        } else {
+                            "Alt-]"
+                        }
+                    }
+                    _ => sc.keys,
+                };
+                if !primary.is_empty() {
+                    assert!(
+                        parse_for(primary, mac).is_some(),
+                        "shortcut {} primary spec {:?} failed to parse (mac={mac})",
+                        sc.id,
+                        primary
+                    );
+                    entries.push(primary.to_owned());
+                }
+                let alt = match sc.id {
+                    "quick-fix" => mac.then_some("Mod-."),
+                    _ => sc.alt,
+                };
+                if let Some(a) = alt {
+                    assert!(
+                        parse_for(a, mac).is_some(),
+                        "shortcut {} alt spec {:?} failed to parse (mac={mac})",
+                        sc.id,
+                        a
+                    );
+                    entries.push(a.to_owned());
+                }
+                let scope = scope_of(sc);
+                let bucket = by_scope.entry(scope).or_default();
+                for spec in entries {
+                    for (prev_id, prev_spec) in bucket.iter() {
+                        assert!(
+                            !specs_clash_for(prev_spec, &spec, mac),
+                            "shortcut collision in scope {scope:?} (mac={mac}): {prev_id} ({prev_spec}) vs {} ({spec})",
+                            sc.id
+                        );
+                    }
+                    bucket.push((sc.id, spec));
+                }
+            }
+        }
+
+        // Verify Phase 5 additions parse & match cleanly on both platforms.
+        assert!(matches_spec_for(
+            "Alt-[",
+            Modifiers::ALT,
+            Key::OpenBracket,
+            false
+        ));
+        assert!(matches_spec_for(
+            "Alt-]",
+            Modifiers::ALT,
+            Key::CloseBracket,
+            false
+        ));
+        assert!(matches_spec_for(
+            "Ctrl--",
+            Modifiers::CTRL,
+            Key::Minus,
+            true
+        ));
+        assert!(matches_spec_for(
+            "Ctrl-Shift--",
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::Minus,
+            true
+        ));
+        assert!(matches_spec_for("F4", Modifiers::NONE, Key::F4, false));
+        assert!(matches_spec_for(
+            "Shift-F4",
+            Modifiers::SHIFT,
+            Key::F4,
+            false
+        ));
+        assert!(matches_spec_for("Shift-C", Modifiers::SHIFT, Key::C, false));
+        assert!(!matches_spec_for("Shift-C", Modifiers::NONE, Key::C, false));
+        assert!(matches_spec_for(
+            "?",
+            Modifiers::NONE,
+            Key::Questionmark,
+            false
+        ));
+        assert!(
+            SHORTCUTS
+                .iter()
+                .any(|sc| sc.id == "present-swap" && sc.keys == "X")
+        );
+        assert!(
+            SHORTCUTS
+                .iter()
+                .any(|sc| sc.id == "present-clear" && sc.keys == "Shift-C")
+        );
+        assert!(
+            SHORTCUTS
+                .iter()
+                .any(|sc| sc.id == "goto-symbol" && sc.keys == "Mod-t")
+        );
     }
 }

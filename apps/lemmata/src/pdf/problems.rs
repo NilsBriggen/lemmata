@@ -19,17 +19,18 @@ pub struct Problems {
     show_secondary: bool,
     /// The raw log and the build it was read after.
     log: Option<(u64, Result<String, String>)>,
-    /// Split lines cached per build id for virtualized log rendering and search.
-    log_lines: Option<(u64, Vec<String>)>,
+    /// Split lines and cached max line character count per build id for virtualized log rendering.
+    log_lines: Option<(u64, Vec<String>, usize)>,
     log_query: String,
     log_hits: Vec<usize>,
     log_hit_idx: usize,
-    log_query_key: (u64, String),
+    log_query_key: Option<(u64, String)>,
     log_jump: Option<usize>,
     log_copied: Option<Instant>,
     log_focus_search: bool,
     asked: Option<u64>,
-    copied: Option<Instant>,
+    /// Diagnostic card index + timestamp for per-card `"Copied"` feedback (`BUG-179`).
+    copied: Option<(usize, Instant)>,
 }
 
 /// The file as written in the log, without a leading `./`.
@@ -83,28 +84,31 @@ fn format_location(ui: &Ui, path: &str, line: Option<u32>, max_w: f32) -> String
 
 impl Problems {
     pub fn set_log(&mut self, build: u64, log: Result<String, String>) {
-        self.log_lines = log
-            .as_ref()
-            .ok()
-            .map(|t| (build, t.lines().map(str::to_owned).collect()));
+        self.log_lines = log.as_ref().ok().map(|t| {
+            let lines: Vec<String> = t.lines().map(str::to_owned).collect();
+            let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(80);
+            (build, lines, max_chars)
+        });
         self.log = Some((build, log));
-        self.log_query_key = (0, String::new());
+        self.log_query_key = None;
     }
 
     fn update_log_hits(&mut self, build: u64) {
         let q = self.log_query.trim().to_lowercase();
-        if self.log_query_key == (build, q.clone()) {
+        let key = (build, q);
+        if self.log_query_key.as_ref() == Some(&key) {
             return;
         }
-        self.log_query_key = (build, q.clone());
+        self.log_query_key = Some(key);
+        let q = self.log_query_key.as_ref().expect("set above").1.as_str();
         self.log_hits.clear();
         self.log_hit_idx = 0;
         if q.is_empty() {
             return;
         }
-        if let Some((_, lines)) = &self.log_lines {
+        if let Some((_, lines, _)) = &self.log_lines {
             for (i, line) in lines.iter().enumerate() {
-                if line.to_lowercase().contains(&q) {
+                if line.to_lowercase().contains(q) {
                     self.log_hits.push(i);
                 }
             }
@@ -329,6 +333,23 @@ impl Problems {
         {
             self.log_focus_search = true;
         }
+        // Update log_hits BEFORE rendering toolbar so match counts & Next/Prev never lag by a frame
+        // (`BUG-181`), and honor F3/Shift+F3 regardless of whether the search box has focus.
+        self.update_log_hits(b.id);
+        if allow_shortcuts && !self.log_query.trim().is_empty() {
+            let f3 = ui.ctx().input_mut(|i| {
+                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3) {
+                    Some(-1)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::F3) {
+                    Some(1)
+                } else {
+                    None
+                }
+            });
+            if let Some(dir) = f3 {
+                self.step_log_hit(dir);
+            }
+        }
         let toolbar = Rect::from_min_size(body.min, vec2(body.width(), 38.0));
         ui.painter().rect_filled(toolbar, 0, p.surface_2);
         ui.painter().hline(
@@ -402,6 +423,7 @@ impl Problems {
         if !status.is_empty() {
             tb.label(egui::RichText::new(status).size(11.5).color(p.muted));
         }
+        let mut query_changed = false;
         tb.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let r = widgets::text_input(ui, p, &mut self.log_query, "Search raw log…", false);
             ui.ctx()
@@ -409,36 +431,31 @@ impl Problems {
             if std::mem::take(&mut self.log_focus_search) {
                 r.request_focus();
             }
+            if r.changed() {
+                query_changed = true;
+            }
             if r.has_focus() || r.lost_focus() {
-                let (enter, shift, f3) = ui.input_mut(|i| {
-                    let f3 = if i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3) {
-                        Some(-1)
-                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::F3) {
-                        Some(1)
-                    } else {
-                        None
-                    };
-                    (i.key_pressed(egui::Key::Enter), i.modifiers.shift, f3)
-                });
-                if let Some(dir) = f3 {
-                    self.step_log_hit(dir);
-                } else if enter {
+                let (enter, shift) =
+                    ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+                if enter {
                     self.update_log_hits(b.id);
                     self.step_log_hit(if shift { -1 } else { 1 });
                     r.request_focus();
                 }
             }
         });
-        self.update_log_hits(b.id);
+        if query_changed {
+            self.update_log_hits(b.id);
+            ui.ctx().request_repaint();
+        }
         let log_area = Rect::from_min_max(pos2(body.left(), toolbar.bottom()), body.max);
         let mut lc = ui.new_child(egui::UiBuilder::new().max_rect(log_area));
         match (&self.log, &self.log_lines) {
-            (Some((_, Ok(_))), Some((_, lines))) => {
+            (Some((_, Ok(_))), Some((_, lines, max_chars))) => {
                 let row_h = 18.0;
                 let font = FontId::monospace(12.0);
                 let cw = lc.fonts_mut(|f| f.glyph_width(&font, '0'));
-                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(80);
-                let content_w = ((max_chars as f32 * cw) + 40.0).max(log_area.width() - 28.0);
+                let content_w = ((*max_chars as f32 * cw) + 40.0).max(log_area.width() - 28.0);
                 let mut scroll = egui::ScrollArea::both()
                     .id_salt("raw-log")
                     .auto_shrink([false, false]);
@@ -448,7 +465,6 @@ impl Problems {
                     );
                 }
                 let current_hit = self.log_hits.get(self.log_hit_idx).copied();
-                let query_lc = self.log_query.trim().to_lowercase();
                 scroll.show_rows(&mut lc, row_h, lines.len(), |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_min_width(content_w);
@@ -458,7 +474,7 @@ impl Problems {
                             ui.allocate_exact_size(vec2(content_w, row_h), Sense::hover());
                         if current_hit == Some(idx) {
                             ui.painter().rect_filled(row_r, 0, p.accent_soft);
-                        } else if !query_lc.is_empty() && line.to_lowercase().contains(&query_lc) {
+                        } else if self.log_hits.binary_search(&idx).is_ok() {
                             ui.painter().rect_filled(
                                 row_r,
                                 0,
@@ -660,7 +676,10 @@ impl Problems {
                             });
                         }
                         if let Some(cmd) = &fix.command {
-                            let mut copied = self.copied;
+                            let mut copied = self
+                                .copied
+                                .and_then(|(card_idx, at)| (card_idx == i).then_some(at));
+                            let before = copied;
                             indent(ui, &mut |ui| {
                                 match &d.kind {
                                     Kind::MissingFile { name } => {
@@ -685,7 +704,9 @@ impl Problems {
                                         .color(p.muted),
                                 );
                             });
-                            self.copied = copied;
+                            if copied != before {
+                                self.copied = copied.map(|at| (i, at));
+                            }
                         }
                     }
                     None => {
@@ -1102,5 +1123,157 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::EnableShellEscape))
         );
+    }
+
+    #[test]
+    fn bug173_raw_log_caches_max_chars_and_uses_sorted_hits() {
+        let mut probs = Problems::default();
+        let mut lines: Vec<String> = (0..2_000).map(|i| format!("info line {i}")).collect();
+        lines[7] = "Error: undefined control sequence".into();
+        lines[500] = "x".repeat(240);
+        lines[1500] = "ERROR: missing $ inserted".into();
+        probs.set_log(1, Ok(lines.join("\n")));
+        assert_eq!(probs.log_lines.as_ref().map(|(_, _, max)| *max), Some(240));
+
+        probs.log_query = "error".into();
+        let mut h = crate::testing::cpu_harness_state(
+            [520.0, 360.0],
+            crate::theme::LIGHT,
+            move |ui, probs: &mut Problems| {
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: Some(Status::Success),
+                    pdf_freshness: lemmata_tex::PdfFreshness::Fresh,
+                    id: 1,
+                    problems_open: false,
+                    raw_log_open: true,
+                    source: &|_, _, _| Vec::new(),
+                };
+                probs.show_raw_log(ui, &crate::theme::LIGHT, &b, true);
+            },
+            probs,
+        );
+        h.run_steps(2);
+        assert_eq!(h.state().log_hits, vec![7, 1500]);
+        assert_eq!(
+            h.state().log_lines.as_ref().map(|(_, _, max)| *max),
+            Some(240)
+        );
+    }
+
+    #[test]
+    fn bug179_copied_feedback_is_keyed_per_diagnostic_card() {
+        use egui_kittest::kittest::Queryable;
+
+        let make_diag = |msg: &str, cmd: &str| Diagnostic {
+            severity: Severity::Error,
+            kind: Kind::Other,
+            file: None,
+            line: None,
+            message: msg.into(),
+            hint: None,
+            fix: Some(lemmata_log::Fix {
+                explanation: "Run manually.".into(),
+                command: Some(cmd.into()),
+                package: None,
+                action: None,
+            }),
+            secondary: false,
+        };
+        let diags = [
+            make_diag("First tool missing", "custom-install first"),
+            make_diag("Second tool missing", "custom-install second"),
+        ];
+        let mut h = crate::testing::cpu_harness_state(
+            [400.0, 500.0],
+            crate::theme::LIGHT,
+            move |ui, probs: &mut Problems| {
+                let b = Build {
+                    diagnostics: &diags,
+                    building: false,
+                    note: None,
+                    failed: true,
+                    status: Some(Status::Failed),
+                    pdf_freshness: lemmata_tex::PdfFreshness::None,
+                    id: 1,
+                    problems_open: true,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                probs.show_sidebar(ui, &crate::theme::LIGHT, &b);
+            },
+            Problems::default(),
+        );
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_label("Copy").count(), 2);
+        assert_eq!(h.query_all_by_label("Copied").count(), 0);
+
+        h.get_all_by_label("Copy").next().unwrap().click();
+        h.run_steps(2);
+        assert_eq!(
+            h.query_all_by_label("Copied").count(),
+            1,
+            "BUG-179: only the clicked card should display Copied"
+        );
+        assert_eq!(
+            h.query_all_by_label("Copy").count(),
+            1,
+            "BUG-179: other cards must remain Copy"
+        );
+    }
+
+    #[test]
+    fn bug181_raw_log_updates_hits_before_toolbar_and_honors_global_f3() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut probs = Problems::default();
+        probs.set_log(
+            1,
+            Ok("line 1\nWarning: first\nline 3\nWarning: second\nline 5\nWarning: third\n".into()),
+        );
+        probs.log_query = "warning".into();
+
+        let mut h = crate::testing::cpu_harness_state(
+            [560.0, 360.0],
+            crate::theme::LIGHT,
+            move |ui, probs: &mut Problems| {
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: Some(Status::Success),
+                    pdf_freshness: lemmata_tex::PdfFreshness::Fresh,
+                    id: 1,
+                    problems_open: false,
+                    raw_log_open: true,
+                    source: &|_, _, _| Vec::new(),
+                };
+                probs.show_raw_log(ui, &crate::theme::LIGHT, &b, true);
+            },
+            probs,
+        );
+        // Single step must already populate log_hits BEFORE toolbar renders (no 1-frame stale count).
+        h.step();
+        assert_eq!(h.state().log_hits, vec![1, 3, 5]);
+        assert!(
+            h.query_by_label("1 of 3").is_some(),
+            "BUG-181: toolbar must show '1 of 3' on first frame"
+        );
+
+        // Press F3 WITHOUT focusing the search box -> advances to 2 of 3.
+        h.key_press(egui::Key::F3);
+        h.step();
+        assert_eq!(h.state().log_hit_idx, 1);
+        assert!(h.query_by_label("2 of 3").is_some());
+
+        // Press Shift+F3 outside search box -> steps back to 1 of 3.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+        h.step();
+        assert_eq!(h.state().log_hit_idx, 0);
+        assert!(h.query_by_label("1 of 3").is_some());
     }
 }

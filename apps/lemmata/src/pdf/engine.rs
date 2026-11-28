@@ -79,16 +79,20 @@ pub enum Job {
         epoch: Option<(Arc<AtomicU64>, u64)>,
         thumb: bool,
     },
-    /// The text layer and links of a page.
+    /// The text layer and links of a page; `epoch` (when set) drops the job once the view has
+    /// moved on during fast scrolling.
     Decorate {
         doc: u64,
         page: usize,
+        epoch: Option<(Arc<AtomicU64>, u64)>,
     },
     /// Page 1 as a PNG this wide, for the project library.
     Png {
         doc: u64,
         width: f32,
     },
+    /// Evicts a closed viewer's parsed `Pdf`, `RenderCache`, and cached bytes from worker threads.
+    Unload(u64),
 }
 
 pub enum Done {
@@ -165,6 +169,8 @@ pub struct Engine {
     pub rx: Receiver<Done>,
     /// Render jobs with an older epoch are skipped.
     pub epoch: Arc<AtomicU64>,
+    /// Non-search decorate jobs with an older epoch are skipped during fast scrolling.
+    pub deco_epoch: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -178,6 +184,7 @@ impl Engine {
             done,
             rx,
             epoch: Arc::new(AtomicU64::new(0)),
+            deco_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -205,6 +212,12 @@ impl Engine {
                 }
                 return;
             }
+            Job::Unload(_) => {
+                for tx in &self.pool.tx {
+                    let _ = tx.send(job.clone());
+                }
+                return;
+            }
             Job::Render { page, .. } | Job::Decorate { page, .. } => *page,
             Job::Png { .. } => 0,
         };
@@ -219,6 +232,9 @@ impl Drop for Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, (owner, _, _, _)| *owner != self.owner);
+        for tx in &self.pool.tx {
+            let _ = tx.send(Job::Unload(self.owner));
+        }
     }
 }
 
@@ -251,6 +267,19 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
             ctx.request_repaint();
         }
     };
+    let is_stale_epoch = |epoch: &Option<(Arc<AtomicU64>, u64)>| {
+        epoch
+            .as_ref()
+            .is_some_and(|(cur, expected)| *expected != cur.load(Ordering::Relaxed))
+    };
+    let active_docs = || -> std::collections::HashSet<u64> {
+        routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    };
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut documents = HashMap::new();
     // Documents already reported: one taken up again to serve a job isn't a new load.
@@ -278,9 +307,24 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                         break (doc, bytes);
                     }
                 }
+                Job::Unload(owner) => {
+                    let _ = owner;
+                    let live = active_docs();
+                    documents.retain(|doc, _| live.contains(doc));
+                    announced.retain(|doc| live.contains(doc));
+                }
                 // Between documents (a load came, for a viewer that has moved on since): a job
                 // for a document this worker has must not be lost, or its page stays blank.
-                Job::Render { doc, .. } | Job::Decorate { doc, .. } | Job::Png { doc, .. } => {
+                Job::Render { doc, ref epoch, .. } | Job::Decorate { doc, ref epoch, .. } => {
+                    if !is_stale_epoch(epoch)
+                        && active(&doc)
+                        && let Some(bytes) = documents.get(&doc).cloned()
+                    {
+                        queue.push_front(job);
+                        queue.push_front(Job::Load { doc, bytes });
+                    }
+                }
+                Job::Png { doc, .. } => {
                     if active(&doc)
                         && let Some(bytes) = documents.get(&doc).cloned()
                     {
@@ -290,12 +334,7 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                 }
             }
         };
-        let active: std::collections::HashSet<u64> = routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect();
+        let active = active_docs();
         documents.retain(|doc, _| active.contains(doc));
         announced.retain(|doc| active.contains(doc));
         let announce = announce && announced.insert(doc);
@@ -373,10 +412,14 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                 continue;
             };
             let other_doc = match &job {
-                Job::Render { doc: d, .. }
-                | Job::Decorate { doc: d, .. }
-                | Job::Png { doc: d, .. } => (*d != doc).then_some(*d),
-                Job::Load { .. } => None,
+                Job::Render { doc: d, epoch, .. } | Job::Decorate { doc: d, epoch, .. } => {
+                    if is_stale_epoch(epoch) {
+                        continue;
+                    }
+                    (*d != doc).then_some(*d)
+                }
+                Job::Png { doc: d, .. } => (*d != doc).then_some(*d),
+                Job::Load { .. } | Job::Unload(_) => None,
             };
             if let Some(d) = other_doc {
                 let Some(bytes) = documents.get(&d).cloned() else {
@@ -391,6 +434,21 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                     queue.push_front(Job::Load { doc, bytes });
                     break;
                 }
+                Job::Unload(_) => {
+                    let live = active_docs();
+                    documents.retain(|d, _| live.contains(d));
+                    announced.retain(|d| live.contains(d));
+                    queue.retain(|j| match j {
+                        Job::Load { doc: d, .. }
+                        | Job::Render { doc: d, .. }
+                        | Job::Decorate { doc: d, .. }
+                        | Job::Png { doc: d, .. } => live.contains(d),
+                        Job::Unload(_) => true,
+                    });
+                    if !live.contains(&doc) {
+                        break;
+                    }
+                }
                 Job::Render {
                     doc: _,
                     page,
@@ -399,8 +457,7 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                     epoch: e,
                     thumb,
                 } => {
-                    if e.is_some_and(|(epoch, expected)| expected != epoch.load(Ordering::Relaxed))
-                    {
+                    if is_stale_epoch(&e) {
                         continue;
                     }
                     let Some(pg) = pages.get(page) else { continue };
@@ -416,8 +473,12 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                         image,
                     });
                 }
-                Job::Decorate { doc: d, page } => {
-                    if d != doc {
+                Job::Decorate {
+                    doc: d,
+                    page,
+                    epoch: e,
+                } => {
+                    if d != doc || is_stale_epoch(&e) {
                         continue;
                     }
                     let Some(pg) = pages.get(page) else { continue };
@@ -1172,7 +1233,11 @@ mod tests {
             &|d| matches!(d, Done::Loaded { doc, result: Ok(_) } if *doc == a),
         );
         for _ in 0..200 {
-            e.send(Job::Decorate { doc: a, page: 0 });
+            e.send(Job::Decorate {
+                doc: a,
+                page: 0,
+                epoch: None,
+            });
         }
         e.send(render(a));
         let decorated = std::cell::Cell::new(0);
@@ -1293,5 +1358,93 @@ mod tests {
         darken(&mut px);
         assert!(px[0] < 30 && px[1] < 30 && px[2] < 30, "{px:?}");
         assert!(px[4] > 220, "{px:?}");
+    }
+
+    #[test]
+    fn bug172_engine_drop_unloads_pdf_and_releases_bytes_from_workers() {
+        let bytes = Arc::new(include_bytes!("../../tests/pdf/type3-bitmap-fonts.pdf").to_vec());
+        let weak = Arc::downgrade(&bytes);
+        {
+            let e = Engine::new(egui::Context::default());
+            let doc = e.next_doc();
+            e.send(Job::Load {
+                doc,
+                bytes: bytes.clone(),
+            });
+            wait_for(
+                &e,
+                "load",
+                &|d| matches!(d, Done::Loaded { doc: id, result: Ok(_) } if *id == doc),
+            );
+            e.send(render(doc));
+            wait_for(
+                &e,
+                "render",
+                &|d| matches!(d, Done::Rendered { doc: id, .. } if *id == doc),
+            );
+            drop(bytes);
+            assert!(
+                weak.strong_count() > 0,
+                "worker should hold loaded PDF bytes while Engine is alive"
+            );
+        }
+        // Engine dropped -> Job::Unload must evict Pdf, RenderCache, and cached bytes on all workers.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while weak.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "BUG-172: workers retained {} strong refs to closed viewer's PDF bytes",
+                weak.strong_count()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn bug175_stale_decorate_epoch_jobs_are_skipped_by_workers() {
+        let e = Engine::new(egui::Context::default());
+        let bytes = Arc::new(include_bytes!("../../tests/pdf/type3-bitmap-fonts.pdf").to_vec());
+        let a = e.next_doc();
+        e.send(Job::Load { doc: a, bytes });
+        wait_for(
+            &e,
+            "load",
+            &|d| matches!(d, Done::Loaded { doc, result: Ok(_) } if *doc == a),
+        );
+        // Bump deco_epoch to 1 before queuing 50 stale epoch-0 decorate jobs.
+        e.deco_epoch.store(1, Ordering::Relaxed);
+        for _ in 0..50 {
+            e.send(Job::Decorate {
+                doc: a,
+                page: 0,
+                epoch: Some((e.deco_epoch.clone(), 0)),
+            });
+        }
+        // Queue one current epoch-1 decorate job as a sentinel on the same worker channel.
+        e.send(Job::Decorate {
+            doc: a,
+            page: 0,
+            epoch: Some((e.deco_epoch.clone(), 1)),
+        });
+        let decorated = std::cell::Cell::new(0usize);
+        wait_for(&e, "current decorate", &|d| {
+            if matches!(d, Done::Decorated { doc, .. } if *doc == a) {
+                decorated.set(decorated.get() + 1);
+                true
+            } else {
+                false
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        while let Ok(d) = e.rx.try_recv() {
+            if matches!(d, Done::Decorated { doc, .. } if doc == a) {
+                decorated.set(decorated.get() + 1);
+            }
+        }
+        assert_eq!(
+            decorated.get(),
+            1,
+            "BUG-175: all 50 stale-epoch decorate jobs must be skipped"
+        );
     }
 }

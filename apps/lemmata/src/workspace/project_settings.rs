@@ -505,7 +505,7 @@ pub fn show_trust_section(
     ui: &mut Ui,
     p: &Palette,
     d: &mut ProjectSettings,
-    trusted: bool,
+    _trusted: bool,
     was_on: bool,
 ) {
     ui.add_space(6.0);
@@ -572,7 +572,7 @@ pub fn show_trust_section(
             );
         });
     });
-    if c.shell_escape && was_on && !trusted {
+    if c.shell_escape && was_on && !d.trusted {
         hint(
             ui,
             p,
@@ -830,6 +830,53 @@ mod tests {
         assert!(
             toml.contains("engine = \"xelatex\""),
             "serialized Project Settings write must land last: {toml}"
+        );
+    }
+
+    #[test]
+    fn bug166_trust_hint_reflects_working_copy_trusted_toggle() {
+        use egui_kittest::kittest::Queryable;
+
+        let cfg = Config {
+            shell_escape: true,
+            ..Config::default()
+        };
+        let ps = ProjectSettings {
+            config: cfg.clone(),
+            timeout: "300".into(),
+            words_open: false,
+            rules_open: false,
+            chapters: Vec::new(),
+            chapters_pending: false,
+            trusted: false,
+            busy: false,
+            error: None,
+            initial_section: ProjectSection::Trust,
+            focus_project_scope: false,
+            orig_config: cfg,
+            orig_timeout: "300".into(),
+            orig_trusted: false,
+        };
+        let mut h = crate::testing::cpu_harness_state(
+            [680.0, 420.0],
+            crate::theme::LIGHT,
+            move |ui, state| {
+                // Pass stale `trusted = false` as the saved workspace flag.
+                show_trust_section(ui, &crate::theme::LIGHT, state, false, true);
+            },
+            ps,
+        );
+        h.run_steps(2);
+        assert!(
+            h.query_by_label_contains("isn't trusted").is_some(),
+            "untrusted working copy must show the restricted shell-escape hint"
+        );
+        // Toggling working-copy `d.trusted = true` must clear the hint immediately before Save.
+        h.state_mut().trusted = true;
+        h.run_steps(2);
+        assert!(
+            h.query_by_label_contains("isn't trusted").is_none(),
+            "enabling working-copy trust must hide the restricted shell-escape hint immediately"
         );
     }
 }

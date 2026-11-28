@@ -134,8 +134,13 @@ pub struct Output {
     pub comment_click: Option<String>,
     /// A search button on a hover card for a name the project doesn't define.
     pub hover_search: Option<super::hover::Search>,
+    /// A clickable header link in a hover card (`WF-1`).
+    pub hover_action: Option<super::hover::HoverAction>,
     /// F8 / Shift-F8: next or previous problem.
     pub next_problem: Option<i8>,
+    /// True when `Escape` dismissed an editor popup (completion, find, hover, snippet, spell/grammar)
+    /// this frame so outer panels (like References) wait for the next `Escape`.
+    pub consumed_escape: bool,
 }
 
 struct Drag {
@@ -283,6 +288,8 @@ pub struct Editor {
     conflicts: (u64, crate::panels::conflicts::ScanResult),
     /// Conflict start lines baked into `tops` so `tops_dirty` triggers when conflict lines change.
     tops_conflict_lines: Vec<usize>,
+    /// Drained `Doc::journal` entries preserved for `Workspace::nav_history` offset mapping (`WF-2`).
+    pub nav_journal: Vec<super::buffer::ChangeSet>,
 }
 
 impl Editor {
@@ -364,6 +371,7 @@ impl Editor {
             conflict_operation: None,
             conflicts: (u64::MAX, Default::default()),
             tops_conflict_lines: Vec::new(),
+            nav_journal: Vec::new(),
         }
     }
 
@@ -1166,12 +1174,24 @@ impl Geo<'_> {
 }
 
 /// Applies queued document edits in `ed.doc.journal` to folds, active snippet fields,
-/// unmatched delimiters, and problem spans.
-fn flush_journal(ed: &mut Editor) {
+/// unmatched delimiters, and problem spans, while preserving the drained `ChangeSet`s in
+/// `ed.nav_journal` for `Workspace::nav_history` offset tracking (`WF-2`).
+pub(crate) fn flush_journal(ed: &mut Editor) {
+    const MAX_NAV_JOURNAL: usize = 512;
     let journal = std::mem::take(&mut ed.doc.journal);
     if journal.is_empty() {
         return;
     }
+    let excess = ed
+        .nav_journal
+        .len()
+        .saturating_add(journal.len())
+        .saturating_sub(MAX_NAV_JOURNAL);
+    if excess > 0 {
+        let drop_n = excess.min(ed.nav_journal.len());
+        ed.nav_journal.drain(..drop_n);
+    }
+    ed.nav_journal.extend(journal.iter().cloned());
     // Only folds that moved change which lines are hidden; without any, the heights are
     // patched after the edit instead of measured again.
     if !ed.folds.0.is_empty() {
@@ -1235,6 +1255,13 @@ pub fn show(
     }
     ed.hl.begin_frame();
     ed.prose.begin_frame();
+    let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+    let had_spell = ed.spell_menu.is_some();
+    let had_grammar = ed.grammar_tip.as_ref().is_some_and(|t| t.keyboard);
+    let had_search = ed.search.is_some();
+    let had_completion = ed.completion.is_some();
+    let had_hover = ed.hover.is_some();
+    let had_snippet = ed.snippet.is_some();
     // Dismiss an open SpellMenu or keyboard GrammarTip on Escape BEFORE `search::panel` runs so
     // pressing Escape to close a quick-fix or right-click menu never also closes Find (`WR-10`).
     if ui.memory(|m| m.has_focus(id))
@@ -2548,7 +2575,7 @@ pub fn show(
                                 egui::ScrollArea::vertical()
                                     .max_height(screen_r.height() * 0.5)
                                     .show(ui, |ui| {
-                                        if let Some(s) = super::hover::card_in(
+                                        let card_out = super::hover::card_in(
                                             ui,
                                             p,
                                             &t,
@@ -2556,8 +2583,12 @@ pub fn show(
                                             &look.root,
                                             current_file,
                                             &look.graphicspaths,
-                                        ) {
+                                        );
+                                        if let Some(s) = card_out.search {
                                             out.hover_search = Some(s);
+                                        }
+                                        if let Some(a) = card_out.action {
+                                            out.hover_action = Some(a);
                                         }
                                     });
                             });
@@ -2567,7 +2598,7 @@ pub fn show(
                 if let Some(h) = &mut ed.hover {
                     h.2 = r;
                 }
-                if out.hover_search.is_some() {
+                if out.hover_search.is_some() || out.hover_action.is_some() {
                     ed.hover = None;
                 }
                 tooltip_shown = true;
@@ -3796,6 +3827,16 @@ pub fn show(
         ed.last_selection = ed.doc.selection.clone();
         out.selection = Some(ed.selected_text());
     }
+    if esc_pressed
+        && ((had_spell && ed.spell_menu.is_none())
+            || (had_grammar && !ed.grammar_tip.as_ref().is_some_and(|t| t.keyboard))
+            || (had_search && ed.search.is_none())
+            || (had_completion && ed.completion.is_none())
+            || (had_hover && ed.hover.is_none())
+            || (had_snippet && ed.snippet.is_none()))
+    {
+        out.consumed_escape = true;
+    }
     out
 }
 
@@ -4205,8 +4246,9 @@ fn key_press(
         cmd::select_next_occurrence(d);
         return reveal(ed);
     }
-    // texlab: go to definition, find references.
-    if ed.tex && (on("definition") || on("references")) {
+    // Go to definition / find references (texlab when ready, offline fallback in Workspace).
+    let is_bib = ed.path.to_ascii_lowercase().ends_with(".bib");
+    if (ed.tex || is_bib) && (on("definition") || on("references")) {
         let h = ed.doc.selection.main().head;
         let n = ed.doc.line_of(h);
         out.server_goto = Some((n, h - ed.doc.line_start(n), on("references")));

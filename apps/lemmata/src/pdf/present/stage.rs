@@ -4,7 +4,7 @@ use super::data::{
     DeckItem, PaceState, PenColor, Region, ScreenMode, StageTool, StrokeSize, format_elapsed,
     format_remaining,
 };
-use super::{PresentAction, Presentation};
+use super::{PresentAction, Presentation, apply_local_palette_style};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, ChipTone, Kind, Size};
@@ -47,12 +47,24 @@ pub(super) fn audience_ui(
             let pointer_in_hud = ptr_pos.is_some_and(|pos| hud_rect.contains(pos));
             let since_move = ui.input(|i| i.pointer.time_since_last_movement());
             let recently_moved = pointer_in_window && since_move <= 2.2;
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            let press_in_hud = ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .is_some_and(|origin| hud_rect.contains(origin))
+            });
+            // Suppress the bottom HUD while any stage pointer or drawing tool is actively held or
+            // dragging on the audience stage so it never interrupts pointing near the bottom edge
+            // (`BUG-176`).
+            let tool_active_on_audience = p.active_stroke.is_some()
+                || (p.pointer_uv.is_some() && p.pointer_source == Some("audience-stage"))
+                || (p.tool != StageTool::None && primary_down && !press_in_hud);
             let show_hud = !p.overview
                 && !p.shortcuts_open
                 && if p.tool == StageTool::None {
                     pointer_in_hud || recently_moved
                 } else {
-                    p.active_stroke.is_none() && pointer_in_hud
+                    !tool_active_on_audience && pointer_in_hud
                 };
 
             let mut consumed_by_tool = false;
@@ -409,7 +421,7 @@ fn overview_grid(p: &mut Presentation, ui: &mut Ui, pal: &Palette, rect: Rect) {
                 });
                 let thumb = Rect::from_min_size(cell.min, vec2(cell_w, thumb_h));
                 let is_cur = slide_num == p.page;
-                let is_frozen = p.frozen_page == Some(slide_num);
+                let is_frozen = p.frozen_page == Some(item);
                 let rad = CornerRadius::same(theme::R_MD);
                 ui.painter().add(pal.shadow_card.as_shape(thumb, rad));
                 ui.painter().rect_filled(thumb, rad, pal.pdf_ground);
@@ -523,6 +535,9 @@ fn overview_grid(p: &mut Presentation, ui: &mut Ui, pal: &Palette, rect: Rect) {
 /// Lemmata-themed three-pane Presenter Console UI. Returns `false` when the presentation ends.
 pub(super) fn presenter_ui(p: &mut Presentation, ui: &mut Ui, app_pal: &Palette) -> bool {
     let pal = p.effective_palette(app_pal);
+    if pal.dark != ui.visuals().dark_mode {
+        apply_local_palette_style(ui, pal);
+    }
     let mut keep = true;
     let full = ui.max_rect();
     // Paint Lemmata's quiet stone ground across the whole presenter window.
@@ -542,7 +557,17 @@ pub(super) fn presenter_ui(p: &mut Presentation, ui: &mut Ui, app_pal: &Palette)
     let foot = Rect::from_min_max(pos2(full.left(), full.bottom() - foot_h), full.max);
 
     let avail_mid = (foot.top() - pace_bar.bottom()).max(0.0);
-    let filmstrip_h = if p.store.filmstrip && p.total() > 0 && avail_mid > 160.0 {
+    let err_banner_h = if p.store_error.is_some() && avail_mid > 90.0 && full.width() >= 220.0 {
+        32.0
+    } else {
+        0.0
+    };
+    let err_banner_rect = Rect::from_min_size(
+        pos2(full.left(), pace_bar.bottom()),
+        vec2(full.width(), err_banner_h),
+    );
+    let avail_after_err = (avail_mid - err_banner_h).max(0.0);
+    let filmstrip_h = if p.store.filmstrip && p.total() > 0 && avail_after_err > 160.0 {
         92.0
     } else {
         0.0
@@ -560,9 +585,54 @@ pub(super) fn presenter_ui(p: &mut Presentation, ui: &mut Ui, app_pal: &Palette)
     // Header directly on `pal.app` stone ground (matching Lemmata's workspace header).
     let (target_anchor, export_anchor, sections_anchor) = presenter_header(p, ui, pal, head);
 
+    // Visible error banner when loading or saving `.lemmata/presenter.json` fails (`BUG-090`).
+    if err_banner_h > 0.0
+        && let Some(err_msg) = p.store_error.clone()
+    {
+        ui.painter().rect_filled(err_banner_rect, 0, pal.error_soft);
+        ui.painter().hline(
+            err_banner_rect.x_range(),
+            err_banner_rect.bottom() - 0.5,
+            Stroke::new(1.0, pal.error.gamma_multiply(0.35)),
+        );
+        let pad_x = 14.0_f32.min(err_banner_rect.width() * 0.1);
+        let mut eb = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(err_banner_rect.shrink2(vec2(pad_x, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        eb.set_clip_rect(err_banner_rect);
+        eb.spacing_mut().item_spacing.x = 8.0;
+        icons::show(&mut eb, icons::TRIANGLE_ALERT, 14.0, pal.error);
+        eb.label(RichText::new(err_msg).size(12.0).color(pal.error));
+        eb.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if Button::icon(icons::X, "Dismiss save error")
+                .size(Size::Sm)
+                .ink(pal.error)
+                .show_icon(ui, pal)
+                .on_hover_text("Dismiss warning")
+                .clicked()
+            {
+                p.store_error = None;
+            }
+            if !p.store.load_failed
+                && Button::new("Retry save")
+                    .kind(Kind::Ghost)
+                    .size(Size::Sm)
+                    .ink(pal.error)
+                    .show(ui, pal)
+                    .clicked()
+            {
+                p.mark_store_dirty();
+                p.flush_store_now();
+            }
+        });
+    }
+
     // Main stage area: Overview grid OR customizable three-pane stage (Notes | Current | Next).
     let stage_rect = Rect::from_min_max(
-        pos2(full.left(), pace_bar.bottom()),
+        pos2(full.left(), err_banner_rect.bottom()),
         pos2(full.right(), filmstrip_rect.top()),
     );
     if p.overview && p.total() > 0 {
@@ -600,6 +670,9 @@ pub(super) fn presenter_ui(p: &mut Presentation, ui: &mut Ui, app_pal: &Palette)
             .order(egui::Order::Foreground)
             .fixed_pos(full.min)
             .show(ui.ctx(), |ui| {
+                if pal.dark != ui.visuals().dark_mode {
+                    apply_local_palette_style(ui, pal);
+                }
                 let (rect, _) = ui.allocate_exact_size(full.size(), Sense::hover());
                 shortcuts_overlay(p, ui, pal, rect);
             });
@@ -743,15 +816,19 @@ fn presenter_header(
         }
         if head.width() >= 540.0 {
             sep_v(&mut r_ui, pal, 16.0);
+            let fs_tip = if p.swapped_viewports {
+                "Toggle audience window fullscreen"
+            } else {
+                "Toggle presenter fullscreen"
+            };
             if Button::icon(icons::MONITOR, "Toggle presenter fullscreen")
                 .size(Size::Sm)
                 .on(p.presenter_fullscreen)
                 .show_icon(&mut r_ui, pal)
-                .on_hover_text("Toggle presenter fullscreen")
+                .on_hover_text(fs_tip)
                 .clicked()
             {
-                p.presenter_fullscreen = !p.presenter_fullscreen;
-                p.presenter_fullscreen_dirty = true;
+                p.toggle_presenter_fullscreen();
             }
             if Button::icon(icons::INFO, "Presenter shortcuts (?)")
                 .size(Size::Sm)
@@ -877,7 +954,7 @@ fn presenter_header(
                 }
             }
             ScreenMode::Normal => {
-                if let Some(fp) = p.frozen_page {
+                if let Some(fp) = p.frozen_deck_page() {
                     if widgets::chip_button(
                         &mut l_ui,
                         pal,
@@ -989,7 +1066,7 @@ fn presenter_header(
             });
         if t_resp.clicked() && p.store.target_minutes.is_some() {
             p.store.countdown = !p.store.countdown;
-            p.store_dirty = true;
+            p.mark_store_dirty();
         }
         m.add_space(2.0);
         let start_lbl = if p.timer.running {
@@ -1146,7 +1223,7 @@ fn presenter_stage(p: &mut Presentation, ui: &mut Ui, pal: &Palette, main: Rect)
             } else {
                 p.store.next_width = next_frac.clamp(0.14, 0.36);
             }
-            p.store_dirty = true;
+            p.mark_store_dirty();
         }
         if resp.hovered() || resp.dragged() {
             let grip =
@@ -1172,7 +1249,7 @@ fn presenter_stage(p: &mut Presentation, ui: &mut Ui, pal: &Palette, main: Rect)
             } else {
                 p.store.notes_width = next_frac.clamp(0.16, 0.40);
             }
-            p.store_dirty = true;
+            p.mark_store_dirty();
         }
         if resp.hovered() || resp.dragged() {
             let grip =
@@ -1246,10 +1323,11 @@ fn presenter_current_card(
         );
         sbar.set_clip_rect(head);
         sbar.spacing_mut().item_spacing.x = 6.0;
+        let cur_item = p.deck_item(p.page);
         if head.width() >= 280.0 {
             let label = if wb_id.is_some() {
                 "WHITEBOARD"
-            } else if p.frozen_page.is_some_and(|fp| fp != p.page) {
+            } else if p.frozen_page.is_some_and(|fp| Some(fp) != cur_item) {
                 "PREVIEW"
             } else {
                 "CURRENT SLIDE"
@@ -1293,7 +1371,7 @@ fn presenter_current_card(
             .on_hover_text("Cumulative time spent on this slide");
         }
         if let Some(fp) = p.frozen_page
-            && fp != p.page
+            && Some(fp) != cur_item
             && head.width() >= 540.0
             && widgets::chip_button(
                 &mut sbar,
@@ -1306,7 +1384,7 @@ fn presenter_current_card(
             .on_hover_text("Update the frozen audience screen to show this slide")
             .clicked()
         {
-            p.frozen_page = Some(p.page);
+            p.frozen_page = cur_item;
         }
 
         // Right-aligned live stage tools: segmented track + ink swatches + stroke sizes + Undo/Clear.
@@ -1377,21 +1455,24 @@ fn presenter_current_card(
                 }
             }
             let has_strokes = p.has_strokes_on_slide(p.page);
+            let can_undo = p.can_undo_slide(p.page);
             let undo_min_w = if is_ink_tool { 555.0 } else { 300.0 };
-            if has_strokes && head.width() >= undo_min_w {
-                if Button::icon(icons::TRASH, "Clear annotations on this slide (C)")
-                    .size(Size::Sm)
-                    .show_icon(ui, pal)
-                    .on_hover_text("Clear annotations on this slide (C)")
-                    .clicked()
+            if (has_strokes || can_undo) && head.width() >= undo_min_w {
+                if has_strokes
+                    && Button::icon(icons::TRASH, "Clear annotations on this slide (Shift+C)")
+                        .size(Size::Sm)
+                        .show_icon(ui, pal)
+                        .on_hover_text("Clear annotations on this slide (Shift+C)")
+                        .clicked()
                 {
                     p.clear_slide_strokes();
                 }
-                if Button::icon(icons::UNDO_2, "Undo last stroke (Ctrl+Z)")
-                    .size(Size::Sm)
-                    .show_icon(ui, pal)
-                    .on_hover_text("Undo last stroke (Ctrl+Z)")
-                    .clicked()
+                if can_undo
+                    && Button::icon(icons::UNDO_2, "Undo last stroke (Ctrl+Z)")
+                        .size(Size::Sm)
+                        .show_icon(ui, pal)
+                        .on_hover_text("Undo last stroke or restore cleared annotations (Ctrl+Z)")
+                        .clicked()
                 {
                     p.undo_stroke();
                 }
@@ -1798,7 +1879,7 @@ fn presenter_notes_card(
     }
     let cur_pdf_page = p.current_pdf_page();
     if cur_notes.is_some() || cur_pdf_page.is_none() {
-        p.editing_notes = false;
+        p.commit_editing_notes();
     }
     widgets::paint_card(ui, pal, card);
     let head_h = 40.0_f32.min(card.height());
@@ -1843,7 +1924,7 @@ fn presenter_notes_card(
                     .clicked()
                 {
                     p.store.swap_notes_half = !p.store.swap_notes_half;
-                    p.store_dirty = true;
+                    p.mark_store_dirty();
                 }
             } else if let Some(pdf_num) = cur_pdf_page {
                 if Button::new(if p.editing_notes { "Done" } else { "Edit" })
@@ -1865,13 +1946,18 @@ fn presenter_notes_card(
                     )
                     .clicked()
                 {
-                    p.editing_notes = !p.editing_notes;
                     if p.editing_notes {
-                        let fallback = p.tex_notes.get(&pdf_num).cloned().unwrap_or_default();
-                        p.store.notes.entry(pdf_num).or_insert(fallback);
+                        p.commit_editing_notes();
+                    } else {
+                        p.begin_editing_notes(pdf_num);
                     }
                 }
-                if p.editing_notes && p.can_reset_note_to_tex(p.page) {
+                let can_reset = p.can_reset_note_to_tex(p.page)
+                    || (p.notes_draft_dirty
+                        && p.tex_notes
+                            .get(&pdf_num)
+                            .is_some_and(|s| !s.trim().is_empty()));
+                if p.editing_notes && can_reset {
                     if Button::new("Reset")
                         .kind(Kind::Ghost)
                         .size(Size::Sm)
@@ -1879,9 +1965,7 @@ fn presenter_notes_card(
                         .on_hover_text("Revert to the note extracted from your .tex file")
                         .clicked()
                     {
-                        p.store.notes.remove(&pdf_num);
-                        p.editing_notes = false;
-                        p.store_dirty = true;
+                        p.reset_editing_note_to_tex(pdf_num);
                     }
                 } else if head.width() >= 220.0 {
                     if Button::new("A+")
@@ -1892,7 +1976,7 @@ fn presenter_notes_card(
                         .clicked()
                     {
                         p.store.notes_font_size = (p.store.notes_font_size + 2.0).min(28.0);
-                        p.store_dirty = true;
+                        p.mark_store_dirty();
                     }
                     if Button::new("A−")
                         .kind(Kind::Ghost)
@@ -1902,7 +1986,7 @@ fn presenter_notes_card(
                         .clicked()
                     {
                         p.store.notes_font_size = (p.store.notes_font_size - 2.0).max(13.0);
-                        p.store_dirty = true;
+                        p.mark_store_dirty();
                     }
                 }
             }
@@ -1942,15 +2026,16 @@ fn presenter_notes_card(
     };
     let font_size = p.store.notes_font_size;
     if p.editing_notes {
-        let fallback = p.tex_notes.get(&pdf_num).cloned().unwrap_or_default();
-        let entry = p.store.notes.entry(pdf_num).or_insert(fallback);
+        if p.notes_draft_slide != Some(pdf_num) {
+            p.begin_editing_notes(pdf_num);
+        }
         let avail = c.available_size();
         egui::ScrollArea::vertical()
             .id_salt(("notes-edit", pdf_num))
             .show(&mut c, |ui| {
                 let r = ui.add_sized(
                     vec2(avail.x.max(1.0), (avail.y - 4.0).max(40.0)),
-                    egui::TextEdit::multiline(entry)
+                    egui::TextEdit::multiline(&mut p.notes_draft)
                         .font(FontId::proportional(font_size.min(18.0)))
                         .text_color(pal.ink)
                         .hint_text(
@@ -1958,8 +2043,7 @@ fn presenter_notes_card(
                         ),
                 );
                 if r.changed() {
-                    p.store_dirty = true;
-                    p.dirty_for_export = true;
+                    p.notes_draft_dirty = true;
                 }
             });
     } else {
@@ -1970,9 +2054,7 @@ fn presenter_notes_card(
             Sense::click(),
         );
         if read_click.double_clicked() {
-            p.editing_notes = true;
-            let fallback = p.tex_notes.get(&pdf_num).cloned().unwrap_or_default();
-            p.store.notes.entry(pdf_num).or_insert(fallback);
+            p.begin_editing_notes(pdf_num);
         }
         egui::ScrollArea::vertical()
             .id_salt(("notes-read", p.page))
@@ -2086,7 +2168,7 @@ fn presenter_filmstrip(p: &mut Presentation, ui: &mut Ui, pal: &Palette, rect: R
                 let resp = ui
                     .interact(cell, ui.scope_id().with(("fs", i)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let is_frz = p.frozen_page == Some(slide_num);
+                let is_frz = p.frozen_page == Some(item);
                 let rad = CornerRadius::same(theme::R);
                 ui.painter().rect_filled(thumb, rad, pal.pdf_ground);
                 if let Some((sr, _)) = p.draw_deck_item(ui, thumb.shrink(3.0), slide_num) {
@@ -2343,7 +2425,7 @@ fn presenter_footer(
             if ov_resp.clicked() {
                 p.overview = !p.overview;
                 if p.overview {
-                    p.editing_notes = false;
+                    p.commit_editing_notes();
                     p.editing_slide_jump = false;
                 }
             }
@@ -2452,7 +2534,7 @@ fn view_popover(
     let custom_widths =
         (p.store.notes_width - 0.24).abs() > 0.01 || (p.store.next_width - 0.20).abs() > 0.01;
     let show_dark_toggle = !app_is_dark || p.store.force_dark;
-    let base_h = 208.0_f32
+    let base_h = 238.0_f32
         + if show_dark_toggle { 30.0 } else { 0.0 }
         + if custom_widths { 34.0 } else { 0.0 };
     let pop_w = 258.0_f32.min((bounds.width() - margin * 2.0).max(1.0));
@@ -2472,6 +2554,9 @@ fn view_popover(
         .order(egui::Order::Foreground)
         .fixed_pos(bounds.min)
         .show(ctx, |ui| {
+            if pal.dark != ui.visuals().dark_mode {
+                apply_local_palette_style(ui, pal);
+            }
             let (_, scrim) = ui.allocate_exact_size(bounds.size(), Sense::click());
             let _card_blocker =
                 ui.interact(pop, ui.scope_id().with("view-pop-card"), Sense::click());
@@ -2502,9 +2587,9 @@ fn view_popover(
                 ) {
                     p.store.show_notes = Some(notes_on);
                     if !notes_on {
-                        p.editing_notes = false;
+                        p.commit_editing_notes();
                     }
-                    p.store_dirty = true;
+                    p.mark_store_dirty();
                 }
 
                 let mut next_on = p.store.show_next;
@@ -2517,7 +2602,7 @@ fn view_popover(
                     &mut next_on,
                 ) {
                     p.store.show_next = next_on;
-                    p.store_dirty = true;
+                    p.mark_store_dirty();
                 }
 
                 let mut film_on = p.store.filmstrip;
@@ -2530,7 +2615,7 @@ fn view_popover(
                     &mut film_on,
                 ) {
                     p.store.filmstrip = film_on;
-                    p.store_dirty = true;
+                    p.mark_store_dirty();
                 }
 
                 let mut on_right = p.store.notes_on_right;
@@ -2543,14 +2628,26 @@ fn view_popover(
                     &mut on_right,
                 ) {
                     p.store.notes_on_right = on_right;
-                    p.store_dirty = true;
+                    p.mark_store_dirty();
+                }
+
+                let mut swapped = p.swapped_viewports;
+                if view_switch_row(
+                    &mut c,
+                    pal,
+                    icons::MONITOR,
+                    "Swap screens",
+                    Some("X"),
+                    &mut swapped,
+                ) {
+                    p.toggle_swap_viewports();
                 }
 
                 if show_dark_toggle {
                     let mut dark_on = p.store.force_dark;
                     if view_switch_row(&mut c, pal, icons::MOON, "Dark stage", None, &mut dark_on) {
                         p.store.force_dark = dark_on;
-                        p.store_dirty = true;
+                        p.mark_store_dirty();
                     }
                 }
 
@@ -2565,7 +2662,7 @@ fn view_popover(
                     {
                         p.store.notes_width = 0.24;
                         p.store.next_width = 0.20;
-                        p.store_dirty = true;
+                        p.mark_store_dirty();
                     }
                 }
 
@@ -2624,6 +2721,9 @@ fn sections_popover(
         .order(egui::Order::Foreground)
         .fixed_pos(bounds.min)
         .show(ctx, |ui| {
+            if pal.dark != ui.visuals().dark_mode {
+                apply_local_palette_style(ui, pal);
+            }
             let (_, scrim) = ui.allocate_exact_size(bounds.size(), Sense::click());
             let _card_blocker =
                 ui.interact(pop, ui.scope_id().with("sections-pop-card"), Sense::click());
@@ -2735,6 +2835,9 @@ fn target_duration_popover(
         .order(egui::Order::Foreground)
         .fixed_pos(bounds.min)
         .show(ctx, |ui| {
+            if pal.dark != ui.visuals().dark_mode {
+                apply_local_palette_style(ui, pal);
+            }
             let (_, scrim) = ui.allocate_exact_size(bounds.size(), Sense::click());
             let _card_blocker =
                 ui.interact(pop, ui.scope_id().with("target-pop-card"), Sense::click());
@@ -2777,7 +2880,7 @@ fn target_duration_popover(
                             if val.is_some() {
                                 p.store.countdown = true;
                             }
-                            p.store_dirty = true;
+                            p.mark_store_dirty();
                             p.target_menu_open = false;
                         }
                     }
@@ -2793,7 +2896,7 @@ fn target_duration_popover(
                     {
                         p.store.target_minutes = Some(cur.saturating_sub(1).max(1));
                         p.store.countdown = true;
-                        p.store_dirty = true;
+                        p.mark_store_dirty();
                     }
                     if Button::new("+1m")
                         .kind(Kind::Ghost)
@@ -2803,7 +2906,7 @@ fn target_duration_popover(
                     {
                         p.store.target_minutes = Some((cur + 1).min(240));
                         p.store.countdown = true;
-                        p.store_dirty = true;
+                        p.mark_store_dirty();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mode_lbl = if p.store.countdown {
@@ -2818,7 +2921,7 @@ fn target_duration_popover(
                             .clicked()
                         {
                             p.store.countdown = !p.store.countdown;
-                            p.store_dirty = true;
+                            p.mark_store_dirty();
                         }
                     });
                 });
@@ -2854,6 +2957,9 @@ fn export_pdf_popover(
         .order(egui::Order::Foreground)
         .fixed_pos(bounds.min)
         .show(ctx, |ui| {
+            if pal.dark != ui.visuals().dark_mode {
+                apply_local_palette_style(ui, pal);
+            }
             let (_, scrim) = ui.allocate_exact_size(bounds.size(), Sense::click());
             let _card_blocker =
                 ui.interact(pop, ui.scope_id().with("export-pop-card"), Sense::click());
@@ -2987,7 +3093,10 @@ fn shortcuts_overlay(p: &mut Presentation, ui: &mut Ui, pal: &Palette, full: Rec
                 ("L / S / Z", "Laser / Spotlight / Zoom lens (click & hold)"),
                 ("D / U", "Draw pen / Translucent highlighter (Shift = line)"),
                 ("[ / ]", "Smaller / larger pen or highlighter stroke"),
-                ("Ctrl+Z / C", "Undo stroke / Clear annotations"),
+                (
+                    "Ctrl+Z / Shift+C",
+                    "Undo stroke or clear / Clear annotations",
+                ),
                 ("K", "Insert blank drawable whiteboard slide"),
                 ("B or . / W / F", "Blackout / Whiteout / Freeze audience"),
             ],
@@ -2996,6 +3105,7 @@ fn shortcuts_overlay(p: &mut Presentation, ui: &mut Ui, pal: &Palette, full: Rec
             "VIEW & TIMING",
             &[
                 ("P", "Open presenter console"),
+                ("X", "Swap audience & presenter screens"),
                 ("N / M", "Toggle speaker notes / Bottom filmstrip"),
                 ("T / R", "Start-pause / Reset timer & slide timings"),
                 ("? or Esc", "This sheet / Exit presentation"),

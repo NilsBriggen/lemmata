@@ -85,6 +85,9 @@ pub struct Prefs {
     pub personal_words_error: Option<String>,
     pub grammar_status: Option<String>,
     pub snippets: Option<Vec<Snippet>>,
+    /// Stable monotonic row IDs parallel to `snippets` so deleting a row never shifts `TextEdit` state (`BUG-156`).
+    snippet_ids: Vec<u64>,
+    next_snippet_id: u64,
     /// Opened for the snippets alone (the palette's "Edit snippets…"): closing them closes all.
     pub only_snippets: bool,
     pub checking_updates: bool,
@@ -110,6 +113,8 @@ impl Default for Prefs {
             personal_words_error: None,
             grammar_status: None,
             snippets: None,
+            snippet_ids: Vec::new(),
+            next_snippet_id: 1,
             only_snippets: false,
             checking_updates: false,
             update_message: None,
@@ -1533,6 +1538,14 @@ fn show_app_section(
 /// SnippetsDialog.svelte: a trigger, what it inserts and a note, per snippet.
 fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) -> Option<Out> {
     let list = st.snippets.as_mut()?;
+    while st.snippet_ids.len() < list.len() {
+        let id = st.next_snippet_id;
+        st.next_snippet_id = st.next_snippet_id.wrapping_add(1).max(1);
+        st.snippet_ids.push(id);
+    }
+    st.snippet_ids.truncate(list.len());
+    let snippet_ids = &mut st.snippet_ids;
+    let next_snippet_id = &mut st.next_snippet_id;
     let invalid = |list: &[Snippet], i: usize| {
         let sn = &list[i];
         let trimmed = sn.trigger.trim();
@@ -1587,66 +1600,76 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 12.0;
                         for (i, sn) in list.iter_mut().enumerate() {
-                            egui::Frame::new()
-                                .stroke(Stroke::new(1.0, if bad[i] { p.warn } else { p.border }))
-                                .corner_radius(theme::R_MD)
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.allocate_ui(vec2(130.0, 32.0), |ui| {
-                                            let r = widgets::text_input(
-                                                ui,
-                                                p,
-                                                &mut sn.trigger,
-                                                "trigger",
-                                                true,
-                                            );
-                                            ui.ctx().accesskit_node_builder(r.id, |n| {
-                                                n.set_label("Trigger")
-                                            });
-                                        });
-                                        ui.allocate_ui(
-                                            vec2((ui.available_width() - 38.0).max(0.0), 32.0),
-                                            |ui| {
+                            let row_id = snippet_ids[i];
+                            // Use an explicit `UiBuilder::scope_id` so egui's auto-ID salt is
+                            // derived solely from `row_id` and not the loop index (`BUG-156`).
+                            let row_uid = ui.scope_id().with(("snippet-row", row_id));
+                            ui.scope_builder(egui::UiBuilder::new().scope_id(row_uid), |ui| {
+                                egui::Frame::new()
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if bad[i] { p.warn } else { p.border },
+                                    ))
+                                    .corner_radius(theme::R_MD)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.allocate_ui(vec2(130.0, 32.0), |ui| {
                                                 let r = widgets::text_input(
                                                     ui,
                                                     p,
-                                                    &mut sn.description,
-                                                    "Description (optional)",
-                                                    false,
+                                                    &mut sn.trigger,
+                                                    "trigger",
+                                                    true,
                                                 );
                                                 ui.ctx().accesskit_node_builder(r.id, |n| {
-                                                    n.set_label("Description")
+                                                    n.set_label("Trigger")
                                                 });
-                                            },
+                                            });
+                                            ui.allocate_ui(
+                                                vec2((ui.available_width() - 38.0).max(0.0), 32.0),
+                                                |ui| {
+                                                    let r = widgets::text_input(
+                                                        ui,
+                                                        p,
+                                                        &mut sn.description,
+                                                        "Description (optional)",
+                                                        false,
+                                                    );
+                                                    ui.ctx().accesskit_node_builder(r.id, |n| {
+                                                        n.set_label("Description")
+                                                    });
+                                                },
+                                            );
+                                            if Button::icon(icons::TRASH, "Delete snippet")
+                                                .show_icon(ui, p)
+                                                .clicked()
+                                            {
+                                                remove = Some(i);
+                                            }
+                                        });
+                                        let r = widgets::text_area(
+                                            ui,
+                                            p,
+                                            &mut sn.body,
+                                            "\\begin{figure}[t]\n  ${}\n\\end{figure}",
+                                            3,
+                                            true,
                                         );
-                                        if Button::icon(icons::TRASH, "Delete snippet")
-                                            .show_icon(ui, p)
-                                            .clicked()
-                                        {
-                                            remove = Some(i);
-                                        }
+                                        ui.ctx().accesskit_node_builder(r.id, |n| {
+                                            n.set_label("Text to insert")
+                                        });
                                     });
-                                    let r = widgets::text_area(
-                                        ui,
-                                        p,
-                                        &mut sn.body,
-                                        "\\begin{figure}[t]\n  ${}\n\\end{figure}",
-                                        3,
-                                        true,
-                                    );
-                                    ui.ctx().accesskit_node_builder(r.id, |n| {
-                                        n.set_label("Text to insert")
-                                    });
-                                });
+                            });
                         }
                     });
             });
             if let Some(i) = remove {
                 list.remove(i);
+                snippet_ids.remove(i);
             }
             if Button::new("New snippet")
                 .with_icon(icons::PLUS)
@@ -1658,6 +1681,9 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
                     body: String::new(),
                     description: String::new(),
                 });
+                let id = *next_snippet_id;
+                *next_snippet_id = next_snippet_id.wrapping_add(1).max(1);
+                snippet_ids.push(id);
             }
         },
         Some(&mut |ui: &mut Ui| {
@@ -1687,6 +1713,7 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
     if save {
         widgets::modal_focus_restore_by_salt(ctx, "Snippets");
         let list = st.snippets.take().unwrap_or_default();
+        st.snippet_ids.clear();
         s.snippets = (0..list.len())
             .filter(|&i| !invalid(&list, i))
             .map(|i| Snippet {
@@ -1701,6 +1728,7 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
             widgets::modal_focus_restore_by_salt(ctx, "Snippets");
         }
         st.snippets = None;
+        st.snippet_ids.clear();
     }
     None
 }
@@ -1944,6 +1972,94 @@ mod tests {
         assert!(
             h.state().backend.shell.spell_words_version() > words_ver_before,
             "removing a personal word through Shell must bump spell_words_version for Workspace sync"
+        );
+    }
+
+    #[test]
+    fn bug156_deleting_snippet_preserves_stable_text_edit_ids_for_remaining_rows() {
+        use egui_kittest::kittest::Queryable;
+
+        let p = theme::LIGHT;
+        struct SnipState {
+            prefs: Prefs,
+            settings: Settings,
+        }
+        let state = SnipState {
+            prefs: Prefs {
+                snippets: Some(vec![
+                    Snippet {
+                        trigger: "aa".into(),
+                        body: "first".into(),
+                        description: "First".into(),
+                    },
+                    Snippet {
+                        trigger: "bb".into(),
+                        body: "second".into(),
+                        description: "Second".into(),
+                    },
+                    Snippet {
+                        trigger: "cc".into(),
+                        body: "third".into(),
+                        description: "Third".into(),
+                    },
+                ]),
+                only_snippets: true,
+                ..Prefs::default()
+            },
+            settings: Settings::default(),
+        };
+        let mut h = crate::testing::cpu_harness_state(
+            [760.0, 620.0],
+            p,
+            move |ui, s: &mut SnipState| {
+                let _ = show(
+                    ui.ctx(),
+                    &p,
+                    &mut s.prefs,
+                    &mut s.settings,
+                    None,
+                    false,
+                    None,
+                );
+            },
+            state,
+        );
+        h.run_steps(2);
+        // Focus the 2nd snippet's Trigger field (`bb`) and capture its egui widget ID.
+        h.query_all_by_label("Trigger").nth(1).unwrap().click();
+        h.run_steps(2);
+        let second_trigger_id = h
+            .ctx
+            .memory(|m| m.focused())
+            .expect("second trigger input must be focused");
+
+        // Delete the 1st snippet (`aa`): row IDs must stay bound to `bb` and `cc`.
+        h.query_all_by_label("Delete snippet")
+            .next()
+            .unwrap()
+            .click();
+        h.run_steps(2);
+        let remaining: Vec<String> = h
+            .state()
+            .prefs
+            .snippets
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|sn| sn.trigger.clone())
+            .collect();
+        assert_eq!(remaining, vec!["bb", "cc"]);
+        // Clicking the remaining 1st Trigger input (`bb`) must focus the exact same widget ID,
+        // proving egui TextEdit state did not shift onto `cc`.
+        h.query_all_by_label("Trigger").next().unwrap().click();
+        h.run_steps(2);
+        let bb_trigger_id = h
+            .ctx
+            .memory(|m| m.focused())
+            .expect("bb trigger input must be focused");
+        assert_eq!(
+            bb_trigger_id, second_trigger_id,
+            "deleting an earlier snippet must not shift widget IDs onto the next row"
         );
     }
 }

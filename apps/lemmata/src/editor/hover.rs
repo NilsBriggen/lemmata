@@ -459,8 +459,9 @@ pub fn resolve_file(
     None
 }
 
-const GRAPHIC_EXTS: &[&str] = &["", ".png", ".jpg", ".jpeg", ".svg", ".pdf", ".gif", ".webp"];
-const INPUT_EXTS: &[&str] = &["", ".tex", ".pdf"];
+pub(crate) const GRAPHIC_EXTS: &[&str] =
+    &["", ".png", ".jpg", ".jpeg", ".svg", ".pdf", ".gif", ".webp"];
+pub(crate) const INPUT_EXTS: &[&str] = &["", ".tex", ".pdf"];
 static IMAGE_EXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(png|jpe?g|gif|webp|svg)$").unwrap());
 static MATH_ENV: LazyLock<Regex> = LazyLock::new(|| {
@@ -507,6 +508,22 @@ pub enum Search {
     Project(String),
     /// "Search online" for a missing citation key.
     Online(String),
+}
+
+/// Navigation action clicked in a hover card header (`WF-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoverAction {
+    /// Jump to `(file, 1-based line)` (e.g. a label definition or `.bib` entry).
+    Goto(String, usize),
+    /// Open a project file (e.g. an `\input` or `\includegraphics` target).
+    Open(String),
+}
+
+/// Actions returned by [`card_in`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardOutput {
+    pub search: Option<Search>,
+    pub action: Option<HoverAction>,
 }
 
 /// The note for a missing name, with its search button.
@@ -602,7 +619,7 @@ pub fn preview_ready_in(
 }
 
 /// The card's contents drawn into the tooltip (`.cm-hover-card`), resolving relative to
-/// `current_file` and `graphicspaths` (`ED-13`).
+/// `current_file` and `graphicspaths` (`ED-13`, `WF-1`).
 pub fn card_in(
     ui: &mut Ui,
     p: &Palette,
@@ -611,7 +628,8 @@ pub fn card_in(
     root: &Path,
     current_file: Option<&str>,
     graphicspaths: &[String],
-) -> Option<Search> {
+) -> CardOutput {
+    let mut out = CardOutput::default();
     ui.spacing_mut().item_spacing.y = 6.0;
     let head = |ui: &mut Ui, icon: crate::icons::Icon, s: String| {
         ui.horizontal(|ui| {
@@ -619,6 +637,34 @@ pub fn card_in(
             crate::icons::show(ui, icon, 13.0, p.faint);
             ui.label(egui::RichText::new(s).size(12.0).color(p.faint));
         });
+    };
+    let head_link = |ui: &mut Ui, icon: crate::icons::Icon, s: String, tip: &str| -> bool {
+        let id = ui.next_auto_id();
+        let hovered = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+        let color = if hovered { p.accent_text } else { p.faint };
+        let (icon_resp, label_resp) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let icon_r = crate::icons::show(ui, icon, 13.0, color);
+                let icon_click = ui.interact(icon_r.rect, id.with("icon"), egui::Sense::click());
+                let mut rt = egui::RichText::new(&s).size(12.0).color(color);
+                if hovered {
+                    rt = rt.underline();
+                }
+                let lbl = ui
+                    .add(egui::Label::new(rt).sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                (
+                    icon_click
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip),
+                    lbl,
+                )
+            })
+            .inner;
+        ui.data_mut(|d| d.insert_temp(id, icon_resp.hovered() || label_resp.hovered()));
+        icon_resp.clicked() || label_resp.clicked()
     };
     let note = |ui: &mut Ui, s: String| {
         ui.label(egui::RichText::new(s).size(12.5).color(p.muted));
@@ -632,15 +678,21 @@ pub fn card_in(
     };
     match t.kind {
         Kind::Ref => {
-            let Some(l) = look.labels.iter().find(|l| l.label == t.name) else {
+            let found = look
+                .labels
+                .iter()
+                .find(|l| l.label == t.name && Some(l.file.as_str()) == current_file)
+                .or_else(|| look.labels.iter().find(|l| l.label == t.name));
+            let Some(l) = found else {
                 let text = format!("No \\label{{{}}} in the project.", t.name);
-                return missing(
+                out.search = missing(
                     ui,
                     p,
                     text,
                     "Search the project",
                     Search::Project(t.name.clone()),
                 );
+                return out;
             };
             let env = l.env.as_str();
             let (icon, kind) = if MATH_ENV.is_match(env) {
@@ -654,7 +706,14 @@ pub fn card_in(
             } else {
                 (crate::icons::LIST_TREE, "Label".into())
             };
-            head(ui, icon, format!("{kind} · {}:{}", l.file, l.line));
+            if head_link(
+                ui,
+                icon,
+                format!("{kind} · {}:{}", l.file, l.line),
+                "Jump to definition",
+            ) {
+                out.action = Some(HoverAction::Goto(l.file.clone(), (l.line as usize).max(1)));
+            }
             if MATH_ENV.is_match(env) && !l.snippet.is_empty() {
                 egui::Frame::new()
                     .fill(p.surface_2)
@@ -722,16 +781,24 @@ pub fn card_in(
         }
         Kind::Cite => {
             if t.extra_keys.is_empty() {
-                let Some(e) = look.cites.iter().find(|e| e.key == t.name) else {
-                    return missing(
+                let found = look.cites.iter().find(|e| e.key == t.name).or_else(|| {
+                    look.cites
+                        .iter()
+                        .find(|e| e.key.eq_ignore_ascii_case(&t.name))
+                });
+                let Some(e) = found else {
+                    out.search = missing(
                         ui,
                         p,
                         "Not in any .bib file.".into(),
                         "Search online",
                         Search::Online(t.name.clone()),
                     );
+                    return out;
                 };
-                render_cite_entry(ui, p, e, &head, &file_line);
+                if let Some(act) = render_cite_entry(ui, p, e, &head_link, &file_line) {
+                    out.action = Some(act);
+                }
             } else {
                 // Multi-key `\cite{a,b,c}` hover: show up to 3 keys + `"+N more"` (`ED-13`).
                 let total = 1 + t.extra_keys.len();
@@ -742,8 +809,14 @@ pub fn card_in(
                     if idx > 0 {
                         ui.separator();
                     }
-                    if let Some(e) = look.cites.iter().find(|e| e.key == key) {
-                        render_cite_entry(ui, p, e, &head, &file_line);
+                    let found =
+                        look.cites.iter().find(|e| e.key == key).or_else(|| {
+                            look.cites.iter().find(|e| e.key.eq_ignore_ascii_case(key))
+                        });
+                    if let Some(e) = found {
+                        if let Some(act) = render_cite_entry(ui, p, e, &head_link, &file_line) {
+                            out.action = Some(act);
+                        }
                     } else {
                         head(ui, crate::icons::BOOK_OPEN, key.to_owned());
                         note(ui, "Not in any .bib file.".into());
@@ -760,9 +833,9 @@ pub fn card_in(
             let gpaths: &[String] = if graphic { graphicspaths } else { &[] };
             let Some(f) = resolve_file(&t.name, current_file, gpaths, &look.files, exts) else {
                 note(ui, format!("No file {} in the project.", t.name));
-                return None;
+                return out;
             };
-            head(
+            if head_link(
                 ui,
                 if graphic {
                     crate::icons::IMAGE
@@ -770,7 +843,10 @@ pub fn card_in(
                     crate::icons::FILE_TEXT
                 },
                 f.clone(),
-            );
+                "Open file",
+            ) {
+                out.action = Some(HoverAction::Open(f.clone()));
+            }
             if graphic {
                 if IMAGE_EXT.is_match(&f) {
                     image(ui, p, root, look.trusted, look.generation, &root.join(&f));
@@ -790,20 +866,26 @@ pub fn card_in(
             }
         }
     }
-    None
+    out
 }
 
 fn render_cite_entry(
     ui: &mut Ui,
     p: &Palette,
     e: &lemmata_bib::Entry,
-    head: &impl Fn(&mut Ui, crate::icons::Icon, String),
+    head_link: &impl Fn(&mut Ui, crate::icons::Icon, String, &str) -> bool,
     file_line: &impl Fn(&mut Ui, &str),
-) {
-    head(
+) -> Option<HoverAction> {
+    let header = if e.line > 0 {
+        format!("{} · {}:{}", e.key, e.file, e.line)
+    } else {
+        format!("{} · {}", e.key, e.file)
+    };
+    let clicked = head_link(
         ui,
         crate::icons::BOOK_OPEN,
-        format!("{} · {}", e.key, e.file),
+        header,
+        "Jump to bibliography entry",
     );
     ui.label(
         egui::RichText::new(if e.title.is_empty() { &e.key } else { &e.title })
@@ -822,6 +904,7 @@ fn render_cite_entry(
     if !e.kind.is_empty() {
         file_line(ui, &e.kind);
     }
+    clicked.then(|| HoverAction::Goto(e.file.clone(), (e.line as usize).max(1)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1281,6 +1364,132 @@ mod tests {
         assert_eq!(
             wait_preview(&ctx, proj.path(), false, 1, Path::new("chapters/leak.tex")),
             Preview::Failed
+        );
+    }
+
+    #[test]
+    fn wf1_clickable_hover_headers_emit_goto_and_open_actions() {
+        use egui_kittest::kittest::Queryable;
+
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::write(proj.path().join("chapters_intro.tex"), "\\section{Intro}\n").unwrap();
+        let look = Lookups {
+            labels: vec![lemmata_project::extras::Label {
+                label: "sec:intro".into(),
+                file: "chapters/intro.tex".into(),
+                line: 12,
+                context: "\\section{Intro}".into(),
+                env: "section".into(),
+                snippet: "Intro".into(),
+                graphic: String::new(),
+            }],
+            cites: vec![lemmata_bib::Entry {
+                key: "knuth1984".into(),
+                kind: "book".into(),
+                title: "The TeXbook".into(),
+                authors: "Knuth".into(),
+                names: "Knuth, Donald".into(),
+                year: "1984".into(),
+                file: "refs.bib".into(),
+                line: 27,
+            }],
+            files: vec![
+                "main.tex".into(),
+                "chapters/intro.tex".into(),
+                "figs/plot.pdf".into(),
+            ],
+            root: proj.path().to_path_buf(),
+            trusted: true,
+            ..Default::default()
+        };
+
+        // 1. Clicking a `\ref` hover header emits `HoverAction::Goto(file, line)`.
+        let target_ref = target_at("\\ref{sec:intro}", 6).unwrap();
+        let root_ref = proj.path().to_path_buf();
+        let mut h = crate::testing::cpu_harness_state(
+            [420.0, 220.0],
+            crate::theme::LIGHT,
+            move |ui, (look, got): &mut (Lookups, Option<HoverAction>)| {
+                let res = card_in(
+                    ui,
+                    &crate::theme::LIGHT,
+                    &target_ref,
+                    look,
+                    &root_ref,
+                    Some("main.tex"),
+                    &[],
+                );
+                if let Some(a) = res.action {
+                    *got = Some(a);
+                }
+            },
+            (look, None::<HoverAction>),
+        );
+        h.run_steps(2);
+        h.get_by_label("Section · chapters/intro.tex:12").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().1,
+            Some(HoverAction::Goto("chapters/intro.tex".into(), 12))
+        );
+
+        // 2. Clicking a `\cite` hover header emits `HoverAction::Goto(bib_file, entry.line)`.
+        let (look2, _) = h.into_state();
+        let target_cite = target_at("\\cite{knuth1984}", 7).unwrap();
+        let root_cite = proj.path().to_path_buf();
+        let mut h2 = crate::testing::cpu_harness_state(
+            [420.0, 220.0],
+            crate::theme::LIGHT,
+            move |ui, (look, got): &mut (Lookups, Option<HoverAction>)| {
+                let res = card_in(
+                    ui,
+                    &crate::theme::LIGHT,
+                    &target_cite,
+                    look,
+                    &root_cite,
+                    Some("main.tex"),
+                    &[],
+                );
+                if let Some(a) = res.action {
+                    *got = Some(a);
+                }
+            },
+            (look2, None::<HoverAction>),
+        );
+        h2.run_steps(2);
+        h2.get_by_label("knuth1984 · refs.bib:27").click();
+        h2.run_steps(2);
+        assert_eq!(h2.state().1, Some(HoverAction::Goto("refs.bib".into(), 27)));
+
+        // 3. Clicking an `\includegraphics` hover header emits `HoverAction::Open(file)`.
+        let (look3, _) = h2.into_state();
+        let target_img = target_at("\\includegraphics{figs/plot}", 20).unwrap();
+        let root_img = proj.path().to_path_buf();
+        let mut h3 = crate::testing::cpu_harness_state(
+            [420.0, 220.0],
+            crate::theme::LIGHT,
+            move |ui, (look, got): &mut (Lookups, Option<HoverAction>)| {
+                let res = card_in(
+                    ui,
+                    &crate::theme::LIGHT,
+                    &target_img,
+                    look,
+                    &root_img,
+                    Some("main.tex"),
+                    &[],
+                );
+                if let Some(a) = res.action {
+                    *got = Some(a);
+                }
+            },
+            (look3, None::<HoverAction>),
+        );
+        h3.run_steps(2);
+        h3.get_by_label("figs/plot.pdf").click();
+        h3.run_steps(2);
+        assert_eq!(
+            h3.state().1,
+            Some(HoverAction::Open("figs/plot.pdf".into()))
         );
     }
 }

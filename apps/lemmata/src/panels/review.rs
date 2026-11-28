@@ -735,6 +735,9 @@ impl Review {
                                     });
                             };
                         let quote = |ui: &mut Ui, q: &str| {
+                            if q.trim().is_empty() {
+                                return;
+                            }
                             let r = egui::Frame::NONE
                                 .inner_margin(Margin {
                                     left: 9,

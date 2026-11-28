@@ -313,11 +313,37 @@ pub fn is_text_path(path: &str) -> bool {
         "yml",
         "tikz",
         "latexmkrc",
+        "gitignore",
+        "gitattributes",
+        "editorconfig",
+        "chktexrc",
     ];
-    let name = path.rsplit('/').next().unwrap_or(path);
+    const EXTENSIONLESS_TEXT: &[&str] = &[
+        "makefile",
+        "gnumakefile",
+        "dockerfile",
+        "justfile",
+        "rakefile",
+        "gemfile",
+        "procfile",
+        "readme",
+        "license",
+        "licence",
+        "copying",
+        "authors",
+        "contributors",
+        "changelog",
+        "changes",
+        "news",
+        "notice",
+        "todo",
+        "notes",
+        "latexmkrc",
+    ];
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     match name.rfind('.') {
         Some(i) => EXT.contains(&name[i + 1..].to_lowercase().as_str()),
-        None => true,
+        None => EXTENSIONLESS_TEXT.contains(&name.to_ascii_lowercase().as_str()),
     }
 }
 
@@ -457,5 +483,21 @@ mod tests {
             try_reject(line, &[mk(3, 6, "DEF"), mk(0, 3, "ABC")]).unwrap(),
             "ABCDEF"
         );
+    }
+
+    #[test]
+    fn bug159_is_text_path_handles_windows_paths_and_rejects_extensionless_binaries() {
+        // Windows backslash paths with dots in parent directories must extract the basename.
+        assert!(is_text_path(r"dir.v2\Makefile"));
+        assert!(is_text_path(r"dir.v2\chapters\intro.TEX"));
+        assert!(!is_text_path(r"dir.v2\fig\plot.png"));
+        // Known extensionless text files and dotfiles are accepted.
+        assert!(is_text_path("README"));
+        assert!(is_text_path("LICENSE"));
+        assert!(is_text_path(".latexmkrc"));
+        // Arbitrary extensionless binaries are no longer misclassified as text.
+        assert!(!is_text_path("bin/compiled_tool"));
+        assert!(!is_text_path(r"build\a_binary"));
+        assert!(!is_text_path("pdflatex"));
     }
 }

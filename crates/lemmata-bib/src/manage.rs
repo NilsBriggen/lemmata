@@ -112,6 +112,7 @@ pub struct ManagedEntry {
     #[serde(flatten)]
     pub entry: Entry,
     /// 1-based line of the entry in `file`.
+    #[serde(skip_serializing)]
     pub line: usize,
     pub doi: String,
     /// All fields, by name.
@@ -261,8 +262,9 @@ pub(crate) fn parse_spans(src: &str) -> Vec<(Span, Option<biblatex::Entry>)> {
 
 /// The picker's entry for `span`; a blank one with the key and kind when it didn't parse.
 pub(crate) fn entry_of(span: &Span, parsed: &Option<biblatex::Entry>, file: &str) -> Entry {
+    let line = u32::try_from(span.line).unwrap_or(u32::MAX);
     let mut entry = match parsed {
-        Some(e) => make_entry(e, file),
+        Some(e) => make_entry(e, file, line),
         None => Entry {
             key: span.key.clone(),
             kind: span.kind.to_lowercase(),
@@ -271,6 +273,7 @@ pub(crate) fn entry_of(span: &Span, parsed: &Option<biblatex::Entry>, file: &str
             names: String::new(),
             year: String::new(),
             file: file.to_string(),
+            line,
         },
     };
     // The text's own spelling of the key, which is what \cite must match.

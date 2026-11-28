@@ -700,12 +700,459 @@ pub fn files_panel(
     false
 }
 
+/// Per-project transient UI state for the Outline sidebar (`WF-5`), stored in egui temp data so
+/// `OutlineMeta` refreshes on project analysis never wipe the active filter or Figs/Tables toggle.
+#[derive(Clone, Default)]
+struct OutlineUiState {
+    filter_open: bool,
+    filter: String,
+    focus_filter: bool,
+    show_floats: bool,
+    context: Option<OutlineContext>,
+}
+
+#[derive(Clone)]
+struct OutlineContext {
+    file: String,
+    line: usize,
+    label: Option<String>,
+    anchor: Rect,
+}
+
+/// A figure or table entry shown in the Outline when `"Figs/Tables"` is toggled on (`WF-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutlineFloat {
+    pub is_table: bool,
+    pub file: String,
+    pub line: u32,
+    pub caption: String,
+    pub label: Option<String>,
+}
+
+fn float_env_kind(env: &str) -> Option<bool> {
+    match env.trim_end_matches('*') {
+        "figure" | "subfigure" | "wrapfigure" | "sidewaysfigure" => Some(false),
+        "table" | "subtable" | "sidewaystable" | "longtable" => Some(true),
+        _ => None,
+    }
+}
+
+fn is_section_env(env: &str) -> bool {
+    matches!(
+        env.trim_end_matches('*'),
+        "part" | "chapter" | "section" | "subsection" | "subsubsection" | "paragraph"
+    )
+}
+
+/// Extracts braced argument of the first `\cmd*?[...]{...}` in `s` (handles balanced nested braces).
+fn extract_braced_arg(s: &str, cmd: &str) -> Option<String> {
+    if cmd.is_empty() {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find(cmd) {
+        let idx = search_from + rel;
+        let after_cmd = idx + cmd.len();
+        search_from = after_cmd;
+
+        if cmd.starts_with('\\') {
+            let backslashes = s[..idx].bytes().rev().take_while(|&b| b == b'\\').count();
+            if backslashes % 2 == 1 {
+                continue;
+            }
+        }
+
+        let mut rest = &s[after_cmd..];
+        // Require a command boundary so `\captionsetup` / `\labelformat` never collide with
+        // `\caption` / `\label`.
+        if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        rest = rest.trim_start();
+        // Skip optional `*` (e.g. `\caption*{...}`).
+        if let Some(after_star) = rest.strip_prefix('*') {
+            rest = after_star.trim_start();
+        }
+        // Skip optional `[...]` argument.
+        if rest.starts_with('[') {
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(e) = end else {
+                continue;
+            };
+            rest = rest[e..].trim_start();
+        }
+        if !rest.starts_with('{') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut start = None;
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '{' => {
+                    if depth == 0 {
+                        start = Some(i + 1);
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return start.map(|a| rest[a..i].to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Scans an already-open `.tex` editor buffer in memory (zero disk I/O) for `\begin{figure}` /
+/// `\begin{table}` floats, extracting their caption and label while respecting comments/verbatim.
+pub(crate) fn scan_tex_floats(file: &str, text: &str) -> Vec<OutlineFloat> {
+    use std::sync::LazyLock;
+    static ENV_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\\(begin|end)\s*\{([^}]*)\}").unwrap());
+
+    let mut scanner = lemmata_project::CodeScanner::default();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| scanner.mask_line(l).into_owned())
+        .collect();
+    let code = lines.join("\n");
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut at = 0usize;
+    for l in &lines {
+        starts.push(at);
+        at += l.len() + 1;
+    }
+    struct OpenFloat {
+        env: String,
+        is_table: bool,
+        line: u32,
+        body_from: usize,
+    }
+    let mut stack: Vec<OpenFloat> = Vec::new();
+    let mut out = Vec::new();
+    for m in ENV_RE.captures_iter(&code) {
+        let whole = m.get(0).unwrap();
+        let kind = &m[1];
+        let env = &m[2];
+        if kind == "begin" {
+            if let Some(is_table) = float_env_kind(env) {
+                let line = starts.partition_point(|&s| s <= whole.start()) as u32;
+                stack.push(OpenFloat {
+                    env: env.to_owned(),
+                    is_table,
+                    line: line.max(1),
+                    body_from: whole.end(),
+                });
+            }
+        } else if let Some(pos) = stack.iter().rposition(|o| o.env == env) {
+            let open = stack.remove(pos);
+            let body = &code[open.body_from..whole.start()];
+            let caption = extract_braced_arg(body, "\\caption")
+                .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let label = extract_braced_arg(body, "\\label")
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty());
+            out.push(OutlineFloat {
+                is_table: open.is_table,
+                file: file.to_owned(),
+                line: open.line,
+                caption,
+                label,
+            });
+        }
+    }
+    for open in stack {
+        let body = &code[open.body_from..];
+        let caption = extract_braced_arg(body, "\\caption")
+            .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let label = extract_braced_arg(body, "\\label")
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty());
+        out.push(OutlineFloat {
+            is_table: open.is_table,
+            file: file.to_owned(),
+            line: open.line,
+            caption,
+            label,
+        });
+    }
+    out.sort_by_key(|f| f.line);
+    out
+}
+
+/// Attaches figures and tables to headings in `\input` document order via `headings` (`WF-5`).
+/// Returns `(before_heading, after_heading, top_level)` where `before_heading[i]` holds floats
+/// appearing before the first heading in `headings[i].file`, `after_heading[i]` holds floats
+/// under heading `i`, and `top_level` holds `main_file` floats when `headings` is empty.
+pub(crate) fn attach_floats_in_document_order(
+    headings: &[lemmata_project::Heading],
+    floats: &[OutlineFloat],
+    main_file: &str,
+) -> (
+    Vec<Vec<OutlineFloat>>,
+    Vec<Vec<OutlineFloat>>,
+    Vec<OutlineFloat>,
+) {
+    let n = headings.len();
+    let mut before_heading = vec![Vec::new(); n];
+    let mut after_heading = vec![Vec::new(); n];
+    let mut top_level = Vec::new();
+    let mut first_in_file: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (i, h) in headings.iter().enumerate() {
+        first_in_file.entry(&h.file).or_insert(i);
+    }
+    for f in floats {
+        if let Some(idx) = headings
+            .iter()
+            .enumerate()
+            .rfind(|(_, h)| h.file == f.file && h.line <= f.line)
+            .map(|(i, _)| i)
+        {
+            after_heading[idx].push(f.clone());
+        } else if let Some(&first_idx) = first_in_file.get(f.file.as_str()) {
+            before_heading[first_idx].push(f.clone());
+        } else if headings.is_empty() && f.file == main_file {
+            top_level.push(f.clone());
+        }
+    }
+    let sort_bucket = |bucket: &mut Vec<OutlineFloat>| {
+        bucket.sort_by(|a, b| {
+            a.line
+                .cmp(&b.line)
+                .then_with(|| a.is_table.cmp(&b.is_table))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+    };
+    for b in &mut before_heading {
+        sort_bucket(b);
+    }
+    for b in &mut after_heading {
+        sort_bucket(b);
+    }
+    sort_bucket(&mut top_level);
+    (before_heading, after_heading, top_level)
+}
+
+fn float_matches_query(f: &OutlineFloat, q_lower: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    f.caption.to_lowercase().contains(q_lower)
+        || f.label
+            .as_deref()
+            .is_some_and(|l| l.to_lowercase().contains(q_lower))
+        || (if f.is_table { "table" } else { "figure" }).contains(q_lower)
+}
+
+/// Filters outline headings by `query`, preserving all ancestor headings of any matched heading
+/// or attached figure/table (`WF-5`). Returns `(visible, direct_match)` parallel to `headings`.
+pub(crate) fn filter_outline_with_floats(
+    headings: &[lemmata_project::Heading],
+    before_floats: &[Vec<OutlineFloat>],
+    after_floats: &[Vec<OutlineFloat>],
+    query: &str,
+    show_floats: bool,
+) -> (Vec<bool>, Vec<bool>) {
+    let n = headings.len();
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return (vec![true; n], vec![true; n]);
+    }
+    let mut visible = vec![false; n];
+    let mut direct = vec![false; n];
+    let mut ancestors: Vec<(u8, usize)> = Vec::new();
+    for (i, h) in headings.iter().enumerate() {
+        while ancestors.last().is_some_and(|&(lvl, _)| lvl >= h.level) {
+            ancestors.pop();
+        }
+        let heading_hit = h.title.to_lowercase().contains(&q);
+        let float_hit = show_floats
+            && (before_floats
+                .get(i)
+                .is_some_and(|v| v.iter().any(|f| float_matches_query(f, &q)))
+                || after_floats
+                    .get(i)
+                    .is_some_and(|v| v.iter().any(|f| float_matches_query(f, &q))));
+        if heading_hit {
+            direct[i] = true;
+        }
+        if heading_hit || float_hit {
+            visible[i] = true;
+            for &(_, anc_idx) in &ancestors {
+                visible[anc_idx] = true;
+            }
+        }
+        ancestors.push((h.level, i));
+    }
+    (visible, direct)
+}
+
+/// Collects project figures/tables strictly in memory: cached per-version scan of open `.tex`
+/// editors combined with `ws.lookups.labels` for closed files (zero UI-thread disk I/O).
+fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFloat> {
+    let mut floats = Vec::new();
+    let mut open_tex: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (path, ed) in &ws.editors {
+        if !tree::is_tex(path) {
+            continue;
+        }
+        open_tex.insert(path.as_str());
+        let cache_id = egui::Id::unique(("outline-editor-floats", ws.project, path));
+        let cached: Option<(u64, Vec<OutlineFloat>)> = ctx.data(|d| d.get_temp(cache_id));
+        let list = match cached {
+            Some((v, list)) if v == ed.doc.version => list,
+            _ => {
+                let scanned = scan_tex_floats(path, &ed.doc.text());
+                ctx.data_mut(|d| d.insert_temp(cache_id, (ed.doc.version, scanned.clone())));
+                scanned
+            }
+        };
+        floats.extend(list);
+    }
+    for l in &ws.lookups.labels {
+        if open_tex.contains(l.file.as_str()) {
+            continue;
+        }
+        let Some(is_table) = float_env_kind(&l.env) else {
+            continue;
+        };
+        floats.push(OutlineFloat {
+            is_table,
+            file: l.file.clone(),
+            line: l.line.max(1),
+            caption: l.snippet.clone(),
+            label: (!l.label.is_empty()).then(|| l.label.clone()),
+        });
+    }
+    floats
+}
+
+/// Finds the `\label{...}` attached to heading `idx` purely in memory (open editor buffer or
+/// `ws.lookups.labels`), for *Copy `\ref{...}`* in the outline row context menu (`WF-5`).
+fn heading_label(ws: &Workspace, idx: usize) -> Option<String> {
+    let h = ws.headings.get(idx)?;
+    let next_line = ws.headings[idx + 1..]
+        .iter()
+        .find(|other| other.file == h.file)
+        .map_or(u32::MAX, |other| other.line);
+    if let Some(ed) = ws.editors.get(&h.file) {
+        let start = (h.line as usize).saturating_sub(1);
+        let max_line = ((h.line.saturating_add(3)).min(next_line.saturating_sub(1)) as usize)
+            .min(ed.doc.line_count());
+        for ln in start..max_line {
+            let raw = ed.doc.line(ln);
+            let live = match cmd::comment_start(&raw) {
+                Some(ci) => raw.chars().take(ci).collect::<String>(),
+                None => raw,
+            };
+            if let Some(lbl) = extract_braced_arg(&live, "\\label") {
+                let lbl = lbl.trim();
+                if !lbl.is_empty() {
+                    return Some(lbl.to_owned());
+                }
+            }
+        }
+        return None;
+    }
+    ws.lookups
+        .labels
+        .iter()
+        .find(|l| {
+            l.file == h.file
+                && l.line >= h.line
+                && l.line <= h.line.saturating_add(3)
+                && l.line < next_line
+                && (l.env.is_empty() || is_section_env(&l.env))
+        })
+        .map(|l| l.label.clone())
+}
+
 pub fn outline_panel(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Backend) {
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0, p.app);
+    let state_id = egui::Id::unique(("outline-ui-state", ws.project));
+    let mut state: OutlineUiState = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
+    if ws.menu.is_some() {
+        state.context = None;
+    }
     let words = ws.total_words;
     let rest = super::panels::side_head(ui, p, "Outline", |ui| {
-        if words > 0 {
+        // Right-to-left: search toggle button, Figs/Tables toggle pill, optional word count.
+        let filter_active = state.filter_open || !state.filter.trim().is_empty();
+        let fbtn = Button::icon(icons::SEARCH, "Filter outline")
+            .kind(Kind::Ghost)
+            .size(Size::Sm)
+            .icon_size(13.0)
+            .on(filter_active)
+            .show_icon(ui, p)
+            .on_hover_text("Filter outline headings");
+        if fbtn.clicked() {
+            state.filter_open = !state.filter_open;
+            if state.filter_open {
+                state.focus_filter = true;
+            } else {
+                state.filter.clear();
+            }
+        }
+        let ft_on = state.show_floats;
+        let ft_g = ui.painter().layout_no_wrap(
+            "Figs/Tables".into(),
+            FontId::new(11.0, theme::font::sans_500()),
+            if ft_on { p.accent_text } else { p.muted },
+        );
+        let (ft_r, ft_resp) =
+            ui.allocate_exact_size(vec2(ft_g.size().x + 12.0, 20.0), Sense::click());
+        ft_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, ft_on, "Figs/Tables")
+        });
+        ui.painter().rect(
+            ft_r,
+            CornerRadius::same(theme::R_SM),
+            if ft_on {
+                p.accent_soft
+            } else if ft_resp.hovered() {
+                p.surface_3
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, if ft_on { p.accent } else { p.border }),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            ft_r.center() - ft_g.size() / 2.0,
+            ft_g,
+            if ft_on { p.accent_text } else { p.muted },
+        );
+        if ft_resp
+            .on_hover_text("Show figures and tables in document order")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            state.show_floats = !state.show_floats;
+        }
+        if words > 0 && ui.available_width() > 96.0 {
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!("{}w", super::sheets::group_digits(words)))
                     .font(FontId::monospace(11.0))
@@ -713,14 +1160,72 @@ pub fn outline_panel(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Bac
             );
         }
     });
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rest));
+    let list_top = if state.filter_open {
+        let bar = Rect::from_min_max(
+            pos2(rest.left() + 8.0, rest.top() + 2.0),
+            pos2(rest.right() - 8.0, rest.top() + 34.0),
+        );
+        let mut fc = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+        let r = widgets::text_input(&mut fc, p, &mut state.filter, "Filter outline…", false);
+        ui.ctx()
+            .accesskit_node_builder(r.id, |n| n.set_label("Filter outline headings"));
+        if std::mem::take(&mut state.focus_filter) {
+            r.request_focus();
+        }
+        if r.has_focus()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            state.filter.clear();
+            state.filter_open = false;
+        }
+        bar.bottom() + 4.0
+    } else {
+        rest.top()
+    };
+    let list_rect = Rect::from_min_max(pos2(rest.left(), list_top), rest.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
     egui::ScrollArea::vertical()
         .id_salt("outline")
         .auto_shrink(false)
         .show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            outline_rows(ui, p, ws, backend);
+            outline_rows(ui, p, ws, backend, &mut state);
         });
+    if let Some(ctx_menu) = state.context.clone() {
+        let copy_title = ctx_menu
+            .label
+            .as_ref()
+            .map(|l| format!("Copy \\ref{{{l}}}"));
+        let mut items = vec![
+            MenuItem::new(icons::FILE_CODE, "Jump to source"),
+            MenuItem::new(icons::LOCATE, "Show in PDF"),
+        ];
+        if let Some(ct) = &copy_title {
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::new(icons::COPY, ct));
+        }
+        let id = egui::Id::unique(("outline-row-menu", ws.project));
+        match widgets::drop_menu(ui.ctx(), p, id, ctx_menu.anchor, false, &items) {
+            MenuResult::Open => {}
+            MenuResult::Closed => state.context = None,
+            MenuResult::Clicked(i) => {
+                state.context = None;
+                match i {
+                    0 => ws.goto(backend, &ctx_menu.file, ctx_menu.line),
+                    1 => ws.show_in_pdf_at(backend, &ctx_menu.file, ctx_menu.line),
+                    3 => {
+                        if let Some(lbl) = &ctx_menu.label {
+                            let text = format!("\\ref{{{lbl}}}");
+                            ui.ctx().copy_text(text.clone());
+                            ws.notice(format!("Copied {text}"), Tone::Ok);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
 }
 
 fn kind_icon(k: tree::Kind, p: &Palette) -> (Icon, Color32) {
@@ -1194,8 +1699,97 @@ pub(crate) fn tab_display_names(tabs: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn outline_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Backend) {
-    if ws.headings.is_empty() {
+#[allow(clippy::too_many_arguments)]
+fn draw_outline_float_row(
+    ui: &mut Ui,
+    p: &Palette,
+    w: f32,
+    indent: f32,
+    f: &OutlineFloat,
+    row_id: egui::Id,
+    jump: &mut Option<(String, usize)>,
+    ctx_menu: &mut Option<OutlineContext>,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let row_pill = rect.shrink2(vec2(6.0, 0.0));
+    let entry = Rect::from_min_max(pos2(rect.left() + indent, rect.top()), rect.max);
+    let r = ui.interact(entry, row_id, Sense::click());
+    let prefix = if f.is_table { "Tab" } else { "Fig" };
+    let text = if !f.caption.is_empty() {
+        format!("{prefix}: {}", f.caption)
+    } else if let Some(lbl) = &f.label {
+        format!("{prefix}: {lbl}")
+    } else if f.is_table {
+        "Table (untitled)".to_owned()
+    } else {
+        "Figure (untitled)".to_owned()
+    };
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+    if r.hovered() {
+        ui.painter()
+            .rect_filled(row_pill, CornerRadius::same(6), p.surface_3);
+    }
+    let ico = if f.is_table {
+        icons::TABLE
+    } else {
+        icons::IMAGE
+    };
+    let ico_rect = Rect::from_min_size(
+        pos2(entry.left() + 2.0, entry.center().y - 6.0),
+        Vec2::splat(12.0),
+    );
+    icons::paint(ui.painter(), ico_rect, ico, p.faint);
+    let tx = ico_rect.right() + 5.0;
+    let ink = if r.hovered() { p.ink_2 } else { p.muted };
+    let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::proportional(11.5), ink);
+    job.wrap.max_width = (row_pill.right() - tx - 8.0).max(16.0);
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let g = ui.fonts_mut(|fo| fo.layout_job(job));
+    ui.painter()
+        .galley(pos2(tx, entry.center().y - g.size().y / 2.0), g, ink);
+    let tip = match &f.label {
+        Some(lbl) => format!("{}:{} · \\label{{{lbl}}}", f.file, f.line),
+        None => format!("{}:{}", f.file, f.line),
+    };
+    let r = r
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if r.clicked() {
+        *jump = Some((f.file.clone(), (f.line as usize).max(1)));
+    }
+    if r.secondary_clicked() {
+        let at = r.interact_pointer_pos().unwrap_or(rect.left_bottom());
+        *ctx_menu = Some(OutlineContext {
+            file: f.file.clone(),
+            line: (f.line as usize).max(1),
+            label: f.label.clone(),
+            anchor: Rect::from_min_size(at, Vec2::ZERO),
+        });
+    }
+}
+
+fn outline_rows(
+    ui: &mut Ui,
+    p: &Palette,
+    ws: &mut Workspace,
+    backend: &Backend,
+    state: &mut OutlineUiState,
+) {
+    let floats = if state.show_floats {
+        collect_outline_floats(ui.ctx(), ws)
+    } else {
+        Vec::new()
+    };
+    let (before_floats, after_floats, top_level_floats) = if state.show_floats {
+        attach_floats_in_document_order(&ws.headings, &floats, &ws.info.main)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    if ws.headings.is_empty() && top_level_floats.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.label(
@@ -1209,6 +1803,15 @@ fn outline_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Backend)
     if ws.outline_meta.totals.len() != ws.headings.len() {
         ws.outline_meta = OutlineMeta::from_headings(&ws.headings);
     }
+    let filtering = !state.filter.trim().is_empty();
+    let q_lower = state.filter.trim().to_lowercase();
+    let (visible, direct) = filter_outline_with_floats(
+        &ws.headings,
+        &before_floats,
+        &after_floats,
+        &state.filter,
+        state.show_floats,
+    );
     let min_level = ws.outline_meta.min_level;
     let totals = &ws.outline_meta.totals;
     let keys = &ws.outline_meta.keys;
@@ -1219,112 +1822,202 @@ fn outline_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Backend)
     let mut hide_below: Option<u8> = None;
     let mut jump = None;
     let mut fold = None;
-    for (i, h) in ws.headings.iter().enumerate() {
-        if let Some(l) = hide_below {
-            if h.level > l {
-                continue;
-            }
-            hide_below = None;
-        }
-        let folded = ws.outline_folded.contains(&keys[i]);
-        if folded && has_children(i) {
-            hide_below = Some(h.level);
-        }
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 27.0), Sense::hover());
-        if !ui.is_rect_visible(rect) {
+    let mut ctx_menu: Option<OutlineContext> = None;
+    let mut shown_any = false;
+    for (fi, f) in top_level_floats.iter().enumerate() {
+        if filtering && !float_matches_query(f, &q_lower) {
             continue;
         }
-        let row_pill = rect.shrink2(vec2(6.0, 0.0));
-        let indent = 10.0 + (h.level.saturating_sub(min_level)) as f32 * 13.0;
-        let twist = Rect::from_min_size(pos2(rect.left() + indent, rect.top()), vec2(14.0, 27.0));
-        let entry = Rect::from_min_max(pos2(twist.right(), rect.top()), rect.max);
-        let er = ui.interact(entry, ui.make_persistent_id(("heading", i)), Sense::click());
-        let title = if h.title.is_empty() {
-            "(untitled)".to_owned()
-        } else {
-            h.title.clone()
-        };
-        er.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
-        let on = current == Some(i);
-        if on {
-            ui.painter()
-                .rect_filled(row_pill, CornerRadius::same(6), p.rail_active);
-        } else if er.hovered() {
-            ui.painter()
-                .rect_filled(row_pill, CornerRadius::same(6), p.surface_3);
-        }
-        if has_children(i) {
-            let tr = ui.interact(twist, ui.make_persistent_id(("twist", i)), Sense::click());
-            tr.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Button,
-                    true,
-                    if folded { "Expand" } else { "Collapse" },
-                )
-            });
-            let g = ui
-                .painter()
-                .layout_no_wrap("▾".into(), FontId::proportional(11.0), p.faint);
-            let center = twist.center();
-            let rot = if folded {
-                -std::f32::consts::FRAC_PI_2
-            } else {
-                0.0
-            };
-            ui.painter().add(
-                egui::epaint::TextShape::new(center - g.size() / 2.0, g, p.faint)
-                    .with_angle_and_anchor(rot, Align2::CENTER_CENTER),
-            );
-            if tr.clicked() {
-                fold = Some(keys[i].clone());
+        shown_any = true;
+        draw_outline_float_row(
+            ui,
+            p,
+            w,
+            14.0,
+            f,
+            ui.make_persistent_id(("outline-top-float", fi)),
+            &mut jump,
+            &mut ctx_menu,
+        );
+    }
+    for (i, h) in ws.headings.iter().enumerate() {
+        if !filtering {
+            if let Some(l) = hide_below {
+                if h.level > l {
+                    continue;
+                }
+                hide_below = None;
+            }
+            let folded = ws.outline_folded.contains(&keys[i]);
+            if folded && has_children(i) {
+                hide_below = Some(h.level);
             }
         }
-        let ink = if on {
-            p.ink
-        } else if er.hovered() || h.level == min_level {
-            p.ink_2
-        } else {
-            p.muted
-        };
-        let n = format!("{}w", totals[i]);
-        let ng = ui
-            .painter()
-            .layout_no_wrap(n, FontId::monospace(10.5), p.faint);
-        let nx = row_pill.right() - 8.0 - ng.size().x;
-        ui.painter()
-            .galley(pos2(nx, entry.center().y - ng.size().y / 2.0), ng, p.faint);
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            title,
-            FontId::new(
-                12.5,
-                if on || h.level == min_level {
-                    theme::font::sans_500()
-                } else {
-                    egui::FontFamily::Proportional
-                },
-            ),
-            ink,
-        );
-        job.wrap.max_width = (nx - entry.left() - 4.0 - 8.0).max(16.0);
-        job.wrap.max_rows = 1;
-        job.wrap.overflow_character = Some('…');
-        let tg = ui.fonts_mut(|f| f.layout_job(job));
-        ui.painter().galley(
-            pos2(entry.left() + 4.0, entry.center().y - tg.size().y / 2.0),
-            tg,
-            ink,
-        );
-        let er = er
-            .on_hover_text(format!("{}:{} · {} words", h.file, h.line, totals[i]))
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if er.clicked() {
-            jump = Some((h.file.clone(), h.line as usize));
+        if !visible[i] {
+            continue;
         }
+        shown_any = true;
+        let indent = 10.0 + (h.level.saturating_sub(min_level)) as f32 * 13.0;
+        if state.show_floats
+            && let Some(bf) = before_floats.get(i)
+        {
+            for (fi, f) in bf.iter().enumerate() {
+                if filtering && !float_matches_query(f, &q_lower) {
+                    continue;
+                }
+                draw_outline_float_row(
+                    ui,
+                    p,
+                    w,
+                    indent + 14.0,
+                    f,
+                    ui.make_persistent_id(("outline-before-float", i, fi)),
+                    &mut jump,
+                    &mut ctx_menu,
+                );
+            }
+        }
+        let folded = !filtering && ws.outline_folded.contains(&keys[i]);
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 27.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let row_pill = rect.shrink2(vec2(6.0, 0.0));
+            let twist =
+                Rect::from_min_size(pos2(rect.left() + indent, rect.top()), vec2(14.0, 27.0));
+            let entry = Rect::from_min_max(pos2(twist.right(), rect.top()), rect.max);
+            let er = ui.interact(entry, ui.make_persistent_id(("heading", i)), Sense::click());
+            let title = if h.title.is_empty() {
+                "(untitled)".to_owned()
+            } else {
+                h.title.clone()
+            };
+            er.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
+            let on = current == Some(i);
+            if on {
+                ui.painter()
+                    .rect_filled(row_pill, CornerRadius::same(6), p.rail_active);
+            } else if er.hovered() {
+                ui.painter()
+                    .rect_filled(row_pill, CornerRadius::same(6), p.surface_3);
+            }
+            if has_children(i) && !filtering {
+                let tr = ui.interact(twist, ui.make_persistent_id(("twist", i)), Sense::click());
+                tr.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        if folded { "Expand" } else { "Collapse" },
+                    )
+                });
+                let g =
+                    ui.painter()
+                        .layout_no_wrap("▾".into(), FontId::proportional(11.0), p.faint);
+                let center = twist.center();
+                let rot = if folded {
+                    -std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                };
+                ui.painter().add(
+                    egui::epaint::TextShape::new(center - g.size() / 2.0, g, p.faint)
+                        .with_angle_and_anchor(rot, Align2::CENTER_CENTER),
+                );
+                if tr.clicked() {
+                    fold = Some(keys[i].clone());
+                }
+            }
+            let ancestor_only = filtering && !direct[i];
+            let ink = if on {
+                p.ink
+            } else if ancestor_only {
+                p.faint
+            } else if er.hovered() || h.level == min_level {
+                p.ink_2
+            } else {
+                p.muted
+            };
+            let n = format!("{}w", totals[i]);
+            let ng = ui
+                .painter()
+                .layout_no_wrap(n, FontId::monospace(10.5), p.faint);
+            let nx = row_pill.right() - 8.0 - ng.size().x;
+            ui.painter()
+                .galley(pos2(nx, entry.center().y - ng.size().y / 2.0), ng, p.faint);
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                title,
+                FontId::new(
+                    12.5,
+                    if (on || h.level == min_level) && !ancestor_only {
+                        theme::font::sans_500()
+                    } else {
+                        egui::FontFamily::Proportional
+                    },
+                ),
+                ink,
+            );
+            job.wrap.max_width = (nx - entry.left() - 4.0 - 8.0).max(16.0);
+            job.wrap.max_rows = 1;
+            job.wrap.overflow_character = Some('…');
+            let tg = ui.fonts_mut(|f| f.layout_job(job));
+            ui.painter().galley(
+                pos2(entry.left() + 4.0, entry.center().y - tg.size().y / 2.0),
+                tg,
+                ink,
+            );
+            let er = er
+                .on_hover_text(format!("{}:{} · {} words", h.file, h.line, totals[i]))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if er.clicked() {
+                jump = Some((h.file.clone(), (h.line as usize).max(1)));
+            }
+            if er.secondary_clicked() {
+                let at = er.interact_pointer_pos().unwrap_or(rect.left_bottom());
+                ctx_menu = Some(OutlineContext {
+                    file: h.file.clone(),
+                    line: (h.line as usize).max(1),
+                    label: heading_label(ws, i),
+                    anchor: Rect::from_min_size(at, Vec2::ZERO),
+                });
+            }
+        }
+        if state.show_floats
+            && !folded
+            && let Some(af) = after_floats.get(i)
+        {
+            for (fi, f) in af.iter().enumerate() {
+                if filtering && !direct[i] && !float_matches_query(f, &q_lower) {
+                    continue;
+                }
+                draw_outline_float_row(
+                    ui,
+                    p,
+                    w,
+                    indent + 24.0,
+                    f,
+                    ui.make_persistent_id(("outline-after-float", i, fi)),
+                    &mut jump,
+                    &mut ctx_menu,
+                );
+            }
+        }
+    }
+    if filtering && !shown_any {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("No outline items match.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        });
     }
     if let Some(k) = fold
         && !ws.outline_folded.remove(&k)
     {
         ws.outline_folded.insert(k);
+    }
+    if let Some(c) = ctx_menu {
+        ws.menu = None;
+        state.context = Some(c);
     }
     if let Some((file, line)) = jump {
         ws.goto(backend, &file, line);
@@ -1952,6 +2645,112 @@ fn wrap_with(d: &mut crate::editor::buffer::Doc, open: &str, close: &str) {
 
 // ── Status bar ─────────────────────────────────────────────────────────────
 
+/// Compact clickable chip for `< 340 px` status bars so Tier 1 active exceptions (`OV-8`
+/// chapters, `Restricted`) survive narrow widths without clipping or overlapping.
+#[allow(clippy::too_many_arguments)]
+fn status_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Option<Icon>,
+    text: &str,
+    a11y_label: &str,
+    tone: ChipTone,
+    compact: bool,
+) -> egui::Response {
+    if !compact {
+        return widgets::chip_button(ui, p, icon, text, a11y_label, tone);
+    }
+    let (bg, fg) = tone.soft_colors(p);
+    let g = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(10.5, theme::font::sans_600()),
+        fg,
+    );
+    let icon_w = if icon.is_some() { 11.0 + 3.0 } else { 0.0 };
+    let pad = 5.0;
+    let width = (pad * 2.0 + icon_w + g.size().x).max(20.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, a11y_label));
+    if ui.is_rect_visible(rect) {
+        let fill = if r.hovered() {
+            bg.lerp_to_gamma(fg, 0.08)
+        } else {
+            bg
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        let mut x = rect.left() + pad;
+        if let Some(ico) = icon {
+            icons::paint(
+                ui.painter(),
+                Rect::from_min_size(pos2(x, rect.center().y - 5.5), Vec2::splat(11.0)),
+                ico,
+                fg,
+            );
+            x += 14.0;
+        }
+        ui.painter()
+            .galley(pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
+        widgets::focus_ring(ui, &r, rect, p, 6);
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Clickable `WF-5` current-heading breadcrumb pill (`§ <title>`), strictly capped at `<= 160 px`.
+fn heading_breadcrumb(ui: &mut Ui, p: &Palette, title: &str, max_w: f32, tip: &str) -> StatusLink {
+    let display_title = if title.is_empty() {
+        "(untitled)"
+    } else {
+        title
+    };
+    let text = format!("§ {display_title}");
+    let cap = max_w.clamp(40.0, 160.0);
+    let pad_x = 6.0;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text,
+        FontId::new(11.5, theme::font::sans_500()),
+        p.muted,
+    );
+    job.wrap.max_width = (cap - pad_x * 2.0).max(16.0);
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    let w = (g.size().x + pad_x * 2.0).min(cap);
+    let (rect, r) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    let a11y = format!("Current section: {display_title}");
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+    let keyboard = r.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+    if r.hovered() || r.has_focus() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::R_SM), p.surface_3);
+    }
+    let ink = if r.hovered() || r.has_focus() {
+        p.ink
+    } else {
+        p.muted
+    };
+    ui.painter().with_clip_rect(rect).galley(
+        pos2(rect.left() + pad_x, rect.center().y - g.size().y / 2.0),
+        g,
+        ink,
+    );
+    widgets::focus_ring(ui, &r, rect, p, theme::R_SM);
+    StatusLink(
+        r.on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand),
+        keyboard,
+    )
+}
+
+/// Exception-prioritized 4-tier status bar (Contract 7 / `WF-5`):
+/// - Tier 1 (Active Exceptions — ALWAYS survive even `< 340 px`): Errors, Restricted, Draft,
+///   `OV-8` amber `N/M chapters` pill, failed save.
+/// - Tier 2 (Core context): `Ln/Col`, save state, word count (`>= 340 px`).
+/// - Tier 3 (Contextual breadcrumb — `>= 580 px` or Focus Mode `F11`): clickable `§ heading`
+///   capped at `<= 160 px`.
+/// - Tier 4 (Secondary indicators — hidden progressively at narrow widths): Compiler (`>= 340 px`),
+///   spell language / grammar / Old TeX Live / LSP (`>= 430 px`).
+///
 /// True when a setting changed.
 pub fn status_bar(
     ui: &mut Ui,
@@ -1974,19 +2773,85 @@ pub fn status_bar(
     );
     ui.painter()
         .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, p.border));
+    let bar_w = rect.width();
+    let tight = bar_w < 340.0;
+    let show_secondary_wide = bar_w >= 430.0;
+    let show_breadcrumb = bar_w >= 580.0 || ws.focus_mode;
+    let pad_x = if tight { 6.0 } else { 12.0 };
+    let gap = if tight { 6.0 } else { 14.0 };
     let mut c = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(12.0, 0.0)))
+            .max_rect(rect.shrink2(vec2(pad_x, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let tight = rect.width() < 340.0;
-    let medium = rect.width() < 430.0;
-    c.spacing_mut().item_spacing.x = if tight { 10.0 } else { 14.0 };
-    let small = |t: String, color: Color32| egui::RichText::new(t).size(11.5).color(color);
+    c.spacing_mut().item_spacing.x = gap;
+    let small = |t: String, color: Color32| {
+        egui::RichText::new(t)
+            .size(if tight { 10.5 } else { 11.5 })
+            .color(color)
+    };
     let is_editor = ws
         .active
         .as_deref()
         .is_some_and(|a| ws.editors.contains_key(a));
+
+    // Precompute right-side Tier 1 Active Exceptions so they are always reserved and never
+    // displaced by Tier 2/3/4 indicators.
+    let chapters = ws.main_included_chapters();
+    let has_chapters_pill = !ws.info.config.include_only.is_empty() && !chapters.is_empty();
+    let chapters_text = if has_chapters_pill {
+        format!(
+            "{}/{} chapters",
+            ws.info.config.include_only.len(),
+            chapters.len()
+        )
+    } else {
+        String::new()
+    };
+    let live_inc = has_chapters_pill && ws.main_has_live_includeonly();
+    let has_restricted = !ws.trusted;
+    let has_draft = ws.info.config.draft;
+    let draft_text = if tight { "Draft" } else { "Draft mode" };
+    let mut tier1_right_w = 0.0f32;
+    let chip_est = |ui: &Ui, text: &str, has_icon: bool| -> f32 {
+        let sz = if tight { 10.5 } else { 12.5 };
+        let pad = if tight { 10.0 } else { 20.0 };
+        let ico = if has_icon {
+            if tight { 14.0 } else { 19.0 }
+        } else {
+            0.0
+        };
+        ui.painter()
+            .layout_no_wrap(
+                text.to_owned(),
+                FontId::new(sz, theme::font::sans_600()),
+                p.ink,
+            )
+            .size()
+            .x
+            + pad
+            + ico
+    };
+    if has_restricted {
+        tier1_right_w += chip_est(&c, "Restricted", false) + gap;
+    }
+    if has_chapters_pill {
+        tier1_right_w += chip_est(&c, &chapters_text, live_inc) + gap;
+    }
+    if has_draft {
+        tier1_right_w += c
+            .painter()
+            .layout_no_wrap(
+                draft_text.to_owned(),
+                FontId::proportional(if tight { 11.0 } else { 12.0 }),
+                p.warn,
+            )
+            .size()
+            .x
+            + gap;
+    }
+
+    // Tier 2 (Left): Core cursor / file context + Save state.
     if is_editor {
         let line = if ws.cursor.0.is_empty() {
             1
@@ -2001,38 +2866,49 @@ pub fn status_bar(
         }
         if let Some(a) = ws.active.clone() {
             let failed = ws.buffers.failed.contains(&a);
-            let text = if failed {
-                "Not saved"
-            } else if ws.buffers.is_dirty(&a) {
-                "Unsaved"
-            } else {
-                "Saved"
-            };
-            let rt = if failed {
-                small(text.into(), p.error).font(FontId::new(11.5, theme::font::sans_600()))
-            } else {
-                small(text.into(), p.faint)
-            };
-            c.label(rt);
+            if failed {
+                // Failed save is an active exception (Tier 1): always visible.
+                c.label(
+                    small("Not saved".into(), p.error)
+                        .font(FontId::new(11.5, theme::font::sans_600())),
+                );
+            } else if !tight {
+                let text = if ws.buffers.is_dirty(&a) {
+                    "Unsaved"
+                } else {
+                    "Saved"
+                };
+                c.label(small(text.into(), p.faint));
+            }
         }
     } else if let Some(a) = ws.active.as_deref() {
         c.label(small(tree::base_name(a).to_owned(), p.muted));
     }
+
+    // Tier 1 (Left): Active build errors / warnings ALWAYS survive even `< 340 px`.
     let errors = ws.build.errors();
     let warnings = ws.build.warnings();
-    if !tight && (errors > 0 || warnings > 0) {
+    if errors > 0 || warnings > 0 {
         let mut parts = Vec::new();
         if errors > 0 {
-            parts.push(format!(
-                "{errors} error{}",
-                if errors == 1 { "" } else { "s" }
-            ));
+            if tight {
+                parts.push(format!("{errors} err"));
+            } else {
+                parts.push(format!(
+                    "{errors} error{}",
+                    if errors == 1 { "" } else { "s" }
+                ));
+            }
         }
-        if warnings > 0 {
-            parts.push(format!(
-                "{warnings} warning{}",
-                if warnings == 1 { "" } else { "s" }
-            ));
+        if warnings > 0 && (!tight || errors == 0) {
+            if tight {
+                parts.push(format!("{warnings} warn"));
+            } else {
+                parts.push(format!(
+                    "{warnings} warning{}",
+                    if warnings == 1 { "" } else { "s" }
+                ));
+            }
         }
         let col = if errors > 0 { p.error } else { p.warn };
         if status_link(&mut c, parts.join(" · "), col, "Show problems", errors > 0).clicked()
@@ -2040,11 +2916,14 @@ pub fn status_bar(
         {
             changed = true;
         }
-    } else if !tight
-        && ws.build.failed()
+    } else if ws.build.failed()
         && status_link(
             &mut c,
-            "Build failed".into(),
+            if tight {
+                "Failed".into()
+            } else {
+                "Build failed".into()
+            },
             p.error,
             "Show problems",
             true,
@@ -2054,72 +2933,118 @@ pub fn status_bar(
     {
         changed = true;
     }
+
+    // Tier 3 (Left): Contextual current heading breadcrumb (`>= 580 px` or Focus Mode `F11`),
+    // capped at `<= 160 px` and never crowding out Tier 1 exceptions.
+    if show_breadcrumb
+        && let Some(idx) = ws.current_heading()
+        && let Some(title) = ws.headings.get(idx).map(|h| h.title.clone())
+    {
+        let room = c.available_width() - tier1_right_w - 8.0;
+        if room >= 48.0 {
+            let tip = format!(
+                "§ {} — click to jump to a section ({})",
+                if title.is_empty() {
+                    "(untitled)"
+                } else {
+                    title.as_str()
+                },
+                display(keys_of("goto-heading"))
+            );
+            if heading_breadcrumb(&mut c, p, &title, room.min(160.0), &tip).clicked() {
+                ws.open_palette(super::palette::Kind::Headings, settings);
+            }
+        }
+    }
+
+    // Right side (right-to-left): reserve space for Tier 1 exceptions so Tier 4/2 secondary items
+    // hide progressively while Tier 1 (`Restricted`, `OV-8` chapters, `Draft`) always survive.
     c.with_layout(egui::Layout::right_to_left(egui::Align::Center), |c| {
-        c.spacing_mut().item_spacing.x = if tight { 10.0 } else { 14.0 };
-        if !tight
-            && status_link(
-                c,
-                engine_name(ws.info.config.engine).into(),
-                p.muted,
-                "Compiler: change it in Project settings",
-                false,
-            )
-            .clicked()
-        {
-            ws.open_project_settings();
+        c.spacing_mut().item_spacing.x = gap;
+        let text_w = |ui: &Ui, s: &str| {
+            ui.painter()
+                .layout_no_wrap(s.to_owned(), FontId::proportional(12.0), p.muted)
+                .size()
+                .x
+        };
+        let mut remaining_t1 = tier1_right_w;
+
+        // Tier 4: Compiler (`>= 340 px`, drops if space needed for Tier 1).
+        if !tight {
+            let eng = engine_name(ws.info.config.engine);
+            let need = text_w(c, eng) + gap + remaining_t1;
+            if c.available_width() >= need
+                && status_link(
+                    c,
+                    eng.into(),
+                    p.muted,
+                    "Compiler: change it in Project settings",
+                    false,
+                )
+                .clicked()
+            {
+                ws.open_project_settings();
+            }
         }
-        if !tight
-            && ws.total_words > 0
-            && status_link(
-                c,
-                format!("{} words", super::sheets::group_digits(ws.total_words)),
-                p.muted,
-                "Words in the document body, without commands, maths or comments. Click for the count per file.",
-                false,
-            )
-            .clicked()
-        {
-            ws.open_word_count(backend);
+        // Tier 2: Word count (`>= 340 px`, drops only if space needed for Tier 1).
+        if !tight && ws.total_words > 0 {
+            let words_txt = format!("{} words", super::sheets::group_digits(ws.total_words));
+            let need = text_w(c, &words_txt) + gap + remaining_t1;
+            if c.available_width() >= need
+                && status_link(
+                    c,
+                    words_txt,
+                    p.muted,
+                    "Words in the document body, without commands, maths or comments. Click for the count per file.",
+                    false,
+                )
+                .clicked()
+            {
+                ws.open_word_count(backend);
+            }
         }
+        // Tier 4: Spell language (`>= 430 px`, drops if space needed for Tier 1).
         let lang = ws.spell_language(settings);
-        if !medium
-            && lang != "off"
-            && status_link(
-                c,
-                lang,
-                p.muted,
-                "Spell-check language: change it in Project settings",
-                false,
-            )
-            .clicked()
-        {
-            ws.open_project_settings();
+        if show_secondary_wide && lang != "off" {
+            let need = text_w(c, &lang) + gap + remaining_t1;
+            if c.available_width() >= need
+                && status_link(
+                    c,
+                    lang,
+                    p.muted,
+                    "Spell-check language: change it in Project settings",
+                    false,
+                )
+                .clicked()
+            {
+                ws.open_project_settings();
+            }
         }
-        if !medium
-            && !ws.trusted
-            && widgets::chip_button(
+
+        // Tier 1 Active Exceptions: ALWAYS rendered regardless of width (`< 340 px` included).
+        if has_restricted {
+            let est = chip_est(c, "Restricted", false) + gap;
+            remaining_t1 = (remaining_t1 - est).max(0.0);
+            if status_chip(
                 c,
                 p,
                 None,
                 "Restricted",
                 "Restricted project: click to manage trust",
                 ChipTone::Warn,
+                tight,
             )
             .on_hover_text("Restricted project: external tools and git are disabled. Click to change in Project settings.")
             .clicked()
-        {
-            ws.open_project_trust_settings();
+            {
+                ws.open_project_trust_settings();
+            }
         }
-        let chapters = ws.main_included_chapters();
-        if !tight
-            && !ws.info.config.include_only.is_empty()
-            && !chapters.is_empty()
-            && c.available_width() >= 84.0
-        {
+        if has_chapters_pill {
+            let est = chip_est(c, &chapters_text, live_inc) + gap;
+            remaining_t1 = (remaining_t1 - est).max(0.0);
             let n = ws.info.config.include_only.len();
             let m = chapters.len();
-            let live_inc = ws.main_has_live_includeonly();
-            let pill_text = format!("{n}/{m} chapters");
             let tip = if live_inc {
                 format!(
                     "Partial build: {n} of {m} chapters selected (warning: main.tex also has \\includeonly{{…}}). Click to change chapters."
@@ -2129,13 +3054,14 @@ pub fn status_bar(
                     "Partial build: only {n} of {m} chapters are compiled. Click to change or include all chapters."
                 )
             };
-            let pill = widgets::chip_button(
+            let pill = status_chip(
                 c,
                 p,
                 live_inc.then_some(icons::TRIANGLE_ALERT),
-                &pill_text,
-                &pill_text,
+                &chapters_text,
+                &chapters_text,
                 ChipTone::Warn,
+                tight,
             )
             .on_hover_text(tip);
             if pill.clicked() {
@@ -2146,21 +3072,26 @@ pub fn status_bar(
                 };
             }
         }
-        if !medium
-            && ws.info.config.draft
-            && status_link(
+        if has_draft {
+            let est = text_w(c, draft_text) + gap;
+            remaining_t1 = (remaining_t1 - est).max(0.0);
+            if status_link(
                 c,
-                "Draft mode".into(),
+                draft_text.into(),
                 p.warn,
                 "Figures are drawn as boxes. Click to build normally again.",
                 false,
             )
             .clicked()
-        {
-            ws.set_config(backend, settings, |c| c.draft = false);
+            {
+                ws.set_config(backend, settings, |c| c.draft = false);
+            }
         }
-        if !medium
+
+        // Tier 4 secondary statuses (`>= 430 px`, only when ample room remains).
+        if show_secondary_wide
             && let Some(err) = ws.checks.grammar.error.clone()
+            && c.available_width() >= text_w(c, "Grammar error") + gap + remaining_t1
             && status_link(
                 c,
                 "Grammar error".into(),
@@ -2175,13 +3106,19 @@ pub fn status_bar(
             ws.checks.grammar.generation += 1;
             ws.notice(format!("Retrying grammar check ({err})"), Tone::Info);
         }
-        if !medium && ws.tex_outdated {
+        if show_secondary_wide
+            && ws.tex_outdated
+            && c.available_width() >= text_w(c, "Old TeX Live") + gap + remaining_t1
+        {
             c.label(small("Old TeX Live".into(), p.warn))
                 .on_hover_text("Some packages may lack newer features");
         }
-        if !medium {
+        if show_secondary_wide {
             match &ws.lsp.state {
-                crate::lsp::State::Starting => {
+                crate::lsp::State::Starting
+                    if c.available_width()
+                        >= text_w(c, "Starting completion") + 24.0 + gap + remaining_t1 =>
+                {
                     let r = c
                         .label(small("Starting completion".into(), p.muted))
                         .on_hover_text("The language server is starting");
@@ -2203,14 +3140,15 @@ pub fn status_bar(
                     c.ctx().request_repaint_after(theme::ANIMATION_FRAME);
                 }
                 crate::lsp::State::Failed(_)
-                    if status_link(
-                        c,
-                        "No completion".into(),
-                        p.muted,
-                        "Why is completion off?",
-                        false,
-                    )
-                    .clicked() =>
+                    if c.available_width() >= text_w(c, "No completion") + gap + remaining_t1
+                        && status_link(
+                            c,
+                            "No completion".into(),
+                            p.muted,
+                            "Why is completion off?",
+                            false,
+                        )
+                        .clicked() =>
                 {
                     ws.notice("Completion, hover and go to definition come from texlab, which Lemmata downloads the first time it's needed but couldn't start. Check the internet connection, or install texlab yourself (your package manager, or cargo install texlab), then reopen the project.", Tone::Info);
                 }
@@ -3006,18 +3944,22 @@ fn heading(e: &mut view::Editor, name: &str, indent: Indent) {
         if let Some(rest) = trimmed.strip_prefix(&format!("\\{h}"))
             && rest.trim_start_matches('*').starts_with(['[', '{'])
         {
-            use crate::editor::buffer::{Change, ChangeSet, EditKind};
+            use crate::editor::buffer::{Change, ChangeSet, EditKind, Range, Selection};
             let from = d.line_start(n) + ws + 1;
             let sel = d.selection.clone();
-            d.apply(
-                ChangeSet::new(vec![Change {
-                    from,
-                    to: from + h.len(),
-                    insert: name.into(),
-                }]),
-                sel,
-                EditKind::Other,
-            );
+            let cs = ChangeSet::new(vec![Change {
+                from,
+                to: from + h.len(),
+                insert: name.into(),
+            }]);
+            // BUG-164: map cursor & selection offsets cleanly through the command-length delta.
+            let ranges = sel
+                .ranges
+                .iter()
+                .map(|r| Range::new(cs.map(r.anchor, 1), cs.map(r.head, 1)))
+                .collect();
+            let mapped = Selection::normalized(ranges, sel.main);
+            d.apply(cs, mapped, EditKind::Other);
             return;
         }
     }
@@ -3312,5 +4254,428 @@ mod tests {
         h.get_by_label("All chapters").click();
         h.run_steps(2);
         assert!(h.state().0.info.config.include_only.is_empty());
+    }
+
+    #[test]
+    fn bug164_heading_maps_cursor_and_selection_through_command_length_change() {
+        use crate::editor::buffer::{Range, Selection};
+        use crate::editor::commands::Indent;
+        use crate::editor::view::Editor;
+
+        // 1. Cursor inside `{Intro}` stays on the same character when `\section` -> `\subsubsection`.
+        let mut ed = Editor::new("\\section{Intro}\n", true);
+        let title_start = "\\section{".len();
+        ed.doc.selection = Selection::cursor(title_start + 2); // between "In" and "tro"
+        super::heading(&mut ed, "subsubsection", Indent::Spaces(2));
+        assert_eq!(ed.doc.text(), "\\subsubsection{Intro}\n");
+        let head = ed.doc.selection.main().head;
+        assert_eq!(
+            ed.doc.slice(head, head + 3),
+            "tro",
+            "cursor must remain right before 'tro'"
+        );
+
+        // 2. Non-empty selection over "Intro" stays strictly over "Intro" when shrinking `\subsubsection` -> `\part`.
+        let sel_from = "\\subsubsection{".len();
+        let sel_to = sel_from + "Intro".len();
+        ed.doc.selection = Selection::single(Range::new(sel_from, sel_to));
+        super::heading(&mut ed, "part", Indent::Spaces(2));
+        assert_eq!(ed.doc.text(), "\\part{Intro}\n");
+        let main = ed.doc.selection.main();
+        assert_eq!(
+            ed.doc.slice(main.from(), main.to()),
+            "Intro",
+            "selection must remain strictly on 'Intro' after shrinking command"
+        );
+
+        // 3. Preserves leading indentation and starred headings (`\section*{Title}`).
+        let mut ed2 = Editor::new("  \\section*{Title}\n", true);
+        let s = "  \\section*{".len();
+        ed2.doc.selection = Selection::single(Range::new(s, s + "Title".len()));
+        super::heading(&mut ed2, "subsection", Indent::Spaces(2));
+        assert_eq!(ed2.doc.text(), "  \\subsection*{Title}\n");
+        let main2 = ed2.doc.selection.main();
+        assert_eq!(ed2.doc.slice(main2.from(), main2.to()), "Title");
+    }
+
+    #[test]
+    fn wf5_outline_filter_preserves_ancestors_and_orders_floats_by_input_document_order() {
+        let h = |file: &str, line: u32, level: u8, title: &str| lemmata_project::Heading {
+            file: file.into(),
+            line,
+            level,
+            title: title.into(),
+            words: 10,
+        };
+        // Headings already follow `\input` document order: `ch2.tex` appears BEFORE `ch1.tex`!
+        let headings = vec![
+            h("ch2.tex", 1, 1, "Chapter Two"),
+            h("ch2.tex", 5, 2, "Architecture"),
+            h("ch1.tex", 1, 1, "Chapter One"),
+            h("ch1.tex", 8, 2, "Evaluation"),
+            h("ch1.tex", 12, 3, "Ablation Study"),
+        ];
+        let floats = vec![
+            // Alphabetically ch1 comes before ch2, and unused.tex is outside document order.
+            super::OutlineFloat {
+                is_table: true,
+                file: "ch1.tex".into(),
+                line: 15,
+                caption: "Ablation numbers".into(),
+                label: Some("tab:ablation".into()),
+            },
+            super::OutlineFloat {
+                is_table: false,
+                file: "ch2.tex".into(),
+                line: 9,
+                caption: "System diagram".into(),
+                label: Some("fig:arch".into()),
+            },
+            super::OutlineFloat {
+                is_table: false,
+                file: "unused_draft.tex".into(),
+                line: 3,
+                caption: "Unused".into(),
+                label: Some("fig:unused".into()),
+            },
+        ];
+        let (before, after, top) =
+            super::attach_floats_in_document_order(&headings, &floats, "main.tex");
+        assert!(top.is_empty());
+        // Document order: fig:arch attaches to heading[1] (ch2 Architecture), tab:ablation to heading[4] (ch1 Ablation Study).
+        assert_eq!(after[1].len(), 1);
+        assert_eq!(after[1][0].label.as_deref(), Some("fig:arch"));
+        assert_eq!(after[4].len(), 1);
+        assert_eq!(after[4][0].label.as_deref(), Some("tab:ablation"));
+        assert!(
+            after
+                .iter()
+                .chain(&before)
+                .all(|b| b.iter().all(|f| f.file != "unused_draft.tex")),
+            "floats in files outside ws.headings must be omitted"
+        );
+
+        // Filtering by "ablation" preserves ancestor chain: Chapter One -> Evaluation -> Ablation Study, hiding Chapter Two.
+        let (visible, direct) =
+            super::filter_outline_with_floats(&headings, &before, &after, "ablation", true);
+        assert_eq!(visible, vec![false, false, true, true, true]);
+        assert_eq!(direct, vec![false, false, false, false, true]);
+
+        // Filtering by a figure caption ("system diagram") preserves ancestor headings Chapter Two -> Architecture.
+        let (vis_f, dir_f) =
+            super::filter_outline_with_floats(&headings, &before, &after, "system diagram", true);
+        assert_eq!(vis_f, vec![true, true, false, false, false]);
+        assert_eq!(dir_f, vec![false, false, false, false, false]);
+
+        // Live in-memory `.tex` float scanner ignores comments and extracts captions/labels.
+        let tex = "\
+% \\begin{figure}\\caption{Commented out}\\end{figure}
+\\begin{figure}[t]
+  \\centering
+  \\caption[Short]{Live figure caption}
+  \\label{fig:live}
+\\end{figure}
+\\begin{table*}
+  \\caption{Results table}
+  \\label{tab:res}
+\\end{table*}
+";
+        let scanned = super::scan_tex_floats("main.tex", tex);
+        assert_eq!(scanned.len(), 2);
+        assert!(!scanned[0].is_table);
+        assert_eq!(scanned[0].caption, "Live figure caption");
+        assert_eq!(scanned[0].label.as_deref(), Some("fig:live"));
+        assert!(scanned[1].is_table);
+        assert_eq!(scanned[1].caption, "Results table");
+        assert_eq!(scanned[1].label.as_deref(), Some("tab:res"));
+    }
+
+    #[test]
+    fn wf5_outline_panel_filter_figs_tables_and_context_menu() {
+        use egui_kittest::kittest::Queryable;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let main_tex = "\
+\\documentclass{article}
+\\begin{document}
+\\section{Intro}
+\\label{sec:intro}
+\\subsection{Details}
+\\begin{figure}
+  \\caption{Plot overview}
+  \\label{fig:plot}
+\\end{figure}
+\\section{Conclusion}
+\\end{document}
+";
+        std::fs::write(proj.join("main.tex"), main_tex).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let mut ed = crate::editor::view::Editor::new(main_tex, true);
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+        ws.active = Some("main.tex".into());
+        ws.headings = vec![
+            lemmata_project::Heading {
+                level: 2,
+                title: "Intro".into(),
+                file: "main.tex".into(),
+                line: 3,
+                words: 12,
+            },
+            lemmata_project::Heading {
+                level: 3,
+                title: "Details".into(),
+                file: "main.tex".into(),
+                line: 5,
+                words: 8,
+            },
+            lemmata_project::Heading {
+                level: 2,
+                title: "Conclusion".into(),
+                file: "main.tex".into(),
+                line: 10,
+                words: 5,
+            },
+        ];
+
+        let mut h = crate::testing::cpu_harness_state(
+            [260.0, 500.0],
+            crate::theme::LIGHT,
+            |ui, (ws, backend): &mut (super::Workspace, crate::backend::Backend)| {
+                super::outline_panel(ui, &crate::theme::LIGHT, ws, backend);
+            },
+            (ws, backend),
+        );
+        h.run_steps(2);
+        assert!(h.query_by_label("Intro").is_some());
+        assert!(h.query_by_label("Conclusion").is_some());
+        assert!(h.query_by_label_contains("Plot overview").is_none());
+
+        // Toggle Figs/Tables on -> figure caption appears in outline.
+        h.get_by_label("Figs/Tables").click();
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("Fig: Plot overview").is_some());
+
+        // Toggle Filter outline -> type "Details" -> preserves ancestor "Intro", hides "Conclusion".
+        h.get_by_label("Filter outline").click();
+        h.run_steps(2);
+        h.get_by_label("Filter outline headings")
+            .type_text("Details");
+        h.run_steps(2);
+        assert!(h.query_by_label("Intro").is_some());
+        assert!(h.query_by_label("Details").is_some());
+        assert!(h.query_by_label("Conclusion").is_none());
+
+        // Right-click "Intro" -> context menu offers Jump to source, Show in PDF, Copy \ref{sec:intro}.
+        h.get_by_label("Intro").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Jump to source").is_some());
+        assert!(h.query_by_label("Show in PDF").is_some());
+        assert!(h.query_by_label("Copy \\ref{sec:intro}").is_some());
+    }
+
+    #[test]
+    fn contract7_exception_prioritized_four_tier_status_bar_widths_and_focus_mode() {
+        use egui_kittest::kittest::Queryable;
+
+        let make_ws = |tmp: &tempfile::TempDir| {
+            let proj = tmp.path().join("thesis");
+            std::fs::create_dir_all(&proj).unwrap();
+            let main_tex = "\
+\\documentclass{book}
+\\begin{document}
+\\include{ch1}
+\\include{ch2}
+\\section{A Very Long Methodology Section Title That Must Truncate Cleanly}
+Body words here.
+\\end{document}
+";
+            std::fs::write(proj.join("main.tex"), main_tex).unwrap();
+            std::fs::write(proj.join("ch1.tex"), "Ch1\n").unwrap();
+            std::fs::write(proj.join("ch2.tex"), "Ch2\n").unwrap();
+            let dirs = crate::store::Dirs {
+                config: tmp.path().join("config"),
+                data: tmp.path().join("data"),
+                cache: tmp.path().join("cache"),
+            };
+            let ctx = eframe::egui::Context::default();
+            let backend = crate::backend::Backend::new(ctx, &dirs);
+            let project = backend.next_project();
+            let analysis = backend
+                .shell
+                .open_project(project, proj.to_string_lossy().into_owned(), true)
+                .unwrap();
+            let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, false);
+            let mut ed = crate::editor::view::Editor::new(main_tex, true);
+            ed.path = "main.tex".into();
+            ws.editors.insert("main.tex".into(), ed);
+            ws.active = Some("main.tex".into());
+            ws.cursor = ("main.tex".into(), 6);
+            ws.cursor_col = 3;
+            ws.total_words = 1234;
+            ws.headings = vec![lemmata_project::Heading {
+                level: 2,
+                title: "A Very Long Methodology Section Title That Must Truncate Cleanly".into(),
+                file: "main.tex".into(),
+                line: 5,
+                words: 1234,
+            }];
+            // Enable ALL 4 Tier 1 active exceptions simultaneously!
+            ws.trusted = false;
+            ws.info.config.draft = true;
+            ws.info.config.include_only = vec!["ch1".into()];
+            ws.build.diagnostics = vec![lemmata_log::Diagnostic {
+                severity: lemmata_log::Severity::Error,
+                file: Some("main.tex".into()),
+                line: Some(5),
+                message: "Undefined control sequence".into(),
+                secondary: false,
+                kind: lemmata_log::Kind::Other,
+                hint: None,
+                fix: None,
+            }];
+            let settings = crate::store::Settings {
+                spell_default: "en_US".into(),
+                ..Default::default()
+            };
+            (ws, backend, settings)
+        };
+
+        let render_at = |width: f32, focus_mode: bool, with_exceptions: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut ws, backend, settings) = make_ws(&tmp);
+            ws.focus_mode = focus_mode;
+            if !with_exceptions {
+                ws.trusted = true;
+                ws.info.config.draft = false;
+                ws.info.config.include_only.clear();
+                ws.build.diagnostics.clear();
+            }
+            let mut h = crate::testing::cpu_harness_state(
+                [width, 32.0],
+                crate::theme::LIGHT,
+                |ui,
+                 (ws, backend, settings): &mut (
+                    super::Workspace,
+                    crate::backend::Backend,
+                    crate::store::Settings,
+                )| {
+                    super::status_bar(ui, &crate::theme::LIGHT, ws, settings, backend);
+                },
+                (ws, backend, settings),
+            );
+            h.run_steps(2);
+            (tmp, h)
+        };
+
+        // 1. Narrow `320 px` (< 340 px): ALL Tier 1 active exceptions survive; Tier 3 & Tier 4 hidden.
+        let (_t1, h320) = render_at(320.0, false, true);
+        assert!(h320.query_by_label("Show problems").is_some());
+        assert!(
+            h320.query_by_label("Restricted project: click to manage trust")
+                .is_some()
+        );
+        assert!(h320.query_by_label("1/2 chapters").is_some());
+        assert!(
+            h320.query_by_label("Figures are drawn as boxes. Click to build normally again.")
+                .is_some()
+        );
+        assert!(
+            h320.query_by_label("Compiler: change it in Project settings")
+                .is_none()
+        );
+        assert!(
+            h320.query_by_label_contains("Current section:").is_none(),
+            "breadcrumb must be hidden at 320 px outside Focus Mode"
+        );
+
+        // 2. Medium `520 px` (< 580 px, normal mode): Tier 2/4 visible, Tier 3 breadcrumb still hidden.
+        let (_t2, h520) = render_at(520.0, false, false);
+        assert!(
+            h520.query_by_label("Compiler: change it in Project settings")
+                .is_some()
+        );
+        assert!(
+            h520.query_by_label("Spell-check language: change it in Project settings")
+                .is_some()
+        );
+        assert!(
+            h520.query_by_label_contains("Current section:").is_none(),
+            "breadcrumb must stay hidden below 580 px outside Focus Mode"
+        );
+
+        // 3. Wide `640 px` (>= 580 px): Tier 3 clickable heading breadcrumb appears and is <= 160 px.
+        let (_t3, mut h640) = render_at(640.0, false, false);
+        let crumb = h640.get_by_label_contains("Current section:");
+        let crumb_w = crumb.rect().width();
+        assert!(
+            crumb_w <= 160.5,
+            "heading breadcrumb width must be capped at <= 160 px, got {crumb_w}"
+        );
+        crumb.click();
+        h640.run_steps(2);
+        assert_eq!(
+            h640.state().0.palette.as_ref().map(|p| p.kind),
+            Some(super::super::palette::Kind::Headings),
+            "clicking heading breadcrumb must open Headings palette"
+        );
+
+        // 4. Focus Mode (`F11`) at `520 px` (< 580 px): Tier 3 breadcrumb appears!
+        let (_t4, h_focus) = render_at(520.0, true, false);
+        let fcrumb = h_focus.get_by_label_contains("Current section:");
+        assert!(fcrumb.rect().width() <= 160.5);
+    }
+
+    #[test]
+    fn wf5_extract_braced_arg_handles_prefix_collisions_and_starred_caption() {
+        assert_eq!(
+            super::extract_braced_arg("\\captionsetup{font=small}\\caption{Plot}", "\\caption"),
+            Some("Plot".into())
+        );
+        assert_eq!(
+            super::extract_braced_arg("\\caption*{Starred}", "\\caption"),
+            Some("Starred".into())
+        );
+        assert_eq!(
+            super::extract_braced_arg("\\caption*[Short]{Starred opt}", "\\caption"),
+            Some("Starred opt".into())
+        );
+        assert_eq!(
+            super::extract_braced_arg("\\labelformat{figure}{Fig.~#1}\\label{fig:1}", "\\label"),
+            Some("fig:1".into())
+        );
+
+        let tex = "\
+\\begin{figure}
+  \\captionsetup{font=small}
+  \\caption{Plot}
+  \\labelformat{figure}{Fig.~#1}
+  \\label{fig:1}
+\\end{figure}
+\\begin{figure}
+  \\caption*{Starred}
+\\end{figure}
+";
+        let scanned = super::scan_tex_floats("main.tex", tex);
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0].caption, "Plot");
+        assert_eq!(scanned[0].label.as_deref(), Some("fig:1"));
+        assert_eq!(scanned[1].caption, "Starred");
+        assert_eq!(scanned[1].label, None);
     }
 }

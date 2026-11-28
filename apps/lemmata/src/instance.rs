@@ -116,9 +116,39 @@ pub fn release(dir: &Path) {
     }
 }
 
+/// Maximum number of concurrent incoming launch-forwarding connections handled at once (`BUG-185`).
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+
+/// RAII guard decrementing the active handler counter when a connection thread finishes or fails.
+struct ActiveGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(active: &std::sync::atomic::AtomicUsize, limit: usize) -> bool {
+    active
+        .try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| (cur < limit).then_some(cur + 1),
+        )
+        .is_ok()
+}
+
 /// Becomes the instance others hand their launches to: `on` gets each one's arguments and folder.
 pub fn listen(
     dir: &Path,
+    on: impl Fn(Vec<String>, String) + Send + Sync + 'static,
+) -> std::io::Result<()> {
+    listen_with_limit(dir, MAX_CONCURRENT_CONNECTIONS, on)
+}
+
+fn listen_with_limit(
+    dir: &Path,
+    max_concurrent: usize,
     on: impl Fn(Vec<String>, String) + Send + Sync + 'static,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -129,33 +159,44 @@ pub fn listen(
     let _ = std::fs::remove_file(dir.join(STARTING));
     let _ = OWN.set(token.clone());
     let shared = std::sync::Arc::new((token, on));
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let limit = max_concurrent.max(1);
     std::thread::Builder::new()
         .name("instance".into())
         .spawn(move || {
             for s in listener.incoming().flatten() {
+                if !try_acquire_slot(&active, limit) {
+                    // Cap concurrent handler threads so rapid/stalled connects cannot exhaust OS threads.
+                    drop(s);
+                    continue;
+                }
+                let guard = ActiveGuard(active.clone());
                 // Each on its own thread, so a client that stalls holds up nobody else.
                 let shared = shared.clone();
-                std::thread::spawn(move || {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut line = String::new();
-                    let Ok(reader) = s.try_clone().map(BufReader::new) else {
-                        return;
-                    };
-                    // A launch is a few hundred bytes: more is not one, and must not fill memory.
-                    if reader.take(64 * 1024).read_line(&mut line).is_err() {
-                        return;
-                    }
-                    // Only someone who could read the file (this user) may ask.
-                    let Ok(launch) = serde_json::from_str::<Launch>(&line) else {
-                        return;
-                    };
-                    if launch.token != shared.0 {
-                        return;
-                    }
-                    let mut s = s;
-                    let _ = writeln!(s, "ok");
-                    (shared.1)(launch.args, launch.cwd);
-                });
+                let _ = std::thread::Builder::new()
+                    .name("instance-conn".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut line = String::new();
+                        let Ok(reader) = s.try_clone().map(BufReader::new) else {
+                            return;
+                        };
+                        // A launch is a few hundred bytes: more is not one, and must not fill memory.
+                        if reader.take(64 * 1024).read_line(&mut line).is_err() {
+                            return;
+                        }
+                        // Only someone who could read the file (this user) may ask.
+                        let Ok(launch) = serde_json::from_str::<Launch>(&line) else {
+                            return;
+                        };
+                        if launch.token != shared.0 {
+                            return;
+                        }
+                        let mut s = s;
+                        let _ = writeln!(s, "ok");
+                        (shared.1)(launch.args, launch.cwd);
+                    });
             }
         })?;
     Ok(())
@@ -175,6 +216,32 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     o.open(path)?.write_all(text.as_bytes())
+}
+
+/// Formats an executable path as a quoted argument for a freedesktop `.desktop` `Exec=` entry,
+/// escaping both general Desktop Entry string sequences and `Exec` quoting/field codes (`BUG-185`).
+#[cfg(any(target_os = "linux", test))]
+fn escape_desktop_exec_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            // Per the freedesktop Desktop Entry Specification, general string unescaping runs
+            // before Exec quoting, so `\` needs four backslashes (`\\\\`) and `"`, `$`, `` ` ``
+            // need two backslashes (`\\"`, `\\$`, `` \\` ``). `%` is escaped as `%%`.
+            '\\' => out.push_str(r"\\\\"),
+            '"' => out.push_str(r#"\\""#),
+            '$' => out.push_str(r"\\$"),
+            '`' => out.push_str(r"\\`"),
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Makes this program the handler of `lemmata://` links, as the deep-link plugin did at start:
@@ -203,9 +270,9 @@ pub fn register_scheme() {
             return;
         };
         let dir = data.join("applications");
+        let exec_arg = escape_desktop_exec_arg(&exec.to_string_lossy());
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Lemmata\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/lemmata\n",
-            exec.display()
+            "[Desktop Entry]\nType=Application\nName=Lemmata\nExec={exec_arg} %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/lemmata\n",
         );
         let path = dir.join(&name);
         if lemmata_env::fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
@@ -349,5 +416,64 @@ mod tests {
             "second launch should forward to the winner"
         );
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), args);
+    }
+
+    #[test]
+    fn bug185_desktop_exec_arg_escapes_freedesktop_special_chars() {
+        assert_eq!(
+            escape_desktop_exec_arg("/usr/bin/lemmata"),
+            "\"/usr/bin/lemmata\""
+        );
+        assert_eq!(
+            escape_desktop_exec_arg("/home/user/My Apps/Lemmata 100% $1 \"a\" `b` \\c.AppImage"),
+            r#""/home/user/My Apps/Lemmata 100%% \\$1 \\"a\\" \\`b\\` \\\\c.AppImage""#
+        );
+        assert_eq!(
+            escape_desktop_exec_arg("/tmp/a\nb\rc\td"),
+            r#""/tmp/a\nb\rc\td""#
+        );
+    }
+
+    #[test]
+    fn bug185_listen_caps_concurrent_connection_handlers() {
+        assert_eq!(MAX_CONCURRENT_CONNECTIONS, 8);
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        listen_with_limit(dir.path(), 2, move |args, _| {
+            let _ = tx.send(args);
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(file(dir.path())).unwrap();
+        let port: u16 = text.split(' ').next().unwrap().parse().unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        // Hold both concurrent slots open with stalled clients that never send a newline.
+        let c1 = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+        let c2 = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+
+        // While all 2 slots are occupied, a 3rd launch is rejected without spawning another thread.
+        assert!(
+            !send(
+                dir.path(),
+                &["lemmata".into(), "blocked.tex".into()],
+                Path::new("/")
+            ),
+            "connections beyond the concurrency cap must be rejected"
+        );
+
+        // Once the stalled clients disconnect, slots are released and new launches succeed.
+        drop(c1);
+        drop(c2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let ok_args = vec!["lemmata".to_owned(), "after.tex".to_owned()];
+        while !send(dir.path(), &ok_args, Path::new("/")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener should accept again after stalled connections drop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ok_args);
     }
 }
