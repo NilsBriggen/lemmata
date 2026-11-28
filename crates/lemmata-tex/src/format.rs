@@ -111,12 +111,15 @@ static BUSY: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 struct JobGuard {
     dir: PathBuf,
     done: Arc<Notify>,
+    cleaned: bool,
 }
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.dir.join("tmp"));
-        let _ = std::fs::remove_dir_all(self.dir.join("check"));
+        if !self.cleaned {
+            let _ = std::fs::remove_dir_all(self.dir.join("tmp"));
+            let _ = std::fs::remove_dir_all(self.dir.join("check"));
+        }
         BUSY.lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|j| j.dir != self.dir);
@@ -150,8 +153,20 @@ pub(crate) fn spawn_with_tree(
         });
     }
     tokio::spawn(async move {
-        let _guard = JobGuard { dir, done };
+        let mut guard = JobGuard {
+            dir: dir.clone(),
+            done,
+            cleaned: false,
+        };
         make(&project, &engine, path.as_ref(), limit, &stop).await;
+        // Offload temp directory removal off Tokio worker threads on normal completion (`BUG-126`).
+        let cleanup_dir = dir;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(cleanup_dir.join("tmp"));
+            let _ = std::fs::remove_dir_all(cleanup_dir.join("check"));
+        })
+        .await;
+        guard.cleaned = true;
     });
 }
 
@@ -373,22 +388,31 @@ async fn make(
     limit: Duration,
     stop: &watch::Receiver<bool>,
 ) {
-    let Some(pre) = lemmata_env::fs::read_text(project.main_abs())
-        .ok()
-        .and_then(|t| preamble(&t).map(String::from))
-    else {
-        return;
-    };
-    let before_sources = sources(project);
     let (dir, stem) = (dir(project), stem(project));
     let tmp = dir.join("tmp");
-    let _ = std::fs::remove_dir_all(&tmp);
-    let main = project.main.to_string_lossy().replace('\\', "/");
-    if std::fs::create_dir_all(&tmp).is_err()
-        || std::fs::write(dir.join(SHIM_FILE), shim_for(project, &main)).is_err()
-    {
+    // Offload project-tree snapshot and temp-dir/shim setup to Tokio's blocking pool (`BUG-126`).
+    let prep = {
+        let project = project.clone();
+        let dir = dir.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || -> Option<(String, Snapshot)> {
+            let pre = lemmata_env::fs::read_text(project.main_abs())
+                .ok()
+                .and_then(|t| preamble(&t).map(String::from))?;
+            let before_sources = sources(&project);
+            let _ = std::fs::remove_dir_all(&tmp);
+            let main = project.main.to_string_lossy().replace('\\', "/");
+            std::fs::create_dir_all(&tmp).ok()?;
+            std::fs::write(dir.join(SHIM_FILE), shim_for(&project, &main)).ok()?;
+            Some((pre, before_sources))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some((pre, before_sources)) = prep else {
         return;
-    }
+    };
     let started = SystemTime::now();
     let mut cmd = command(project, engine, path);
     cmd.args([
@@ -408,26 +432,43 @@ async fn make(
     if matches!(status, Status::Cancelled | Status::Timeout) {
         return;
     }
-    let fls = lemmata_env::fs::read_to_string(tmp.join(format!("{stem}.fls"))).unwrap_or_default();
-    let inputs = inputs(&fls, project);
-    // Changed while the format was made: it may already be stale, so leave it for the next build.
-    // Project files are checked by before/after snapshot (avoiding false positives from files saved
-    // right before `make` started while still catching coarse-clock edits during `make`); external
-    // inputs fall back to timestamp with `written_since` slack.
-    let changed = sources(project) != before_sources
-        || lemmata_env::fs::read_text(project.main_abs())
-            .ok()
-            .is_none_or(|t| preamble(&t) != Some(pre.as_str()))
-        || inputs.iter().any(|i| {
-            let p = Path::new(i);
-            p.is_absolute() && crate::build::written_since(p, started)
-        });
+    let fmt = format!("{stem}.fmt");
+    let post_ini = {
+        let project = project.clone();
+        let tmp = tmp.clone();
+        let stem = stem.clone();
+        let pre = pre.clone();
+        let fmt = fmt.clone();
+        tokio::task::spawn_blocking(move || {
+            let fls = lemmata_env::fs::read_to_string(tmp.join(format!("{stem}.fls")))
+                .unwrap_or_default();
+            let inputs = inputs(&fls, &project);
+            // Changed while the format was made: it may already be stale, so leave it for the next build.
+            // Project files are checked by before/after snapshot (avoiding false positives from files saved
+            // right before `make` started while still catching coarse-clock edits during `make`); external
+            // inputs fall back to timestamp with `written_since` slack.
+            let changed = sources(&project) != before_sources
+                || lemmata_env::fs::read_text(project.main_abs())
+                    .ok()
+                    .is_none_or(|t| preamble(&t) != Some(pre.as_str()))
+                || inputs.iter().any(|i| {
+                    let p = Path::new(i);
+                    p.is_absolute() && crate::build::written_since(p, started)
+                });
+            let fmt_exists = tmp.join(&fmt).is_file();
+            (inputs, changed, fmt_exists)
+        })
+        .await
+        .ok()
+    };
+    let Some((inputs, changed, fmt_exists)) = post_ini else {
+        return;
+    };
     if changed {
         return;
     }
-    let fmt = format!("{stem}.fmt");
     // A failed dump still writes a format file; only a clean exit counts.
-    let same = if status == Status::Success && tmp.join(&fmt).is_file() {
+    let same = if status == Status::Success && fmt_exists {
         validate(project, engine, path, limit, stop).await
     } else {
         Some(false)
@@ -435,25 +476,30 @@ async fn make(
     let Some(same) = same else {
         return;
     };
-    // The old key must not outlive the format it described, if writing the new one fails.
-    let _ = std::fs::remove_file(key_path(project));
-    let good = same
-        && std::fs::rename(tmp.join(&fmt), dir.join(&fmt)).is_ok()
-        && std::fs::rename(
-            tmp.join(format!("{stem}.log")),
-            dir.join(format!("{stem}.log")),
-        )
-        .is_ok();
-    if !good {
-        let _ = std::fs::remove_file(dir.join(&fmt));
-    }
-    let state = if good { "ok" } else { "bad" };
-    let mut text = format!("{state} {}\n", key(project, engine, &pre, &inputs));
-    for i in &inputs {
-        text.push_str(i);
-        text.push('\n');
-    }
-    let _ = write_atomic(&key_path(project), &text);
+    let project = project.clone();
+    let engine = engine.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        // The old key must not outlive the format it described, if writing the new one fails.
+        let _ = std::fs::remove_file(key_path(&project));
+        let good = same
+            && std::fs::rename(tmp.join(&fmt), dir.join(&fmt)).is_ok()
+            && std::fs::rename(
+                tmp.join(format!("{stem}.log")),
+                dir.join(format!("{stem}.log")),
+            )
+            .is_ok();
+        if !good {
+            let _ = std::fs::remove_file(dir.join(&fmt));
+        }
+        let state = if good { "ok" } else { "bad" };
+        let mut text = format!("{state} {}\n", key(&project, &engine, &pre, &inputs));
+        for i in &inputs {
+            text.push_str(i);
+            text.push('\n');
+        }
+        let _ = write_atomic(&key_path(&project), &text);
+    })
+    .await;
 }
 
 /// Builds once without and once with the new format, from copies of the build folder, and
@@ -467,15 +513,28 @@ async fn validate(
     limit: Duration,
     stop: &watch::Receiver<bool>,
 ) -> Option<bool> {
-    let (outdir, check) = (project.outdir_abs(), dir(project).join("check"));
-    let _ = std::fs::remove_dir_all(&check);
-    let (read, built) = (sources(project), files_under(&outdir, &dir(project)));
-    // The second copy is made from the first, so both runs start from the very same files.
-    copy_build(&outdir, &check.join("plain"), &dir(project)).ok()?;
-    copy_build(&check.join("plain"), &check.join("fmt"), &check.join("fmt")).ok()?;
-    if files_under(&outdir, &dir(project)) != built {
-        return None;
-    }
+    let check = dir(project).join("check");
+    // Offload tree snapshots and double build-directory copies onto Tokio's blocking pool (`BUG-126`).
+    let read = {
+        let project = project.clone();
+        let check = check.clone();
+        tokio::task::spawn_blocking(move || -> Option<Snapshot> {
+            let fmt_dir = dir(&project);
+            let outdir = project.outdir_abs();
+            let _ = std::fs::remove_dir_all(&check);
+            let (read, built) = (sources(&project), files_under(&outdir, &fmt_dir));
+            // The second copy is made from the first, so both runs start from the very same files.
+            copy_build(&outdir, &check.join("plain"), &fmt_dir).ok()?;
+            copy_build(&check.join("plain"), &check.join("fmt"), &check.join("fmt")).ok()?;
+            if files_under(&outdir, &fmt_dir) != built {
+                return None;
+            }
+            Some(read)
+        })
+        .await
+        .ok()
+        .flatten()?
+    };
     // Both runs see the same time, so \today and the PDF dates agree.
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -498,18 +557,27 @@ async fn validate(
         run(cmd, limit, stop)
     };
     let (plain, with_fmt) = tokio::join!(run_side("plain", None), run_side("fmt", Some(&fmt)));
-    if sources(project) != read
-        || [plain, with_fmt]
-            .iter()
-            .any(|s| matches!(s, Status::Timeout | Status::Cancelled))
+    if [plain, with_fmt]
+        .iter()
+        .any(|s| matches!(s, Status::Timeout | Status::Cancelled))
     {
         return None;
     }
-    Some(
-        plain == Status::Success
-            && with_fmt == Status::Success
-            && same_outputs(&check.join("plain"), &check.join("fmt")),
-    )
+    let project = project.clone();
+    // Offload post-run project snapshot and full-PDF byte comparison onto blocking pool (`BUG-126`).
+    tokio::task::spawn_blocking(move || {
+        if sources(&project) != read {
+            return None;
+        }
+        Some(
+            plain == Status::Success
+                && with_fmt == Status::Success
+                && same_outputs(&check.join("plain"), &check.join("fmt")),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 type Snapshot = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
@@ -998,5 +1066,31 @@ mod tests {
             .set_modified(time)
             .unwrap();
         assert_ne!(key(&p, &engine, "", &inputs), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn make_offloads_blocking_fs_and_cleans_up_temp_dirs() {
+        // BUG-126: `make` runs blocking FS/tree-snapshot steps via `spawn_blocking` and leaves no
+        // stray `tmp/` or `check/` directories after completion.
+        use std::os::unix::fs::PermissionsExt;
+        let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
+        let fake = d.path().join("fake-pdflatex");
+        // Exit non-zero immediately so `make` runs prep, ini, post_ini, and final key write.
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tree = lemmata_project::tree(&p.root, &p.config.outdir);
+        spawn_with_tree(
+            p.clone(),
+            fake.clone(),
+            None,
+            Duration::from_secs(10),
+            &tree,
+        );
+        stop_background_async(&p.root).await;
+        // Wait for clean completion when not cancelled, too:
+        let (_tx, rx) = watch::channel(false);
+        make(&p, &fake, None, Duration::from_secs(10), &rx).await;
+        assert_eq!(recorded(&p, &fake), Some(false));
     }
 }

@@ -74,6 +74,49 @@ fn kind_badge(ui: &Ui, p: &Palette, rect: Rect, item: &Item) {
     );
 }
 
+/// Builds a `LayoutJob` for a completion label, coalescing contiguous matched/unmatched
+/// character runs into `&label[byte_start..byte_end]` slices instead of per-char `String`s (`BUG-111`).
+fn build_label_job(
+    label: &str,
+    hits: &[usize],
+    mono: &FontId,
+    mono_bold: &FontId,
+    base_ink: egui::Color32,
+    accent: egui::Color32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let fmt = |matched: bool| egui::TextFormat {
+        font_id: if matched {
+            mono_bold.clone()
+        } else {
+            mono.clone()
+        },
+        color: if matched { accent } else { base_ink },
+        ..Default::default()
+    };
+    let mut run_start = 0usize;
+    let mut run_matched: Option<bool> = None;
+    for (ci, (byte_idx, _)) in label.char_indices().enumerate() {
+        let matched = hits.contains(&ci);
+        match run_matched {
+            Some(prev) if prev == matched => {}
+            Some(prev) => {
+                job.append(&label[run_start..byte_idx], 0.0, fmt(prev));
+                run_start = byte_idx;
+                run_matched = Some(matched);
+            }
+            None => {
+                run_start = byte_idx;
+                run_matched = Some(matched);
+            }
+        }
+    }
+    if run_start < label.len() {
+        job.append(&label[run_start..], 0.0, fmt(run_matched.unwrap_or(false)));
+    }
+    job
+}
+
 /// What the user did with the list this frame.
 pub enum Picked {
     None,
@@ -98,6 +141,9 @@ pub fn show(
     let row_h = (size * 1.2 + 12.0).round().max(28.0);
     let rows = c.items.len().min(ROWS);
     c.top = c.top.min(c.items.len().saturating_sub(rows));
+    if !c.items.is_empty() {
+        c.selected = c.selected.min(c.items.len() - 1);
+    }
     let screen = ctx.content_rect();
     let list_pad = 4.0;
     let list_h = rows as f32 * row_h + list_pad * 2.0 + 2.0;
@@ -126,27 +172,28 @@ pub fn show(
         .fixed_pos(pos)
         .constrain_to(screen.shrink(4.0))
         .show(ctx, |ui| {
-            // Width: widest of the shown rows, between 280 and 480 px (clamped to viewport).
+            // Lay out each visible row once and reuse the galleys for both width and painting (`BUG-111`).
+            let visible = c.top..(c.top + rows).min(c.items.len());
+            let mut laid_out = Vec::with_capacity(visible.len());
             let max_w = (screen.width() - 12.0).clamp(180.0, 480.0);
-            let width = c.items[c.top..(c.top + rows).min(c.items.len())]
-                .iter()
-                .map(|(it, _)| {
-                    let label = it.display.as_deref().unwrap_or(&it.label);
-                    let w = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(label.into(), mono.clone(), p.ink).size().x
-                    });
-                    let d = it.detail.as_deref().map_or(0.0, |d| {
-                        ui.fonts_mut(|f| {
-                            f.layout_no_wrap(d.into(), det_font.clone(), p.faint)
-                                .size()
-                                .x
-                        }) + 16.0
-                    });
-                    let g = if it.preview.is_some() { 48.0 } else { 0.0 };
-                    48.0 + w + g + d
-                })
-                .fold(280.0f32.min(max_w), f32::max)
-                .min(max_w);
+            let mut width = 280.0f32.min(max_w);
+            for i in visible {
+                let (it, hits) = &c.items[i];
+                let selected = i == c.selected;
+                let base_ink = if selected { p.ink } else { p.ink_2 };
+                let label = it.display.as_deref().unwrap_or(&it.label);
+                let job = build_label_job(label, hits, &mono, &mono_bold, base_ink, p.accent_text);
+                let label_g = ui.fonts_mut(|f| f.layout_job(job));
+                let detail_g = it.detail.as_deref().map(|d| {
+                    ui.fonts_mut(|f| f.layout_no_wrap(d.into(), det_font.clone(), p.faint))
+                });
+                let w = label_g.size().x;
+                let d = detail_g.as_ref().map_or(0.0, |dg| dg.size().x + 16.0);
+                let g = if it.preview.is_some() { 48.0 } else { 0.0 };
+                width = width.max(48.0 + w + g + d);
+                laid_out.push((i, label_g, detail_g));
+            }
+            width = width.min(max_w);
             egui::Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
@@ -163,8 +210,8 @@ pub fn show(
                         egui::WidgetInfo::labeled(egui::Role::ListBox, true, "Suggestions")
                     });
                     let clip = rect;
-                    for (k, i) in (c.top..(c.top + rows).min(c.items.len())).enumerate() {
-                        let (it, hits) = &c.items[i];
+                    for (k, (i, g, detail_g)) in laid_out.into_iter().enumerate() {
+                        let (it, _) = &c.items[i];
                         let r = Rect::from_min_size(
                             pos2(
                                 rect.left() + list_pad,
@@ -197,29 +244,10 @@ pub fn show(
                             Rect::from_min_size(pos2(x, r.center().y - 9.0), vec2(18.0, 18.0));
                         kind_badge(ui, p, badge_rect, it);
                         x = badge_rect.right() + 8.0;
-                        let label = it.display.as_deref().unwrap_or(&it.label);
                         let base_ink = if selected { p.ink } else { p.ink_2 };
-                        let mut job = LayoutJob::default();
-                        for (ci, ch) in label.chars().enumerate() {
-                            let matched = hits.contains(&ci);
-                            let f = egui::TextFormat {
-                                font_id: if matched {
-                                    mono_bold.clone()
-                                } else {
-                                    mono.clone()
-                                },
-                                color: if matched { p.accent_text } else { base_ink },
-                                ..Default::default()
-                            };
-                            job.append(&ch.to_string(), 0.0, f);
-                        }
-                        let g = ui.fonts_mut(|f| f.layout_job(job));
                         let gy = r.center().y - g.size().y / 2.0;
                         let gw = g.size().x;
                         let right_edge = r.right() - 8.0;
-                        let detail_g = it.detail.as_deref().map(|d| {
-                            ui.fonts_mut(|f| f.layout_no_wrap(d.into(), det_font.clone(), p.faint))
-                        });
                         let det_w = detail_g
                             .as_ref()
                             .map_or(0.0, |dg| dg.size().x.min(r.width() * 0.4) + 10.0);
@@ -381,5 +409,35 @@ mod tests {
             "above-anchor popup overlapped active line: rect={r:?}, anchor={anchor:?}"
         );
         assert_eq!(h.state().top, 0);
+    }
+
+    #[test]
+    fn bug111_label_job_coalesces_contiguous_runs_and_handles_utf8() {
+        let mono = FontId::monospace(14.0);
+        let bold = FontId::new(14.0, theme::font::mono_500());
+        let ink = egui::Color32::BLACK;
+        let accent = egui::Color32::BLUE;
+
+        // Contiguous prefix match `\sec` + unmatched `tion` -> 2 sections (not 8).
+        let span = |s: &egui::text::LayoutSection| s.byte_range.start.0..s.byte_range.end.0;
+        let job = build_label_job("\\section", &[0, 1, 2, 3], &mono, &bold, ink, accent);
+        assert_eq!(job.text, "\\section");
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(span(&job.sections[0]), 0..4);
+        assert_eq!(job.sections[0].format.color, accent);
+        assert_eq!(span(&job.sections[1]), 4..8);
+        assert_eq!(job.sections[1].format.color, ink);
+
+        // No hits -> single section.
+        let plain = build_label_job("\\alpha", &[], &mono, &bold, ink, accent);
+        assert_eq!(plain.sections.len(), 1);
+        assert_eq!(span(&plain.sections[0]), 0..6);
+
+        // Multi-byte UTF-8 coalesces on byte boundaries safely.
+        let utf8 = build_label_job("müller2020", &[1, 2, 6, 7], &mono, &bold, ink, accent);
+        assert_eq!(utf8.text, "müller2020");
+        assert_eq!(utf8.sections.len(), 5);
+        assert_eq!(&utf8.text[span(&utf8.sections[1])], "ül");
+        assert_eq!(&utf8.text[span(&utf8.sections[3])], "20");
     }
 }

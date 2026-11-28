@@ -249,15 +249,19 @@ impl Workspace {
 
     pub fn load_comments(&mut self, backend: &Backend) {
         let gen_then = self.comments.generation;
+        let comments_path = self.info.root.join(review::COMMENTS_FILE);
         Self::job(
             backend,
-            |shell| shell.read_text(review::COMMENTS_FILE.into()),
-            move |ws, _, r| {
+            move |shell| {
+                let r = shell.read_text(review::COMMENTS_FILE.into());
+                let exists = r.is_ok() || comments_path.exists();
+                (r, exists)
+            },
+            move |ws, _, (r, exists)| {
                 // A save or another load came first: this read is older than what is held.
                 if ws.comments.generation != gen_then {
                     return;
                 }
-                let exists = ws.info.root.join(review::COMMENTS_FILE).exists();
                 let (threads, broken) = match r.map(|t| review::parse(&t)) {
                     Ok(Some((t, false))) => (t, None),
                     Ok(Some((t, true))) => (t, Some("has entries Lemmata can't read".to_owned())),

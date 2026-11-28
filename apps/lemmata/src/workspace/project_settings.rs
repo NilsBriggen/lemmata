@@ -24,6 +24,8 @@ pub struct ProjectSettings {
     pub rules_open: bool,
     /// The chapters the main file `\include`s, for "Build only these chapters".
     pub chapters: Vec<String>,
+    /// When `main` is not open in an editor, its `\include` chapters are loaded off-thread (`BUG-163`).
+    pub(crate) chapters_pending: bool,
     /// "Trust this project", kept on this computer rather than in lemmata.toml.
     pub trusted: bool,
     pub(crate) busy: bool,
@@ -99,16 +101,15 @@ impl Workspace {
         let mut config = self.info.config.clone();
         config.main.get_or_insert_with(|| self.info.main.clone());
         let timeout = config.timeout_secs.to_string();
-        // Prefer the open (possibly unsaved) main editor buffer over stale disk text (`BUG-082`).
-        let chapters = self
-            .editors
-            .get(&self.info.main)
-            .map(|ed| ed.doc.text())
-            .or_else(|| lemmata_env::fs::read_text(self.info.root.join(&self.info.main)).ok())
-            .map(|t| lemmata_project::included_chapters(&t))
-            .unwrap_or_default();
+        // Prefer the open (possibly unsaved) main editor buffer over stale disk text (`BUG-082`);
+        // if closed, reuse cached chapters and refresh off-thread (`BUG-163`).
+        let (chapters, chapters_pending) = match self.editors.get(&self.info.main) {
+            Some(ed) => (lemmata_project::included_chapters(&ed.doc.text()), false),
+            None => (self.cached_main_chapters.clone().unwrap_or_default(), true),
+        };
         self.project_settings = Some(ProjectSettings {
             chapters,
+            chapters_pending,
             orig_config: config.clone(),
             orig_timeout: timeout.clone(),
             orig_trusted: self.trusted,
@@ -122,6 +123,43 @@ impl Workspace {
             initial_section: section,
             focus_project_scope: true,
         });
+    }
+
+    /// Reads the closed main `.tex` file off-thread to populate `\include` chapters (`BUG-163`).
+    pub(super) fn load_project_settings_chapters(&mut self, backend: &Backend) {
+        let Some(ps) = &mut self.project_settings else {
+            return;
+        };
+        if !ps.chapters_pending {
+            return;
+        }
+        ps.chapters_pending = false;
+        if let Some(ed) = self.editors.get(&self.info.main) {
+            ps.chapters = lemmata_project::included_chapters(&ed.doc.text());
+            return;
+        }
+        let main = self.info.main.clone();
+        let path = self.info.root.join(&main);
+        Self::job(
+            backend,
+            move |_| {
+                lemmata_env::fs::read_text(path)
+                    .ok()
+                    .map(|t| lemmata_project::included_chapters(&t))
+                    .unwrap_or_default()
+            },
+            move |ws, _, chapters| {
+                if ws.info.main != main {
+                    return;
+                }
+                ws.cached_main_chapters = Some(chapters.clone());
+                if !ws.editors.contains_key(&main)
+                    && let Some(ps) = &mut ws.project_settings
+                {
+                    ps.chapters = chapters;
+                }
+            },
+        );
     }
 
     pub fn main_candidates(&self) -> Vec<String> {

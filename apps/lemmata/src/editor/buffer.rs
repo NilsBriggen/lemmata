@@ -5,6 +5,7 @@
 //! inverted for undo and positions can be mapped across it.
 
 use ropey::Rope;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +210,7 @@ pub enum EditKind {
 }
 
 struct Step {
-    /// Applied in order to undo; each undoes the transaction after it.
+    /// Applied in reverse order to undo; each undoes the matching entry in `redos` (`BUG-121`).
     inverses: Vec<ChangeSet>,
     redos: Vec<ChangeSet>,
     before: Selection,
@@ -219,10 +220,13 @@ struct Step {
 /// CodeMirror's `newGroupDelay`.
 const GROUP_DELAY: Duration = Duration::from_millis(500);
 
+/// Maximum undo steps kept per document (`BUG-121`).
+pub const MAX_UNDO: usize = 1000;
+
 pub struct Doc {
     pub rope: Rope,
     pub selection: Selection,
-    undo: Vec<Step>,
+    undo: VecDeque<Step>,
     redo: Vec<Step>,
     last: Option<(Instant, EditKind)>,
     /// Bumped on every change, so views know to re-highlight and re-measure.
@@ -295,7 +299,7 @@ impl Doc {
         Self {
             rope: Rope::from_str(text),
             selection: Selection::cursor(0),
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             last: None,
             version: 0,
@@ -391,12 +395,12 @@ impl Doc {
                 .is_some_and(|(t, k)| k == kind && now.duration_since(t) < GROUP_DELAY)
             && !self.undo.is_empty();
         if merge {
-            let step = self.undo.last_mut().unwrap();
-            step.inverses.insert(0, inverse);
+            let step = self.undo.back_mut().unwrap();
+            step.inverses.push(inverse);
             step.redos.push(changes);
             step.after = self.selection.clone();
         } else {
-            self.undo.push(Step {
+            self.push_undo(Step {
                 inverses: vec![inverse],
                 redos: vec![changes],
                 before,
@@ -404,6 +408,19 @@ impl Doc {
             });
         }
         self.last = Some((now, kind));
+    }
+
+    fn push_undo(&mut self, step: Step) {
+        if self.undo.len() >= MAX_UNDO {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(step);
+    }
+
+    /// Number of steps currently retained on the undo stack.
+    #[allow(dead_code)]
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
     }
 
     /// Maps a position through the changes in `journal` (as `ChangeSet::map`).
@@ -432,13 +449,13 @@ impl Doc {
         self.selection = clamp(sel, self.rope.len_chars());
         self.version += 1;
         self.redo.clear();
-        match self.undo.last_mut() {
+        match self.undo.back_mut() {
             Some(step) => {
-                step.inverses.insert(0, inverse);
+                step.inverses.push(inverse);
                 step.redos.push(changes);
                 step.after = self.selection.clone();
             }
-            None => self.undo.push(Step {
+            None => self.push_undo(Step {
                 inverses: vec![inverse],
                 redos: vec![changes],
                 before,
@@ -473,10 +490,10 @@ impl Doc {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(step) = self.undo.pop() else {
+        let Some(step) = self.undo.pop_back() else {
             return false;
         };
-        for inv in &step.inverses {
+        for inv in step.inverses.iter().rev() {
             self.note_edit(inv);
             lsp_record(&self.rope, &mut self.lsp_edits, inv);
             inv.apply(&mut self.rope);
@@ -502,7 +519,7 @@ impl Doc {
         self.selection = clamp(step.after.clone(), self.len());
         self.version += 1;
         self.last = None;
-        self.undo.push(step);
+        self.push_undo(step);
         true
     }
 
@@ -1024,5 +1041,35 @@ mod tests {
         d.apply_merged(ChangeSet::new(vec![Change::insert(4, "Z")]));
         assert_eq!(d.text(), "XabcZ");
         assert!(!d.redo(), "apply_merged must clear redo stack");
+    }
+
+    #[test]
+    fn bug121_undo_history_is_bounded_and_reverses_merged_inverses_cleanly() {
+        // Bounded VecDeque caps history at MAX_UNDO by dropping oldest entries from the front.
+        let mut d = doc("", &[(0, 0)]);
+        for i in 0..MAX_UNDO + 25 {
+            type_text(&mut d, "a");
+            d.break_group();
+            assert!(d.undo_len() <= MAX_UNDO, "step {i}");
+        }
+        assert_eq!(d.undo_len(), MAX_UNDO);
+        let mut undone = 0usize;
+        while d.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_UNDO);
+        assert_eq!(d.text().len(), 25);
+
+        // Merged rapid edits push inverses to back and undo in reverse order cleanly.
+        let mut d = doc("hello", &[(5, 5)]);
+        type_text(&mut d, " ");
+        type_text(&mut d, "world");
+        d.apply_merged(ChangeSet::new(vec![Change::insert(0, ">> ")]));
+        assert_eq!(d.text(), ">> hello world");
+        assert_eq!(d.undo_len(), 1);
+        assert!(d.undo());
+        assert_eq!(d.text(), "hello");
+        assert!(d.redo());
+        assert_eq!(d.text(), ">> hello world");
     }
 }

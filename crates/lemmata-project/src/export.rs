@@ -47,132 +47,14 @@ pub fn used_files(fls: &str, root: &Path, outdir: &str) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// Environments whose body is printed as written, so `%` is not a comment.
-const VERBATIM_ENVS: [&str; 6] = [
-    "verbatim",
-    "Verbatim",
-    "lstlisting",
-    "minted",
-    "alltt",
-    "filecontents",
-];
-
-/// Commands whose argument is printed as written: `\verb|..|`, `\lstinline[opts]{..}`, …
-const VERBATIM_CMDS: [&str; 5] = ["verb", "Verb", "lstinline", "path", "mintinline"];
-
-/// Length of the braced argument at the start of `r` (after its `{`),
-/// including the closing `}`; the whole string if it never closes.
-fn braced_len(r: &str) -> usize {
-    let mut depth = 1;
-    for (n, c) in r.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return n + 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    r.len()
-}
-
-/// Finds where a real comment starts on `line`, skipping `\verb`, `\url`,
-/// `\href` and inline verbatim environments. Also returns the name of a
-/// verbatim environment that is still open at the end of the line, and the
-/// byte ranges of the skipped parts.
-fn scan_line(line: &str) -> (Option<usize>, Option<String>, Vec<std::ops::Range<usize>>) {
-    let mut skipped = Vec::new();
-    let mut i = 0;
-    while let Some(c) = line[i..].chars().next() {
-        if c == '%' {
-            return (Some(i), None, skipped);
-        }
-        if c != '\\' {
-            i += c.len_utf8();
-            continue;
-        }
-        let after = &line[i + 1..];
-        let rest_start = |rest: &str| line.len() - rest.len();
-        if let Some((cmd, r)) = VERBATIM_CMDS
-            .iter()
-            .find_map(|c| Some((*c, after.strip_prefix(c)?)))
-            && !r.starts_with(|c: char| c.is_ascii_alphabetic())
-        {
-            // \verb|..| or \verb*|..|: any delimiter, closed on the same line. Some also take
-            // [options], \mintinline a {language}, and the argument can be braced.
-            let mut r = r.strip_prefix('*').unwrap_or(r);
-            if let Some(o) = r.strip_prefix('[') {
-                r = o.find(']').map_or("", |k| &o[k + 1..]);
-            }
-            if cmd == "mintinline"
-                && let Some(o) = r.strip_prefix('{')
-            {
-                r = &o[braced_len(o)..];
-            }
-            if let Some(d) = r.chars().next() {
-                let body = &r[d.len_utf8()..];
-                let end = if d == '{' && cmd != "verb" {
-                    braced_len(body)
-                } else {
-                    body.find(d).map_or(body.len(), |k| k + d.len_utf8())
-                };
-                let next = rest_start(body) + end;
-                skipped.push(i..next);
-                i = next;
-                continue;
-            }
-        }
-        if let Some(r) = ["url{", "href{"].iter().find_map(|c| after.strip_prefix(c)) {
-            let next = rest_start(r) + braced_len(r);
-            skipped.push(i..next);
-            i = next;
-            continue;
-        }
-        if let Some(r) = after.strip_prefix("begin{")
-            && let Some(n) = r.find('}')
-            && VERBATIM_ENVS.contains(&r[..n].trim_end_matches('*'))
-        {
-            let end = format!("\\end{{{}}}", &r[..n]);
-            let body = &r[n + 1..];
-            match body.find(&end) {
-                Some(k) => {
-                    let next = rest_start(body) + k + end.len();
-                    skipped.push(i..next);
-                    i = next;
-                }
-                None => {
-                    skipped.push(i..line.len());
-                    return (None, Some(r[..n].to_string()), skipped);
-                }
-            }
-            continue;
-        }
-        // Any other escape (`\%`, `\\`): the next character is not special.
-        i += 1 + after.chars().next().map_or(0, char::len_utf8);
-    }
-    (None, None, skipped)
-}
-
 /// Removes `%` comments (keeping `\%`), dropping lines that were only a comment.
-/// Verbatim code, `\verb`, `\url` and `\href` are left alone.
+/// Verbatim code, `\verb`, `\url` and `\href` are left alone, using the shared `CodeScanner`
+/// (`BUG-146`). Also strips trailing comments after `\end{verbatim}` on the same line.
 pub fn strip_comments(tex: &str) -> String {
     let mut out = String::with_capacity(tex.len());
-    let mut open: Option<String> = None;
+    let mut scanner = crate::CodeScanner::default();
     for line in tex.lines() {
-        if let Some(env) = &open {
-            if line.contains(&format!("\\end{{{env}}}")) {
-                open = None;
-            }
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        let (cut, opened, _) = scan_line(line);
-        open = opened;
-        match cut {
+        match scanner.comment_start(line) {
             Some(0) => continue,
             // Keep the % so TeX still joins the lines as the author intended.
             Some(i) if line[..i].trim().is_empty() => continue,
@@ -456,31 +338,15 @@ impl Flattener<'_> {
     /// verbatim parts are copied as they are.
     fn expand(&mut self, text: &str, base: &Path) -> Result<String, String> {
         let mut out = String::with_capacity(text.len());
-        let mut open: Option<String> = None;
+        let mut scanner = crate::CodeScanner::default();
         for line in text.lines() {
-            let mut line = line;
-            if let Some(env) = open.take() {
-                let end = format!("\\end{{{env}}}");
-                let Some(k) = line.find(&end) else {
-                    open = Some(env);
-                    out.push_str(line);
-                    out.push('\n');
-                    continue;
-                };
-                out.push_str(&line[..k + end.len()]);
-                line = &line[k + end.len()..];
-            }
-            let (cut, opened, skipped) = scan_line(line);
-            open = opened;
-            let code = &line[..cut.unwrap_or(line.len())];
+            let (masked, cut) = scanner.scan_line(line);
+            let code = masked.as_ref();
+            let live_raw = &line[..cut.unwrap_or(line.len())];
             let (mut i, mut j) = (0, 0);
             while let Some(d) = code[j..].find('\\') {
                 let k = j + d;
-                if skipped.iter().any(|r| r.contains(&k)) {
-                    j = k + 1;
-                    continue;
-                }
-                match self.command(code, k, base)? {
+                match self.command(code, live_raw, k, base)? {
                     Some((rep, end)) => {
                         out.push_str(&line[i..k]);
                         out.push_str(&rep);
@@ -502,6 +368,7 @@ impl Flattener<'_> {
     fn command(
         &mut self,
         code: &str,
+        live_raw: &str,
         k: usize,
         base: &Path,
     ) -> Result<Option<(String, usize)>, String> {
@@ -602,9 +469,9 @@ impl Flattener<'_> {
             body.to_string()
         };
         // Text after the command on its line must not follow a `% comment` that ends the file.
-        if !code[p..].trim().is_empty()
-            && scan_line(body.rsplit('\n').next().unwrap_or(""))
-                .0
+        if !live_raw[p..].trim().is_empty()
+            && crate::CodeScanner::default()
+                .comment_start(body.rsplit('\n').next().unwrap_or(""))
                 .is_some()
         {
             rep.push('\n');
@@ -1155,6 +1022,24 @@ mod tests {
         assert_eq!(
             strip_comments("\\href{http://a.b/c%20d}{link} % c\n"),
             "\\href{http://a.b/c%20d}{link} %\n"
+        );
+        assert_eq!(
+            strip_comments("\\href[pdfnewwindow]{http://a.b/c%20d}{link} % c\n"),
+            "\\href[pdfnewwindow]{http://a.b/c%20d}{link} %\n"
+        );
+    }
+
+    #[test]
+    fn strip_comments_uses_code_scanner_for_post_verbatim_tail_and_verb_brackets() {
+        // BUG-146 / BUG-065: comments after `\end{verbatim}` on the same line are stripped,
+        // and `\verb[...[` uses `[` as its delimiter rather than an optional argument.
+        assert_eq!(
+            strip_comments("\\begin{verbatim}\nprintf(\"%d\");\n\\end{verbatim} % private TODO\n"),
+            "\\begin{verbatim}\nprintf(\"%d\");\n\\end{verbatim} %\n"
+        );
+        assert_eq!(
+            strip_comments("\\verb[50%[ ok % note\n"),
+            "\\verb[50%[ ok %\n"
         );
     }
 

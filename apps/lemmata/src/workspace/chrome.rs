@@ -1120,6 +1120,80 @@ fn tree_drops(
     }
 }
 
+/// Precomputed outline metadata (O(N) subtree word totals and deduplicated fold keys) built once
+/// per project analysis instead of O(N^2) every UI frame (`BUG-162`).
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct OutlineMeta {
+    pub min_level: u8,
+    pub totals: Vec<u32>,
+    pub keys: Vec<String>,
+}
+
+impl OutlineMeta {
+    /// Computes `min_level`, subtree word `totals` (single-pass O(N) prefix sums + monotonic
+    /// stack), and unique fold `keys` in O(N) (`BUG-162`).
+    pub fn from_headings(headings: &[lemmata_project::Heading]) -> Self {
+        let n = headings.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let mut min_level = u8::MAX;
+        let mut prefix: Vec<u64> = Vec::with_capacity(n + 1);
+        prefix.push(0);
+        let mut seen: std::collections::HashMap<(&str, u8, &str), usize> =
+            std::collections::HashMap::with_capacity(n);
+        let mut keys: Vec<String> = Vec::with_capacity(n);
+        for h in headings {
+            min_level = min_level.min(h.level);
+            prefix.push(prefix.last().copied().unwrap_or(0) + h.words as u64);
+            let count = seen.entry((&h.file, h.level, &h.title)).or_default();
+            *count += 1;
+            keys.push(format!("{}:{}:{}:{count}", h.file, h.level, h.title));
+        }
+        let mut totals = vec![0u32; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for i in (0..n).rev() {
+            let level = headings[i].level;
+            while let Some(&top) = stack.last() {
+                if headings[top].level > level {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            let end = stack.last().copied().unwrap_or(n);
+            totals[i] = (prefix[end] - prefix[i]) as u32;
+            stack.push(i);
+        }
+        Self {
+            min_level: min_level.min(4),
+            totals,
+            keys,
+        }
+    }
+}
+
+/// Computes tab display labels in O(T), disambiguating duplicate basenames with their parent
+/// folder name (`BUG-162`).
+pub(crate) fn tab_display_names(tabs: &[String]) -> Vec<String> {
+    let mut counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(tabs.len());
+    for t in tabs {
+        *counts.entry(tree::base_name(t)).or_default() += 1;
+    }
+    tabs.iter()
+        .map(|t| {
+            let base = tree::base_name(t);
+            if counts.get(base).copied().unwrap_or(0) > 1 && !super::files::parent_of(t).is_empty()
+            {
+                format!("{}/{base}", tree::base_name(super::files::parent_of(t)))
+            } else {
+                base.to_owned()
+            }
+        })
+        .collect()
+}
+
 fn outline_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Backend) {
     if ws.headings.is_empty() {
         ui.horizontal(|ui| {
@@ -1132,37 +1206,13 @@ fn outline_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Backend)
         });
         return;
     }
-    let min_level = ws
-        .headings
-        .iter()
-        .map(|h| h.level)
-        .min()
-        .unwrap_or(0)
-        .min(4);
-    let totals: Vec<u32> = (0..ws.headings.len())
-        .map(|i| {
-            let h = &ws.headings[i];
-            ws.headings[i..]
-                .iter()
-                .enumerate()
-                .take_while(|(k, x)| *k == 0 || x.level > h.level)
-                .map(|(_, x)| x.words)
-                .sum()
-        })
-        .collect();
+    if ws.outline_meta.totals.len() != ws.headings.len() {
+        ws.outline_meta = OutlineMeta::from_headings(&ws.headings);
+    }
+    let min_level = ws.outline_meta.min_level;
+    let totals = &ws.outline_meta.totals;
+    let keys = &ws.outline_meta.keys;
     let current = ws.current_heading();
-    let keys: Vec<String> = {
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        ws.headings
-            .iter()
-            .map(|h| {
-                let base = format!("{}:{}:{}", h.file, h.level, h.title);
-                let n = seen.entry(base.clone()).or_default();
-                *n += 1;
-                format!("{base}:{n}")
-            })
-            .collect()
-    };
     let has_children =
         |i: usize| i + 1 < ws.headings.len() && ws.headings[i + 1].level > ws.headings[i].level;
     let w = ui.available_width();
@@ -1309,26 +1359,31 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     let mut drop_at = None;
     let tabs = ws.tabs.clone();
     let mut tab_rects = Vec::new();
-    let names: Vec<String> = tabs
+    let names = tab_display_names(&tabs);
+    let label_galleys: Vec<std::sync::Arc<egui::Galley>> = tabs
         .iter()
-        .map(|t| {
-            let base = tree::base_name(t);
-            if tabs.iter().filter(|o| tree::base_name(o) == base).count() > 1
-                && !super::files::parent_of(t).is_empty()
-            {
-                format!("{}/{base}", tree::base_name(super::files::parent_of(t)))
-            } else {
-                base.to_owned()
-            }
+        .zip(&names)
+        .map(|(t, name)| {
+            let on = ws.active.as_deref() == Some(t.as_str());
+            let ink = if on { p.ink } else { p.muted };
+            ui.painter().layout_no_wrap(
+                name.clone(),
+                FontId::new(
+                    12.5,
+                    if on {
+                        theme::font::sans_500()
+                    } else {
+                        egui::FontFamily::Proportional
+                    },
+                ),
+                ink,
+            )
         })
         .collect();
     let naturals: Vec<f32> = tabs
         .iter()
-        .zip(&names)
-        .map(|(t, name)| {
-            let g = ui
-                .painter()
-                .layout_no_wrap(name.clone(), FontId::proportional(12.5), p.muted);
+        .zip(&label_galleys)
+        .map(|(t, g)| {
             let dirty_w = if ws.buffers.is_dirty(t) { 10.0 } else { 0.0 };
             ((if ws.pinned.contains(t) { 10.0 } else { 14.0 })
                 + if tree::is_viewer_file(t) { 18.0 } else { 0.0 }
@@ -1423,22 +1478,27 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
             tx += 18.0;
         }
         let dirty_space = if dirty { 10.0 } else { 0.0 };
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            name.clone(),
-            FontId::new(
-                12.5,
-                if on {
-                    theme::font::sans_500()
-                } else {
-                    egui::FontFamily::Proportional
-                },
-            ),
-            ink,
-        );
-        job.wrap.max_width = (tr.right() - 4.0 - 24.0 - dirty_space - 4.0 - tx).max(16.0);
-        job.wrap.max_rows = 1;
-        job.wrap.overflow_character = Some('…');
-        let g = ui.fonts_mut(|f| f.layout_job(job));
+        let max_label_w = (tr.right() - 4.0 - 24.0 - dirty_space - 4.0 - tx).max(16.0);
+        let g = if label_galleys[idx].size().x <= max_label_w {
+            label_galleys[idx].clone()
+        } else {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                name.clone(),
+                FontId::new(
+                    12.5,
+                    if on {
+                        theme::font::sans_500()
+                    } else {
+                        egui::FontFamily::Proportional
+                    },
+                ),
+                ink,
+            );
+            job.wrap.max_width = max_label_w;
+            job.wrap.max_rows = 1;
+            job.wrap.overflow_character = Some('…');
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
         let gw = g.size().x;
         painter.galley(pos2(tx, tr.center().y - g.size().y / 2.0), g, ink);
         if dirty && !pinned {
@@ -2763,5 +2823,89 @@ mod tests {
             lemmata_project::Bib::Biber,
             "BUG-081: selecting Tectonic must not mutate Config.bib"
         );
+    }
+
+    #[test]
+    fn outline_meta_computes_subtree_totals_and_keys_in_linear_time() {
+        // BUG-162: O(N) stack pass matches O(N^2) subtree sum semantics for nested, skipped,
+        // and duplicate headings and scales cleanly to large theses.
+        let h = |file: &str, level: u8, title: &str, words: u32| lemmata_project::Heading {
+            file: file.into(),
+            line: 1,
+            level,
+            title: title.into(),
+            words,
+        };
+        let headings = vec![
+            h("main.tex", 1, "Intro", 10),
+            h("main.tex", 3, "Deep Note", 20), // skipped level 2
+            h("main.tex", 2, "Background", 30),
+            h("main.tex", 3, "Details", 40),
+            h("main.tex", 1, "Intro", 50), // duplicate title/level/file
+            h("ch2.tex", 2, "Methods", 60),
+            h("ch2.tex", 0, "Part II", 5),
+            h("ch2.tex", 1, "Results", 70),
+        ];
+        let brute: Vec<u32> = (0..headings.len())
+            .map(|i| {
+                headings[i..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(k, x)| *k == 0 || x.level > headings[i].level)
+                    .map(|(_, x)| x.words)
+                    .sum()
+            })
+            .collect();
+        let meta = super::OutlineMeta::from_headings(&headings);
+        assert_eq!(meta.totals, brute);
+        assert_eq!(meta.totals, vec![100, 20, 70, 40, 110, 60, 75, 70]);
+        assert_eq!(meta.min_level, 0);
+        assert_eq!(meta.keys[0], "main.tex:1:Intro:1");
+        assert_eq!(meta.keys[4], "main.tex:1:Intro:2");
+
+        // Large-thesis smoke test (5,000 headings).
+        let big: Vec<lemmata_project::Heading> = (0..5_000)
+            .map(|i| h("thesis.tex", (i % 4) as u8, &format!("S{i}"), 1))
+            .collect();
+        let big_meta = super::OutlineMeta::from_headings(&big);
+        assert_eq!(big_meta.totals.len(), 5_000);
+        assert_eq!(big_meta.totals[0], 4); // level 0 covers levels 1, 2, 3 before next level 0
+        assert_eq!(big_meta.totals[1], 3); // level 1 covers levels 2, 3
+        assert_eq!(big_meta.totals[2], 2); // level 2 covers level 3
+        assert_eq!(big_meta.totals[3], 1); // level 3 is a leaf
+        assert!(super::OutlineMeta::from_headings(&[]).totals.is_empty());
+    }
+
+    #[test]
+    fn tab_display_names_disambiguates_duplicates_in_linear_time() {
+        // BUG-162: O(T) HashMap basename count matches exact disambiguation semantics.
+        let tabs: Vec<String> = [
+            "main.tex",
+            "chapters/intro.tex",
+            "appendix/intro.tex",
+            "notes.tex",
+            "sub/main.tex",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            super::tab_display_names(&tabs),
+            vec![
+                "main.tex",
+                "chapters/intro.tex",
+                "appendix/intro.tex",
+                "notes.tex",
+                "sub/main.tex",
+            ]
+        );
+
+        let many: Vec<String> = (0..1_000)
+            .map(|i| format!("dir{}/section_{}.tex", i, i % 500))
+            .collect();
+        let names = super::tab_display_names(&many);
+        assert_eq!(names.len(), 1_000);
+        assert_eq!(names[0], "dir0/section_0.tex");
+        assert_eq!(names[500], "dir500/section_0.tex");
     }
 }

@@ -59,9 +59,14 @@ fn sort_entries(entries: &[ManagedEntry], idx: &mut [usize], by: &str) {
     });
 }
 
+/// One duplicate warning for a bibliography entry: duplicate kind and indices of the other members.
+type DuplicateWarning = (&'static str, Vec<usize>);
+/// Duplicate warnings indexed by bibliography entry index.
+type WarningsByEntry = HashMap<usize, Vec<DuplicateWarning>>;
+
 /// For each entry index, the duplicate groups it is in: the kind and the other members.
-fn warnings_by_entry(duplicates: &[Duplicate]) -> HashMap<usize, Vec<(&'static str, Vec<usize>)>> {
-    let mut out: HashMap<usize, Vec<(&'static str, Vec<usize>)>> = HashMap::new();
+fn warnings_by_entry(duplicates: &[Duplicate]) -> WarningsByEntry {
+    let mut out: WarningsByEntry = HashMap::new();
     for d in duplicates {
         for &i in &d.entries {
             out.entry(i).or_default().push((
@@ -104,6 +109,31 @@ fn valid_key(key: &str) -> bool {
 
 // ── The citation picker ────────────────────────────────────────────────────────
 
+/// Caches `lemmata_bib::parse_pasted(query).len()` across frames keyed by `query` (`BUG-161`).
+#[derive(Default)]
+struct PastedCountCache {
+    query: Option<String>,
+    count: usize,
+    #[cfg(test)]
+    parses: usize,
+}
+
+impl PastedCountCache {
+    fn count(&mut self, query: &str) -> usize {
+        if self.query.as_deref() == Some(query) {
+            return self.count;
+        }
+        let count = lemmata_bib::parse_pasted(query).len();
+        self.query = Some(query.to_owned());
+        self.count = count;
+        #[cfg(test)]
+        {
+            self.parses += 1;
+        }
+        count
+    }
+}
+
 #[derive(Default)]
 pub struct CitePicker {
     entries: Vec<Entry>,
@@ -126,6 +156,8 @@ pub struct CitePicker {
     scroll: bool,
     /// The query and the entries it matched: asked several times a frame.
     found: std::cell::RefCell<Option<(String, Vec<usize>)>>,
+    /// Cached count of BibTeX entries parsed from `query` (`BUG-161`).
+    pasted: PastedCountCache,
 }
 
 /// The most rows the picker draws; the rest are reached by searching.
@@ -256,8 +288,9 @@ impl CitePicker {
             self.online_error.clear();
         }
         self.list(ui, p, out);
-        if !lemmata_bib::parse_pasted(&self.query).is_empty() {
-            self.paste_part(ui, p, out);
+        let pasted = self.pasted.count(&self.query);
+        if pasted > 0 {
+            self.paste_part(ui, p, pasted, out);
         } else if !self.query.trim().is_empty() && !self.loading {
             self.online_part(ui, p, out);
         }
@@ -450,8 +483,7 @@ impl CitePicker {
     }
 
     /// The search box holds BibTeX (pasted from Google Scholar, a publisher or a mail).
-    fn paste_part(&mut self, ui: &mut Ui, p: &Palette, out: &mut Option<Cite>) {
-        let n = lemmata_bib::parse_pasted(&self.query).len();
+    fn paste_part(&mut self, ui: &mut Ui, p: &Palette, n: usize, out: &mut Option<Cite>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let label = match (self.adding, n) {
@@ -702,6 +734,8 @@ fn list_frame(ui: &mut Ui, p: &Palette, max_h: f32, add: impl FnOnce(&mut Ui)) {
 
 pub struct BibManager {
     lib: Option<Library>,
+    /// Monotonic generation incremented whenever `lib` is loaded/replaced (`BUG-161`).
+    lib_gen: u64,
     pub(super) loading: bool,
     pub(super) busy: bool,
     error: String,
@@ -716,6 +750,12 @@ pub struct BibManager {
     heights: std::collections::HashMap<String, f32>,
     /// The rows for (query, show, sort), until the library is read again.
     rows: Option<((String, String, String), Vec<usize>)>,
+    /// Cached count of BibTeX entries parsed from `query` (`BUG-161`).
+    pasted: PastedCountCache,
+    /// Cached `warnings_by_entry(&lib.duplicates)` keyed by `lib_gen` (`BUG-161`).
+    warnings_cache: Option<(u64, WarningsByEntry)>,
+    #[cfg(test)]
+    warnings_builds: usize,
 }
 
 enum Manage {
@@ -731,6 +771,20 @@ fn entry_id(e: &ManagedEntry) -> String {
 }
 
 impl BibManager {
+    /// Installs a freshly loaded library, precomputing duplicate warnings once per library
+    /// generation (`BUG-161`).
+    fn set_library(&mut self, lib: Library) {
+        self.lib_gen = self.lib_gen.wrapping_add(1);
+        let warnings = warnings_by_entry(&lib.duplicates);
+        self.warnings_cache = Some((self.lib_gen, warnings));
+        #[cfg(test)]
+        {
+            self.warnings_builds += 1;
+        }
+        self.lib = Some(lib);
+        self.rows = None;
+    }
+
     fn show(&mut self, ctx: &egui::Context, p: &Palette) -> (bool, Option<Manage>) {
         let mut out = None;
         let r = widgets::modal_placed(
@@ -844,7 +898,7 @@ impl BibManager {
         if !self.error.is_empty() {
             ui.label(RichText::new(&self.error).color(p.error));
         }
-        let pasted = lemmata_bib::parse_pasted(&self.query).len();
+        let pasted = self.pasted.count(&self.query);
         if pasted > 0 {
             ui.horizontal(|ui| {
                 let label = if pasted == 1 {
@@ -868,7 +922,16 @@ impl BibManager {
                 );
             });
         }
-        let warnings = warnings_by_entry(&lib.duplicates);
+        let warnings = match self.warnings_cache.take() {
+            Some((g, w)) if g == self.lib_gen => w,
+            _ => {
+                #[cfg(test)]
+                {
+                    self.warnings_builds += 1;
+                }
+                warnings_by_entry(&lib.duplicates)
+            }
+        };
         let want = (self.query.clone(), self.show.clone(), self.sort.clone());
         let rows = match self.rows.take() {
             Some((k, rows)) if k == want => rows,
@@ -1045,6 +1108,7 @@ impl BibManager {
                 }
             });
         });
+        self.warnings_cache = Some((self.lib_gen, warnings));
         self.lib = Some(lib);
     }
 }
@@ -1326,6 +1390,7 @@ impl Workspace {
     pub fn open_bib_manager(&mut self, backend: &Backend, settings: &Settings) {
         self.bib_manager = Some(BibManager {
             lib: None,
+            lib_gen: 0,
             loading: true,
             busy: false,
             error: String::new(),
@@ -1337,6 +1402,10 @@ impl Workspace {
             expanded: HashSet::new(),
             heights: Default::default(),
             rows: None,
+            pasted: PastedCountCache::default(),
+            warnings_cache: None,
+            #[cfg(test)]
+            warnings_builds: 0,
         });
         // Line numbers must match what is on disk.
         self.after_bib_saved(backend, settings, |ws, b| ws.load_library(b));
@@ -1351,10 +1420,7 @@ impl Workspace {
                 m.loading = false;
                 m.busy = false;
                 match r {
-                    Ok(l) => {
-                        m.lib = Some(l);
-                        m.rows = None;
-                    }
+                    Ok(l) => m.set_library(l),
                     Err(e) => m.error = e,
                 }
             },
@@ -1641,5 +1707,105 @@ mod tests {
             std::fs::read_to_string(proj.join("refs.bib")).unwrap(),
             edited
         );
+    }
+
+    #[test]
+    fn pasted_count_and_warnings_caches_avoid_per_frame_recomputation() {
+        // BUG-161: `CitePicker` and `BibManager` cache `parse_pasted` counts by query and
+        // `warnings_by_entry` by library generation across frames.
+        let mut cache = PastedCountCache::default();
+        let bib1 = "@article{k1, title={One}, author={Ada}, year={2024}}";
+        let bib2 = "@article{k1, title={One}}\n@book{k2, title={Two}}";
+        assert_eq!(cache.count("plain search"), 0);
+        assert_eq!(cache.count("plain search"), 0);
+        assert_eq!(cache.parses, 1);
+        assert_eq!(cache.count(bib1), 1);
+        assert_eq!(cache.count(bib1), 1);
+        assert_eq!(cache.count(bib1), 1);
+        assert_eq!(cache.parses, 2);
+        assert_eq!(cache.count(bib2), 2);
+        assert_eq!(cache.parses, 3);
+
+        // Render `CitePicker` across 5 frames with pasted BibTeX: only 1 parse_pasted call total!
+        let p = theme::LIGHT;
+        let picker = CitePicker {
+            query: bib1.into(),
+            files: vec!["refs.bib".into()],
+            ..Default::default()
+        };
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 560.0],
+            p,
+            move |ui, state| {
+                let _ = state.show(ui.ctx(), &p);
+            },
+            picker,
+        );
+        h.run_steps(5);
+        assert_eq!(
+            h.state().pasted.parses,
+            1,
+            "BUG-161: CitePicker must parse pasted BibTeX once per distinct query, not twice per frame"
+        );
+
+        // Render `BibManager` across 5 frames: `warnings_by_entry` and `parse_pasted` run once!
+        let make_lib = || Library {
+            files: vec!["refs.bib".into()],
+            entries: vec![
+                e("dup", "Ada", "2024", "Same"),
+                e("dup", "Ada", "2024", "Same"),
+            ],
+            duplicates: vec![Duplicate {
+                kind: "key",
+                value: "dup".into(),
+                entries: vec![0, 1],
+            }],
+            missing: Vec::new(),
+        };
+        let mut mgr = BibManager {
+            lib: None,
+            lib_gen: 0,
+            loading: false,
+            busy: false,
+            error: String::new(),
+            query: bib1.into(),
+            sort: "key".into(),
+            show: "all".into(),
+            confirming: String::new(),
+            renaming: None,
+            expanded: HashSet::new(),
+            heights: Default::default(),
+            rows: None,
+            pasted: PastedCountCache::default(),
+            warnings_cache: None,
+            warnings_builds: 0,
+        };
+        mgr.set_library(make_lib());
+        assert_eq!(mgr.warnings_builds, 1);
+
+        let mut h2 = crate::testing::cpu_harness_state(
+            [960.0, 620.0],
+            p,
+            move |ui, state| {
+                let _ = state.show(ui.ctx(), &p);
+            },
+            mgr,
+        );
+        h2.run_steps(5);
+        assert_eq!(
+            h2.state().pasted.parses,
+            1,
+            "BUG-161: BibManager must cache parse_pasted across frames"
+        );
+        assert_eq!(
+            h2.state().warnings_builds,
+            1,
+            "BUG-161: BibManager must reuse cached warnings_by_entry across frames"
+        );
+
+        // Replacing the library bumps `lib_gen` and recomputes warnings once.
+        h2.state_mut().set_library(make_lib());
+        h2.run_steps(3);
+        assert_eq!(h2.state().warnings_builds, 2);
     }
 }

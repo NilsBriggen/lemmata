@@ -119,57 +119,110 @@ impl Workspace {
                 places,
             } => {
                 if let Some((path, line, utf16_col)) = places.into_iter().next() {
-                    let line_text = match self.editors.get(&path) {
-                        Some(e) if line >= 1 && line <= e.doc.line_count() => {
-                            Some(e.doc.line(line - 1))
-                        }
-                        _ => lemmata_env::fs::read_text(self.info.root.join(&path))
-                            .ok()
-                            .and_then(|t| {
-                                t.split('\n')
-                                    .nth(line.saturating_sub(1))
-                                    .map(|l| l.trim_end_matches('\r').to_owned())
-                            }),
-                    };
-                    let col = line_text
-                        .as_deref()
-                        .map_or(utf16_col, |l| crate::lsp::utf16_to_char(l, utf16_col));
-                    self.goto_col(backend, &path, line, col);
+                    if let Some(e) = self.editors.get(&path)
+                        && line >= 1
+                        && line <= e.doc.line_count()
+                    {
+                        let line_text = e.doc.line(line - 1);
+                        let col = crate::lsp::utf16_to_char(&line_text, utf16_col);
+                        self.goto_col(backend, &path, line, col);
+                    } else {
+                        let root = self.info.root.clone();
+                        let p = path.clone();
+                        Self::job(
+                            backend,
+                            move |_| {
+                                lemmata_env::fs::read_text(root.join(&p))
+                                    .ok()
+                                    .and_then(|t| {
+                                        t.split('\n').nth(line.saturating_sub(1)).map(|l| {
+                                            crate::lsp::utf16_to_char(
+                                                l.trim_end_matches('\r'),
+                                                utf16_col,
+                                            )
+                                        })
+                                    })
+                                    .unwrap_or(utf16_col)
+                            },
+                            move |ws, b, col| ws.goto_col(b, &path, line, col),
+                        );
+                    }
                 }
             }
             Answer::Locations {
                 references: true,
                 places,
             } => {
-                // Each unopened file is read once (UTF-8 or Latin-1), not once per hit.
-                let mut disk: HashMap<String, Vec<String>> = HashMap::new();
-                let rows = places
-                    .into_iter()
-                    .map(|(path, line, utf16_col)| {
-                        let text = match self.editors.get(&path) {
-                            Some(e) if line >= 1 && line <= e.doc.line_count() => {
-                                e.doc.line(line - 1)
-                            }
-                            _ => disk
-                                .entry(path.clone())
-                                .or_insert_with(|| {
-                                    lemmata_env::fs::read_text(self.info.root.join(&path))
-                                        .map(|t| {
-                                            t.split('\n')
-                                                .map(|l| l.trim_end_matches('\r').to_owned())
-                                                .collect()
-                                        })
-                                        .unwrap_or_default()
-                                })
-                                .get(line.saturating_sub(1))
+                self.references_seq = self.references_seq.wrapping_add(1);
+                let seq = self.references_seq;
+                let mut open_lines: HashMap<(String, usize), String> = HashMap::new();
+                let mut need_disk = false;
+                for (path, line, _) in &places {
+                    if let Some(e) = self.editors.get(path)
+                        && *line >= 1
+                        && *line <= e.doc.line_count()
+                    {
+                        open_lines
+                            .entry((path.clone(), *line))
+                            .or_insert_with(|| e.doc.line(*line - 1));
+                    } else {
+                        need_disk = true;
+                    }
+                }
+                if !need_disk {
+                    let rows = places
+                        .into_iter()
+                        .map(|(path, line, utf16_col)| {
+                            let text = open_lines
+                                .get(&(path.clone(), line))
                                 .cloned()
-                                .unwrap_or_default(),
-                        };
-                        let col = crate::lsp::utf16_to_char(&text, utf16_col);
-                        (path, line, col, text.trim().to_owned())
-                    })
-                    .collect();
-                self.references = Some(rows);
+                                .unwrap_or_default();
+                            let col = crate::lsp::utf16_to_char(&text, utf16_col);
+                            (path, line, col, text.trim().to_owned())
+                        })
+                        .collect();
+                    self.references = Some(rows);
+                } else {
+                    let root = self.info.root.clone();
+                    Self::job(
+                        backend,
+                        move |_| {
+                            // Each unopened file is read once off the UI thread (UTF-8 or Latin-1).
+                            let mut disk: HashMap<String, Vec<String>> = HashMap::new();
+                            places
+                                .into_iter()
+                                .map(|(path, line, utf16_col)| {
+                                    let text = match open_lines.get(&(path.clone(), line)) {
+                                        Some(t) => t.clone(),
+                                        None => disk
+                                            .entry(path.clone())
+                                            .or_insert_with(|| {
+                                                lemmata_env::fs::read_text(root.join(&path))
+                                                    .map(|t| {
+                                                        t.split('\n')
+                                                            .map(|l| {
+                                                                l.trim_end_matches('\r').to_owned()
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                            .get(line.saturating_sub(1))
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    };
+                                    let col = crate::lsp::utf16_to_char(&text, utf16_col);
+                                    (path, line, col, text.trim().to_owned())
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                        move |ws, _, rows| {
+                            if ws.references_seq == seq {
+                                ws.references = Some(rows);
+                            }
+                        },
+                    );
+                }
             }
         }
     }

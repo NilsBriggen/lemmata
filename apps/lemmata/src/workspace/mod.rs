@@ -186,8 +186,27 @@ pub struct Workspace {
     closing_after_save: HashSet<String>,
     /// The project is read and analysed again at this time: saves come in bursts while typing.
     analysis_due: Option<Instant>,
+    /// Debounced 400 ms live preamble macro sync deadline for unsaved `.tex`/`.sty` edits (`WR-1`).
+    macro_sync_due: Option<(String, Instant)>,
+    /// Last project-analysis `macro_text` (included preamble files + main preamble, `WR-1`).
+    analysis_macro_text: String,
+    /// On-disk preamble of `info.main` so live main edits replace it cleanly while preserving
+    /// `\input`'d preamble files (`WR-1`).
+    disk_main_preamble: Option<String>,
+    /// Last on-disk contents of non-main `.tex`/`.sty`/`.cls` preamble buffers (`WR-1`).
+    disk_preamble_files: HashMap<String, String>,
+    /// Non-main buffers that have contributed live macro definitions (so deleting their last
+    /// definition still re-syncs cleanly, `WR-1`).
+    live_preamble_paths: HashSet<String>,
+    /// Last combined macro source sent to `writing::render::set_macro_defs` (`WR-1`).
+    last_synced_macro_text: String,
     pub headings: Vec<Heading>,
+    /// Precomputed O(N) outline subtree totals and fold keys (`BUG-162`).
+    pub outline_meta: chrome::OutlineMeta,
     pub total_words: u32,
+    /// Cached `\include` chapters from `info.main` so Project Settings avoids UI-thread disk I/O
+    /// when `main.tex` is closed (`BUG-163`).
+    cached_main_chapters: Option<Vec<String>>,
     pub collapsed: HashSet<String>,
     /// The file tree's rows as last drawn, until the tree, its order or the open folders change.
     pub tree_rows: Option<tree::Rows>,
@@ -273,6 +292,8 @@ pub struct Workspace {
     pub palette: Option<palette::Palette>,
     /// Presenting the PDF full screen.
     pub presentation: Option<crate::pdf::present::Presentation>,
+    /// Deferred off-thread load of Beamer `\note{...}` / `% NOTE:` speaker notes (`BUG-163`).
+    pending_present_notes: bool,
     /// Prompt shown after ending a presentation when annotations/notes were created.
     pub post_present_export: Option<PostPresentExport>,
     /// Snapshot of PDF bytes & presenter store held while the native save dialog is open.
@@ -310,8 +331,20 @@ pub struct Workspace {
     pub lsp: crate::lsp::Lsp,
     /// Find references' list: file, line (1-based), column, and the line's text.
     pub references: Option<Vec<(String, usize, usize, String)>>,
+    /// Generation counter for off-thread LSP reference resolution (`BUG-163`).
+    references_seq: u64,
     /// Messages to texlab go through one task, so they arrive in the order they were made.
     lsp_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+/// Live preamble macro sync debounce after a `.tex`/`.sty` edit (`WR-1`).
+const PREAMBLE_SYNC_DEBOUNCE: Duration = Duration::from_millis(400);
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // Clear project-scoped image thumbnails on project close/switch (`WR-6`).
+        crate::writing::images::invalidate_all();
+    }
 }
 
 /// Rough word count of a selection: words outside comments and commands (App.svelte countWords).
@@ -361,6 +394,8 @@ impl Workspace {
         project: u64,
         trusted: bool,
     ) -> Self {
+        // Drop thumbnails belonging to any previously open project (`WR-6`).
+        crate::writing::images::invalidate_all();
         let info = analysis.info.clone();
         let root = info.root.to_string_lossy().into_owned();
         let root_for_lsp = root.clone();
@@ -378,8 +413,16 @@ impl Workspace {
             in_flight: HashSet::new(),
             closing_after_save: HashSet::new(),
             analysis_due: None,
+            macro_sync_due: None,
+            analysis_macro_text: String::new(),
+            disk_main_preamble: None,
+            disk_preamble_files: HashMap::new(),
+            live_preamble_paths: HashSet::new(),
+            last_synced_macro_text: String::new(),
             headings: Vec::new(),
+            outline_meta: chrome::OutlineMeta::default(),
             total_words: 0,
+            cached_main_chapters: None,
             collapsed: HashSet::new(),
             tree_rows: None,
             tree_cursor: None,
@@ -437,6 +480,7 @@ impl Workspace {
             app_modal_open: false,
             palette: None,
             presentation: None,
+            pending_present_notes: false,
             post_present_export: None,
             pending_annotated_export: None,
             words: None,
@@ -459,6 +503,7 @@ impl Workspace {
             grammar_out: 0,
             lsp: crate::lsp::Lsp::new(&root_for_lsp),
             references: None,
+            references_seq: 0,
             lsp_tx: None,
         };
         // Where you left off, or the main file.
@@ -485,7 +530,7 @@ impl Workspace {
         ws.restoring = Some((tabs, active));
         // A session of images and PDFs only has no text file to wait for.
         ws.finish_restore();
-        ws.apply_analysis(analysis, true);
+        ws.apply_analysis(backend, analysis, true);
         ws.check_minted(backend);
         ws.spawn(backend, |shell| Msg::Packages(shell.package_names()));
         // Deleted files wait a week in the project's trash, as the delete dialog says.
@@ -496,9 +541,37 @@ impl Workspace {
         backend.spawn_async(move |shell| async move {
             Msg::Project(project, Box::new(Msg::LspStarted(shell.lsp_start().await)))
         });
-        if let Ok(main) = lemmata_env::fs::read_text(ws.info.root.join(&ws.info.main)) {
-            ws.detected = crate::writing::spell::detect_language(&main);
-        }
+        // Seed document language and `\include` chapters off-thread if `main` wasn't already
+        // opened above (`BUG-163`); `apply_analysis` already detected language from `macro_text`.
+        let main_rel = ws.info.main.clone();
+        let main_path = ws.info.root.join(&main_rel);
+        Self::job(
+            backend,
+            move |_| {
+                lemmata_env::fs::read_text(main_path).ok().map(|text| {
+                    let detected = crate::writing::spell::detect_language(&text);
+                    let chapters = lemmata_project::included_chapters(&text);
+                    let preamble = crate::writing::math::preamble_of(&text)
+                        .unwrap_or(&text)
+                        .to_owned();
+                    (detected, chapters, preamble)
+                })
+            },
+            move |ws, _, info| {
+                if ws.info.main != main_rel {
+                    return;
+                }
+                if let Some((detected, chapters, preamble)) = info {
+                    if detected != "en" || ws.detected == "en" {
+                        ws.detected = detected;
+                    }
+                    ws.cached_main_chapters = Some(chapters);
+                    if ws.disk_main_preamble.is_none() {
+                        ws.disk_main_preamble = Some(preamble);
+                    }
+                }
+            },
+        );
         ws.checks.spell.shell = Some(backend.shell.clone());
         ws.load_comments(backend);
         ws.ensure_history(backend);
@@ -702,7 +775,12 @@ impl Workspace {
         });
     }
 
-    fn apply_analysis(&mut self, analysis: lemmata_shell::ProjectAnalysis, build: bool) {
+    fn apply_analysis(
+        &mut self,
+        backend: &Backend,
+        analysis: lemmata_shell::ProjectAnalysis,
+        build: bool,
+    ) {
         // The settings stay: an analysis started before a Compile menu change would put the old
         // ones back. Settings come from the opening analysis, settings writes and on_info, except
         // `% !TeX program` engine updates when `lemmata.toml` does not pin `engine` (`BD-5`).
@@ -711,20 +789,43 @@ impl Workspace {
         let root = analysis.info.root.clone();
         self.info = analysis.info;
         self.info.config = config;
-        if !lemmata_project::config_sets_key(&root, "engine") {
-            self.apply_magic_engine(magic_engine);
+        if self.info.config.engine != magic_engine {
+            Self::job(
+                backend,
+                move |_| !lemmata_project::config_sets_key(&root, "engine"),
+                move |ws, _, may_apply| {
+                    if may_apply {
+                        ws.apply_magic_engine(magic_engine);
+                    }
+                },
+            );
         }
         self.headings = analysis.outline.headings;
+        self.outline_meta = chrome::OutlineMeta::from_headings(&self.headings);
         self.total_words = analysis.outline.total_words;
         self.lookups.labels = analysis.labels;
         self.lookups.cites = analysis.cites;
         self.lookups.loaded_packages = analysis.loaded_packages.into_iter().collect();
-        // The maths previews' macros follow the analysis, which runs after a save, not at once.
-        crate::writing::render::set_macro_defs(crate::writing::math::collect_macro_defs(
-            &analysis.macro_text,
-        ));
-        if !analysis.macro_text.is_empty() {
-            let detected = crate::writing::spell::detect_language(&analysis.macro_text);
+        self.analysis_macro_text = analysis.macro_text;
+        let has_dirty_preamble = self.buffers.is_dirty(&self.info.main)
+            || self
+                .live_preamble_paths
+                .iter()
+                .chain(self.disk_preamble_files.keys())
+                .any(|p| self.buffers.is_dirty(p));
+        if has_dirty_preamble {
+            let main = self.info.main.clone();
+            self.sync_live_macros(&main);
+        } else {
+            self.last_synced_macro_text = self.analysis_macro_text.clone();
+            crate::writing::render::set_macro_defs(crate::writing::math::collect_macro_defs(
+                &self.analysis_macro_text,
+            ));
+        }
+        self.lookups.graphicspaths =
+            parse_graphicspaths(&self.last_synced_macro_text, &self.info.main);
+        if !self.analysis_macro_text.is_empty() {
+            let detected = crate::writing::spell::detect_language(&self.analysis_macro_text);
             if detected != "en" || self.detected == "en" {
                 self.detected = detected;
             }
@@ -747,6 +848,240 @@ impl Workspace {
         self.lookups.generation += 1;
         if build && !self.pdf_current {
             self.build_soon(false, false);
+        }
+    }
+
+    /// Schedules a 400 ms debounced live preamble macro sync after a `.tex`/`.sty`/`.cls` edit
+    /// (`WR-1`) so custom `\newcommand`/`\providecommand`/`\DeclarePairedDelimiter` edits take
+    /// effect in inline math preview without waiting for a save or full project analysis.
+    pub(crate) fn schedule_macro_sync(&mut self, path: &str, now: Instant) {
+        if tree::is_tex(path) {
+            self.macro_sync_due = Some((path.to_owned(), now + PREAMBLE_SYNC_DEBOUNCE));
+        }
+    }
+
+    /// Fires the debounced live preamble macro sync once its 400 ms deadline expires (`WR-1`).
+    /// Returns `true` if a sync ran on this tick.
+    pub(crate) fn poll_macro_sync(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        let Some((_, due)) = self.macro_sync_due.as_ref() else {
+            return false;
+        };
+        if now >= *due {
+            let (path, _) = self.macro_sync_due.take().unwrap();
+            self.sync_live_macros(&path);
+            return true;
+        }
+        ctx.request_repaint_after(due.saturating_duration_since(now));
+        false
+    }
+
+    fn record_disk_tex_snapshot(&mut self, path: &str, text: &str) {
+        if path == self.info.main {
+            self.disk_main_preamble = Some(
+                crate::writing::math::preamble_of(text)
+                    .unwrap_or(text)
+                    .to_owned(),
+            );
+            self.cached_main_chapters = Some(lemmata_project::included_chapters(text));
+        } else if tree::is_tex(path) && text.len() <= 256 * 1024 {
+            let snap = crate::writing::math::preamble_of(text).unwrap_or(text);
+            if path.ends_with(".sty")
+                || path.ends_with(".cls")
+                || (!snap.is_empty() && self.analysis_macro_text.contains(snap))
+                || contains_macro_def_keyword(snap)
+            {
+                self.disk_preamble_files
+                    .insert(path.to_owned(), snap.to_owned());
+            }
+        }
+    }
+
+    fn included_macro_prefix(&self) -> String {
+        if let Some(disk_main) = &self.disk_main_preamble
+            && let Some(prefix) = self.analysis_macro_text.strip_suffix(disk_main.as_str())
+        {
+            return prefix.to_owned();
+        }
+        if let Some(idx) = self.analysis_macro_text.rfind("\\documentclass") {
+            return self.analysis_macro_text[..idx].to_owned();
+        }
+        String::new()
+    }
+
+    fn sync_live_macros(&mut self, edited_path: &str) {
+        let mut combined = self.included_macro_prefix();
+        let mut non_main: Vec<String> = self
+            .editors
+            .keys()
+            .filter(|p| {
+                p.as_str() != self.info.main
+                    && tree::is_tex(p)
+                    && (p.as_str() == edited_path
+                        || self.live_preamble_paths.contains(p.as_str())
+                        || self.disk_preamble_files.contains_key(p.as_str()))
+            })
+            .cloned()
+            .collect();
+        non_main.sort();
+        for path in non_main {
+            let Some(ed) = self.editors.get(&path) else {
+                continue;
+            };
+            let is_style_or_known = path.ends_with(".sty")
+                || path.ends_with(".cls")
+                || self.live_preamble_paths.contains(&path)
+                || self.disk_preamble_files.contains_key(&path);
+            let Some(live_part) = extract_live_preamble(&ed.doc, false, is_style_or_known) else {
+                continue;
+            };
+            self.live_preamble_paths.insert(path.clone());
+            if let Some(old_disk) = self.disk_preamble_files.get(&path)
+                && !old_disk.is_empty()
+                && let Some(pos) = combined.find(old_disk.as_str())
+            {
+                combined.replace_range(pos..pos + old_disk.len(), &live_part);
+            } else {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&live_part);
+                combined.push('\n');
+            }
+        }
+        if let Some(main_ed) = self.editors.get(&self.info.main) {
+            if let Some(live_main) = extract_live_preamble(&main_ed.doc, true, true) {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&live_main);
+            }
+        } else if let Some(disk_main) = &self.disk_main_preamble {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(disk_main);
+        } else if combined.is_empty() {
+            combined = self.analysis_macro_text.clone();
+        }
+        if combined == self.last_synced_macro_text {
+            return;
+        }
+        self.last_synced_macro_text = combined;
+        let defs = crate::writing::math::collect_macro_defs(&self.last_synced_macro_text);
+        crate::writing::render::set_macro_defs(defs);
+        let gpaths = parse_graphicspaths(&self.last_synced_macro_text, &self.info.main);
+        if gpaths != self.lookups.graphicspaths {
+            self.lookups.graphicspaths = gpaths;
+            self.lookups.generation += 1;
+        }
+    }
+
+    /// Aligns `&` and `\\` columns inside the `tabular`-family environment around the cursor as
+    /// a single undoable edit (`WR-5`). Returns `true` when the active document was updated.
+    pub fn align_table_columns(&mut self, settings: &Settings) -> bool {
+        let Some(active) = self.active.clone() else {
+            return false;
+        };
+        let Some(ed) = self.editors.get_mut(&active) else {
+            return false;
+        };
+        let cursor_line = ed.doc.line_of(ed.doc.selection.main().head);
+        let text = ed.doc.text();
+        let Some((from, to, replacement)) =
+            crate::writing::table::align_table_columns(&text, cursor_line)
+        else {
+            ed.refocus = true;
+            return false;
+        };
+        let cs = crate::editor::buffer::ChangeSet::new(vec![crate::editor::buffer::Change {
+            from,
+            to,
+            insert: replacement,
+        }]);
+        let sel = crate::editor::buffer::Selection::normalized(
+            ed.doc
+                .selection
+                .ranges
+                .iter()
+                .map(|r| crate::editor::buffer::Range::new(cs.map(r.anchor, 1), cs.map(r.head, 1)))
+                .collect(),
+            ed.doc.selection.main,
+        );
+        ed.doc.break_group();
+        ed.doc
+            .apply(cs, sel, crate::editor::buffer::EditKind::Other);
+        ed.doc.break_group();
+        crate::editor::view::after_command(ed);
+        ed.mark_reported();
+        ed.refocus = true;
+        self.buffers
+            .edit(&active, Instant::now(), Self::autosave_ms(settings));
+        true
+    }
+
+    /// Checks off-thread whether a conflicted file was deleted on disk (`BUG-163`).
+    fn check_deleted_conflict(&self, backend: &Backend, path: String) {
+        let full = self.info.root.join(&path);
+        Self::job(
+            backend,
+            move |_| full.exists(),
+            move |ws, _, exists| {
+                if !exists && ws.buffers.conflicts.iter().any(|c| c == &path) {
+                    ws.deleted_conflicts.insert(path);
+                }
+            },
+        );
+    }
+
+    /// Applies an off-thread disk text reload result (from `Msg::DiskText` or `Workspace::reload`).
+    pub(super) fn on_disk_text(
+        &mut self,
+        backend: &Backend,
+        path: String,
+        result: Result<String, String>,
+    ) {
+        match result {
+            Ok(disk) => {
+                self.reloading.remove(&path);
+                let current = self.editors.get(&path).map(|e| e.doc.text());
+                if self
+                    .buffers
+                    .outside_change(&path, &disk, current.as_deref())
+                    == OutsideChange::Reload
+                    && let Some(ed) = self.editors.get_mut(&path)
+                {
+                    // One undo step, so an outside change can be undone like any edit.
+                    ed.doc.replace_all(&disk);
+                    ed.doc.break_group();
+                    ed.mark_reported();
+                    self.buffers.loaded(&path, &disk);
+                    self.buffers.dirty.remove(&path);
+                    self.record_disk_tex_snapshot(&path, &disk);
+                    if path == self.info.main {
+                        self.detected = crate::writing::spell::detect_language(&disk);
+                        if let Some(engine) = backend.shell.sync_magic_engine() {
+                            self.apply_magic_engine(engine);
+                        }
+                    }
+                    if tree::is_tex(&path) {
+                        self.sync_live_macros(&path);
+                    }
+                }
+            }
+            Err(e) => {
+                // "Load the version on disk" that can't be read: the editor still has the user's
+                // text, so it is theirs again to keep or (if deleted) discard.
+                if self.reloading.remove(&path) {
+                    self.buffers.dirty.insert(path.clone());
+                    self.buffers.conflict(&path);
+                    self.conflict_deferred.remove(&path);
+                    self.check_deleted_conflict(backend, path.clone());
+                }
+                self.notice(
+                    format!("{path} changed outside Lemmata but could not be read: {e}"),
+                    Tone::Error,
+                );
+            }
         }
     }
 
@@ -1092,6 +1427,10 @@ impl Workspace {
                     self.pending_col.remove(&path);
                 }
                 self.buffers.loaded(&path, &text);
+                self.record_disk_tex_snapshot(&path, &text);
+                if path == self.info.main {
+                    self.detected = crate::writing::spell::detect_language(&text);
+                }
                 self.editors.insert(path.clone(), ed);
                 self.finish_restore();
             }
@@ -1167,6 +1506,7 @@ impl Workspace {
                             // most of the work: once, a moment after the last save.
                             self.analysis_due = Some(Instant::now() + Duration::from_secs(2));
                         }
+                        self.record_disk_tex_snapshot(&path, &written);
                         if path == self.info.main {
                             self.detected = crate::writing::spell::detect_language(&written);
                             if let Some(engine) = backend.shell.sync_magic_engine() {
@@ -1185,9 +1525,7 @@ impl Workspace {
                     }
                     WriteResult::Conflict => {
                         self.conflict_deferred.remove(&path);
-                        if !self.info.root.join(&path).exists() {
-                            self.deleted_conflicts.insert(path.clone());
-                        }
+                        self.check_deleted_conflict(backend, path.clone());
                         self.save_error = None;
                         self.open_error = None;
                         self.no_build.remove(&path);
@@ -1203,46 +1541,10 @@ impl Workspace {
                     }
                 }
             }
-            Msg::DiskText(path, Ok(disk)) => {
-                self.reloading.remove(&path);
-                let current = self.editors.get(&path).map(|e| e.doc.text());
-                if self
-                    .buffers
-                    .outside_change(&path, &disk, current.as_deref())
-                    == OutsideChange::Reload
-                    && let Some(ed) = self.editors.get_mut(&path)
-                {
-                    // One undo step, so an outside change can be undone like any edit.
-                    ed.doc.replace_all(&disk);
-                    ed.doc.break_group();
-                    ed.mark_reported();
-                    self.buffers.loaded(&path, &disk);
-                    self.buffers.dirty.remove(&path);
-                    if path == self.info.main
-                        && let Some(engine) = backend.shell.sync_magic_engine()
-                    {
-                        self.apply_magic_engine(engine);
-                    }
-                }
-            }
-            Msg::DiskText(path, Err(e)) => {
-                // "Load the version on disk" that can't be read: the editor still has the user's
-                // text, so it is theirs again to keep or (if deleted) discard.
-                if self.reloading.remove(&path) {
-                    self.buffers.dirty.insert(path.clone());
-                    self.buffers.conflict(&path);
-                    self.conflict_deferred.remove(&path);
-                    if !self.info.root.join(&path).exists() {
-                        self.deleted_conflicts.insert(path.clone());
-                    }
-                }
-                self.notice(
-                    format!("{path} changed outside Lemmata but could not be read: {e}"),
-                    Tone::Error,
-                );
-            }
+            Msg::DiskText(path, result) => self.on_disk_text(backend, path, result),
             Msg::Analysis(seq, Ok(analysis)) if seq == self.analysis_seq => {
                 self.apply_analysis(
+                    backend,
                     analysis,
                     settings.auto_compile || self.build.outcome.is_none(),
                 );
@@ -1276,8 +1578,18 @@ impl Workspace {
             Msg::Info(r) => self.on_info(backend, r),
             Msg::Event(lemmata_shell::Event::FilesChanged { changed, removed }) => {
                 self.spawn(backend, |shell| Msg::Info(shell.project_info_cmd()));
+                for path in &removed {
+                    if tree::is_viewer_file(path) || tree::kind(path) == tree::Kind::Image {
+                        crate::writing::images::invalidate_path(&self.info.root.join(path));
+                        crate::writing::images::invalidate_path(std::path::Path::new(path));
+                    }
+                }
                 self.removed_outside(backend, &removed);
                 for path in changed {
+                    if tree::is_viewer_file(&path) || tree::kind(&path) == tree::Kind::Image {
+                        crate::writing::images::invalidate_path(&self.info.root.join(&path));
+                        crate::writing::images::invalidate_path(std::path::Path::new(&path));
+                    }
                     if self.editors.contains_key(&path) {
                         let p = path.clone();
                         self.spawn(backend, move |shell| {
@@ -1535,11 +1847,22 @@ impl Workspace {
         }
         self.indent = Indent::from_setting(&settings.indent);
         self.apply_language(backend, settings);
+        if self
+            .project_settings
+            .as_ref()
+            .is_some_and(|ps| ps.chapters_pending)
+        {
+            self.load_project_settings_chapters(backend);
+        }
+        if self.pending_present_notes {
+            self.load_present_notes(backend);
+        }
         if self.lookups.snippets != settings.snippets {
             self.lookups.snippets = settings.snippets.clone();
             self.lookups.generation += 1;
         }
         self.run_autosaves(ui, backend, settings);
+        self.poll_macro_sync(ui.ctx(), Instant::now());
         if let Some(due) = self.analysis_due {
             let now = Instant::now();
             if now >= due {
@@ -2130,8 +2453,9 @@ impl Workspace {
                 let pasted_table = out.pasted_table.clone();
                 let pasted_image = out.pasted_image.clone();
                 let dropped_files = out.dropped_files.clone();
-                let (add_word, ignore_rule, grammar_check) = (
+                let (add_word, add_project_word, ignore_rule, grammar_check) = (
                     out.add_word.clone(),
+                    out.add_project_word.clone(),
                     out.ignore_rule.clone(),
                     out.grammar_check.clone(),
                 );
@@ -2142,9 +2466,9 @@ impl Workspace {
                     out.server_code_actions,
                     out.apply_code_action,
                 );
-                if out.changed {
-                    self.buffers
-                        .edit(&path, Instant::now(), Self::autosave_ms(settings));
+                let changed_now = out.changed.then(Instant::now);
+                if let Some(now) = changed_now {
+                    self.buffers.edit(&path, now, Self::autosave_ms(settings));
                 }
                 if let Some(line) = out.cursor_line {
                     self.cursor = (path.clone(), line);
@@ -2157,6 +2481,9 @@ impl Workspace {
                 }
                 if let Some(sel) = out.selection {
                     self.selection_words = if sel.is_empty() { 0 } else { count_words(&sel) };
+                }
+                if let Some(now) = changed_now {
+                    self.schedule_macro_sync(&path, now);
                 }
                 if let Some(pkg) = needs {
                     self.needs_package(backend, pkg);
@@ -2192,13 +2519,13 @@ impl Workspace {
                         changed = true;
                     }
                 }
-                // Words and rules go into the project's settings, where they can be undone.
+                // User-global dictionary additions persist in `<app_data>/personal.dic` (`WR-8`).
                 if let Some(w) = add_word {
-                    self.update_config(backend, |c| {
-                        c.words.push(w);
-                        c.words.sort();
-                        c.words.dedup();
-                    });
+                    self.add_user_word(backend, w);
+                }
+                // Project-scoped dictionary additions persist in `lemmata.toml` (`WR-8`).
+                if let Some(w) = add_project_word {
+                    self.add_project_word(backend, w);
                 }
                 if let Some(id) = ignore_rule {
                     self.checks.grammar.ignored.insert(id.clone());
@@ -2243,11 +2570,9 @@ impl Workspace {
                                     sel,
                                     crate::editor::buffer::EditKind::Other,
                                 );
-                                self.buffers.edit(
-                                    &rel,
-                                    Instant::now(),
-                                    Self::autosave_ms(settings),
-                                );
+                                let now = Instant::now();
+                                self.buffers.edit(&rel, now, Self::autosave_ms(settings));
+                                self.schedule_macro_sync(&rel, now);
                             }
                         }
                     }
@@ -2614,25 +2939,21 @@ pub struct PostPresentExport {
 
 impl Workspace {
     /// "Present full screen": the built PDF, from the page on show.
+    /// Speaker notes from `\note{...}` / `% NOTE:` across `\input`/`\include` files are gathered
+    /// off-thread via [`Self::load_present_notes`] (`BUG-163`).
     pub fn present(&mut self, ctx: &egui::Context) {
         match self.pane.view.shown_bytes() {
             Some(bytes) => {
                 let page = self.pane.view.current_page.max(1);
                 let root = std::path::PathBuf::from(&self.info.root);
-                // Seed speaker notes from `\note{...}` / `% NOTE:` across the main `.tex` file and
-                // its `\input` / `\include` children (read-only fallback, never overwrites edits).
-                let combined_src = self.gather_tex_sources(&root, &self.info.main);
-                let tex_notes = combined_src
-                    .as_deref()
-                    .map(crate::pdf::present::extract_tex_notes)
-                    .filter(|m| !m.is_empty());
                 self.presentation = Some(crate::pdf::present::Presentation::with_project(
                     ctx,
                     bytes,
                     page,
                     Some(root),
-                    tex_notes,
+                    None,
                 ));
+                self.pending_present_notes = true;
             }
             None => self.notice(
                 "There is no PDF to present yet. Build the project first.",
@@ -2641,15 +2962,53 @@ impl Workspace {
         }
     }
 
-    /// Expands `\input{...}` / `\include{...}` recursively (cycle-safe) so Beamer decks split
-    /// across multiple `.tex` files still pick up `\note{...}` / `% NOTE:` speaker notes.
-    fn gather_tex_sources(&self, root: &std::path::Path, main_rel: &str) -> Option<String> {
-        gather_tex_sources_with(root, self.trusted, main_rel, |rel| {
-            self.editors.get(rel).map(|e| e.doc.text())
-        })
+    /// Starts presentation mode and immediately kicks off the off-thread speaker-note scan.
+    pub(super) fn present_with(&mut self, ctx: &egui::Context, backend: &Backend) {
+        self.present(ctx);
+        if self.pending_present_notes {
+            self.load_present_notes(backend);
+        }
     }
 
-    /// Exports the built PDF together with any saved presenter annotations and speaker notes.
+    /// Reads `\note{...}` / `% NOTE:` speaker notes across `\input`/`\include` children off the
+    /// UI thread (`BUG-163`) and merges them into the active presentation.
+    fn load_present_notes(&mut self, backend: &Backend) {
+        self.pending_present_notes = false;
+        if self.presentation.is_none() {
+            return;
+        }
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
+        let main_rel = self.info.main.clone();
+        let open_editors: HashMap<String, String> = self
+            .editors
+            .iter()
+            .filter(|(k, _)| tree::is_tex(k))
+            .map(|(k, e)| (k.clone(), e.doc.text()))
+            .collect();
+        Self::job(
+            backend,
+            move |_| {
+                let combined = gather_tex_sources_with(&root, trusted, &main_rel, |rel| {
+                    open_editors.get(rel).cloned()
+                });
+                combined
+                    .as_deref()
+                    .map(crate::pdf::present::extract_tex_notes)
+                    .unwrap_or_default()
+            },
+            |ws, _, notes| {
+                if !notes.is_empty()
+                    && let Some(pres) = &mut ws.presentation
+                {
+                    pres.tex_notes = notes;
+                }
+            },
+        );
+    }
+
+    /// Exports the built PDF together with any saved presenter annotations and speaker notes,
+    /// loading `.lemmata/presenter.json` off the UI thread (`BUG-163`).
     pub fn export_annotated_pdf(&mut self, backend: &Backend, include_notes: bool) {
         let Some(bytes) = self.pane.view.shown_bytes() else {
             self.notice(
@@ -2658,16 +3017,21 @@ impl Workspace {
             );
             return;
         };
-        let store =
-            crate::pdf::present::PresenterStore::load(std::path::Path::new(&self.info.root));
-        self.pending_annotated_export = Some((bytes, store));
+        let root = self.info.root.clone();
         let what = crate::backend::Save::AnnotatedPdf { include_notes };
         let name = if include_notes {
             format!("{}-annotated-notes.pdf", self.info.name)
         } else {
             format!("{}-annotated.pdf", self.info.name)
         };
-        backend.save(self.project, what, name);
+        Self::job(
+            backend,
+            move |_| crate::pdf::present::PresenterStore::load(&root),
+            move |ws, b, store| {
+                ws.pending_annotated_export = Some((bytes, store));
+                b.save(ws.project, what, name);
+            },
+        );
     }
 
     fn post_present_export_dialog(&mut self, ctx: &egui::Context, p: &Palette, backend: &Backend) {
@@ -2744,6 +3108,194 @@ impl Workspace {
         let a = self.active.clone()?;
         self.editors.get_mut(&a)
     }
+}
+
+fn contains_macro_def_keyword(s: &str) -> bool {
+    s.contains("\\newcommand")
+        || s.contains("\\renewcommand")
+        || s.contains("\\providecommand")
+        || s.contains("\\DeclareMathOperator")
+        || s.contains("\\DeclarePairedDelimiter")
+        || s.contains("\\graphicspath")
+}
+
+/// Extracts a balanced `{...}` group starting at `start`, returning its inner slice and the
+/// byte index immediately after the closing `}`.
+fn extract_braced_group(s: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[start + 1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_graphics_dir(main_dir: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.as_bytes().get(1) == Some(&b':')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !main_dir.is_empty() {
+        for seg in main_dir.split(['/', '\\']) {
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| format!("{}/", parts.join("/")))
+}
+
+/// Extracts normalized project-relative directories from `\graphicspath{{dir1/}{dir2/}}`
+/// declarations in preamble text, resolved relative to `main_file`'s parent directory (`ED-13`).
+pub(crate) fn parse_graphicspaths(text: &str, main_file: &str) -> Vec<String> {
+    let mut stripped = String::with_capacity(text.len());
+    for line in text.lines() {
+        stripped.push_str(lemmata_project::strip_comment(line));
+        stripped.push('\n');
+    }
+
+    let main_dir = main_file
+        .replace('\\', "/")
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.to_owned())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if !bytes[i].is_ascii_alphabetic() {
+            i += stripped[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if &stripped[start..i] != "graphicspath" {
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some((outer, next_i)) = extract_braced_group(&stripped, i) else {
+            continue;
+        };
+        i = next_i;
+
+        let mut p = 0;
+        let obytes = outer.as_bytes();
+        while p < obytes.len() {
+            while p < obytes.len() && obytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= obytes.len() {
+                break;
+            }
+            let Some((raw_dir, next_p)) = extract_braced_group(outer, p) else {
+                p += outer[p..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            };
+            p = next_p;
+            if let Some(norm) = normalize_graphics_dir(&main_dir, raw_dir)
+                && !out.contains(&norm)
+            {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the preamble portion of an open `.tex`/`.sty`/`.cls` buffer without cloning the body
+/// of huge documents past `\begin{document}` (`WR-1`).
+fn extract_live_preamble(
+    doc: &crate::editor::buffer::Doc,
+    is_main: bool,
+    is_style_or_known: bool,
+) -> Option<String> {
+    let lines = doc.line_count();
+    for i in 0..lines {
+        let slice = doc.rope.line(i);
+        let maybe_begin_doc = match slice.as_str() {
+            Some(s) => s.contains("\\begin") && s.contains("document"),
+            None => {
+                let s = slice.to_string();
+                s.contains("\\begin") && s.contains("document")
+            }
+        };
+        if maybe_begin_doc {
+            let end = doc.line_start(i) + doc.line_len(i);
+            let head = doc.slice(0, end);
+            if let Some(pre) = crate::writing::math::preamble_of(&head) {
+                return Some(pre.to_owned());
+            }
+        }
+    }
+    if is_main || is_style_or_known {
+        return Some(doc.text());
+    }
+    if doc.len() <= 128 * 1024 {
+        let mut has_macro = false;
+        for i in 0..lines {
+            let slice = doc.rope.line(i);
+            let hit = match slice.as_str() {
+                Some(s) => contains_macro_def_keyword(s),
+                None => contains_macro_def_keyword(&slice.to_string()),
+            };
+            if hit {
+                has_macro = true;
+                break;
+            }
+        }
+        if has_macro {
+            return Some(doc.text());
+        }
+    }
+    None
 }
 
 /// Expands `\input{...}` / `\include{...}` recursively (cycle-safe), reading disk files through
@@ -2994,6 +3546,284 @@ mod tests {
         // 3. A package loaded nowhere still queues a check and marks `offered`.
         ws.needs_package(&backend, "minted".into());
         assert!(ws.offered.contains("minted"));
+    }
+
+    #[test]
+    fn wr1_live_preamble_macro_sync_debounces_400ms_and_updates_render_macros() {
+        // WR-1: editing macros above `\begin{document}` in `main.tex` (or an `\input`'d preamble
+        // file) debounces 400 ms and updates `writing::render::set_macro_defs` without saving.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let initial =
+            "\\documentclass{article}\n\\input{macros}\n\\begin{document}\n$x$\n\\end{document}\n";
+        let macros_initial = "\\newcommand{\\R}{\\mathbb{R}}\n";
+        std::fs::write(proj.join("main.tex"), initial).unwrap();
+        std::fs::write(proj.join("macros.tex"), macros_initial).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        // Simulate `main.tex` loaded from disk, then edited in-memory with custom macros.
+        ws.record_disk_tex_snapshot("main.tex", initial);
+        ws.record_disk_tex_snapshot("macros.tex", macros_initial);
+        let edited_main = "\\documentclass{article}\n\\input{macros}\n\\providecommand{\\E}{\\mathbb{E}}\n\\DeclarePairedDelimiter{\\set}{\\{}{\\}}\n\\begin{document}\n$x$\n\\end{document}\n";
+        let mut ed = super::Editor::new(edited_main, true);
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+
+        let gen0 = crate::writing::render::macro_gen();
+        let t0 = std::time::Instant::now();
+        ws.schedule_macro_sync("main.tex", t0);
+
+        // Before 400 ms: debounce has NOT fired yet.
+        assert!(!ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(399)));
+        assert_eq!(crate::writing::render::macro_gen(), gen0);
+
+        // At 400 ms: sync fires and updates `render::set_macro_defs` with both `macros.tex` and
+        // live `main.tex` definitions.
+        assert!(ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(400)));
+        let gen1 = crate::writing::render::macro_gen();
+        assert!(
+            gen1 > gen0,
+            "expected macro_gen to advance after 400 ms debounce"
+        );
+        let synced_defs = crate::writing::math::collect_macro_defs(&ws.last_synced_macro_text);
+        assert!(synced_defs.contains_key("\\R"), "kept included macros.tex");
+        assert!(
+            synced_defs.contains_key("\\E"),
+            "added live \\providecommand"
+        );
+        assert!(
+            synced_defs.contains_key("\\set"),
+            "added live \\DeclarePairedDelimiter"
+        );
+
+        // Editing ONLY body text after `\begin{document}` must not bump `macro_gen`.
+        let body_only = "\\documentclass{article}\n\\input{macros}\n\\providecommand{\\E}{\\mathbb{E}}\n\\DeclarePairedDelimiter{\\set}{\\{}{\\}}\n\\begin{document}\n$x + y + z$\n\\end{document}\n";
+        ws.editors
+            .get_mut("main.tex")
+            .unwrap()
+            .doc
+            .replace_all(body_only);
+        ws.schedule_macro_sync("main.tex", t0);
+        assert!(ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(400)));
+        assert_eq!(
+            crate::writing::render::macro_gen(),
+            gen1,
+            "body-only edits must not invalidate macro_gen"
+        );
+
+        // Editing the included `macros.tex` buffer live (without saving) updates macros too!
+        let mut mac_ed = super::Editor::new("\\newcommand{\\Z}{\\mathbb{Z}}\n", true);
+        mac_ed.path = "macros.tex".into();
+        ws.editors.insert("macros.tex".into(), mac_ed);
+        ws.schedule_macro_sync("macros.tex", t0);
+        assert!(ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(400)));
+        let gen2 = crate::writing::render::macro_gen();
+        assert!(gen2 > gen1);
+        let synced_defs = crate::writing::math::collect_macro_defs(&ws.last_synced_macro_text);
+        assert!(
+            synced_defs.contains_key("\\Z"),
+            "new live macro from macros.tex"
+        );
+        assert!(
+            !synced_defs.contains_key("\\R"),
+            "removed macro from macros.tex must be dropped"
+        );
+        assert!(synced_defs.contains_key("\\E"), "kept main.tex live macro");
+    }
+
+    #[test]
+    fn wr6_image_cache_invalidates_on_files_changed_and_workspace_drop() {
+        // WR-6: image `FilesChanged` calls `images::invalidate_path`, and dropping/switching a
+        // `Workspace` calls `images::invalidate_all`.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let plot = proj.join("plot.png");
+        image::RgbaImage::new(4, 2).save(&plot).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+
+        let wait_size = |want: [usize; 2]| {
+            let start = std::time::Instant::now();
+            loop {
+                if let crate::writing::images::State::Ready(tex) =
+                    crate::writing::images::state_with_gen(&ctx, &proj, true, &plot, 1)
+                    && tex.size() == want
+                {
+                    return;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait_size([4, 2]);
+
+        // Overwrite plot.png and deliver `FilesChanged` — must reload under the same generation 1
+        // without waiting for the 2 s `STAT_TTL`.
+        image::RgbaImage::new(10, 2).save(&plot).unwrap();
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::Event(lemmata_shell::Event::FilesChanged {
+                changed: vec!["plot.png".into()],
+                removed: Vec::new(),
+            }),
+        );
+        wait_size([10, 2]);
+
+        // Dropping the workspace invalidates all cached thumbnails (`invalidate_all`).
+        drop(ws);
+        image::RgbaImage::new(14, 2).save(&plot).unwrap();
+        wait_size([14, 2]);
+    }
+
+    #[test]
+    fn ed13_parse_graphicspaths_handles_multiple_dirs_comments_and_subdirs() {
+        assert_eq!(
+            super::parse_graphicspaths(
+                "\\documentclass{article}\n\\graphicspath{{figs/}{plots/}}\n",
+                "main.tex"
+            ),
+            vec!["figs/".to_owned(), "plots/".to_owned()]
+        );
+
+        let multiline = "\
+% \\graphicspath{{commented/}}
+\\\\graphicspath{{line_break_not_cmd/}}
+\\graphicspathfoo{{wrong_cmd/}}
+\\graphicspath{
+  {./figs/} % primary figures
+  {sub/plots}
+  {figs/}
+  {/abs/ignored/}
+  {../escape/}
+}
+";
+        assert_eq!(
+            super::parse_graphicspaths(multiline, "main.tex"),
+            vec!["figs/".to_owned(), "sub/plots/".to_owned()]
+        );
+
+        // Relative to a nested main file directory.
+        assert_eq!(
+            super::parse_graphicspaths("\\graphicspath{{figs/}{../shared/}}", "paper/main.tex"),
+            vec!["paper/figs/".to_owned(), "shared/".to_owned()]
+        );
+    }
+
+    #[test]
+    fn ed13_workspace_populates_graphicspaths_on_open_and_live_sync_for_hover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(proj.join("figs")).unwrap();
+        std::fs::create_dir_all(proj.join("plots")).unwrap();
+        std::fs::create_dir_all(proj.join("extra")).unwrap();
+        std::fs::create_dir_all(proj.join("chapters")).unwrap();
+        let initial = "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{figs/}{plots/}}\n\\begin{document}\n\\includegraphics{fig1}\n\\end{document}\n";
+        std::fs::write(proj.join("main.tex"), initial).unwrap();
+        std::fs::write(proj.join("chapters/ch1.tex"), "\\includegraphics{chart}\n").unwrap();
+        std::fs::write(proj.join("figs/fig1.png"), b"").unwrap();
+        std::fs::write(proj.join("plots/chart.pdf"), b"").unwrap();
+        std::fs::write(proj.join("extra/diag.png"), b"").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        assert_eq!(
+            ws.lookups.graphicspaths,
+            vec!["figs/".to_owned(), "plots/".to_owned()]
+        );
+        let exts = &["", ".png", ".pdf"];
+        assert_eq!(
+            crate::editor::hover::resolve_file(
+                "fig1",
+                Some("chapters/ch1.tex"),
+                &ws.lookups.graphicspaths,
+                &ws.lookups.files,
+                exts,
+            )
+            .as_deref(),
+            Some("figs/fig1.png")
+        );
+        assert_eq!(
+            crate::editor::hover::resolve_file(
+                "chart",
+                Some("chapters/ch1.tex"),
+                &ws.lookups.graphicspaths,
+                &ws.lookups.files,
+                exts,
+            )
+            .as_deref(),
+            Some("plots/chart.pdf")
+        );
+
+        // Live preamble edit without saving updates `lookups.graphicspaths` and `lookups.generation`.
+        ws.record_disk_tex_snapshot("main.tex", initial);
+        let edited = "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{extra/}}\n\\begin{document}\n\\includegraphics{diag}\n\\end{document}\n";
+        let mut ed = super::Editor::new(edited, true);
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+
+        let gen_before = ws.lookups.generation;
+        let t0 = std::time::Instant::now();
+        ws.schedule_macro_sync("main.tex", t0);
+        assert!(ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(400)));
+        assert_eq!(ws.lookups.graphicspaths, vec!["extra/".to_owned()]);
+        assert!(ws.lookups.generation > gen_before);
+        assert_eq!(
+            crate::editor::hover::resolve_file(
+                "diag",
+                Some("chapters/ch1.tex"),
+                &ws.lookups.graphicspaths,
+                &ws.lookups.files,
+                exts,
+            )
+            .as_deref(),
+            Some("extra/diag.png")
+        );
     }
 }
 

@@ -112,6 +112,8 @@ pub struct Lookups {
     pub loaded_packages: std::collections::HashSet<String>,
     /// Project-relative file paths.
     pub files: Vec<String>,
+    /// Directories declared in `\graphicspath{{dir1/}{dir2/}}` for image hover / F12 resolution (`ED-13`).
+    pub graphicspaths: Vec<String>,
     pub snippets: Vec<Snippet>,
     /// Bumped when any of these change, so an open list is computed again.
     pub generation: u64,
@@ -538,19 +540,16 @@ static SIMPLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\\[A-Za-z]+(\[[^\]]*\])?(\{[^{}]*\})*$").unwrap());
 static COMMAND_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\\[A-Za-z]+").unwrap());
 
+static OPT_ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]").unwrap());
+static BRACE_ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{[^{}]*\}").unwrap());
+
 /// A palette entry as a snippet: each plain argument becomes a field.
 pub fn template_of(tex: &str) -> String {
     if !SIMPLE.is_match(tex) {
         return tex.into();
     }
-    let opt = Regex::new(r"\[[^\]]*\]")
-        .unwrap()
-        .replace(tex, "[$${}]")
-        .into_owned();
-    Regex::new(r"\{[^{}]*\}")
-        .unwrap()
-        .replace_all(&opt, "{$${}}")
-        .into_owned()
+    let opt = OPT_ARG.replace(tex, "[$${}]");
+    BRACE_ARG.replace_all(&opt, "{$${}}").into_owned()
 }
 
 struct MathItem {
@@ -614,12 +613,16 @@ static MATH_LABEL_SET: LazyLock<std::collections::HashSet<&'static str>> =
 static LOCAL_CMD_SET: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
     COMMANDS
         .iter()
-        .map(|&(l, _, _, _)| l.to_owned())
-        .chain(math_items().iter().map(|i| i.label.clone()))
+        .map(|&(l, _, _, _)| l.trim_start_matches('\\').to_owned())
+        .chain(
+            math_items()
+                .iter()
+                .map(|i| i.label.trim_start_matches('\\').to_owned()),
+        )
         .chain(
             environments()
                 .iter()
-                .map(|e| format!("\\begin{{{}}}", e.name)),
+                .map(|e| format!("begin{{{}}}", e.name)),
         )
         .collect()
 });
@@ -972,11 +975,65 @@ fn effective_loaded_packages(
     loaded
 }
 
+/// True when char column `col` on `line` lies inside an unclosed inline verbatim body
+/// (`\verb`, `\Verb`, `\lstinline`, `\mintinline`, `\path`, `ED-1`).
+#[cfg(test)]
+pub fn is_inline_verbatim(line: &str, col: usize) -> bool {
+    let byte_end = line.char_indices().nth(col).map_or(line.len(), |(b, _)| b);
+    super::highlight::in_inline_verbatim(&line[..byte_end])
+}
+
+/// Fallback verbatim-line check when a caller does not pass `ed.hl.is_verbatim_line(d, n)`.
+#[cfg(test)]
+fn is_verbatim_fallback(d: &Doc, line: usize) -> bool {
+    super::envs::open_env_at(d, d.line_start(line))
+        .is_some_and(|t| super::commands::VERBATIM.contains(&t.name.as_str()))
+}
+
+/// True when completion and LSP requests should be suppressed at `pos` (`ED-1`): inside `%`
+/// comments, inline verbatim bodies, or verbatim environments — while still allowing `\end{`
+/// inside verbatim blocks so users can close them.
+#[cfg(test)]
+pub fn is_suppressed(d: &Doc, pos: usize, in_verbatim: bool) -> bool {
+    let n = d.line_of(pos);
+    let before = d.slice(d.line_start(n), pos);
+    if in_verbatim {
+        return !before.trim_start().starts_with("\\end{");
+    }
+    let (in_comment, in_inline) = super::highlight::scan_before_cursor(&before);
+    in_comment || in_inline
+}
+
 /// The local completions at `pos` (latexCompletions). `explicit` is Ctrl-Space.
+/// Computes `in_verbatim` from cached `envs::tokens`; prefer [`latex_with_verbatim`] when a
+/// [`super::highlight::Highlighter`] is already available.
+#[cfg(test)]
 pub fn latex(d: &Doc, pos: usize, look: &Lookups, explicit: bool) -> Option<Found> {
+    let in_verbatim = is_verbatim_fallback(d, d.line_of(pos));
+    latex_with_verbatim(d, pos, look, explicit, in_verbatim)
+}
+
+/// Local completions at `pos` given `in_verbatim` from `ed.hl.is_verbatim_line(&ed.doc, n)` (`ED-1`).
+pub fn latex_with_verbatim(
+    d: &Doc,
+    pos: usize,
+    look: &Lookups,
+    explicit: bool,
+    in_verbatim: bool,
+) -> Option<Found> {
     let n = d.line_of(pos);
     let start = d.line_start(n);
     let before = d.slice(start, pos);
+    if in_verbatim {
+        if !before.trim_start().starts_with("\\end{") {
+            return None;
+        }
+    } else {
+        let (in_comment, in_inline) = super::highlight::scan_before_cursor(&before);
+        if in_comment || in_inline {
+            return None;
+        }
+    }
     let after = d.slice(pos, d.line_end(n));
     let at = |items: Vec<Item>, from: usize, to: usize| -> Vec<Item> {
         items
@@ -1095,6 +1152,11 @@ pub fn latex(d: &Doc, pos: usize, look: &Lookups, explicit: bool) -> Option<Foun
             items: at(items, from, to),
             filter: true,
         });
+    }
+
+    // Inside verbatim blocks only `\end{` environment completion is allowed (`ED-1`).
+    if in_verbatim {
+        return None;
     }
 
     if let Some(m) = REF.captures(&before).filter(|_| !NOT_REF.is_match(&before)) {
@@ -1294,21 +1356,27 @@ pub fn latex(d: &Doc, pos: usize, look: &Lookups, explicit: bool) -> Option<Foun
                 it.boost += 8;
             }
         }
-        // `\end{name}` for the innermost unclosed environment open before the cursor (`ED-6`, `BUG-033`).
-        if let Some(t) = super::envs::open_envs_at(d, pos)
-            .into_iter()
-            .rev()
-            .find(|t| t.partner.is_none())
-        {
-            items.push(
-                Item::new(
-                    format!("\\end{{{}}}", t.name),
-                    Kind::Class,
-                    Apply::Text(format!("\\end{{{}}}", t.name)),
-                )
-                .detail("close the open environment")
-                .boost(30),
-            );
+        // `\end{name}` for the innermost unclosed environment open before the cursor (`ED-1`, `ED-6`, `BUG-033`).
+        // Only walk open environments when explicitly invoked or typing `\e...`, skipping `"document"`
+        // unless it is the sole open environment.
+        if explicit || c.as_str().starts_with("\\e") || c.as_str().starts_with("\\E") {
+            let open = super::envs::open_envs_at(d, pos);
+            let target = open
+                .iter()
+                .rev()
+                .find(|t| t.partner.is_none() && t.name != "document")
+                .or_else(|| (open.len() == 1 && open[0].partner.is_none()).then(|| &open[0]));
+            if let Some(t) = target {
+                items.push(
+                    Item::new(
+                        format!("\\end{{{}}}", t.name),
+                        Kind::Class,
+                        Apply::Text(format!("\\end{{{}}}", t.name)),
+                    )
+                    .detail("close the open environment")
+                    .boost(30),
+                );
+            }
         }
         return Some(Found {
             items: at(items, from, to),
@@ -1319,9 +1387,28 @@ pub fn latex(d: &Doc, pos: usize, look: &Lookups, explicit: bool) -> Option<Foun
 }
 
 /// The user's snippets for a typed trigger (snippetCompletions).
+#[cfg(test)]
 pub fn snippets(d: &Doc, pos: usize, look: &Lookups) -> Option<Found> {
+    let in_verbatim = is_verbatim_fallback(d, d.line_of(pos));
+    snippets_with_verbatim(d, pos, look, in_verbatim)
+}
+
+/// User snippets at `pos` given `in_verbatim` from `ed.hl.is_verbatim_line(&ed.doc, n)` (`ED-1`).
+pub fn snippets_with_verbatim(
+    d: &Doc,
+    pos: usize,
+    look: &Lookups,
+    in_verbatim: bool,
+) -> Option<Found> {
+    if in_verbatim {
+        return None;
+    }
     let n = d.line_of(pos);
     let before = d.slice(d.line_start(n), pos);
+    let (in_comment, in_inline) = super::highlight::scan_before_cursor(&before);
+    if in_comment || in_inline {
+        return None;
+    }
     let word = WORD.find(&before)?;
     let from = pos - chars(word.as_str());
     // Only a word on its own: not a command name, nor inside a path, a key list or a label.
@@ -1330,7 +1417,6 @@ pub fn snippets(d: &Doc, pos: usize, look: &Lookups) -> Option<Found> {
         || [&*ENV, &*REF, &*CITE, &*FILE, &*PKG]
             .iter()
             .any(|r| r.is_match(&before))
-        || super::commands::comment_start(&before).is_some()
     {
         return None;
     }
@@ -1394,9 +1480,24 @@ pub fn match_snippets<'a>(all: &'a [Snippet], typed: &str) -> Vec<&'a Snippet> {
 
 /// Whether the language server should be asked for commands here: a command being typed, and none
 /// of the contexts the local source answers itself (lspCommandCompletions).
+#[cfg(test)]
 pub fn wants_server(d: &Doc, pos: usize, explicit: bool) -> bool {
+    let in_verbatim = is_verbatim_fallback(d, d.line_of(pos));
+    wants_server_with_verbatim(d, pos, explicit, in_verbatim)
+}
+
+/// Whether the language server should be asked for commands at `pos`, given `in_verbatim` from
+/// `ed.hl.is_verbatim_line(&ed.doc, n)` (`ED-1`).
+pub fn wants_server_with_verbatim(d: &Doc, pos: usize, explicit: bool, in_verbatim: bool) -> bool {
+    if in_verbatim {
+        return false;
+    }
     let n = d.line_of(pos);
     let before = d.slice(d.line_start(n), pos);
+    let (in_comment, in_inline) = super::highlight::scan_before_cursor(&before);
+    if in_comment || in_inline {
+        return false;
+    }
     let Some(c) = CMD.find(&before) else {
         return false;
     };
@@ -1420,7 +1521,7 @@ pub fn wants_server(d: &Doc, pos: usize, explicit: bool) -> bool {
 pub fn server_items(names: &[crate::lsp::CompletionItem], from: usize, to: usize) -> Vec<Item> {
     names
         .iter()
-        .filter(|i| !LOCAL_CMD_SET.contains(&format!("\\{}", i.label.trim_start_matches('\\'))))
+        .filter(|i| !LOCAL_CMD_SET.contains(i.label.trim_start_matches('\\')))
         .map(|i| {
             let bare = i.label.trim_start_matches('\\').to_owned();
             let insert = i
@@ -1467,103 +1568,141 @@ const CASE_FOLD: i32 = -200;
 const BY_WORD: i32 = -100;
 const NOT_FULL: i32 = -100;
 
+/// Precomputed pattern buffers hoisted outside the per-item scoring loop (`BUG-120`).
+struct FuzzyPattern {
+    raw: Vec<char>,
+    lower: Vec<char>,
+}
+
+impl FuzzyPattern {
+    fn new(pattern: &str) -> Self {
+        let raw: Vec<char> = pattern.chars().collect();
+        let lower: Vec<char> = raw
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
+        Self { raw, lower }
+    }
+
+    fn match_label(&self, label: &str) -> Option<(i32, Vec<usize>)> {
+        let p = &self.raw;
+        let pl = &self.lower;
+        if p.is_empty() {
+            return Some((NOT_FULL, Vec::new()));
+        }
+        let l: Vec<char> = label.chars().collect();
+        if l.len() < p.len() {
+            return None;
+        }
+        let full = |score: i32| {
+            if l.len() == p.len() {
+                score
+            } else {
+                score + NOT_FULL
+            }
+        };
+        if l.starts_with(p) {
+            return Some((full(0), (0..p.len()).collect()));
+        }
+        let ll: Vec<char> = l
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
+        if ll.starts_with(pl) {
+            return Some((full(CASE_FOLD), (0..p.len()).collect()));
+        }
+        // Each pattern char at the start of a word ("tc" in "textcolor" doesn't, "tC" in "textColor" does).
+        let word_start = |i: usize| {
+            i == 0
+                || (l[i].is_uppercase() && !l[i - 1].is_uppercase())
+                || (!l[i - 1].is_alphanumeric() && l[i].is_alphanumeric())
+        };
+        let mut by_word = Vec::new();
+        let mut k = 0;
+        for (i, c) in ll.iter().enumerate() {
+            if k < pl.len() && *c == pl[k] && word_start(i) {
+                by_word.push(i);
+                k += 1;
+            }
+        }
+        if k == pl.len() {
+            let fold = if by_word.iter().zip(p).all(|(i, c)| l[*i] == *c) {
+                0
+            } else {
+                CASE_FOLD
+            };
+            return Some((BY_WORD + fold + NOT_FULL, by_word));
+        }
+        // A substring somewhere.
+        if let Some(at) = (0..=ll.len() - pl.len()).find(|&i| ll[i..i + pl.len()] == pl[..]) {
+            let fold = if l[at..at + p.len()] == p[..] {
+                0
+            } else {
+                CASE_FOLD
+            };
+            return Some((NOT_START + fold + NOT_FULL, (at..at + p.len()).collect()));
+        }
+        // The chars in order, with gaps.
+        let mut hits = Vec::new();
+        let mut k = 0;
+        for (i, c) in ll.iter().enumerate() {
+            if k < pl.len() && *c == pl[k] {
+                hits.push(i);
+                k += 1;
+            }
+        }
+        (k == pl.len()).then_some((GAP + CASE_FOLD + NOT_FULL, hits))
+    }
+}
+
 /// How well `pattern` matches `label`, and which chars matched; None when it doesn't.
+#[cfg(test)]
 pub fn fuzzy(pattern: &str, label: &str) -> Option<(i32, Vec<usize>)> {
-    let p: Vec<char> = pattern.chars().collect();
-    let l: Vec<char> = label.chars().collect();
-    if p.is_empty() {
-        return Some((NOT_FULL, Vec::new()));
+    FuzzyPattern::new(pattern).match_label(label)
+}
+
+/// Zero-alloc ASCII case-insensitive substring check, falling back to Unicode lowercasing.
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
     }
-    if l.len() < p.len() {
-        return None;
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
     }
-    let full = |score: i32| {
-        if l.len() == p.len() {
-            score
-        } else {
-            score + NOT_FULL
-        }
-    };
-    let lower = |c: &char| c.to_lowercase().next().unwrap_or(*c);
-    if l.starts_with(&p) {
-        return Some((full(0), (0..p.len()).collect()));
-    }
-    let pl: Vec<char> = p.iter().map(lower).collect();
-    let ll: Vec<char> = l.iter().map(lower).collect();
-    if ll.starts_with(&pl) {
-        return Some((full(CASE_FOLD), (0..p.len()).collect()));
-    }
-    // Each pattern char at the start of a word ("tc" in "textcolor" doesn't, "tC" in "textColor" does).
-    let word_start = |i: usize| {
-        i == 0
-            || (l[i].is_uppercase() && !l[i - 1].is_uppercase())
-            || (!l[i - 1].is_alphanumeric() && l[i].is_alphanumeric())
-    };
-    let mut by_word = Vec::new();
-    let mut k = 0;
-    for (i, c) in ll.iter().enumerate() {
-        if k < pl.len() && *c == pl[k] && word_start(i) {
-            by_word.push(i);
-            k += 1;
-        }
-    }
-    if k == pl.len() {
-        let fold = if by_word.iter().zip(&p).all(|(i, c)| l[*i] == *c) {
-            0
-        } else {
-            CASE_FOLD
-        };
-        return Some((BY_WORD + fold + NOT_FULL, by_word));
-    }
-    // A substring somewhere.
-    if let Some(at) = (0..=ll.len() - pl.len()).find(|&i| ll[i..i + pl.len()] == pl[..]) {
-        let fold = if l[at..at + p.len()] == p[..] {
-            0
-        } else {
-            CASE_FOLD
-        };
-        return Some((NOT_START + fold + NOT_FULL, (at..at + p.len()).collect()));
-    }
-    // The chars in order, with gaps.
-    let mut hits = Vec::new();
-    let mut k = 0;
-    for (i, c) in ll.iter().enumerate() {
-        if k < pl.len() && *c == pl[k] {
-            hits.push(i);
-            k += 1;
-        }
-    }
-    (k == pl.len()).then_some((GAP + CASE_FOLD + NOT_FULL, hits))
 }
 
 /// Filters and ranks what the sources found against what is typed, best first.
 pub fn rank(d: &Doc, found: Vec<Found>) -> Vec<(Item, Vec<usize>)> {
     let head = d.selection.main().head;
     let mut out: Vec<(i32, Item, Vec<usize>)> = Vec::new();
+    // Hoist typed pattern + lowercased buffer outside the per-item scoring loop (`BUG-120`).
     let mut cached_from: Option<usize> = None;
-    let mut typed = String::new();
+    let mut pattern = FuzzyPattern::new("");
     let mut typed_lower = String::new();
     let mut typed_chars = 0usize;
     for f in found {
-        for it in f.items {
-            if !f.filter {
+        if !f.filter {
+            for it in f.items {
                 out.push((it.boost, it, Vec::new()));
-                continue;
             }
+            continue;
+        }
+        for it in f.items {
             if cached_from != Some(it.from) {
-                typed = d.slice(it.from, head);
+                let typed = d.slice(it.from, head);
+                pattern = FuzzyPattern::new(&typed);
                 typed_lower = typed.to_lowercase();
-                typed_chars = typed.chars().count();
+                typed_chars = pattern.raw.len();
                 cached_from = Some(it.from);
             }
-            let shown = it.display.clone().unwrap_or_else(|| it.label.clone());
-            // texlab's items match from after the backslash.
-            let target = if it.display.is_some() {
-                &it.label
-            } else {
-                &shown
-            };
-            if let Some((score, mut hits)) = fuzzy(&typed, target) {
+            // texlab's items store the bare command in `it.label` and `\<cmd>` in `it.display`.
+            if let Some((score, mut hits)) = pattern.match_label(&it.label) {
                 if it.display.is_some() {
                     hits.iter_mut().for_each(|h| *h += 1);
                 }
@@ -1574,7 +1713,7 @@ pub fn rank(d: &Doc, found: Vec<Found>) -> Vec<(Item, Vec<usize>)> {
                 && [&it.detail, &it.info]
                     .into_iter()
                     .flatten()
-                    .any(|s| s.to_lowercase().contains(&typed_lower))
+                    .any(|s| contains_ignore_case(s, &typed_lower))
             {
                 // A citation by its author or title (opaque keys), below every match on the key.
                 out.push((-5000 + it.boost, it, Vec::new()));
@@ -1617,6 +1756,7 @@ mod tests {
                 "figures/plot.png".into(),
                 "refs.bib".into(),
             ],
+            graphicspaths: Vec::new(),
             snippets: vec![
                 Snippet {
                     trigger: "fig".into(),
@@ -2121,5 +2261,104 @@ mod tests {
         assert!(fuzzy("\\tc", "\\textcolor").is_some());
         assert!(fuzzy("\\sec", "\\subsection").unwrap().0 < fuzzy("\\sec", "\\section").unwrap().0);
         assert_eq!(fuzzy("xyz", "\\alpha"), None);
+    }
+
+    #[test]
+    fn ed1_suppresses_in_comments_verbatim_blocks_and_inline_verbatim_but_allows_end() {
+        let l = look();
+
+        // Comments suppress latex, snippets, and wants_server — but escaped `\%` does NOT.
+        for comment in ["% \\sec", "text % \\ref{", "text \\\\ % \\cite{"] {
+            let d = Doc::new(comment);
+            assert!(latex(&d, d.len(), &l, true).is_none(), "{comment}");
+            assert!(!wants_server(&d, d.len(), true), "{comment}");
+        }
+        let d_esc = Doc::new("50\\% \\sec");
+        assert!(latex(&d_esc, d_esc.len(), &l, false).is_some());
+        assert!(wants_server(&d_esc, d_esc.len(), false));
+
+        // Inline verbatim suppresses inside body, allows after closing delimiter or inside options/lang.
+        for v in [
+            "\\verb|\\sec",
+            "\\verb*|\\ref{",
+            "\\Verb[fontsize=\\small]|\\cite{",
+            "\\lstinline[language=Python]|\\sec",
+            "\\lstinline{\\sec",
+            "\\mintinline{python}|\\sec",
+            "\\mintinline[linenos]{python}{\\sec",
+            "\\path{dir/\\sec",
+        ] {
+            let d = Doc::new(v);
+            assert!(is_inline_verbatim(v, v.chars().count()), "{v}");
+            assert!(latex(&d, d.len(), &l, true).is_none(), "{v}");
+            assert!(!wants_server(&d, d.len(), true), "{v}");
+        }
+        let d_after = Doc::new("\\verb|%| \\sec");
+        assert!(!is_inline_verbatim("\\verb|%| \\sec", 13));
+        assert!(latex(&d_after, d_after.len(), &l, false).is_some());
+        assert!(wants_server(&d_after, d_after.len(), false));
+
+        // Block verbatim suppresses normal commands/snippets/LSP, STILL allowing `\end{`!
+        let mut hl = super::super::highlight::Highlighter::default();
+        let d_verb = Doc::new("\\begin{lstlisting}\n\\sec\n\\end{lst\n");
+        let pos_sec = d_verb.line_start(1) + 4;
+        let pos_end = d_verb.line_start(2) + 8;
+        assert!(hl.is_verbatim_line(&d_verb, 1));
+        assert!(hl.is_verbatim_line(&d_verb, 2));
+        assert!(is_suppressed(&d_verb, pos_sec, true));
+        assert!(latex_with_verbatim(&d_verb, pos_sec, &l, true, true).is_none());
+        assert!(!wants_server_with_verbatim(&d_verb, pos_sec, true, true));
+        assert!(snippets_with_verbatim(&d_verb, pos_sec, &l, true).is_none());
+
+        assert!(!is_suppressed(&d_verb, pos_end, true));
+        let end_found = latex_with_verbatim(&d_verb, pos_end, &l, false, true).unwrap();
+        let top = end_found.items.iter().max_by_key(|i| i.boost).unwrap();
+        assert_eq!(top.label, "lstlisting");
+        assert!(!wants_server_with_verbatim(&d_verb, pos_end, false, true));
+
+        // Open-env suggestion skips `document` when another env is open, suggests it when sole open env.
+        let d_doc_only = Doc::new("\\begin{document}\n\\en");
+        assert!(labels(&complete(&d_doc_only.text(), None)).contains(&"\\end{document}".into()));
+        // Typing `\sec` does not suggest `\end{...}` unless explicit.
+        let d_sec = Doc::new("\\begin{itemize}\n\\sec");
+        assert!(
+            !labels(&complete(&d_sec.text(), None))
+                .iter()
+                .any(|x| x.starts_with("\\end{"))
+        );
+    }
+
+    #[test]
+    fn bug120_hoisted_rank_matches_citations_and_server_items_accurately() {
+        let mut d = Doc::new("\\cite{TEXB");
+        d.selection = super::super::buffer::Selection::cursor(d.len());
+        let found = latex(&d, d.len(), &look(), false).unwrap();
+        let ranked = rank(&d, vec![found]);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].0.label, "knuth1984");
+
+        // Server item highlights shift by +1 for leading `\`.
+        let mut d2 = Doc::new("\\sec");
+        d2.selection = super::super::buffer::Selection::cursor(d2.len());
+        let mk = |label: &str| crate::lsp::CompletionItem {
+            label: label.into(),
+            detail: None,
+            documentation: None,
+            insert_text: None,
+            filter_text: None,
+            kind: None,
+            is_snippet: false,
+        };
+        let srv = server_items(&[mk("section"), mk("sectionmark")], 1, 4);
+        assert_eq!(srv.len(), 1);
+        let ranked2 = rank(
+            &d2,
+            vec![Found {
+                items: srv,
+                filter: true,
+            }],
+        );
+        assert_eq!(ranked2[0].0.display.as_deref(), Some("\\sectionmark"));
+        assert_eq!(ranked2[0].1, vec![1, 2, 3]);
     }
 }

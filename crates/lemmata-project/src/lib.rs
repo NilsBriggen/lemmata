@@ -1853,21 +1853,50 @@ pub fn strip_comment(line: &str) -> &str {
 /// Environments whose body is not interpreted as normal LaTeX commands.
 const CODE_VERBATIM_ENVS: &[&str] = &[
     "verbatim",
+    "verbatim*",
     "Verbatim",
+    "Verbatim*",
     "lstlisting",
+    "lstlisting*",
     "minted",
+    "minted*",
     "alltt",
+    "alltt*",
     "filecontents",
+    "filecontents*",
     "comment",
+    "comment*",
 ];
 
 /// Inline commands whose argument is literal text, not LaTeX commands.
 const CODE_VERBATIM_CMDS: &[&str] = &["verb", "Verb", "lstinline", "path", "mintinline"];
 
+/// Zero-allocation search for `\end{<env>}` in `haystack`. Returns `(start, end)` byte offsets.
+pub(crate) fn find_end_env(haystack: &str, env: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find("\\end{") {
+        let start = offset + pos;
+        let after = &haystack[start + 5..];
+        if let Some(rest) = after.strip_prefix(env)
+            && rest.starts_with('}')
+        {
+            return Some((start, start + 5 + env.len() + 1));
+        }
+        offset = start + 5;
+    }
+    None
+}
+
+/// Length of the braced argument starting right after `{` in `r`, including the closing `}` (or
+/// `r.len()` if unclosed). Respects `\{`, `\}`, and `\\` escapes.
 fn scanner_braced_len(r: &str) -> usize {
-    let mut depth = 1;
-    for (n, c) in r.char_indices() {
+    let mut depth = 1usize;
+    let mut chars = r.char_indices();
+    while let Some((n, c)) = chars.next() {
         match c {
+            '\\' => {
+                chars.next();
+            }
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
@@ -1881,35 +1910,200 @@ fn scanner_braced_len(r: &str) -> usize {
     r.len()
 }
 
-/// Tracks multi-line verbatim environments across lines and masks inline verbatim spans and
-/// `%` comments while preserving exact byte offsets for live LaTeX code.
-#[derive(Debug, Default, Clone)]
+/// Length of the optional `[...]` argument starting right after `[` in `r`, including the closing
+/// `]` (or `r.len()` if unclosed). Balances nested `[...]` and `{...}` and respects `\` escapes.
+fn scanner_bracketed_len(r: &str) -> usize {
+    let mut bracket_depth = 1usize;
+    let mut brace_depth = 0usize;
+    let mut chars = r.char_indices();
+    while let Some((n, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' if brace_depth == 0 => bracket_depth += 1,
+            ']' if brace_depth == 0 => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return n + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    r.len()
+}
+
+/// Tracks multi-line verbatim environments across lines and masks inline verbatim spans,
+/// `\url`/`\nolinkurl`/`\href` URL arguments, and `%` comments while preserving exact byte
+/// offsets for live LaTeX code. Shared by outline, labels, symbols, `export`, and `prose`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CodeScanner {
-    env: Option<String>,
+    env: Option<&'static str>,
 }
 
 impl CodeScanner {
-    /// Scans `line`, returning `(masked_code, comment_start)` where `masked_code` has the exact
-    /// byte offsets of live code up to any real `%` comment (verbatim spans replaced with ASCII
-    /// spaces so byte offsets remain valid) and `comment_start` is the byte index of the real `%`
-    /// comment outside verbatim, if any.
-    pub fn scan_line<'a>(&mut self, line: &'a str) -> (std::borrow::Cow<'a, str>, Option<usize>) {
-        let mut masked_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut i = 0;
+    /// Whether the scanner is currently inside an open multi-line verbatim environment.
+    pub fn in_verbatim(&self) -> bool {
+        self.env.is_some()
+    }
 
-        if let Some(env) = self.env.take() {
-            let end = format!("\\end{{{env}}}");
-            match line.find(&end) {
-                Some(k) => {
-                    let next = k + end.len();
-                    masked_ranges.push(0..next);
-                    i = next;
+    /// The name of the currently open multi-line verbatim environment, if any.
+    pub fn verbatim_env(&self) -> Option<&'static str> {
+        self.env
+    }
+
+    /// If inside a multi-line verbatim environment, scans `line` for its closing `\end{env}`.
+    /// Returns `Some(next_byte_offset)` where live scanning should begin (0 when not in verbatim),
+    /// or `None` if the entire line remains inside the verbatim environment.
+    pub(crate) fn advance_open_verbatim(&mut self, line: &str) -> Option<usize> {
+        let Some(env) = self.env else {
+            return Some(0);
+        };
+        if let Some((_, next)) = find_end_env(line, env) {
+            self.env = None;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// If `line[i..]` (with `line.as_bytes()[i] == b'\\'`) begins a verbatim environment
+    /// (`\begin{verbatim}`, `\begin{minted}`, ...), advances past it if closed on the same line
+    /// or records `self.env` and returns `Some(line.len())` if it stays open past EOL.
+    pub(crate) fn open_verbatim_env(&mut self, line: &str, i: usize) -> Option<usize> {
+        let after = line.get(i + 1..)?;
+        let r = after.strip_prefix("begin{")?;
+        let n = r.find('}')?;
+        let env_name = CODE_VERBATIM_ENVS.iter().copied().find(|&e| e == &r[..n])?;
+        let body = &r[n + 1..];
+        let body_start = line.len() - body.len();
+        match find_end_env(body, env_name) {
+            Some((_, end_rel)) => Some(body_start + end_rel),
+            None => {
+                self.env = Some(env_name);
+                Some(line.len())
+            }
+        }
+    }
+
+    /// If `line[i..]` (with `line.as_bytes()[i] == b'\\'`) begins an inline verbatim command
+    /// (`\verb`, `\Verb`, `\lstinline`, `\mintinline`, `\path`) or URL argument (`\url`,
+    /// `\nolinkurl`, `\href[...]{url}`), returns the byte index immediately past the skipped span.
+    pub(crate) fn skip_inline_verbatim_or_url(line: &str, i: usize) -> Option<usize> {
+        let after = line.get(i + 1..)?;
+        let rest_start = |rest: &str| line.len() - rest.len();
+
+        if let Some((cmd, r)) = CODE_VERBATIM_CMDS
+            .iter()
+            .find_map(|c| Some((*c, after.strip_prefix(c)?)))
+            && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        {
+            let mut r = r.strip_prefix('*').unwrap_or(r);
+            if cmd != "verb" {
+                if cmd != "path" {
+                    let r_opt = if cmd == "Verb" { r } else { r.trim_start() };
+                    if let Some(o) = r_opt.strip_prefix('[') {
+                        r = &o[scanner_bracketed_len(o)..];
+                    }
                 }
-                None => {
-                    self.env = Some(env);
-                    return (std::borrow::Cow::Borrowed(""), None);
+                if cmd == "mintinline" {
+                    let r_lang = r.trim_start();
+                    if let Some(o) = r_lang.strip_prefix('{') {
+                        r = &o[scanner_braced_len(o)..];
+                    }
+                }
+                if cmd != "Verb" {
+                    r = r.trim_start();
                 }
             }
+            if let Some(d) = r.chars().next() {
+                let body = &r[d.len_utf8()..];
+                let end = if d == '{' && cmd != "verb" {
+                    scanner_braced_len(body)
+                } else {
+                    body.find(d).map_or(body.len(), |k| k + d.len_utf8())
+                };
+                return Some(rest_start(body) + end);
+            }
+        }
+
+        // Skip `\url{...}` / `\url|...|` / `\nolinkurl{...}` so percent-encoded URLs never
+        // truncate the rest of the line as a comment (`BUG-062`).
+        if let Some(r) = ["url", "nolinkurl"]
+            .iter()
+            .find_map(|c| after.strip_prefix(c))
+            && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        {
+            let r_trim = r.trim_start();
+            if let Some(body) = r_trim.strip_prefix('{') {
+                return Some(rest_start(body) + scanner_braced_len(body));
+            }
+            if let Some(d) = r.chars().next()
+                && !d.is_whitespace()
+                && !d.is_ascii_alphabetic()
+            {
+                let body = &r[d.len_utf8()..];
+                let end = body.find(d).map_or(body.len(), |k| k + d.len_utf8());
+                return Some(rest_start(body) + end);
+            }
+        }
+
+        // Skip `\href[...]{url}` (first braced argument only), leaving `{link text}` live.
+        if let Some(r) = after.strip_prefix("href")
+            && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        {
+            let mut r = r.trim_start();
+            if let Some(o) = r.strip_prefix('[') {
+                r = o[scanner_bracketed_len(o)..].trim_start();
+            }
+            if let Some(body) = r.strip_prefix('{') {
+                return Some(rest_start(body) + scanner_braced_len(body));
+            }
+        }
+
+        None
+    }
+
+    /// Zero-allocation scan of `line` updating verbatim state and returning the byte index of the
+    /// first real `%` comment outside verbatim environments, inline verbatim, and URLs.
+    pub fn comment_start(&mut self, line: &str) -> Option<usize> {
+        let mut i = self.advance_open_verbatim(line)?;
+        while let Some(c) = line[i..].chars().next() {
+            if c == '%' {
+                return Some(i);
+            }
+            if c != '\\' {
+                i += c.len_utf8();
+                continue;
+            }
+            if let Some(next) = Self::skip_inline_verbatim_or_url(line, i) {
+                i = next;
+                continue;
+            }
+            if let Some(next) = self.open_verbatim_env(line, i) {
+                i = next;
+                continue;
+            }
+            let after = &line[i + 1..];
+            i += 1 + after.chars().next().map_or(0, char::len_utf8);
+        }
+        None
+    }
+
+    /// Scans `line`, returning `(masked_code, comment_start)` where `masked_code` has the exact
+    /// byte offsets of live code up to any real `%` comment (verbatim/URL spans replaced with
+    /// ASCII spaces so byte offsets remain valid) and `comment_start` is the byte index of the
+    /// real `%` comment outside verbatim, if any.
+    pub fn scan_line<'a>(&mut self, line: &'a str) -> (std::borrow::Cow<'a, str>, Option<usize>) {
+        let mut masked_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let Some(mut i) = self.advance_open_verbatim(line) else {
+            return (std::borrow::Cow::Borrowed(""), None);
+        };
+        if i > 0 {
+            masked_ranges.push(0..i);
         }
 
         let mut comment_at = None;
@@ -1922,96 +2116,21 @@ impl CodeScanner {
                 i += c.len_utf8();
                 continue;
             }
-            let after = &line[i + 1..];
-            let rest_start = |rest: &str| line.len() - rest.len();
-            if let Some((cmd, r)) = CODE_VERBATIM_CMDS
-                .iter()
-                .find_map(|c| Some((*c, after.strip_prefix(c)?)))
-                && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
-            {
-                let mut r = r.strip_prefix('*').unwrap_or(r);
-                if let Some(o) = r.strip_prefix('[') {
-                    r = o.find(']').map_or("", |k| &o[k + 1..]);
-                }
-                if cmd == "mintinline"
-                    && let Some(o) = r.strip_prefix('{')
-                {
-                    r = &o[scanner_braced_len(o)..];
-                }
-                if let Some(d) = r.chars().next() {
-                    let body = &r[d.len_utf8()..];
-                    let end = if d == '{' && cmd != "verb" {
-                        scanner_braced_len(body)
-                    } else {
-                        body.find(d).map_or(body.len(), |k| k + d.len_utf8())
-                    };
-                    let next = rest_start(body) + end;
-                    masked_ranges.push(i..next);
-                    i = next;
-                    continue;
-                }
+            if let Some(next) = Self::skip_inline_verbatim_or_url(line, i) {
+                masked_ranges.push(i..next);
+                i = next;
+                continue;
             }
-            // Skip/mask `\url{...}` / `\url|...|` / `\nolinkurl{...}` and `\href[...]{url}` so
-            // percent-encoded URLs never truncate the rest of the line as a comment (`BUG-062`).
-            if let Some(r) = ["url", "nolinkurl"]
-                .iter()
-                .find_map(|c| after.strip_prefix(c))
-                && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
-            {
-                let r_trim = r.trim_start();
-                if let Some(body) = r_trim.strip_prefix('{') {
-                    let next = rest_start(body) + scanner_braced_len(body);
-                    masked_ranges.push(i..next);
-                    i = next;
-                    continue;
-                } else if let Some(d) = r.chars().next()
-                    && !d.is_whitespace()
-                    && !d.is_ascii_alphabetic()
-                {
-                    let body = &r[d.len_utf8()..];
-                    let end = body.find(d).map_or(body.len(), |k| k + d.len_utf8());
-                    let next = rest_start(body) + end;
-                    masked_ranges.push(i..next);
-                    i = next;
-                    continue;
-                }
-            }
-            if let Some(r) = after.strip_prefix("href")
-                && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
-            {
-                let mut r = r.trim_start();
-                if let Some(o) = r.strip_prefix('[') {
-                    r = o.find(']').map_or("", |k| &o[k + 1..]).trim_start();
-                }
-                if let Some(body) = r.strip_prefix('{') {
-                    let next = rest_start(body) + scanner_braced_len(body);
-                    masked_ranges.push(i..next);
-                    i = next;
-                    continue;
-                }
-            }
-            if let Some(r) = after.strip_prefix("begin{")
-                && let Some(n) = r.find('}')
-                && CODE_VERBATIM_ENVS.contains(&r[..n].trim_end_matches('*'))
-            {
-                let env_name = &r[..n];
-                let end = format!("\\end{{{env_name}}}");
-                let body = &r[n + 1..];
-                match body.find(&end) {
-                    Some(k) => {
-                        let next = rest_start(body) + k + end.len();
-                        masked_ranges.push(i..next);
-                        i = next;
-                    }
-                    None => {
-                        masked_ranges.push(i..line.len());
-                        self.env = Some(env_name.to_string());
-                        break;
-                    }
+            if let Some(next) = self.open_verbatim_env(line, i) {
+                masked_ranges.push(i..next);
+                i = next;
+                if self.in_verbatim() {
+                    break;
                 }
                 continue;
             }
             // Any other escape (`\%`, `\\`): step over the escaped char so `\\%` sees `%` next.
+            let after = &line[i + 1..];
             i += 1 + after.chars().next().map_or(0, char::len_utf8);
         }
 
@@ -3084,6 +3203,16 @@ mod tests {
         let (masked_delim, delim_comment) = sc.scan_line(delim_url);
         assert_eq!(delim_comment, None);
         assert!(masked_delim.contains("\\label{sec:delim}"));
+
+        // BUG-146: `\verb[...[` uses `[` as delimiter (not optional arg), and `comment_start`
+        // agrees with `scan_line` across multi-line verbatim environments.
+        let mut sc2 = CodeScanner::default();
+        let verb_bracket = r"\verb[50%[ \label{sec:vb} % tail";
+        let (masked_vb, vb_comment) = sc2.scan_line(verb_bracket);
+        assert_eq!(vb_comment, verb_bracket.rfind('%'));
+        assert!(masked_vb.contains("\\label{sec:vb}"));
+        let mut sc3 = CodeScanner::default();
+        assert_eq!(sc3.comment_start(verb_bracket), vb_comment);
     }
 
     #[test]

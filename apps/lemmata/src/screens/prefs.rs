@@ -75,6 +75,14 @@ pub struct Prefs {
     pub dicts: Vec<Available>,
     pub downloading: Option<String>,
     pub spell_error: Option<String>,
+    /// User-global personal dictionary words from `<app_data>/personal.dic`, loaded via `Shell` (`WR-8`).
+    pub personal_words: Option<Vec<String>>,
+    pub personal_words_open: bool,
+    /// True while a personal-dictionary load or remove op is in flight on `Backend`.
+    pub personal_words_busy: bool,
+    /// Monotonic id for personal-dictionary ops so stale responses are ignored.
+    pub personal_words_op: u64,
+    pub personal_words_error: Option<String>,
     pub grammar_status: Option<String>,
     pub snippets: Option<Vec<Snippet>>,
     /// Opened for the snippets alone (the palette's "Edit snippets…"): closing them closes all.
@@ -95,12 +103,44 @@ impl Default for Prefs {
             dicts: Vec::new(),
             downloading: None,
             spell_error: None,
+            personal_words: None,
+            personal_words_open: false,
+            personal_words_busy: false,
+            personal_words_op: 0,
+            personal_words_error: None,
             grammar_status: None,
             snippets: None,
             only_snippets: false,
             checking_updates: false,
             update_message: None,
             grammar_url_dirty: false,
+        }
+    }
+}
+
+impl Prefs {
+    /// Starts a new personal-dictionary load or removal op and returns its monotonic op id.
+    pub fn begin_personal_words_op(&mut self) -> u64 {
+        self.personal_words_op = self.personal_words_op.wrapping_add(1).max(1);
+        self.personal_words_busy = true;
+        self.personal_words_error = None;
+        self.personal_words_op
+    }
+
+    /// Applies the result of a personal-dictionary backend op, ignoring stale out-of-order replies.
+    pub fn apply_personal_words(&mut self, op: u64, result: Result<Vec<String>, String>) {
+        if op != self.personal_words_op {
+            return;
+        }
+        self.personal_words_busy = false;
+        match result {
+            Ok(words) => {
+                self.personal_words = Some(words);
+                self.personal_words_error = None;
+            }
+            Err(e) => {
+                self.personal_words_error = Some(e);
+            }
         }
     }
 }
@@ -123,6 +163,8 @@ pub enum Out {
     ChooseTex,
     AutoTex,
     Download(String),
+    LoadPersonalWords,
+    RemovePersonalWord(String),
     TestGrammar,
     CheckUpdates,
     /// User clicked the project scope tab while no project working copy was open yet.
@@ -1161,7 +1203,7 @@ fn show_app_section(
         AppSection::Language => {
             let mut spell: Vec<(String, String)> =
                 vec![("auto".into(), "Match the document's language".into())];
-            for (code, label) in crate::writing::spell::LANGUAGES {
+            for (code, label) in lemmata_spell::ALL_LANGUAGES {
                 let note = st
                     .dicts
                     .iter()
@@ -1212,7 +1254,7 @@ fn show_app_section(
                 ui.label(
                     RichText::new(format!(
                         "Downloading the {} dictionary…",
-                        crate::writing::spell::label(d)
+                        lemmata_spell::label(d)
                     ))
                     .size(12.5)
                     .color(p.muted),
@@ -1220,6 +1262,106 @@ fn show_app_section(
             } else if let Some(e) = &st.spell_error {
                 ui.add_space(6.0);
                 ui.label(RichText::new(e).size(12.5).color(p.error));
+            }
+            if let Some(words) = st.personal_words.as_ref()
+                && !words.is_empty()
+            {
+                let mut remove = None;
+                let busy = st.personal_words_busy;
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(0, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let n = words.len();
+                        let arrow = if st.personal_words_open { "▾" } else { "▸" };
+                        let summary = format!(
+                            "{arrow} {n} word{} in your personal dictionary",
+                            if n == 1 { "" } else { "s" }
+                        );
+                        let toggle = ui.add(
+                            egui::Label::new(RichText::new(summary).size(12.5).color(p.muted))
+                                .sense(Sense::click()),
+                        );
+                        if toggle
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            st.personal_words_open = !st.personal_words_open;
+                        }
+                        if st.personal_words_open {
+                            ui.add_space(6.0);
+                            let w = ui.available_width();
+                            ui.allocate_ui(vec2(w, 140.0), |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("personal-dic-words")
+                                    .max_height(140.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            for word in words.iter() {
+                                                egui::Frame::new()
+                                                    .stroke(Stroke::new(1.0, p.border))
+                                                    .corner_radius(theme::R_SM)
+                                                    .inner_margin(Margin {
+                                                        left: 8,
+                                                        right: 0,
+                                                        top: 0,
+                                                        bottom: 0,
+                                                    })
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                                            ui.label(
+                                                                RichText::new(word)
+                                                                    .size(12.5)
+                                                                    .color(p.ink),
+                                                            );
+                                                            if Button::icon(
+                                                                icons::X,
+                                                                &format!("Remove {word}"),
+                                                            )
+                                                            .kind(Kind::Ghost)
+                                                            .size(Size::Sm)
+                                                            .icon_size(13.0)
+                                                            .enabled(!busy)
+                                                            .show_icon(ui, p)
+                                                            .on_hover_text(
+                                                                "Remove from personal dictionary",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                remove = Some(word.clone());
+                                                            }
+                                                        });
+                                                    });
+                                            }
+                                        });
+                                    });
+                            });
+                        }
+                    });
+                let y = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+                if let Some(word) = remove {
+                    st.personal_words_busy = true;
+                    st.personal_words_error = None;
+                    *out = Some(Out::RemovePersonalWord(word));
+                }
+            }
+            if let Some(e) = &st.personal_words_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).size(12.5).color(p.error));
+            }
+            if !changed
+                && out.is_none()
+                && st.personal_words.is_none()
+                && !st.personal_words_busy
+                && st.personal_words_error.is_none()
+            {
+                st.personal_words_busy = true;
+                *out = Some(Out::LoadPersonalWords);
             }
             let grammar_off = s.grammar == "off";
             if setting_select(
@@ -1627,5 +1769,181 @@ mod tests {
                 let _ = show(ui.ctx(), &p, &mut st, &mut settings, None, false, None);
             });
         h.run_steps(2);
+    }
+
+    #[test]
+    fn language_section_routes_personal_dic_through_backend_shell_and_serializes_removal() {
+        use crate::backend::{Backend, Msg, PrefsMsg};
+        use crate::store::Dirs;
+        use egui_kittest::kittest::Queryable;
+
+        // WR-8: Language preferences routes `personal.dic` reads and removals through
+        // `Backend`/`Shell` using `dirs.data` (isolated from `Dirs::system().data`), serializes
+        // removals via `personal_words_busy` + monotonic op-id, and syncs `Shell::spell_words_version`.
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("custom-data"),
+            cache: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&dirs.data).unwrap();
+        let dic = dirs.data.join("personal.dic");
+        std::fs::write(&dic, "beta\nalpha\ngamma\n").unwrap();
+
+        let p = theme::LIGHT;
+        let backend = Backend::new(egui::Context::default(), &dirs);
+        let words_ver_before = backend.shell.spell_words_version();
+
+        struct HarnessState {
+            prefs: Prefs,
+            settings: Settings,
+            backend: Backend,
+            last_out: Option<String>,
+        }
+
+        let state = HarnessState {
+            prefs: Prefs {
+                app_section: AppSection::Language,
+                personal_words_open: true,
+                ..Prefs::default()
+            },
+            settings: Settings::default(),
+            backend,
+            last_out: None,
+        };
+
+        let mut h = crate::testing::cpu_harness_state(
+            [920.0, 660.0],
+            p,
+            move |ui, hs: &mut HarnessState| {
+                while let Ok(msg) = hs.backend.rx.try_recv() {
+                    if let Msg::Prefs(PrefsMsg::PersonalWords { op, result, .. }) = msg {
+                        hs.prefs.apply_personal_words(op, result);
+                    }
+                }
+                match show(
+                    ui.ctx(),
+                    &p,
+                    &mut hs.prefs,
+                    &mut hs.settings,
+                    None,
+                    false,
+                    None,
+                ) {
+                    Some(Out::LoadPersonalWords) => {
+                        let op = hs.prefs.begin_personal_words_op();
+                        hs.last_out = Some("load".into());
+                        hs.backend.spawn(move |shell| {
+                            Msg::Prefs(PrefsMsg::PersonalWords {
+                                op,
+                                removed: false,
+                                result: shell.spell_user_words(),
+                            })
+                        });
+                    }
+                    Some(Out::RemovePersonalWord(word)) => {
+                        let op = hs.prefs.begin_personal_words_op();
+                        hs.last_out = Some(format!("remove:{word}"));
+                        hs.backend.spawn(move |shell| {
+                            Msg::Prefs(PrefsMsg::PersonalWords {
+                                op,
+                                removed: true,
+                                result: shell.spell_remove_user_word(word),
+                            })
+                        });
+                    }
+                    _ => {}
+                }
+            },
+            state,
+        );
+
+        // Initial render triggers `Out::LoadPersonalWords` -> `shell.spell_user_words()` on `dirs.data`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().prefs.personal_words.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out loading personal.dic through Backend/Shell"
+            );
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            h.state().prefs.personal_words.as_deref(),
+            Some(&["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()][..])
+        );
+        assert!(!h.state().prefs.personal_words_busy);
+
+        // Concurrent addition from another window / workspace before removal must be preserved.
+        h.state()
+            .backend
+            .shell
+            .spell_add_user_word("delta".into())
+            .unwrap();
+
+        // While an op is in flight (`personal_words_busy == true`), Remove buttons are disabled
+        // and stale out-of-order responses from older op ids are ignored.
+        let in_flight_op = h.state_mut().prefs.begin_personal_words_op();
+        h.state_mut().last_out = None;
+        h.run_steps(1);
+        h.get_by_label("Remove beta").click();
+        h.run_steps(1);
+        assert_eq!(
+            h.state().last_out,
+            None,
+            "Remove button must be disabled while a personal-word op is in flight"
+        );
+        // Stale reply (op - 1) must not clear `busy` or overwrite `personal_words`.
+        h.state_mut()
+            .prefs
+            .apply_personal_words(in_flight_op - 1, Ok(vec!["stale_ghost".to_owned()]));
+        assert!(h.state().prefs.personal_words_busy);
+        assert_eq!(
+            h.state().prefs.personal_words.as_deref(),
+            Some(&["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()][..])
+        );
+        // Finish the simulated op so buttons re-enable.
+        h.state_mut().prefs.apply_personal_words(
+            in_flight_op,
+            Ok(vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+                "delta".to_owned(),
+                "gamma".to_owned(),
+            ]),
+        );
+        assert!(!h.state().prefs.personal_words_busy);
+        h.run_steps(1);
+
+        // Clicking Remove on "beta" routes through `Shell::spell_remove_user_word`, preserves
+        // "delta", updates `dirs.data/personal.dic`, and bumps `shell.spell_words_version()`.
+        h.get_by_label("Remove beta").click();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().prefs.personal_words_busy
+            || h.state()
+                .prefs
+                .personal_words
+                .as_ref()
+                .is_some_and(|w| w.iter().any(|x| x == "beta"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out removing personal word through Backend/Shell"
+            );
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            h.state().prefs.personal_words.as_deref(),
+            Some(&["alpha".to_owned(), "delta".to_owned(), "gamma".to_owned()][..])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dic).unwrap(),
+            "alpha\ndelta\ngamma\n"
+        );
+        assert!(
+            h.state().backend.shell.spell_words_version() > words_ver_before,
+            "removing a personal word through Shell must bump spell_words_version for Workspace sync"
+        );
     }
 }

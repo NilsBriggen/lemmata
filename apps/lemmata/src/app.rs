@@ -905,19 +905,38 @@ impl App {
     }
 
     fn open_prefs(&mut self) {
-        self.prefs = Some(prefs::Prefs::default());
+        let mut st = prefs::Prefs::default();
+        let op = st.begin_personal_words_op();
+        self.prefs = Some(st);
         self.backend.spawn(|shell| {
             Msg::Prefs(PrefsMsg::Dictionaries(
                 shell.spell_available().unwrap_or_default(),
             ))
         });
+        self.backend.spawn(move |shell| {
+            Msg::Prefs(PrefsMsg::PersonalWords {
+                op,
+                removed: false,
+                result: shell.spell_user_words(),
+            })
+        });
     }
 
     fn on_prefs_msg(&mut self, ctx: &egui::Context, m: PrefsMsg) {
         let Some(st) = &mut self.prefs else {
-            // Preferences were closed meanwhile: the chosen language still takes effect.
-            if let PrefsMsg::Downloaded(code, Ok(())) = m {
-                self.dictionary_ready(ctx, code);
+            // Preferences were closed meanwhile: completed dictionary ops still take effect.
+            match m {
+                PrefsMsg::Downloaded(code, Ok(())) => self.dictionary_ready(ctx, code),
+                PrefsMsg::PersonalWords {
+                    removed: true,
+                    result: Ok(_),
+                    ..
+                } => {
+                    if let Some(ws) = &mut self.project {
+                        ws.checks.spell.invalidate();
+                    }
+                }
+                _ => {}
             }
             return;
         };
@@ -933,6 +952,20 @@ impl App {
             }
             PrefsMsg::Grammar(r) => {
                 st.grammar_status = Some(r.err().unwrap_or_else(|| "connected".into()))
+            }
+            PrefsMsg::PersonalWords {
+                op,
+                removed,
+                result,
+            } => {
+                let ok = result.is_ok();
+                st.apply_personal_words(op, result);
+                if removed
+                    && ok
+                    && let Some(ws) = &mut self.project
+                {
+                    ws.checks.spell.invalidate();
+                }
             }
         }
     }
@@ -1084,6 +1117,30 @@ impl App {
                 let r = shell.spell_download(code.clone()).await;
                 Msg::Prefs(PrefsMsg::Downloaded(code, r))
             }),
+            Some(prefs::Out::LoadPersonalWords) => {
+                if let Some(st) = &mut self.prefs {
+                    let op = st.begin_personal_words_op();
+                    self.backend.spawn(move |shell| {
+                        Msg::Prefs(PrefsMsg::PersonalWords {
+                            op,
+                            removed: false,
+                            result: shell.spell_user_words(),
+                        })
+                    });
+                }
+            }
+            Some(prefs::Out::RemovePersonalWord(word)) => {
+                if let Some(st) = &mut self.prefs {
+                    let op = st.begin_personal_words_op();
+                    self.backend.spawn(move |shell| {
+                        Msg::Prefs(PrefsMsg::PersonalWords {
+                            op,
+                            removed: true,
+                            result: shell.spell_remove_user_word(word),
+                        })
+                    });
+                }
+            }
             Some(prefs::Out::CheckUpdates) => {
                 if let Some(st) = &mut self.prefs {
                     st.checking_updates = true;

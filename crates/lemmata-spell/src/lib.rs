@@ -2,23 +2,309 @@
 //!
 //! Dictionaries live in `<dir>/<lang>/index.{aff,dic}`: the bundled ones in
 //! `data/dictionaries`, the others downloaded on demand (see `remote`).
-//! `Speller::load` searches its directories in order. Swiss German uses the German dictionary and accepts
-//! "ss" wherever standard German writes "ß".
+//! `Speller::load` searches its directories in order. Swiss German uses the German dictionary and
+//! accepts "ss" wherever standard German writes "ß".
 
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 mod remote;
-pub use remote::{COMMIT, REMOTE, Remote, download, remote};
+pub use remote::{COMMIT, REMOTE, Remote, download, download_with_progress, remote};
 
 /// Dictionaries that ship with the app.
 pub const LANGUAGES: &[&str] = &["en", "en-GB", "de", "de-CH", "fr"];
 
+/// Single source of truth for every supported spell-check language `(code, label)`:
+/// bundled languages first, followed by downloadable languages (`WR-8`).
+pub const ALL_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English (US)"),
+    ("en-GB", "English (UK)"),
+    ("de", "Deutsch"),
+    ("de-CH", "Deutsch (Schweiz)"),
+    ("fr", "Français"),
+    ("es", "Español"),
+    ("it", "Italiano"),
+    ("pt-PT", "Português (Portugal)"),
+    ("pt-BR", "Português (Brasil)"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("sv", "Svenska"),
+    ("da", "Dansk"),
+    ("nb", "Norsk bokmål"),
+    ("cs", "Čeština"),
+    ("ru", "Русский"),
+    ("uk", "Українська"),
+    ("tr", "Türkçe"),
+    ("el", "Ελληνικά"),
+];
+
+/// Display label for a supported language code, or `code` itself if unknown.
+pub fn label(code: &str) -> &str {
+    ALL_LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map_or(code, |(_, l)| l)
+}
+
+/// Maps a babel / polyglossia language name (`ngerman`, `swissgerman`, `austrian`, `australian`,
+/// `canadian`, `newzealand`, `brazilian`, ...) to a supported dictionary code.
+fn lang_of(name: &str) -> Option<&'static str> {
+    let main = name.trim().to_lowercase();
+    if main.is_empty() {
+        return None;
+    }
+    let has = |words: &[&str]| words.iter().any(|w| main.contains(w));
+    if has(&["swiss"]) {
+        return Some("de-CH");
+    }
+    if has(&["german", "deutsch", "austrian", "naustrian"]) {
+        return Some("de");
+    }
+    if has(&["french", "francais", "français"]) {
+        return Some("fr");
+    }
+    if has(&[
+        "british",
+        "ukenglish",
+        "australian",
+        "canadian",
+        "newzealand",
+    ]) {
+        return Some("en-GB");
+    }
+    const OTHER: &[(&[&str], &str)] = &[
+        (&["spanish", "espanol", "español"], "es"),
+        (&["italian"], "it"),
+        (&["brazil"], "pt-BR"),
+        (&["portuguese"], "pt-PT"),
+        (&["dutch"], "nl"),
+        (&["polish"], "pl"),
+        (&["swedish"], "sv"),
+        (&["danish"], "da"),
+        (&["norsk", "norwegian", "bokmal", "bokmål"], "nb"),
+        (&["czech"], "cs"),
+        (&["russian"], "ru"),
+        (&["ukrainian"], "uk"),
+        (&["turkish"], "tr"),
+        (&["greek"], "el"),
+        (&["english", "american", "usenglish"], "en"),
+    ];
+    OTHER.iter().find(|(w, _)| has(w)).map(|(_, c)| *c)
+}
+
+/// The main language of a comma-separated option list: `main=german`, else the last language named.
+fn lang_in_options(opts: &str) -> Option<&'static str> {
+    let items: Vec<&str> = opts.split(',').map(str::trim).collect();
+    items
+        .iter()
+        .find_map(|o| {
+            o.strip_prefix("main=")
+                .or_else(|| o.strip_prefix("main ="))
+                .and_then(lang_of)
+        })
+        .or_else(|| items.iter().rev().find_map(|o| lang_of(o)))
+}
+
+fn strip_tex_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.split('\n') {
+        let bytes = line.as_bytes();
+        let mut cut = line.len();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'%' && bytes[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0 {
+                cut = i;
+                break;
+            }
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+fn read_delimited(s: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    let rest = trimmed.strip_prefix(open)?;
+    let mut depth = 1usize;
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+            continue;
+        }
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&rest[..i], &rest[i + close.len_utf8()..]));
+            }
+        }
+    }
+    None
+}
+
+fn babelprovide_has_main(opts: &str) -> bool {
+    opts.split(',').map(str::trim).any(|item| {
+        if item.eq_ignore_ascii_case("main") {
+            return true;
+        }
+        if let Some((k, v)) = item.split_once('=')
+            && k.trim().eq_ignore_ascii_case("main")
+        {
+            return !v.trim().eq_ignore_ascii_case("false");
+        }
+        false
+    })
+}
+
+/// Guesses the document's main language from polyglossia (`\setdefaultlanguage`/`\setmainlanguage`),
+/// `\babelprovide[...main...]{lang}`, `\usepackage[...]{babel}`, or `\documentclass[...]` options
+/// in the preamble (`WR-8`). Falls back to `"en"`.
+pub fn detect_language(source: &str) -> &'static str {
+    let clean = strip_tex_comments(source);
+    let bytes = clean.as_bytes();
+    let mut poly: Option<&'static str> = None;
+    let mut babel_provide: Option<&'static str> = None;
+    let mut babel_pkg: Option<&'static str> = None;
+    let mut doc_class: Option<&'static str> = None;
+
+    let mut i = 0;
+    while let Some(rel) = clean[i..].find('\\') {
+        let bs = i + rel;
+        let backslashes = bytes[..bs]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            i = bs + 1;
+            continue;
+        }
+        let rest = &clean[bs + 1..];
+        let name_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let name = &rest[..name_len];
+        let after = &rest[name_len..];
+        i = bs + 1 + name_len;
+
+        match name {
+            "setdefaultlanguage" | "setmainlanguage" if poly.is_none() => {
+                let (opts, after_opts) = match read_delimited(after, '[', ']') {
+                    Some((o, r)) => (Some(o), r),
+                    None => (None, after),
+                };
+                if let Some((lang, _)) = read_delimited(after_opts, '{', '}') {
+                    let variant = opts.and_then(|o| {
+                        o.split(',').map(str::trim).find_map(|item| {
+                            item.split_once('=')
+                                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("variant"))
+                                .and_then(|(_, v)| lang_of(v))
+                        })
+                    });
+                    poly = variant.or_else(|| lang_of(lang));
+                }
+            }
+            "babelprovide" if babel_provide.is_none() => {
+                if let Some((opts, after_opts)) = read_delimited(after, '[', ']')
+                    && babelprovide_has_main(opts)
+                    && let Some((lang, _)) = read_delimited(after_opts, '{', '}')
+                {
+                    babel_provide = lang_of(lang);
+                }
+            }
+            "usepackage" if babel_pkg.is_none() => {
+                if let Some((opts, after_opts)) = read_delimited(after, '[', ']')
+                    && let Some((pkgs, _)) = read_delimited(after_opts, '{', '}')
+                    && pkgs.split(',').any(|p| p.trim() == "babel")
+                {
+                    babel_pkg = lang_in_options(opts);
+                }
+            }
+            "documentclass" if doc_class.is_none() => {
+                if let Some((opts, _)) = read_delimited(after, '[', ']') {
+                    doc_class = lang_in_options(opts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    poly.or(babel_provide)
+        .or(babel_pkg)
+        .or(doc_class)
+        .unwrap_or("en")
+}
+
+/// `"de_DE"` → `"de"`, `"en_GB"` → `"en-GB"`, `"de-CH"` → `"de-CH"`; `None` when unsupported.
+pub fn normalize_language(code: &str) -> Option<String> {
+    let code = code.trim().replacen('_', "-", 1);
+    let mut parts = code.split('-');
+    let l = parts.next().filter(|l| !l.is_empty())?.to_lowercase();
+    let r = parts.next().map(str::to_uppercase);
+    let known = |c: &str| ALL_LANGUAGES.iter().any(|(k, _)| *k == c);
+    let exact = match &r {
+        Some(r) => format!("{l}-{r}"),
+        None => l.clone(),
+    };
+    if known(&exact) {
+        return Some(exact);
+    }
+    let plain = match l.as_str() {
+        "pt" => "pt-PT".to_owned(),
+        "no" => "nb".to_owned(),
+        _ => l,
+    };
+    known(&plain).then_some(plain)
+}
+
+/// The language a file asks for in its first 30 lines (`% !TeX spellcheck = de_DE`,
+/// `%!TEX lang=fr`, `% !TeX language = en-GB`).
+pub fn magic_language(source: &str) -> Option<String> {
+    for line in source.split('\n').take(30) {
+        let rest = line.trim_start().strip_prefix('%')?.trim_start();
+        let rest = rest.strip_prefix('!')?;
+        if rest.len() < 3 || !rest[..3].eq_ignore_ascii_case("tex") {
+            continue;
+        }
+        let rest = &rest[3..];
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let key_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let key = &rest[..key_len];
+        if !(key.eq_ignore_ascii_case("spellcheck")
+            || key.eq_ignore_ascii_case("lang")
+            || key.eq_ignore_ascii_case("language"))
+        {
+            continue;
+        }
+        let rest = rest[key_len..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let raw = rest.trim_start();
+        let tok_len = raw
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic() || *b == b'-' || *b == b'_')
+            .count();
+        if tok_len >= 2
+            && let Some(norm) = normalize_language(&raw[..tok_len])
+        {
+            return Some(norm);
+        }
+    }
+    None
+}
+
 pub struct Speller {
     dict: spellbook::Dictionary,
     swiss: bool,
-    personal: HashSet<String>,
+    /// User-global personal dictionary (`<app_data>/personal.dic`).
+    user_words: HashSet<String>,
+    /// Project-local dictionary (`lemmata.toml` `words`).
+    project_words: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -54,7 +340,7 @@ pub fn available(bundled: &Path, downloaded: &Path) -> Vec<Available> {
         let dict_code = if code == "de-CH" { "de" } else { code };
         Available {
             code: code.into(),
-            label: builtin_label(code).into(),
+            label: label(code).into(),
             installed: has(bundled, dict_code) || has(downloaded, dict_code),
             bundled: true,
             size_kb: 0,
@@ -71,16 +357,6 @@ pub fn available(bundled: &Path, downloaded: &Path) -> Vec<Available> {
         }
     });
     builtin.chain(remote).collect()
-}
-
-fn builtin_label(code: &str) -> &'static str {
-    match code {
-        "en" => "English (US)",
-        "en-GB" => "English (UK)",
-        "de" => "Deutsch",
-        "de-CH" => "Deutsch (Schweiz)",
-        _ => "Français",
-    }
 }
 
 /// The first of `dirs` that has a dictionary named `name`.
@@ -103,6 +379,61 @@ fn read_dict_file(base: &Path, name: &str, lang: &str) -> Result<String, Error> 
         .read_to_string(&mut out)
         .map_err(|e| Error(format!("Could not read the {lang} dictionary: {e}")))?;
     Ok(out)
+}
+
+/// True when `word` is Title Case (first char uppercase, remaining chars contain at least one
+/// lowercase letter and no uppercase letters, e.g. `"Eigenvalue"`, `"Über"`, `"Don't"`).
+fn is_title_case(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_uppercase() {
+        return false;
+    }
+    let mut has_lower = false;
+    for c in chars {
+        if c.is_uppercase() {
+            return false;
+        }
+        if c.is_lowercase() {
+            has_lower = true;
+        }
+    }
+    has_lower
+}
+
+/// Damerau-Levenshtein edit distance bounded to `max_dist` (returns `None` when distance exceeds
+/// `max_dist`). Used to suggest close matches from personal dictionaries.
+fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > max_dist {
+        return None;
+    }
+    let (m, n) = (a.len(), b.len());
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(prev2[j - 2] + 1);
+            }
+            curr[j] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    (prev1[n] <= max_dist).then_some(prev1[n])
 }
 
 impl Speller {
@@ -130,27 +461,114 @@ impl Speller {
         Ok(Speller {
             dict,
             swiss,
-            personal: HashSet::new(),
+            user_words: HashSet::new(),
+            project_words: HashSet::new(),
         })
     }
 
+    /// Adds a word to the project-level dictionary (backwards-compatible alias for [`Self::add_project_word`]).
     pub fn add(&mut self, word: &str) {
-        self.personal.insert(word.to_string());
+        self.add_project_word(word);
     }
 
+    /// Replaces the project-level dictionary (backwards-compatible alias for [`Self::set_project_words`]).
     pub fn set_personal(&mut self, words: impl IntoIterator<Item = String>) {
-        self.personal.clear();
-        self.personal.extend(words);
+        self.set_project_words(words);
     }
 
-    pub fn check(&self, word: &str) -> bool {
-        if self.personal.contains(word) || self.dict.check(word) {
+    /// Replaces the user-global dictionary (`<app_data>/personal.dic`).
+    pub fn set_user_words(&mut self, words: impl IntoIterator<Item = String>) {
+        self.user_words.clear();
+        self.user_words.extend(words);
+    }
+
+    /// Replaces the project-local dictionary (`lemmata.toml` `words`).
+    pub fn set_project_words(&mut self, words: impl IntoIterator<Item = String>) {
+        self.project_words.clear();
+        self.project_words.extend(words);
+    }
+
+    pub fn add_user_word(&mut self, word: &str) {
+        self.user_words.insert(word.to_string());
+    }
+
+    pub fn remove_user_word(&mut self, word: &str) -> bool {
+        self.user_words.remove(word)
+    }
+
+    pub fn add_project_word(&mut self, word: &str) {
+        self.project_words.insert(word.to_string());
+    }
+
+    pub fn remove_project_word(&mut self, word: &str) -> bool {
+        self.project_words.remove(word)
+    }
+
+    fn contains_personal_exact(&self, word: &str) -> bool {
+        self.user_words.contains(word) || self.project_words.contains(word)
+    }
+
+    /// Checks `user_words` and `project_words` with exact match first, falling back to lowercase
+    /// for Title-Case words (`"Eigenvalue"` matches `"eigenvalue"`).
+    fn in_personal(&self, word: &str) -> bool {
+        if self.contains_personal_exact(word) {
             return true;
+        }
+        if is_title_case(word) {
+            let lower = word.to_lowercase();
+            return self.contains_personal_exact(&lower);
+        }
+        false
+    }
+
+    fn check_single(&self, word: &str) -> bool {
+        if self.in_personal(word) || self.dict.check(word) {
+            return true;
+        }
+        // Title-Case fallback against the Hunspell dictionary if a minimal/custom dictionary only
+        // lists the lowercase form.
+        if is_title_case(word) {
+            let lower = word.to_lowercase();
+            if self.dict.check(&lower) {
+                return true;
+            }
+            if self.swiss
+                && lower.contains("ss")
+                && sharp_s_variants(&lower)
+                    .iter()
+                    .any(|v| self.contains_personal_exact(v) || self.dict.check(v))
+            {
+                return true;
+            }
         }
         // Swiss spelling: try ß for each "ss" (Strasse → Straße, Grösse → Größe).
         self.swiss
             && word.contains("ss")
-            && sharp_s_variants(word).iter().any(|v| self.dict.check(v))
+            && sharp_s_variants(word)
+                .iter()
+                .any(|v| self.in_personal(v) || self.dict.check(v))
+    }
+
+    pub fn check(&self, word: &str) -> bool {
+        if self.check_single(word) {
+            return true;
+        }
+        // Non-recursive hyphenated compound fallback (`WR-8`): accept when there are >= 2
+        // non-empty parts (no leading/trailing/consecutive '-') and every part > 1 char is valid.
+        if !word.contains('-') || word.starts_with('-') || word.ends_with('-') {
+            return false;
+        }
+        let mut parts = 0usize;
+        for part in word.split('-') {
+            if part.is_empty() {
+                return false;
+            }
+            parts += 1;
+            if part.chars().count() > 1 && !self.check_single(part) {
+                return false;
+            }
+        }
+        parts >= 2
     }
 
     pub fn suggest(&self, word: &str) -> Vec<String> {
@@ -164,6 +582,24 @@ impl Speller {
             out.retain(|s| seen.insert(s.clone()) && s != word);
         }
         out.truncate(6);
+        if out.len() < 6 {
+            let lower = word.to_lowercase();
+            let mut best: Option<(usize, &str)> = None;
+            for cand in self.user_words.iter().chain(self.project_words.iter()) {
+                if cand == word || out.iter().any(|s| s == cand) {
+                    continue;
+                }
+                let d = bounded_edit_distance(&lower, &cand.to_lowercase(), 2);
+                if let Some(dist) = d
+                    && best.is_none_or(|(bd, bc)| dist < bd || (dist == bd && cand.as_str() < bc))
+                {
+                    best = Some((dist, cand.as_str()));
+                }
+            }
+            if let Some((_, cand)) = best {
+                out.push(cand.to_owned());
+            }
+        }
         out
     }
 }
@@ -203,6 +639,97 @@ mod tests {
     }
 
     #[test]
+    fn all_languages_registry_matches_bundled_and_remote() {
+        assert_eq!(ALL_LANGUAGES.len(), LANGUAGES.len() + REMOTE.len());
+        assert_eq!(ALL_LANGUAGES.len(), 19);
+        for (i, &code) in LANGUAGES.iter().enumerate() {
+            assert_eq!(ALL_LANGUAGES[i].0, code);
+            assert_eq!(label(code), ALL_LANGUAGES[i].1);
+        }
+        for (i, r) in REMOTE.iter().enumerate() {
+            let entry = ALL_LANGUAGES[LANGUAGES.len() + i];
+            assert_eq!(entry.0, r.code);
+            assert_eq!(entry.1, r.label);
+            assert_eq!(label(r.code), r.label);
+        }
+        assert_eq!(label("unknown"), "unknown");
+    }
+
+    #[test]
+    fn detect_language_handles_variants_and_babelprovide() {
+        assert_eq!(
+            detect_language("\\usepackage[english,ngerman]{babel}"),
+            "de"
+        );
+        assert_eq!(detect_language("\\usepackage[swissgerman]{babel}"), "de-CH");
+        assert_eq!(detect_language("\\usepackage[austrian]{babel}"), "de");
+        assert_eq!(detect_language("\\usepackage[naustrian]{babel}"), "de");
+        assert_eq!(detect_language("\\usepackage[australian]{babel}"), "en-GB");
+        assert_eq!(detect_language("\\usepackage[canadian]{babel}"), "en-GB");
+        assert_eq!(detect_language("\\usepackage[newzealand]{babel}"), "en-GB");
+        assert_eq!(detect_language("\\setdefaultlanguage{french}"), "fr");
+        assert_eq!(
+            detect_language("\\setmainlanguage[variant=british]{english}"),
+            "en-GB"
+        );
+        assert_eq!(
+            detect_language("\\setmainlanguage[variant=swiss]{german}"),
+            "de-CH"
+        );
+        assert_eq!(detect_language("\\usepackage[british]{babel}"), "en-GB");
+        assert_eq!(detect_language("\\usepackage[brazilian]{babel}"), "pt-BR");
+        assert_eq!(detect_language("nothing"), "en");
+        assert_eq!(
+            detect_language("\\documentclass[a4paper,ngerman]{scrartcl}\n\\usepackage{babel}"),
+            "de"
+        );
+        assert_eq!(
+            detect_language("% \\usepackage[german]{babel}\n\\usepackage[english]{babel}"),
+            "en"
+        );
+        assert_eq!(
+            detect_language("\\usepackage[main=german,english]{babel}"),
+            "de"
+        );
+        assert_eq!(
+            detect_language("\\usepackage[ngerman,shorthands=off]{babel}"),
+            "de"
+        );
+        // `\babelprovide` with `main` selects main language; secondary without `main` is skipped.
+        assert_eq!(
+            detect_language(
+                "\\babelprovide[import]{french}\n\\babelprovide[import, main]{naustrian}"
+            ),
+            "de"
+        );
+        assert_eq!(
+            detect_language("\\babelprovide[main=true]{australian}"),
+            "en-GB"
+        );
+        assert_eq!(
+            detect_language("\\babelprovide[main=false]{french}\n\\usepackage[spanish]{babel}"),
+            "es"
+        );
+        assert_eq!(
+            detect_language("% \\babelprovide[main]{french}\n\\babelprovide[main]{canadian}"),
+            "en-GB"
+        );
+        // `normalize_language` and `magic_language`.
+        assert_eq!(normalize_language("de_DE").as_deref(), Some("de"));
+        assert_eq!(normalize_language("en_GB").as_deref(), Some("en-GB"));
+        assert_eq!(normalize_language("de-CH").as_deref(), Some("de-CH"));
+        assert_eq!(normalize_language("pt").as_deref(), Some("pt-PT"));
+        assert_eq!(normalize_language("no").as_deref(), Some("nb"));
+        assert_eq!(normalize_language("xx"), None);
+        assert_eq!(
+            magic_language("% !TeX spellcheck = de_DE\n\\documentclass{article}").as_deref(),
+            Some("de")
+        );
+        assert_eq!(magic_language("%!TEX lang=fr").as_deref(), Some("fr"));
+        assert_eq!(magic_language("\\documentclass{article}"), None);
+    }
+
+    #[test]
     fn english_and_british() {
         let en = Speller::load(&[&dir()], "en").unwrap();
         assert!(en.check("methods") && !en.check("recieve"));
@@ -210,6 +737,80 @@ mod tests {
         // en-GB has no index.aff of its own, so this also checks the en fallback.
         let gb = Speller::load(&[&dir()], "en-GB").unwrap();
         assert!(gb.check("colour") && gb.check("methods") && !gb.check("recieve"));
+    }
+
+    #[test]
+    fn title_case_and_two_tier_personal_words() {
+        let mut en = Speller::load(&[&dir()], "en").unwrap();
+        assert!(!en.check("qxdomain") && !en.check("Qxdomain"));
+        en.add_user_word("qxdomain");
+        assert!(en.check("qxdomain"));
+        assert!(
+            en.check("Qxdomain"),
+            "Title-Case matches lowercase user word"
+        );
+        assert!(
+            !en.check("QXDOMAIN"),
+            "all-caps does not fall back to lowercase personal word"
+        );
+        assert!(
+            !en.check("QxDomain"),
+            "mixed-case does not fall back to lowercase personal word"
+        );
+
+        en.add_project_word("lemmata");
+        assert!(en.check("lemmata") && en.check("Lemmata"));
+
+        // Removing a user word does not affect project words and vice versa.
+        assert!(en.remove_user_word("qxdomain"));
+        assert!(!en.check("qxdomain") && !en.check("Qxdomain"));
+        assert!(en.check("lemmata"));
+
+        // Close misspelling of a personal word is suggested when < 6 Hunspell suggestions exist.
+        en.add_user_word("xyzzymodel");
+        let sug = en.suggest("xyzzymodle");
+        assert!(sug.contains(&"xyzzymodel".to_string()), "{sug:?}");
+    }
+
+    #[test]
+    fn non_recursive_hyphenated_compound_fallback() {
+        // Use a minimal dictionary without Hunspell `BREAK` rules to exercise our compound
+        // fallback directly (and also check against the real `en` dictionary below).
+        let tmp = tempfile::tempdir().unwrap();
+        let es = tmp.path().join("es");
+        std::fs::create_dir_all(&es).unwrap();
+        // `BREAK 0` disables Hunspell's built-in default hyphen breaking so we test our own fallback.
+        std::fs::write(es.join("index.aff"), "SET UTF-8\nBREAK 0\n").unwrap();
+        std::fs::write(
+            es.join("index.dic"),
+            "7\nwell\nknown\nfine\ntuned\naxis\nbased\nstate\n",
+        )
+        .unwrap();
+        let mut sp = Speller::load(&[tmp.path()], "es").unwrap();
+
+        assert!(sp.check("well-known"));
+        assert!(sp.check("fine-tuned"));
+        assert!(sp.check("Fine-tuned"));
+        assert!(sp.check("x-axis"));
+        assert!(!sp.check("well-knwon"));
+        assert!(!sp.check("-well"));
+        assert!(!sp.check("well-"));
+        assert!(!sp.check("well--known"));
+
+        sp.add_user_word("eigenvalue");
+        assert!(sp.check("eigenvalue-based"));
+        assert!(sp.check("Eigenvalue-based"));
+        assert!(!sp.check("eigenvalue-basde"));
+
+        // Also verify with the real bundled English dictionary + personal word.
+        let mut en = Speller::load(&[&dir()], "en").unwrap();
+        en.add_user_word("qxtoken");
+        assert!(en.check("qxtoken-based"));
+        assert!(en.check("Qxtoken-based"));
+        assert!(!en.check("qxtoken-basde"));
+        assert!(!en.check("-qxtoken"));
+        assert!(!en.check("qxtoken-"));
+        assert!(!en.check("qxtoken--based"));
     }
 
     #[test]

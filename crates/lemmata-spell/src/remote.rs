@@ -7,7 +7,9 @@
 //! fetches the files straight from GitHub.
 
 use crate::Error;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Master of https://github.com/LibreOffice/dictionaries when this list was made.
@@ -172,6 +174,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(test)]
 fn verify(bytes: &[u8], expected: &str, what: &str) -> Result<(), Error> {
     let got = hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
     if got == expected {
@@ -324,10 +327,116 @@ fn http_client() -> Result<&'static reqwest::Client, Error> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-async fn fetch(client: &reqwest::Client, url: &str, label: &str) -> Result<Vec<u8>, Error> {
-    fetch_limited(client, url, label, MAX_DICT_BYTES).await
+/// RAII guard that removes a staging `.part` directory on drop unless explicitly disarmed.
+struct StagingDir {
+    path: PathBuf,
+    armed: bool,
 }
 
+impl StagingDir {
+    fn create(root: &Path, code: &str, label: &str) -> Result<(Self, PathBuf), Error> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
+        std::fs::create_dir_all(root).map_err(io)?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp = root.join(format!(".{code}.{pid}-{id}.part"));
+        let backup = root.join(format!(".{code}.{pid}-{id}.old"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir(&tmp).map_err(io)?;
+        Ok((
+            Self {
+                path: tmp,
+                armed: true,
+            },
+            backup,
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Streams a single dictionary file directly to `dest` in chunks while updating an incremental
+/// SHA-256 `ring::digest::Context`, enforcing `limit`, and reporting progress (`WR-8`).
+#[allow(clippy::too_many_arguments)]
+async fn stream_and_verify_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    label: &str,
+    limit: usize,
+    base_bytes: u64,
+    total_hint: Option<u64>,
+    on_progress: &(impl Fn(u64, Option<u64>) + Send + Sync),
+) -> Result<u64, Error> {
+    let offline = |e: reqwest::Error| {
+        Error(format!(
+            "Couldn't download the {label} dictionary. Check your internet connection and try again. ({e})"
+        ))
+    };
+    let too_large = || {
+        Error(format!(
+            "Couldn't download the {label} dictionary: the server sent more than {} MB.",
+            (limit >> 20).max(1)
+        ))
+    };
+    let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
+
+    let mut res = client.get(url).send().await.map_err(offline)?;
+    if !res.status().is_success() {
+        return Err(Error(format!(
+            "Couldn't download the {label} dictionary: GitHub answered {}.",
+            res.status()
+        )));
+    }
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let total = total_hint.or_else(|| res.content_length().map(|n| base_bytes.saturating_add(n)));
+
+    let file = std::fs::File::create(dest).map_err(io)?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut written: u64 = 0;
+
+    while let Some(chunk) = res.chunk().await.map_err(offline)? {
+        let next = written.saturating_add(chunk.len() as u64);
+        if next > limit as u64 {
+            return Err(too_large());
+        }
+        hasher.update(&chunk);
+        writer.write_all(&chunk).map_err(io)?;
+        written = next;
+        on_progress(base_bytes.saturating_add(written), total);
+    }
+    writer.flush().map_err(io)?;
+    drop(writer);
+
+    let got = hex(hasher.finish().as_ref());
+    if got != expected_sha256 {
+        return Err(Error(format!(
+            "The downloaded {label} file doesn't match the expected checksum, so it was discarded."
+        )));
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
 async fn fetch_limited(
     client: &reqwest::Client,
     url: &str,
@@ -369,67 +478,201 @@ async fn fetch_limited(
     Ok(buf)
 }
 
-/// Atomically stages and swaps downloaded dictionary files into `<root>/<code>/index.{aff,dic}`
-/// using unique PID + atomic counter temp/backup directories so concurrent downloads never collide (`BUG-135`).
-fn install_files(root: &Path, code: &str, label: &str, aff: &str, dic: &str) -> Result<(), Error> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    static SWAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Validates UTF-8 in streaming 64 KiB chunks so large UTF-8 dictionaries (e.g. 37 MB) never need
+/// a second full-file allocation in memory.
+fn validate_utf8_file(path: &Path) -> Result<(), Error> {
+    use std::io::Read;
+    let bad = || Error("The downloaded dictionary isn't in a readable encoding.".into());
+    let mut file = std::fs::File::open(path).map_err(|_| bad())?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+    loop {
+        buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+        let n = file.read(&mut buf[carry_len..]).map_err(|_| bad())?;
+        let len = carry_len + n;
+        if len == 0 {
+            return Ok(());
+        }
+        match std::str::from_utf8(&buf[..len]) {
+            Ok(_) => carry_len = 0,
+            Err(e) => {
+                if e.error_len().is_some() || n == 0 {
+                    return Err(bad());
+                }
+                let rem = len - e.valid_up_to();
+                carry[..rem].copy_from_slice(&buf[e.valid_up_to()..len]);
+                carry_len = rem;
+            }
+        }
+        if n == 0 {
+            return if carry_len == 0 { Ok(()) } else { Err(bad()) };
+        }
+    }
+}
 
+/// Converts raw staged `raw.aff`/`raw.dic` into UTF-8 `index.aff`/`index.dic` inside `stage_dir`.
+/// Plain UTF-8 dictionaries without `FLAG num` are validated in streaming chunks and renamed in
+/// place without buffering the full `.dic` in RAM.
+fn finalize_staged_files(stage_dir: &Path, label: &str) -> Result<(), Error> {
     let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
-    std::fs::create_dir_all(root).map_err(io)?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = root.join(format!(".{code}.{pid}-{id}.part"));
-    let backup = root.join(format!(".{code}.{pid}-{id}.old"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir(&tmp).map_err(io)?;
-    let write_res = std::fs::write(tmp.join("index.aff"), aff)
-        .and_then(|()| std::fs::write(tmp.join("index.dic"), dic));
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(io(e));
+    let raw_aff = stage_dir.join("raw.aff");
+    let raw_dic = stage_dir.join("raw.dic");
+    let final_aff = stage_dir.join("index.aff");
+    let final_dic = stage_dir.join("index.dic");
+
+    let aff_bytes = std::fs::read(&raw_aff).map_err(io)?;
+    let aff_lossy = String::from_utf8_lossy(&aff_bytes);
+    let set = aff_lossy
+        .lines()
+        .find(|l| l.starts_with("SET "))
+        .map(str::trim);
+    let enc_name = set.map_or("UTF-8", |l| l[4..].trim());
+    let flag_num = aff_lossy.lines().any(|l| l.trim() == "FLAG num");
+
+    if enc_name.eq_ignore_ascii_case("UTF-8") && !flag_num {
+        if std::str::from_utf8(&aff_bytes).is_err() {
+            return Err(Error(
+                "The downloaded dictionary isn't in a readable encoding.".into(),
+            ));
+        }
+        validate_utf8_file(&raw_dic)?;
+        std::fs::rename(&raw_aff, &final_aff).map_err(io)?;
+        std::fs::rename(&raw_dic, &final_dic).map_err(io)?;
+        return Ok(());
     }
 
+    let dic_bytes = std::fs::read(&raw_dic).map_err(io)?;
+    let (aff, dic) = to_utf8(&aff_bytes, &dic_bytes)?;
+    std::fs::write(&final_aff, aff).map_err(io)?;
+    std::fs::write(&final_dic, dic).map_err(io)?;
+    let _ = std::fs::remove_file(&raw_aff);
+    let _ = std::fs::remove_file(&raw_dic);
+    Ok(())
+}
+
+/// Atomically swaps `stage` into `<root>/<code>` using unique backup dirs so concurrent downloads
+/// never collide (`BUG-135`).
+fn swap_staged_dir(
+    root: &Path,
+    code: &str,
+    label: &str,
+    mut stage: StagingDir,
+    backup: &Path,
+) -> Result<(), Error> {
+    static SWAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
     let dest = root.join(code);
     let had_old = {
         let _guard = SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = std::fs::remove_dir_all(&backup);
-        let had_old = match std::fs::rename(&dest, &backup) {
+        let _ = std::fs::remove_dir_all(backup);
+        let had_old = match std::fs::rename(&dest, backup) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp);
-                return Err(io(e));
-            }
+            Err(e) => return Err(io(e)),
         };
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
+        if let Err(e) = std::fs::rename(stage.path(), &dest) {
             if had_old {
-                let _ = std::fs::rename(&backup, &dest);
+                let _ = std::fs::rename(backup, &dest);
             }
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err(io(e));
         }
+        stage.disarm();
         had_old
     };
     if had_old {
-        let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::remove_dir_all(backup);
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn install_files(root: &Path, code: &str, label: &str, aff: &str, dic: &str) -> Result<(), Error> {
+    let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
+    let (stage, backup) = StagingDir::create(root, code, label)?;
+    std::fs::write(stage.path().join("index.aff"), aff).map_err(io)?;
+    std::fs::write(stage.path().join("index.dic"), dic).map_err(io)?;
+    swap_staged_dir(root, code, label, stage, &backup)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_urls_with_progress(
+    client: &reqwest::Client,
+    root: &Path,
+    code: &str,
+    label: &str,
+    aff_url: &str,
+    aff_sha256: &str,
+    dic_url: &str,
+    dic_sha256: &str,
+    total_hint: Option<u64>,
+    limit: usize,
+    on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
+) -> Result<(), Error> {
+    let (stage, backup) = StagingDir::create(root, code, label)?;
+    let raw_aff = stage.path().join("raw.aff");
+    let raw_dic = stage.path().join("raw.dic");
+
+    let aff_written = stream_and_verify_file(
+        client,
+        aff_url,
+        &raw_aff,
+        aff_sha256,
+        label,
+        limit,
+        0,
+        total_hint,
+        &on_progress,
+    )
+    .await?;
+    stream_and_verify_file(
+        client,
+        dic_url,
+        &raw_dic,
+        dic_sha256,
+        label,
+        limit,
+        aff_written,
+        total_hint,
+        &on_progress,
+    )
+    .await?;
+    finalize_staged_files(stage.path(), label)?;
+    swap_staged_dir(root, code, label, stage, &backup)
+}
+
+/// Downloads `code` into `<root>/<code>/index.{aff,dic}`, streaming chunks to disk with
+/// incremental SHA-256 verification and calling `on_progress(downloaded_bytes, total_bytes)`
+/// after each chunk (`WR-8`). Files are verified before the folder is atomically swapped in.
+pub async fn download_with_progress(
+    root: &Path,
+    code: &str,
+    on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
+) -> Result<(), Error> {
+    let r = remote(code).ok_or_else(|| Error(format!("No dictionary for {code}.")))?;
+    let client = http_client()?;
+    let [aff_url, dic_url] = r.urls();
+    let total_hint = Some(u64::from(r.size_kb) * 1024);
+    download_urls_with_progress(
+        client,
+        root,
+        code,
+        r.label,
+        &aff_url,
+        r.aff_sha256,
+        &dic_url,
+        r.dic_sha256,
+        total_hint,
+        MAX_DICT_BYTES,
+        on_progress,
+    )
+    .await
 }
 
 /// Downloads `code` into `<root>/<code>/index.{aff,dic}`. Files are checked
 /// before anything is written, and the folder appears all at once.
 pub async fn download(root: &Path, code: &str) -> Result<(), Error> {
-    let r = remote(code).ok_or_else(|| Error(format!("No dictionary for {code}.")))?;
-    let client = http_client()?;
-    let [aff_url, dic_url] = r.urls();
-    let aff = fetch(client, &aff_url, r.label).await?;
-    verify(&aff, r.aff_sha256, r.label)?;
-    let dic = fetch(client, &dic_url, r.label).await?;
-    verify(&dic, r.dic_sha256, r.label)?;
-    let (aff, dic) = to_utf8(&aff, &dic)?;
-    install_files(root, code, r.label, &aff, &dic)
+    download_with_progress(root, code, |_, _| {}).await
 }
 
 #[cfg(test)]
@@ -629,5 +872,126 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, ["es"]);
+    }
+
+    #[tokio::test]
+    async fn streaming_download_verifies_incremental_sha256_and_reports_progress() {
+        // WR-8: chunked download streams directly to disk, verifies incremental SHA-256,
+        // invokes progress callbacks monotonically, and cleans up `.part` dirs on checksum error.
+        let aff = b"SET UTF-8\n";
+        let dic_part1 = b"2\nhola\n";
+        let dic_part2 = b"mundo\n";
+        let mut dic_full = Vec::new();
+        dic_full.extend_from_slice(dic_part1);
+        dic_full.extend_from_slice(dic_part2);
+
+        let aff_sha = hex(ring::digest::digest(&ring::digest::SHA256, aff).as_ref());
+        let dic_sha = hex(ring::digest::digest(&ring::digest::SHA256, &dic_full).as_ref());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let aff_bytes = aff.to_vec();
+        let p1 = dic_part1.to_vec();
+        let p2 = dic_part2.to_vec();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let first = String::from_utf8_lossy(&req);
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                match path {
+                    "/es.aff" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            aff_bytes.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(&mut stream, &aff_bytes);
+                    }
+                    "/es.dic" => {
+                        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            format!("{:x}\r\n", p1.len()).as_bytes(),
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, &p1);
+                        let _ = std::io::Write::write_all(&mut stream, b"\r\n");
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            format!("{:x}\r\n", p2.len()).as_bytes(),
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, &p2);
+                        let _ = std::io::Write::write_all(&mut stream, b"\r\n0\r\n\r\n");
+                    }
+                    _ => {
+                        let body = b"corrupted";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(&mut stream, body);
+                    }
+                }
+            }
+        });
+
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let events = std::sync::Mutex::new(Vec::<(u64, Option<u64>)>::new());
+        let expected_total = (aff.len() + dic_full.len()) as u64;
+        download_urls_with_progress(
+            &c,
+            dir.path(),
+            "es",
+            "Español",
+            &format!("http://{addr}/es.aff"),
+            &aff_sha,
+            &format!("http://{addr}/es.dic"),
+            &dic_sha,
+            Some(expected_total),
+            1024,
+            |done, total| {
+                events.lock().unwrap().push((done, total));
+            },
+        )
+        .await
+        .unwrap();
+
+        let recorded = events.into_inner().unwrap();
+        assert!(recorded.len() >= 2, "{recorded:?}");
+        assert!(
+            recorded.windows(2).all(|w| w[0].0 <= w[1].0),
+            "{recorded:?}"
+        );
+        assert_eq!(
+            recorded.last().copied(),
+            Some((expected_total, Some(expected_total)))
+        );
+
+        let sp = crate::Speller::load(&[dir.path()], "es").unwrap();
+        assert!(sp.check("hola") && sp.check("mundo") && !sp.check("nope"));
+
+        // Corrupted checksum fails and leaves zero `.part` directories behind.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let err = download_urls_with_progress(
+            &c,
+            bad_dir.path(),
+            "es",
+            "Español",
+            &format!("http://{addr}/es.aff"),
+            &aff_sha,
+            &format!("http://{addr}/bad.dic"),
+            &dic_sha,
+            None,
+            1024,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("checksum"), "{err}");
+        assert_eq!(std::fs::read_dir(bad_dir.path()).unwrap().count(), 0);
     }
 }

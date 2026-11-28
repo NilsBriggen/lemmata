@@ -8,4 +8,5 @@ pub mod hover;
 pub mod popup;
 pub mod search;
 pub mod snippet;
+pub mod state_cache;
 pub mod view;

@@ -180,6 +180,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s("definition", "F12", "Go to definition", "Editing"),
     s("references", "Shift-F12", "Find references", "Editing"),
     s("rename", "F2", "Rename symbol", "Editing"),
+    Shortcut {
+        id: "quick-fix",
+        keys: "Alt-Enter",
+        alt: if MAC { Some("Mod-.") } else { None },
+        label: "Quick fix (spelling & grammar)",
+        group: "Editing",
+    },
     s("tree-rename", "F2", "Rename the selected file", "Files"),
     s(
         "tree-delete",
@@ -832,5 +839,31 @@ mod tests {
         assert!(specs_clash("Mod-Shift-/", "Mod-Shift-?"));
         assert!(specs_clash("Mod-Shift-[", "Mod-Shift-{"));
         assert!(!specs_clash("Mod-s", "Mod-b"));
+    }
+
+    #[test]
+    fn wr10_quick_fix_shortcut_uses_alt_enter_and_avoids_linux_ctrl_period() {
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        assert!(pressed("quick-fix", alt, Key::Enter));
+        assert!(matches_spec_for("Alt-Enter", alt, Key::Enter, true));
+        assert!(matches_spec_for("Alt-Enter", alt, Key::Enter, false));
+        // macOS also supports Cmd+.; non-macOS intentionally does NOT bind Ctrl+. (Linux IBus emoji hijack).
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let linux_ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        assert!(matches_spec_for("Mod-.", mac_cmd, Key::Period, true));
+        if !MAC {
+            assert!(!pressed("quick-fix", linux_ctrl, Key::Period));
+        }
     }
 }

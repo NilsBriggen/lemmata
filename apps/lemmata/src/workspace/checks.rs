@@ -75,7 +75,55 @@ impl Workspace {
             .set_ignored(&self.info.config.grammar_ignore);
     }
 
+    /// Adds `word` to the user-global personal dictionary (`<app_data>/personal.dic`, `WR-8`)
+    /// off the UI thread and invalidates cached spell marks.
+    pub(super) fn add_user_word(&mut self, backend: &Backend, word: String) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        let w = trimmed.to_owned();
+        self.checks.spell.mark_known(&w);
+        Workspace::job(
+            backend,
+            move |shell| shell.spell_add_user_word(w),
+            |ws, _, res| match res {
+                Ok(_) => ws.checks.spell.invalidate(),
+                Err(e) => {
+                    ws.checks.spell.invalidate();
+                    ws.notice(e, Tone::Error);
+                }
+            },
+        );
+    }
+
+    /// Adds `word` to the open project's dictionary (`lemmata.toml` `words`, `WR-8`), updating
+    /// the active speller off the UI thread and saving config through the serialized config-write queue.
+    pub(super) fn add_project_word(&mut self, backend: &Backend, word: String) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        let w = trimmed.to_owned();
+        self.checks.spell.mark_known(&w);
+        let w_speller = w.clone();
+        Workspace::job(
+            backend,
+            move |shell| {
+                shell.spell_add(w_speller);
+            },
+            |ws, _, ()| ws.checks.spell.invalidate(),
+        );
+        self.update_config(backend, |c| {
+            c.words.push(w);
+            c.words.sort();
+            c.words.dedup();
+        });
+    }
+
     /// Sends waiting paragraphs to LanguageTool, two at a time.
+    /// Wraps the async check in `tokio::spawn` so even a worker panic still emits
+    /// `Msg::GrammarFound(Err)` and drains `grammar_out` / `asked` (`BUG-124`).
     pub(super) fn pump_grammar(&mut self, backend: &Backend) {
         let Some(target) = self.checks.grammar.target.clone() else {
             self.grammar_queue.clear();
@@ -86,9 +134,14 @@ impl Workspace {
             self.grammar_out += 1;
             let t = target.clone();
             self.spawn_async(backend, move |shell| async move {
-                let r = shell
-                    .grammar_check(t.0.clone(), t.1.clone(), text.clone())
-                    .await;
+                let (url, lang, body) = (t.0.clone(), t.1.clone(), text.clone());
+                let r =
+                    match tokio::spawn(async move { shell.grammar_check(url, lang, body).await })
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(crate::backend::PANIC_MESSAGE.into()),
+                    };
                 Msg::GrammarFound(t, text, r)
             });
         }
@@ -167,5 +220,143 @@ impl Workspace {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Dirs, Settings};
+    use std::time::{Duration, Instant};
+
+    fn test_workspace() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Dirs,
+        Backend,
+        Workspace,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        (tmp, proj, dirs, backend, ws)
+    }
+
+    #[test]
+    fn wr8_add_user_word_persists_personal_dic_without_mutating_project_config() {
+        let (_tmp, proj, dirs, backend, mut ws) = test_workspace();
+        let settings = Settings::default();
+        let gen_before = ws.checks.spell.generation;
+        let words_ver_before = backend.shell.spell_words_version();
+
+        ws.add_user_word(&backend, "  Eigenvalue  ".into());
+        assert!(ws.checks.spell.generation > gen_before);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.shell.spell_words_version() == words_ver_before {
+            assert!(
+                Instant::now() < deadline,
+                "timed out persisting personal.dic"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain completion callback too.
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(&backend, &settings, msg);
+        }
+
+        assert!(
+            backend
+                .shell
+                .spell_user_words()
+                .unwrap()
+                .contains(&"Eigenvalue".to_owned())
+        );
+        let personal_dic = std::fs::read_to_string(dirs.data.join("personal.dic")).unwrap();
+        assert!(personal_dic.lines().any(|l| l == "Eigenvalue"));
+        assert!(!ws.info.config.words.contains(&"Eigenvalue".to_owned()));
+        assert!(!proj.join("lemmata.toml").exists());
+    }
+
+    #[test]
+    fn wr8_add_project_word_persists_lemmata_toml_without_touching_personal_dic() {
+        let (_tmp, proj, dirs, backend, mut ws) = test_workspace();
+        let settings = Settings::default();
+
+        ws.add_project_word(&backend, "Qubit".into());
+        assert!(ws.info.config.words.contains(&"Qubit".to_owned()));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !proj.join("lemmata.toml").exists() {
+            assert!(Instant::now() < deadline, "timed out saving lemmata.toml");
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let toml = std::fs::read_to_string(proj.join("lemmata.toml")).unwrap();
+        assert!(toml.contains("Qubit"), "lemmata.toml missing Qubit: {toml}");
+        assert!(!dirs.data.join("personal.dic").exists());
+        assert!(
+            !backend
+                .shell
+                .spell_user_words()
+                .unwrap()
+                .contains(&"Qubit".to_owned())
+        );
+    }
+
+    #[test]
+    fn bug124_grammar_error_drains_in_flight_and_asked_queue() {
+        let (_tmp, _proj, _dirs, backend, mut ws) = test_workspace();
+        ws.checks
+            .grammar
+            .configure("custom", "http://127.0.0.1:8010/v2/check", "en");
+        let target = ws.checks.grammar.target.clone().unwrap();
+        ws.checks.grammar.asked.insert("First paragraph.".into());
+        ws.checks.grammar.asked.insert("Second paragraph.".into());
+        ws.grammar_queue.push("Second paragraph.".into());
+        ws.grammar_out = 1;
+        ws.notices.clear();
+
+        ws.on_check_msg(
+            &backend,
+            Msg::GrammarFound(
+                target,
+                "First paragraph.".into(),
+                Err(crate::backend::PANIC_MESSAGE.into()),
+            ),
+        );
+
+        assert_eq!(ws.grammar_out, 0, "in-flight counter must drain");
+        assert!(ws.grammar_queue.is_empty(), "queued paragraphs must drain");
+        assert!(
+            !ws.checks.grammar.asked.contains("First paragraph.")
+                && !ws.checks.grammar.asked.contains("Second paragraph."),
+            "asked set must be cleared so a later edit can retry"
+        );
+        assert_eq!(ws.notices.len(), 1);
     }
 }

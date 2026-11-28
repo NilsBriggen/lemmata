@@ -418,42 +418,60 @@ impl Workspace {
         }
     }
 
-    /// The current text of a file: the editor's (with unsaved edits) or the disk's.
-    fn current_text(&self, path: &str) -> Option<String> {
-        match self.editors.get(path) {
-            Some(e) => Some(e.doc.text()),
-            None => lemmata_env::fs::read_text(self.info.root.join(path)).ok(),
-        }
-    }
-
     /// Reads a file again from disk after a restore, a replace or a rename changed it. Edits made
     /// since stay unsaved, so the disk text then asks which version to keep instead of replacing them.
     /// If the restored snapshot removed the file from disk, closes clean/viewer tabs cleanly instead
     /// of emitting a spurious read-error toast, while dirty open editors become deleted-file
     /// conflicts so unsaved edits are never silently destroyed (`BUG-077`); open image/PDF viewer
-    /// tabs are refreshed too.
+    /// tabs are refreshed too. All disk probing runs off the UI thread (`BUG-163`).
     pub(crate) fn reload(&mut self, backend: &Backend, path: &str) {
-        if !self.info.root.join(path).exists() {
-            if self.editors.contains_key(path) && self.buffers.is_dirty(path) {
-                self.reloading.remove(path);
-                self.buffers.conflict(path);
-                self.deleted_conflicts.insert(path.to_owned());
-                self.conflict_deferred.remove(path);
-            } else if self.editors.contains_key(path) || self.viewers.contains_key(path) {
-                self.reloading.remove(path);
-                self.deleted_conflicts.remove(path);
-                self.drop_tab(backend, path);
-            }
+        enum ReloadDisk {
+            Missing,
+            Text(Result<String, String>),
+            Viewer,
+        }
+        let is_editor = self.editors.contains_key(path);
+        let is_viewer = self.viewers.contains_key(path);
+        if !is_editor && !is_viewer {
             return;
         }
-        if self.editors.contains_key(path) {
-            let p = path.to_owned();
-            self.spawn(backend, move |shell| {
-                Msg::DiskText(p.clone(), shell.read_text(p))
-            });
-        } else if self.viewers.contains_key(path) {
-            self.read_viewer(backend, path);
-        }
+        let p = path.to_owned();
+        let full = self.info.root.join(path);
+        Self::job(
+            backend,
+            move |shell| {
+                if !full.exists() {
+                    ReloadDisk::Missing
+                } else if is_editor {
+                    ReloadDisk::Text(shell.read_text(p))
+                } else {
+                    ReloadDisk::Viewer
+                }
+            },
+            {
+                let path = path.to_owned();
+                move |ws, b, res| match res {
+                    ReloadDisk::Missing => {
+                        if ws.editors.contains_key(&path) && ws.buffers.is_dirty(&path) {
+                            ws.reloading.remove(&path);
+                            ws.buffers.conflict(&path);
+                            ws.deleted_conflicts.insert(path.clone());
+                            ws.conflict_deferred.remove(&path);
+                        } else if ws.editors.contains_key(&path) || ws.viewers.contains_key(&path) {
+                            ws.reloading.remove(&path);
+                            ws.deleted_conflicts.remove(&path);
+                            ws.drop_tab(b, &path);
+                        }
+                    }
+                    ReloadDisk::Text(text) => ws.on_disk_text(b, path, text),
+                    ReloadDisk::Viewer => {
+                        if ws.viewers.contains_key(&path) {
+                            ws.read_viewer(b, &path);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     pub(super) fn show_history_viewer(
@@ -1085,11 +1103,12 @@ impl Workspace {
                 settings_changed = true;
             }
             let other = self.history.compare.clone();
-            let now = if other.is_none() {
-                self.current_text(&path)
+            let open_now = if other.is_none() {
+                self.editors.get(&path).map(|e| e.doc.text())
             } else {
                 None
             };
+            let root = self.info.root.clone();
             Self::job(
                 backend,
                 move |sh| {
@@ -1102,7 +1121,9 @@ impl Workspace {
                             .ok()
                             .flatten()
                             .unwrap_or_default(),
-                        None => now.unwrap_or_default(),
+                        None => open_now
+                            .or_else(|| lemmata_env::fs::read_text(root.join(&path)).ok())
+                            .unwrap_or_default(),
                     };
                     ((id, path, other, then, now), removes)
                 },
@@ -2147,6 +2168,20 @@ mod tests {
         std::fs::remove_file(proj.join("clean.tex")).unwrap();
 
         ws.reload(&backend, "dirty.tex");
+        ws.reload(&backend, "clean.tex");
+        let settings = crate::store::Settings::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ws.deleted_conflicts.contains("dirty.tex") || ws.editors.contains_key("clean.tex") {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for off-thread reload"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         assert!(ws.editors.contains_key("dirty.tex"));
         assert!(ws.tabs.iter().any(|t| t == "dirty.tex"));
         assert_eq!(ws.editors["dirty.tex"].doc.text(), "unsaved edits");
@@ -2155,7 +2190,6 @@ mod tests {
         assert!(!ws.reloading.contains("dirty.tex"));
         assert!(!ws.conflict_deferred.contains("dirty.tex"));
 
-        ws.reload(&backend, "clean.tex");
         assert!(!ws.editors.contains_key("clean.tex"));
         assert!(!ws.tabs.iter().any(|t| t == "clean.tex"));
         assert!(!ws.deleted_conflicts.contains("clean.tex"));

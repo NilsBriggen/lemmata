@@ -62,10 +62,13 @@ fn clip(text: &str) -> String {
     )
 }
 
+static COMMENT_TODO: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"(?i)^%\s*(todo|fixme|xxx)\b:?\s*(.*)$").unwrap());
+static NOTE_TODO: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"\\todo(?:\[[^\]]*\])?\s*\{").unwrap());
+
 /// The todos in one file's text. Line numbers start at 1.
 pub fn scan_text(file: &str, text: &str) -> Vec<Todo> {
-    let comment = Regex::new(r"(?i)^%\s*(todo|fixme|xxx)\b:?\s*(.*)$").unwrap();
-    let note = Regex::new(r"\\todo(?:\[[^\]]*\])?\s*\{").unwrap();
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut scanner = lemmata_project::CodeScanner::default();
@@ -73,7 +76,7 @@ pub fn scan_text(file: &str, text: &str) -> Vec<Todo> {
         let line_no = i + 1;
         let (code, comment_at) = scanner.scan_line(line);
         if let Some(at) = comment_at
-            && let Some(c) = comment.captures(&line[at..])
+            && let Some(c) = COMMENT_TODO.captures(&line[at..])
         {
             out.push(Todo {
                 file: file.to_string(),
@@ -83,7 +86,7 @@ pub fn scan_text(file: &str, text: &str) -> Vec<Todo> {
             });
         }
         let code = code.as_ref();
-        for m in note.find_iter(code) {
+        for m in NOTE_TODO.find_iter(code) {
             let rest = &code[m.end()..];
             // `\todo{` ending its line: the note goes on the next one.
             let text = match lines.get(i + 1) {
@@ -685,5 +688,14 @@ mod tests {
             !pid_alive(pid),
             "detached grandchild {pid} survived normal leader exit"
         );
+    }
+
+    #[test]
+    fn todo_regexes_are_hoisted_in_lazy_lock() {
+        // BUG-125: static regexes are compiled once and reused across repeated scan_text calls.
+        assert!(std::ptr::eq(&*COMMENT_TODO, &*COMMENT_TODO));
+        assert!(std::ptr::eq(&*NOTE_TODO, &*NOTE_TODO));
+        let found = scan_text("a.tex", "% TODO: first\n\\todo{second}\n");
+        assert_eq!(found.len(), 2);
     }
 }

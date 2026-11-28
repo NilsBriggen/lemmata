@@ -98,6 +98,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("todos", "TODOs", ""),
     ("format", "Format document", ""),
     ("reindent", "Reindent lines", "reindent"),
+    ("align-table", "Align Table Columns", ""),
     ("sync", "Show this line in the PDF", "sync"),
     ("focus", "Focus mode", "focus"),
     ("toggle-wrap", "Turn line wrapping on or off", ""),
@@ -660,9 +661,12 @@ impl Workspace {
                     .filter(|c| {
                         has_file
                             || !(EDITOR.contains(&c.0)
-                                || matches!(c.0, "reindent" | "close-tab" | "format"))
+                                || matches!(
+                                    c.0,
+                                    "reindent" | "close-tab" | "format" | "align-table"
+                                ))
                     })
-                    .filter(|c| c.0 != "format" || is_tex)
+                    .filter(|c| !matches!(c.0, "format" | "align-table") || is_tex)
                     // PDF commands need a built PDF (and presenting needs the PDF pane visible).
                     .filter(|c| c.0 != "present" || (show_pdf && has_pdf))
                     .filter(|c| {
@@ -853,6 +857,9 @@ impl Workspace {
                     ed.reindent_lines(indent);
                 }
             }
+            "align-table" => {
+                self.align_table_columns(settings);
+            }
             "sync" => self.sync_forward(backend),
             "focus" => self.focus_mode = !self.focus_mode,
             "toggle-wrap" => {
@@ -892,7 +899,7 @@ impl Workspace {
             "zotero-sync" => self.sync_zotero(backend, true),
             "export-pdf" => self.export(backend, settings, Save::Pdf),
             "export-annotated-pdf" => self.export_annotated_pdf(backend, true),
-            "present" => self.present(ctx),
+            "present" => self.present_with(ctx, backend),
             "open-external" => self.spawn(backend, |s| Msg::Done(s.open_pdf_externally())),
             "save-template" => {
                 self.after_saving(backend, settings, |ws, _| {
@@ -991,5 +998,79 @@ mod tests {
             assert_eq!(label(id, false), *l);
         }
         assert_eq!(label("focus", true), "Leave focus mode");
+        assert_eq!(label("align-table", false), "Align Table Columns");
+    }
+
+    #[test]
+    fn align_table_columns_palette_command_aligns_as_single_undoable_dirty_edit() {
+        // WR-5: "Align Table Columns" appears for `.tex` files, aligns `&`/`\\` columns via
+        // `writing::table::align_table_columns`, marks the buffer dirty, and undoes in one step.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let unaligned = "\\documentclass{article}\n\\begin{document}\n\\begin{tabular}{ll}\n  a & 1 \\\\\n  longer & 22 \\\\\n\\end{tabular}\n\\end{document}\n";
+        std::fs::write(proj.join("main.tex"), unaligned).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let mut settings = Settings::default();
+
+        // No active editor yet: command is hidden from the palette.
+        ws.open_palette(Kind::Commands, &settings);
+        assert!(
+            !ws.palette
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.cmd == Cmd::Command("align-table"))
+        );
+
+        // Open `main.tex` with cursor inside the `tabular` environment (line 4, 1-based).
+        let mut ed = crate::editor::view::Editor::new(unaligned, true);
+        ed.path = "main.tex".into();
+        ed.goto_line(4);
+        ws.buffers.loaded("main.tex", unaligned);
+        ws.editors.insert("main.tex".into(), ed);
+        ws.tabs = vec!["main.tex".into()];
+        ws.active = Some("main.tex".into());
+
+        // Offered in Command Palette with exact label "Align Table Columns".
+        ws.open_palette(Kind::Commands, &settings);
+        assert!(
+            ws.palette
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.cmd == Cmd::Command("align-table") && i.label == "Align Table Columns")
+        );
+
+        assert!(!ws.buffers.is_dirty("main.tex"));
+        ws.run_command(&ctx, "align-table", &backend, &mut settings);
+        let aligned = ws.editors["main.tex"].doc.text();
+        assert!(
+            aligned.contains("  a      & 1  \\\\\n  longer & 22 \\\\"),
+            "expected aligned columns, got:\n{aligned}"
+        );
+        assert!(
+            ws.buffers.is_dirty("main.tex"),
+            "align-table must mark buffer dirty via buffers.edit"
+        );
+
+        // Single undo restores the exact original table.
+        assert!(ws.editors.get_mut("main.tex").unwrap().doc.undo());
+        assert_eq!(ws.editors["main.tex"].doc.text(), unaligned);
     }
 }

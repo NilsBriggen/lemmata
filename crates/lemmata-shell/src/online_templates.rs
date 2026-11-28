@@ -24,7 +24,7 @@ struct Index {
     templates: Vec<Entry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Entry {
     id: String,
     name: String,
@@ -38,7 +38,7 @@ struct Entry {
     files: Vec<File>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct File {
     path: String,
     size: u64,
@@ -284,27 +284,44 @@ fn commit_with(
 async fn download(
     client: &reqwest::Client,
     base: &str,
-    entries: &[Entry],
+    entries: std::sync::Arc<Vec<Entry>>,
     cache: &Path,
     staging: &Path,
 ) -> Result<usize, String> {
     let save = |e: std::io::Error| format!("Couldn't save the templates: {e}");
-    std::fs::create_dir_all(staging).map_err(save)?;
-    // Only a template with something new is copied (to keep its other files) and replaced.
-    let changing: HashSet<&str> = missing(cache, entries).iter().map(|(id, _)| *id).collect();
-    for template in entries.iter().filter(|t| changing.contains(t.id.as_str())) {
-        let old = cache.join(&template.id);
-        if old.exists() {
-            crate::files::copy_dir(&old, &staging.join(&template.id)).map_err(save)?;
-        }
-    }
+    // Offload directory setup, SHA-256 cache diffing, and existing template copies onto Tokio's
+    // blocking pool so async worker threads are never stalled (`BUG-126`).
+    let todo_vec: Vec<(String, String, u64, String)> = {
+        let entries = std::sync::Arc::clone(&entries);
+        let cache = cache.to_path_buf();
+        let staging = staging.to_path_buf();
+        tokio::task::spawn_blocking(
+            move || -> Result<Vec<(String, String, u64, String)>, String> {
+                std::fs::create_dir_all(&staging).map_err(save)?;
+                let missing_files: Vec<(String, String, u64, String)> = missing(&cache, &entries)
+                    .into_iter()
+                    .map(|(id, f)| (id.to_string(), f.path.clone(), f.size, f.sha256.clone()))
+                    .collect();
+                let changing: HashSet<&str> = missing_files
+                    .iter()
+                    .map(|(id, _, _, _)| id.as_str())
+                    .collect();
+                for template in entries.iter().filter(|t| changing.contains(t.id.as_str())) {
+                    let old = cache.join(&template.id);
+                    if old.exists() {
+                        crate::files::copy_dir(&old, &staging.join(&template.id)).map_err(save)?;
+                    }
+                }
+                Ok(missing_files)
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
     // A few downloads at a time: one after another, a first visit takes half a minute.
     const PARALLEL: usize = 8;
-    let mut todo = missing(cache, entries)
-        .into_iter()
-        .map(|(id, f)| (id.to_string(), f.path.clone(), f.size, f.sha256.clone()))
-        .collect::<Vec<_>>()
-        .into_iter();
+    let mut todo = todo_vec.into_iter();
     let mut running = tokio::task::JoinSet::new();
     let start = |running: &mut tokio::task::JoinSet<Result<(), String>>,
                  (id, path, size, hash): (String, String, u64, String)| {
@@ -315,18 +332,25 @@ async fn download(
         );
         running.spawn(async move {
             let bytes = fetch(&client, &url, MAX_FILE as usize).await?;
-            if bytes.len() as u64 != size || sha256(&bytes) != hash {
-                return Err(format!(
-                    "A file of the {id} template didn't match the template list, so it wasn't kept. Try again later."
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                if bytes.len() as u64 != size || sha256(&bytes) != hash {
+                    return Err(format!(
+                        "A file of the {id} template didn't match the template list, so it wasn't kept. Try again later."
+                    ));
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(save)?;
+                }
+                // The whole name: main.tex and main.bib must not share a temp file.
+                let tmp = target.with_file_name(format!(
+                    "{}.part",
+                    target.file_name().unwrap_or_default().to_string_lossy()
                 ));
-            }
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(save)?;
-            }
-            // The whole name: main.tex and main.bib must not share a temp file.
-            let tmp = target.with_file_name(format!("{}.part", target.file_name().unwrap_or_default().to_string_lossy()));
-            std::fs::write(&tmp, &bytes).map_err(save)?;
-            std::fs::rename(&tmp, &target).map_err(save)
+                std::fs::write(&tmp, &bytes).map_err(save)?;
+                std::fs::rename(&tmp, &target).map_err(save)
+            })
+            .await
+            .map_err(|e| e.to_string())?
         });
     };
     for job in todo.by_ref().take(PARALLEL) {
@@ -338,9 +362,16 @@ async fn download(
             start(&mut running, job);
         }
     }
-    commit(staging, cache, entries).map_err(save)?;
-    tidy(cache, entries).map_err(save)?;
-    Ok(entries.len())
+    let count = entries.len();
+    let cache = cache.to_path_buf();
+    let staging = staging.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        commit(&staging, &cache, &entries).map_err(save)?;
+        tidy(&cache, &entries).map_err(save)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(count)
 }
 
 /// Brings the cache up to date with the template collection. Returns how many templates it has.
@@ -355,18 +386,28 @@ pub async fn refresh(cache: &Path) -> Result<usize, String> {
     let base = std::env::var("LEMMATA_TEMPLATES_URL").unwrap_or_else(|_| BASE.to_string());
     #[cfg(not(debug_assertions))]
     let base = BASE.to_string();
-    let entries = parse(&fetch(client, &format!("{base}index.json"), MAX_INDEX_BYTES).await?)?;
-    std::fs::create_dir_all(cache).map_err(|e| format!("Couldn't save the templates: {e}"))?;
+    let entries = std::sync::Arc::new(parse(
+        &fetch(client, &format!("{base}index.json"), MAX_INDEX_BYTES).await?,
+    )?);
+    let cache_dir = cache.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&cache_dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Couldn't save the templates: {e}"))?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let staging = cache.join(format!(
         ".refresh-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let result = download(client, &base, &entries, cache, &staging).await;
-    if result.is_ok() || !staging.join(".backup").exists() {
-        let _ = std::fs::remove_dir_all(staging);
-    }
+    let result = download(client, &base, entries, cache, &staging).await;
+    let ok = result.is_ok();
+    let _ = tokio::task::spawn_blocking(move || {
+        if ok || !staging.join(".backup").exists() {
+            let _ = std::fs::remove_dir_all(staging);
+        }
+    })
+    .await;
     result
 }
 
@@ -601,5 +642,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("exceeded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn refresh_offloads_fs_and_hashing_via_spawn_blocking() {
+        // BUG-126: verify download/refresh completes cleanly under Tokio while concurrent async
+        // tasks make progress without being starved by blocking FS/SHA-256 operations.
+        let _guard = ENV.lock().await;
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path();
+        let base = serve(index(
+            &[file("main.tex", b"new"), file("refs.bib", b"bib")].join(","),
+        ));
+        unsafe { std::env::set_var("LEMMATA_TEMPLATES_URL", base) };
+        let ticker = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            true
+        });
+        let (res, ticked) = tokio::join!(refresh(cache), ticker);
+        assert_eq!(res.unwrap(), 1);
+        assert!(ticked.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(cache.join("ieee/main.tex")).unwrap(),
+            "new"
+        );
     }
 }

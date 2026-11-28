@@ -137,12 +137,64 @@ async fn read_body_limited(mut res: reqwest::Response, limit: usize) -> Result<S
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn endpoint(url: &str, path: &str) -> Result<String, String> {
-    let base = url.trim().trim_end_matches('/');
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
+/// Maps any spell-check language code supported by `lemmata-spell` (all 19 languages) to its
+/// LanguageTool `/v2/check` language code (`WR-7`).
+pub fn lt_language(spell: &str) -> Option<&'static str> {
+    Some(match spell {
+        "en" => "en-US",
+        "en-GB" => "en-GB",
+        "de" => "de-DE",
+        "de-CH" => "de-CH",
+        "fr" => "fr",
+        "es" => "es",
+        "it" => "it",
+        "pt-PT" => "pt-PT",
+        "pt-BR" => "pt-BR",
+        "nl" => "nl",
+        "pl" => "pl-PL",
+        "sv" => "sv",
+        "da" => "da-DK",
+        "nb" => "no",
+        "cs" => "cs-CZ",
+        "ru" => "ru-RU",
+        "uk" => "uk-UA",
+        "tr" => "tr",
+        "el" => "el-GR",
+        _ => return None,
+    })
+}
+
+fn endpoint(url: &str, path: &str) -> Result<reqwest::Url, String> {
+    let raw = url.trim();
+    let mut parsed = reqwest::Url::parse(raw)
+        .map_err(|_| "The LanguageTool address must start with http:// or https://.".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
         return Err("The LanguageTool address must start with http:// or https://.".into());
     }
-    Ok(format!("{base}{path}"))
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("The LanguageTool address must not include a query string or fragment.".into());
+    }
+    let base_path = parsed.path().trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    let joined = if base_path.is_empty() {
+        format!("/{suffix}")
+    } else {
+        format!("{base_path}/{suffix}")
+    };
+    parsed.set_path(&joined);
+    Ok(parsed)
+}
+
+fn validate_languages_body(body: &str, url: &str) -> Result<(), String> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| format!("{url} did not return JSON; is it a LanguageTool server?"))?;
+    if parsed.is_array() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{url} did not return a LanguageTool language list; is it a LanguageTool server?"
+        ))
+    }
 }
 
 fn unreachable(url: &str, e: &reqwest::Error) -> String {
@@ -175,21 +227,21 @@ pub async fn check(url: &str, language: &str, text: &str) -> Result<Vec<Match>, 
     parse(&body)
 }
 
-/// Ok when a LanguageTool server answers at `url`.
+/// Ok when a LanguageTool server answers at `url` with a JSON array on `/v2/languages`.
 pub async fn status(url: &str) -> Result<(), String> {
     let res = client()?
         .get(endpoint(url, "/v2/languages")?)
         .send()
         .await
         .map_err(|e| unreachable(url, &e))?;
-    if res.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!(
+    if !res.status().is_success() {
+        return Err(format!(
             "{url} answered {}; is it a LanguageTool server?",
             res.status()
-        ))
+        ));
     }
+    let body = read_body_limited(res, MAX_RESPONSE_BYTES).await?;
+    validate_languages_body(&body, url)
 }
 
 #[cfg(test)]
@@ -217,10 +269,90 @@ mod tests {
     fn rejects_garbage_and_bad_urls() {
         assert!(parse("<html>").is_err());
         assert!(endpoint("localhost:8081", "/v2/check").is_err());
+        assert!(endpoint("ftp://localhost:8081", "/v2/check").is_err());
+        assert!(endpoint("http://", "/v2/check").is_err());
+        assert!(endpoint("", "/v2/check").is_err());
+        // BUG-139: query strings and fragments must be rejected rather than concatenated.
+        assert!(endpoint("http://localhost:8081?x=1", "/v2/check").is_err());
+        assert!(endpoint("http://localhost:8081#frag", "/v2/check").is_err());
         assert_eq!(
-            endpoint(" http://localhost:8081/ ", "/v2/check").unwrap(),
+            endpoint(" http://localhost:8081/ ", "/v2/check")
+                .unwrap()
+                .as_str(),
             "http://localhost:8081/v2/check"
         );
+        assert_eq!(
+            endpoint("https://lt.example.org/api/", "/v2/languages")
+                .unwrap()
+                .as_str(),
+            "https://lt.example.org/api/v2/languages"
+        );
+    }
+
+    #[test]
+    fn maps_all_19_spell_languages() {
+        let all = [
+            ("en", "en-US"),
+            ("en-GB", "en-GB"),
+            ("de", "de-DE"),
+            ("de-CH", "de-CH"),
+            ("fr", "fr"),
+            ("es", "es"),
+            ("it", "it"),
+            ("pt-PT", "pt-PT"),
+            ("pt-BR", "pt-BR"),
+            ("nl", "nl"),
+            ("pl", "pl-PL"),
+            ("sv", "sv"),
+            ("da", "da-DK"),
+            ("nb", "no"),
+            ("cs", "cs-CZ"),
+            ("ru", "ru-RU"),
+            ("uk", "uk-UA"),
+            ("tr", "tr"),
+            ("el", "el-GR"),
+        ];
+        assert_eq!(all.len(), 19);
+        for (spell, want) in all {
+            assert_eq!(lt_language(spell), Some(want), "{spell}");
+        }
+        assert_eq!(lt_language("off"), None);
+        assert_eq!(lt_language("zz"), None);
+    }
+
+    #[tokio::test]
+    async fn status_validates_languages_json_array() {
+        // BUG-139: `/v2/languages` must return a JSON array, not HTML or an arbitrary JSON object.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let first = String::from_utf8_lossy(&req);
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                let (code, body) = match path {
+                    "/good/v2/languages" => (
+                        "200 OK",
+                        r#"[{"name":"English","code":"en","longCode":"en-US"}]"#,
+                    ),
+                    "/html/v2/languages" => ("200 OK", "<html><body>hello</body></html>"),
+                    "/obj/v2/languages" => ("200 OK", r#"{"ok":true}"#),
+                    _ => ("404 Not Found", "not found"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        assert!(status(&format!("http://{addr}/good")).await.is_ok());
+        assert!(status(&format!("http://{addr}/html")).await.is_err());
+        assert!(status(&format!("http://{addr}/obj")).await.is_err());
+        assert!(status(&format!("http://{addr}/missing")).await.is_err());
     }
 
     #[tokio::test]

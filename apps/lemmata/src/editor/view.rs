@@ -23,6 +23,7 @@ use std::sync::Arc;
 thread_local! {
     static ACCESSKIT_TEXT_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ACCESSKIT_LENGTH_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SPELL_LINE_LEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `.cm-line` padding: 10 px left, 16 px right.
@@ -119,8 +120,10 @@ pub struct Output {
     pub server_code_actions: Option<(usize, usize, usize)>,
     /// User clicked a texlab quick fix button.
     pub apply_code_action: Option<crate::lsp::CodeAction>,
-    /// "Add to dictionary" on a misspelled word.
+    /// "Add to personal dictionary" (`personal.dic`) on a misspelled word (`WR-8`).
     pub add_word: Option<String>,
+    /// "Add to project dictionary" (`lemmata.toml`) on a misspelled word (`WR-8`).
+    pub add_project_word: Option<String>,
     /// Paragraph texts to send to LanguageTool.
     pub grammar_check: Vec<String>,
     /// "Ignore this rule" on a grammar finding.
@@ -150,6 +153,14 @@ enum DragUnit {
     Line,
 }
 
+type SpellLineCacheEntry = (
+    u64,
+    u64,
+    lemmata_project::prose::State,
+    Vec<(usize, usize, String)>,
+);
+type GrammarWindowKey = (u64, usize, usize);
+
 /// One open file: its text, history and how it is shown.
 pub struct Editor {
     /// The file, relative to the project; matches texlab's answers to this editor.
@@ -159,10 +170,14 @@ pub struct Editor {
     pub tex: bool,
     hl: Highlighter,
     hl_version: u64,
+    /// Document line count when `hl` and `prose` were last patched (`ED-10`, `WR-9`).
+    last_line_count: usize,
+    /// Accumulated `(from, tail)` edit span waiting for `update_heights`.
+    pending_height_edit: Option<(usize, usize)>,
     heights: Vec<f32>,
     heights_key: (u64, u32, u32, bool, u32),
-    /// Cached cumulative line tops (`PAD_TOP` + sum of preceding heights), rebuilt only when heights change.
-    tops: Vec<f32>,
+    /// Cached cumulative line tops (`PAD_TOP` + sum of preceding heights), shared via `Arc` (`BUG-107`).
+    tops: Arc<Vec<f32>>,
     tops_end: f32,
     tops_dirty: bool,
     /// Cross-frame cache of laid-out visible lines (`Arc<Galley>`), invalidated on edit or style change.
@@ -170,8 +185,8 @@ pub struct Editor {
     line_layouts_key: (u64, u32, u32, bool, u32, bool),
     /// Memoized `cmd::matching_bracket` for `(doc.version, main.head)`.
     bracket_cache: (u64, usize, Option<(usize, usize)>),
-    /// Memoized `writing::math::math_at` for `(doc.version, main.head)`.
-    math_cache: (u64, usize, Option<crate::writing::math::Span>),
+    /// Memoized `writing::math::preview_math_at` for `(doc.version, main.from(), main.to())` (`WR-3`).
+    math_cache: (u64, usize, usize, Option<crate::writing::math::Span>),
     /// Heights by line text, so an edit lays out only the lines it changed.
     height_cache: HashMap<u64, f32>,
     /// Measured heights for lines corrected during rendering of long (`>1500`-line) files,
@@ -208,7 +223,8 @@ pub struct Editor {
     /// Bumped when folds change, so heights are measured again.
     folds_gen: u64,
     heights_folds: u64,
-    hidden: Vec<bool>,
+    /// Hidden-line mask shared via `Arc` (`BUG-107`).
+    hidden: Arc<Vec<bool>>,
     /// Which lines can fold, per document version.
     foldable: (u64, HashMap<usize, bool>),
     /// A snippet whose fields Tab steps through.
@@ -221,24 +237,38 @@ pub struct Editor {
     pub problems: Vec<Problem>,
     /// Which build's problems these are.
     pub problems_gen: u64,
-    /// The last maths preview that rendered, shown faded under an error while typing.
-    last_math: Option<crate::writing::render::Math>,
-    /// The prose scanner's state at the start of each line, valid for the first `.1` lines.
-    prose: (Vec<crate::writing::prose::State>, usize),
-    /// The suggestions menu of a misspelled word.
+    /// The last maths preview that rendered, keyed strictly by `(span.from, span.display)` (`WR-3`).
+    last_math: Option<(usize, bool, crate::writing::render::Math)>,
+    /// Incremental multi-edit-safe prose scanner start states (`WR-9`).
+    prose: super::state_cache::LineStateCache<lemmata_project::prose::State>,
+    /// Bounded 512-line cache of misspelled spans `(col_from, col_to, normalized_word)` keyed by
+    /// `(doc_version, line_hash, start_state)` (`WR-9`, `BUG-041`).
+    spell_line_cache: HashMap<usize, SpellLineCacheEntry>,
+    /// `(spell_generation, shell_words_version)` for clearing `spell_line_cache` on dictionary changes.
+    spell_cache_key: (u64, u64),
+    /// The suggestions / quick-fix menu of a misspelled word (or right-click context menu).
     spell_menu: Option<SpellMenu>,
-    /// The grammar tooltip on screen and where it hangs.
-    grammar_tip: Option<(GrammarMark, Pos2)>,
-    /// Paragraphs for grammar checking, for a document version, and when to ask about them.
-    grammar_paras: (u64, Vec<crate::writing::grammar::Paragraph>),
+    /// The grammar tooltip / keyboard quick-fix popover on screen.
+    grammar_tip: Option<GrammarTip>,
+    /// Viewport-scoped paragraphs for grammar checking, keyed by `(doc_version, win_first, win_last)` (`WR-9`, `BUG-114`).
+    grammar_paras: (GrammarWindowKey, Vec<crate::writing::grammar::Paragraph>),
     grammar_due: f64,
+    /// Last LanguageTool `(url, lang)` target observed by this editor, so language/URL changes
+    /// immediately re-queue viewport paragraphs without requiring an edit or scroll.
+    grammar_target: Option<(String, String)>,
     /// The first visible line when paragraphs were last sent, so scrolling far sends new ones.
     grammar_window: usize,
-    /// Grammar findings in the source, for a (document version, findings generation).
-    grammar_marks: ((u64, u64), Vec<GrammarMark>),
+    /// Grammar findings in the source, keyed by `((doc_version, win_first, win_last), findings_gen)`.
+    grammar_marks: ((GrammarWindowKey, u64), Vec<GrammarMark>),
     /// A completion asked of texlab: `(from, head, prefix, explicit, doc_version)`. Its answer
     /// opens the list even when nothing local matched and seeds the prefix-reusable `ServerCache` (`ED-4`).
     awaiting_server: Option<(usize, usize, String, bool, u64)>,
+    /// Word-span LSP hover cache (`ED-13`, `BUG-115`).
+    lsp_hover_cache: Option<super::hover::LspHoverEntry>,
+    /// In-flight/asked LSP hover span `(doc_version, line, col_from, col_to)` (`BUG-115`).
+    awaiting_hover: Option<(u64, usize, usize, usize)>,
+    /// In-flight/asked LSP code-actions line `(doc_version, line)` (`BUG-115`).
+    awaiting_code_actions: Option<(u64, usize)>,
     /// Review comments on this file (`BUG-036`).
     pub comments: Vec<CommentMark>,
     /// What the comment ranges were computed for (comments generation, document version).
@@ -255,21 +285,25 @@ impl Editor {
     }
 
     pub fn new(text: &str, tex: bool) -> Self {
+        let doc = Doc::new(text);
+        let line_count = doc.line_count();
         Self {
             path: String::new(),
-            doc: Doc::new(text),
+            doc,
             tex,
             hl: Highlighter::default(),
             hl_version: u64::MAX,
+            last_line_count: line_count,
+            pending_height_edit: None,
             heights: Vec::new(),
             heights_key: (u64::MAX, 0, 0, false, 0),
-            tops: Vec::new(),
+            tops: Arc::new(Vec::new()),
             tops_end: PAD_TOP,
             tops_dirty: true,
             line_layouts: HashMap::new(),
             line_layouts_key: (u64::MAX, 0, 0, false, 0, false),
             bracket_cache: (u64::MAX, usize::MAX, None),
-            math_cache: (u64::MAX, usize::MAX, None),
+            math_cache: (u64::MAX, usize::MAX, usize::MAX, None),
             height_cache: HashMap::new(),
             measured_heights: HashMap::new(),
             cache_key: (0, 0, false, 0),
@@ -293,7 +327,7 @@ impl Editor {
             folds: Folds::default(),
             folds_gen: 0,
             heights_folds: u64::MAX,
-            hidden: Vec::new(),
+            hidden: Arc::new(Vec::new()),
             foldable: (u64::MAX, HashMap::new()),
             snippet: None,
             completion: None,
@@ -306,13 +340,19 @@ impl Editor {
             comments: Vec::new(),
             comments_key: (u64::MAX, u64::MAX),
             awaiting_server: None,
-            prose: (Vec::new(), 0),
+            lsp_hover_cache: None,
+            awaiting_hover: None,
+            awaiting_code_actions: None,
+            prose: super::state_cache::LineStateCache::new(),
+            spell_line_cache: HashMap::new(),
+            spell_cache_key: (u64::MAX, u64::MAX),
             spell_menu: None,
             grammar_tip: None,
-            grammar_paras: (u64::MAX, Vec::new()),
+            grammar_paras: ((u64::MAX, 0, 0), Vec::new()),
             grammar_due: 0.0,
+            grammar_target: None,
             grammar_window: 0,
-            grammar_marks: ((u64::MAX, u64::MAX), Vec::new()),
+            grammar_marks: (((u64::MAX, 0, 0), u64::MAX), Vec::new()),
         }
     }
 
@@ -427,6 +467,7 @@ impl Editor {
     /// Shows build and live LSP problems (1-based line, optional 0-based char column span).
     pub fn set_problems(&mut self, generation: u64, list: &[ProblemItem]) {
         self.problems_gen = generation;
+        self.awaiting_code_actions = None;
         let lines = self.doc.line_count();
         self.problems = list
             .iter()
@@ -533,15 +574,22 @@ impl Editor {
     }
 }
 
-/// The right-click menu: Cut, Copy, Paste, and for a misspelled word its suggestions
-/// (`.lm-spell-menu`).
+/// The right-click / quick-fix menu: Cut, Copy, Paste (on right-click), and for a misspelled
+/// word its suggestions, session ignore, and personal/project dictionary actions (`WR-8`, `WR-10`).
 struct SpellMenu {
-    /// Empty when the click wasn't on a misspelled word.
+    /// Document version when this menu opened; closes automatically if `ed.doc.version` changes.
+    doc_version: u64,
+    /// Normalized word for dictionary lookup/ignore; empty when right-clicking non-misspelled text.
     word: String,
+    /// Raw buffer text in `from..to` (may contain TeX accents like `\"Uber`), verified before replacing.
+    raw: String,
     from: usize,
     to: usize,
     at: Pos2,
-    /// Filled in by a thread: suggestions take a moment.
+    /// Opened via `Alt+Enter` / macOS `Cmd+.`: omits Cut/Copy/Paste and accepts `↑`/`↓`/`Enter`/`1`–`6`/`I`.
+    quick_fix: bool,
+    selected: usize,
+    /// Filled in by the pooled worker (`shell.spell_suggest_pooled`) or 32-entry LRU cache.
     suggestions: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 
@@ -558,24 +606,167 @@ struct GrammarMark {
     rule: String,
 }
 
-impl Editor {
-    /// The prose scanner's state at the start of line `n`, scanning forward as needed.
-    fn prose_state(&mut self, n: usize) -> crate::writing::prose::State {
-        let (states, valid) = &mut self.prose;
-        if states.is_empty() {
-            states.push(Default::default());
-            *valid = 1;
+/// Active grammar tooltip or keyboard quick-fix popover (`WR-10`).
+#[derive(Clone)]
+struct GrammarTip {
+    /// Document version when this popover opened; closes automatically if `ed.doc.version` changes.
+    doc_version: u64,
+    mark: GrammarMark,
+    at: Pos2,
+    /// Opened via `Alt+Enter` / macOS `Cmd+.`: stays open regardless of pointer position and
+    /// accepts `↑`/`↓`/`Enter`/`1`–`6`/`I`/`Esc`.
+    keyboard: bool,
+    selected: usize,
+}
+
+/// Zero-allocation prose state step borrowing line `k` directly from `d.rope` (`WR-9`).
+fn advance_prose_line(d: &Doc, k: usize, st: &mut lemmata_project::prose::State) {
+    let slice = d.rope.line(k);
+    match slice.as_str() {
+        Some(s) => lemmata_project::prose::advance_state(s.trim_end_matches(['\n', '\r']), st),
+        None => {
+            let owned = slice.to_string();
+            lemmata_project::prose::advance_state(owned.trim_end_matches(['\n', '\r']), st);
         }
-        states.truncate((*valid).max(1));
-        while states.len() <= n {
-            let k = states.len() - 1;
-            let mut st = states[k].clone();
-            crate::writing::prose::line_words(&self.doc.line(k), &mut st, 0);
-            states.push(st);
-        }
-        *valid = states.len();
-        states[n].clone()
     }
+}
+
+/// Returns `(misspelled_spans, has_pending)` on `line`, where each span is
+/// `(col_from, col_to, normalized_word)` (`WR-7`, `WR-9`, `BUG-041`).
+/// `has_pending` is `true` if any checkable word on the line is still awaiting an async verdict.
+fn misspelled_on_line(
+    line: &str,
+    state: &mut lemmata_project::prose::State,
+    spell: &mut crate::writing::spell::Spell,
+) -> (Vec<(usize, usize, String)>, bool) {
+    #[cfg(test)]
+    SPELL_LINE_LEXES.with(|n| n.set(n.get() + 1));
+
+    let spans = lemmata_project::prose::own_language_words_normalized(line, state);
+    if spans.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut out = Vec::new();
+    let mut has_pending = false;
+    let ascii = line.is_ascii();
+    let (mut byte, mut ch) = (0usize, 0usize);
+    let mut chars = line.char_indices();
+    let mut to_char = |b: usize| -> usize {
+        if ascii {
+            return b;
+        }
+        while byte < b {
+            match chars.next() {
+                Some((_, c)) => {
+                    byte += c.len_utf8();
+                    ch += 1;
+                }
+                None => break,
+            }
+        }
+        ch
+    };
+    for (a, b, word) in spans {
+        let (is_bad, is_pending) = spell.check_word(word.as_ref());
+        if is_pending {
+            has_pending = true;
+        }
+        if is_bad {
+            let from = to_char(a);
+            let to = to_char(b);
+            out.push((from, to, word.into_owned()));
+        }
+    }
+    (out, has_pending)
+}
+
+/// Patches incremental highlighter (`ED-10`) and prose (`WR-9`) `LineStateCache`s from pending
+/// `Doc` edits while preserving the accumulated `(from, tail)` span for `update_heights`.
+fn sync_line_caches(ed: &mut Editor) {
+    if ed.hl_version == ed.doc.version {
+        return;
+    }
+    let edit = ed.doc.take_edit();
+    let old_lines = ed.last_line_count;
+    let new_lines = ed.doc.line_count();
+    if let Some((from, tail)) = edit {
+        ed.pending_height_edit = Some(match ed.pending_height_edit {
+            Some((f, t)) => (f.min(from), t.min(tail)),
+            None => (from, tail),
+        });
+    } else if ed.hl_version != u64::MAX {
+        ed.pending_height_edit = None;
+    }
+    if ed.hl_version != u64::MAX {
+        match edit {
+            Some((from, tail)) if from.saturating_add(tail) <= old_lines.min(new_lines) => {
+                ed.hl.patch(from, old_lines, new_lines, tail, &ed.doc);
+                ed.prose.patch(from, old_lines, new_lines, tail, |k, st| {
+                    advance_prose_line(&ed.doc, k, st);
+                });
+            }
+            Some((from, _)) => {
+                ed.hl.invalidate_from(from);
+                ed.prose.invalidate_from(from);
+            }
+            None => {
+                ed.hl.clear();
+                ed.prose.clear();
+            }
+        }
+    }
+    ed.hl_version = ed.doc.version;
+    ed.last_line_count = new_lines;
+}
+
+/// Applies a grammar quick-fix replacement for `g`, mapping every cursor/selection endpoint
+/// through the `ChangeSet` delta so selections never drift when lengths differ (`BUG-038`).
+fn apply_grammar_replacement(ed: &mut Editor, g: &GrammarMark, replacement: &str) -> bool {
+    if !g.editable
+        || g.from > g.to
+        || g.to > ed.doc.len()
+        || ed.doc.slice(g.from, g.to) != g.flagged
+    {
+        return false;
+    }
+    let cs = super::buffer::ChangeSet::new(vec![super::buffer::Change {
+        from: g.from,
+        to: g.to,
+        insert: replacement.to_owned(),
+    }]);
+    let ranges = ed
+        .doc
+        .selection
+        .ranges
+        .iter()
+        .map(|r| Range::new(cs.map(r.anchor, 1), cs.map(r.head, 1)))
+        .collect();
+    let sel = Selection::normalized(ranges, ed.doc.selection.main);
+    ed.doc.apply(cs, sel, super::buffer::EditKind::Other);
+    true
+}
+
+/// Applies a spell suggestion replacement for `from..to` when the raw slice still matches `raw`.
+fn apply_spell_replacement(
+    ed: &mut Editor,
+    from: usize,
+    to: usize,
+    raw: &str,
+    replacement: &str,
+) -> bool {
+    if from > to || to > ed.doc.len() || ed.doc.slice(from, to) != raw {
+        return false;
+    }
+    ed.doc.apply(
+        super::buffer::ChangeSet::new(vec![super::buffer::Change {
+            from,
+            to,
+            insert: replacement.to_owned(),
+        }]),
+        Selection::cursor(from + replacement.chars().count()),
+        super::buffer::EditKind::Other,
+    );
+    true
 }
 
 /// A laid-out line: the text after its leading whitespace in a galley that starts `hang` in.
@@ -753,14 +944,33 @@ fn col_at(l: &LineLayout, at: Vec2, cw: f32, tab: usize) -> usize {
     l.ws.len() + i
 }
 
-/// Indentation level of line `n`; a blank line takes the smaller level of the nearest text above and below.
+/// Indentation columns of line `i` without heap allocation, or `None` if line `i` is blank (`BUG-118`).
+fn line_indent_columns(d: &Doc, i: usize, tab: usize) -> Option<usize> {
+    let mut cols = 0usize;
+    let line = d.rope.line(i);
+    for c in line.chars() {
+        match c {
+            ' ' => cols += 1,
+            '\t' => cols += tab - cols % tab,
+            '\n' | '\r' => return None,
+            c if c.is_whitespace() => {
+                if line.chars().all(char::is_whitespace) {
+                    return None;
+                }
+                return Some(cols);
+            }
+            _ => return Some(cols),
+        }
+    }
+    None
+}
+
+/// Indentation level of line `n`; a blank line takes the smaller level of the nearest text above
+/// and below. Scans `d.rope` directly with zero `String` allocations (`BUG-118`).
 fn indent_level(d: &Doc, n: usize, indent: Indent) -> usize {
-    let cols = |i: usize| {
-        let t = d.line(i);
-        (!t.trim().is_empty()).then(|| cmd::indent_columns(&t, indent.tab_size()))
-    };
+    let tab = indent.tab_size();
     let unit = indent.width();
-    if let Some(c) = cols(n) {
+    if let Some(c) = line_indent_columns(d, n, tab) {
         return c / unit;
     }
     let near = |up: bool| {
@@ -777,13 +987,46 @@ fn indent_level(d: &Doc, n: usize, indent: Indent) -> usize {
                     return 0;
                 }
             }
-            if let Some(c) = cols(i) {
+            if let Some(c) = line_indent_columns(d, i, tab) {
                 return c / unit;
             }
         }
         0
     };
     near(true).min(near(false))
+}
+
+/// Calls `paint(x0, x1, y_top)` for each visual row covered by line columns `from_col..to_col` (`BUG-118`).
+/// When `extend_last_row` is true, the final row runs all the way to `line_right`.
+#[allow(clippy::too_many_arguments)]
+fn for_each_row_segment(
+    l: &LineLayout,
+    from_col: usize,
+    to_col: usize,
+    base: Pos2,
+    lh: f32,
+    cw: f32,
+    tab: usize,
+    line_right: f32,
+    extend_last_row: bool,
+    mut paint: impl FnMut(f32, f32, f32),
+) {
+    let (pa, ra) = col_pos(l, from_col, cw, tab);
+    let (pb, rb) = col_pos(l, to_col, cw, tab);
+    for row in ra..=rb {
+        let y = base.y + row as f32 * lh;
+        let x0 = if row == ra {
+            base.x + pa.x
+        } else {
+            base.x + l.hang
+        };
+        let x1 = if row == rb && !extend_last_row {
+            base.x + pb.x
+        } else {
+            line_right
+        };
+        paint(x0, x1, y);
+    }
 }
 
 /// The geometry the keyboard and mouse need: laid-out lines on screen, others on demand.
@@ -864,8 +1107,8 @@ impl Geo<'_> {
     }
 }
 
-/// Applies queued document edits in `ed.doc.journal` to folds, active snippet fields, prose
-/// dirty-line tracking, unmatched delimiters, and problem spans.
+/// Applies queued document edits in `ed.doc.journal` to folds, active snippet fields,
+/// unmatched delimiters, and problem spans.
 fn flush_journal(ed: &mut Editor) {
     let journal = std::mem::take(&mut ed.doc.journal);
     if journal.is_empty() {
@@ -880,13 +1123,6 @@ fn flush_journal(ed: &mut Editor) {
     if let Some(s) = &mut ed.snippet {
         s.map(&journal);
     }
-    let first_line = journal
-        .iter()
-        .filter_map(|c| c.0.first())
-        .map(|c| ed.doc.line_of(c.from.min(ed.doc.len())))
-        .min()
-        .unwrap_or(0);
-    ed.prose.1 = ed.prose.1.min(first_line + 1);
     for u in &mut ed.unmatched.1 {
         *u = (
             super::buffer::Doc::map_through(&journal, u.0, -1),
@@ -897,6 +1133,17 @@ fn flush_journal(ed: &mut Editor) {
         pr.from = super::buffer::Doc::map_through(&journal, pr.from, -1);
         pr.to = super::buffer::Doc::map_through(&journal, pr.to, 1).max(pr.from);
     }
+    // Keep grammar marks aligned with edits during the 1.5s debounce and drop marks invalidated
+    // by edits inside the flagged span.
+    let doc_len = ed.doc.len();
+    ed.grammar_marks.1.retain_mut(|g| {
+        g.from = super::buffer::Doc::map_through(&journal, g.from, 1);
+        g.to = super::buffer::Doc::map_through(&journal, g.to, -1);
+        if g.from >= g.to || g.to > doc_len {
+            return false;
+        }
+        !g.editable || ed.doc.slice(g.from, g.to) == g.flagged
+    });
 }
 
 /// `label` names the editor for screen readers ("Text of main.tex").
@@ -914,6 +1161,49 @@ pub fn show(
     let mut out = Output::default();
     checks.spell.poll();
     flush_journal(ed);
+    if ed
+        .spell_menu
+        .as_ref()
+        .is_some_and(|m| m.doc_version != ed.doc.version)
+    {
+        ed.spell_menu = None;
+    }
+    if ed
+        .grammar_tip
+        .as_ref()
+        .is_some_and(|t| t.doc_version != ed.doc.version)
+    {
+        ed.grammar_tip = None;
+    }
+    ed.hl.begin_frame();
+    ed.prose.begin_frame();
+    // Dismiss an open SpellMenu or keyboard GrammarTip on Escape BEFORE `search::panel` runs so
+    // pressing Escape to close a quick-fix or right-click menu never also closes Find (`WR-10`).
+    if ui.memory(|m| m.has_focus(id))
+        && (ed.spell_menu.is_some() || ed.grammar_tip.as_ref().is_some_and(|t| t.keyboard))
+    {
+        let mut consumed_esc = false;
+        ui.ctx().input_mut(|i| {
+            i.events.retain(|e| match e {
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } if !consumed_esc => {
+                    consumed_esc = true;
+                    false
+                }
+                _ => true,
+            });
+        });
+        if consumed_esc {
+            if ed.spell_menu.is_some() {
+                ed.spell_menu = None;
+            } else {
+                ed.grammar_tip = None;
+            }
+        }
+    }
     let mut area = ui.available_rect_before_wrap();
     ui.painter().rect_filled(area, 0, p.code_bg);
     ui.allocate_rect(area, Sense::hover());
@@ -963,17 +1253,18 @@ pub fn show(
 
     update_heights(ui, ed, &lay);
     if ed.tops_dirty || ed.tops.len() != ed.heights.len() {
-        ed.tops.clear();
-        ed.tops.reserve(ed.heights.len());
+        let tops_vec = Arc::make_mut(&mut ed.tops);
+        tops_vec.clear();
+        tops_vec.reserve(ed.heights.len());
         let mut y = PAD_TOP;
         for h in &ed.heights {
-            ed.tops.push(y);
+            tops_vec.push(y);
             y += h;
         }
         ed.tops_end = y;
         ed.tops_dirty = false;
     }
-    let tops = ed.tops.clone();
+    let tops = Arc::clone(&ed.tops);
     let total = ed.tops_end + area.height() * 0.4;
 
     let lkey = (
@@ -988,7 +1279,7 @@ pub fn show(
         ed.line_layouts.clear();
         ed.line_layouts_key = lkey;
     }
-    let hidden = ed.hidden.clone();
+    let hidden = Arc::clone(&ed.hidden);
     let mut geo = Geo {
         lay: &lay,
         layouts: HashMap::new(),
@@ -1056,56 +1347,7 @@ pub fn show(
                 .request_repaint_after(std::time::Duration::from_secs_f64(0.5 - idle + 0.01));
         }
     }
-    // Grammar: paragraphs near the screen are sent 1.5 s after typing stops (TYPING_DELAY).
     let now_t = ui.input(|i| i.time);
-    if ed.tex && checks.grammar.target.is_some() {
-        if ed.grammar_paras.0 != ed.doc.version {
-            if ed.grammar_paras.0 != u64::MAX && now_t - ed.last_activity < 1.5 {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs_f64(
-                        1.5 - (now_t - ed.last_activity) + 0.01,
-                    ));
-            } else {
-                ed.grammar_paras = (
-                    ed.doc.version,
-                    crate::writing::grammar::paragraphs(&ed.doc.text()),
-                );
-                ed.grammar_due = now_t;
-            }
-        }
-        let key = (ed.grammar_paras.0, checks.grammar.generation);
-        if ed.grammar_marks.0 != key {
-            // The document's chars are made only once a finding needs them.
-            let mut src: Option<Vec<char>> = None;
-            let mut marks = Vec::new();
-            for para in &ed.grammar_paras.1 {
-                let text: String = para.text.iter().collect();
-                for m in checks.grammar.found(&text).unwrap_or_default() {
-                    let src = src.get_or_insert_with(|| ed.doc.text().chars().collect());
-                    let off = crate::writing::grammar::utf16_to_char(&para.text, m.offset);
-                    let end =
-                        crate::writing::grammar::utf16_to_char(&para.text, m.offset + m.length);
-                    if let Some((from, to, editable)) =
-                        crate::writing::grammar::to_source(para, off, end - off, src)
-                    {
-                        marks.push(GrammarMark {
-                            from,
-                            to,
-                            editable,
-                            flagged: src[from..to.min(src.len())].iter().collect(),
-                            message: m.message.clone(),
-                            replacements: m.replacements.clone(),
-                            rule: m.rule_id.clone(),
-                        });
-                    }
-                }
-            }
-            ed.grammar_marks = (key, marks);
-        }
-    } else if !ed.grammar_marks.1.is_empty() {
-        ed.grammar_marks = ((u64::MAX, u64::MAX), Vec::new());
-        ed.grammar_paras = (u64::MAX, Vec::new());
-    }
     let mut popup_anchor: Option<Pos2> = None;
     let scrolled = scroll.show_viewport(&mut child, |ui, viewport| {
         ui.set_min_size(vec2(content_w, total));
@@ -1122,6 +1364,88 @@ pub fn show(
         let last = tops
             .partition_point(|&t| t < viewport.max.y)
             .min(tops.len());
+
+        // Viewport-scoped grammar (`WR-9`, `BUG-114`): extract ONLY `[first-60 .. last+60]`
+        // (aligned to enclosing paragraph boundaries, bounded by ±64 lines) from `ed.doc.rope`
+        // starting at the cached prose state — zero full-doc `String`/`Vec<char>`.
+        let last_line = ed.doc.line_count().saturating_sub(1);
+        let win_first = first.saturating_sub(60);
+        let win_last = (last + 60).min(last_line);
+        if ed.tex && checks.grammar.target.is_some() {
+            let target_changed = ed.grammar_target != checks.grammar.target;
+            if target_changed {
+                ed.grammar_target = checks.grammar.target.clone();
+            }
+            let version_changed = ed.grammar_paras.0.0 != ed.doc.version;
+            let scrolled_out = !version_changed
+                && (first < ed.grammar_paras.0.1
+                    || last.saturating_sub(1) > ed.grammar_paras.0.2
+                    || first.abs_diff(ed.grammar_window) > 20);
+            let mut should_extract = scrolled_out;
+            if version_changed {
+                if ed.grammar_paras.0.0 != u64::MAX && now_t - ed.last_activity < 1.5 {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f64(
+                            1.5 - (now_t - ed.last_activity) + 0.01,
+                        ));
+                } else {
+                    should_extract = true;
+                }
+            } else if target_changed {
+                // Re-queue already-extracted viewport paragraphs for the new server/language.
+                ed.grammar_due = now_t.max(f64::MIN_POSITIVE);
+            }
+            if should_extract {
+                let (para_first, para_last) =
+                    crate::writing::grammar::expand_paragraph_bounds(&ed.doc, win_first, win_last);
+                let (start_state, prose_incomplete) = ed
+                    .prose
+                    .state_at(para_first, |k, st| advance_prose_line(&ed.doc, k, st));
+                if !prose_incomplete {
+                    let paras = crate::writing::grammar::paragraphs_in_range(
+                        &ed.doc,
+                        para_first,
+                        para_last,
+                        start_state,
+                    );
+                    ed.grammar_paras = ((ed.doc.version, para_first, para_last), paras);
+                    ed.grammar_due = now_t.max(f64::MIN_POSITIVE);
+                }
+            }
+            let key = (ed.grammar_paras.0, checks.grammar.generation);
+            if ed.grammar_paras.0.0 == ed.doc.version && ed.grammar_marks.0 != key {
+                let mut marks = Vec::new();
+                for para in &ed.grammar_paras.1 {
+                    let text: String = para.text.iter().collect();
+                    for m in checks.grammar.found(&text).unwrap_or_default() {
+                        let off = crate::writing::grammar::utf16_to_char(&para.text, m.offset);
+                        let end =
+                            crate::writing::grammar::utf16_to_char(&para.text, m.offset + m.length);
+                        if let Some((from, to, editable, flagged)) =
+                            crate::writing::grammar::to_source_in_doc(para, off, end - off, &ed.doc)
+                        {
+                            marks.push(GrammarMark {
+                                from,
+                                to,
+                                editable,
+                                flagged,
+                                message: m.message.clone(),
+                                replacements: m.replacements.clone(),
+                                rule: m.rule_id.clone(),
+                            });
+                        }
+                    }
+                }
+                ed.grammar_marks = (key, marks);
+            }
+        } else if !ed.grammar_marks.1.is_empty()
+            || !ed.grammar_paras.1.is_empty()
+            || ed.grammar_target.is_some()
+        {
+            ed.grammar_marks = (((u64::MAX, 0, 0), u64::MAX), Vec::new());
+            ed.grammar_paras = ((u64::MAX, 0, 0), Vec::new());
+            ed.grammar_target = None;
+        }
 
         // Gutter: seamless --gutter surface (no vertical border line).
         let gutter = Rect::from_min_size(visible.min, vec2(gutter_w, visible.height()));
@@ -1160,6 +1484,7 @@ pub fn show(
             Vec::new()
         };
         let lh = style.line_height;
+        let underline_dy = lh / 2.0 + style.font.size * 0.62;
         let right_edge = if style.wrap {
             screen(text_x + text_w + 6.0, 0.0).x
         } else {
@@ -1171,14 +1496,16 @@ pub fn show(
         let mut spell_words: Vec<(usize, usize, String)> = Vec::new();
         // Paragraphs near the screen (40 lines around it) go to LanguageTool once, also those
         // scrolled to without an edit.
-        if ed.grammar_paras.0 == ed.doc.version && first.abs_diff(ed.grammar_window) > 20 {
-            ed.grammar_due = now_t.max(f64::MIN_POSITIVE);
-        }
-        if ed.grammar_due > 0.0 && checks.grammar.target.is_some() {
+        if ed.grammar_due > 0.0
+            && checks.grammar.target.is_some()
+            && ed.grammar_paras.0.0 == ed.doc.version
+        {
             ed.grammar_due = 0.0;
             ed.grammar_window = first;
             let lo = ed.doc.line_start(first.saturating_sub(40));
-            let hi = ed.doc.line_end((last + 40).min(ed.doc.line_count()) - 1);
+            let hi = ed
+                .doc
+                .line_end((last + 40).min(ed.doc.line_count()).saturating_sub(1));
             for para in ed
                 .grammar_paras
                 .1
@@ -1202,6 +1529,12 @@ pub fn show(
                 *w = pr.severity;
             }
         }
+        let spell_on = ed.tex && checks.spell.lang.is_some();
+        let spell_dict_key = (checks.spell.generation, checks.spell.shell_words_version());
+        if !spell_on || ed.spell_cache_key != spell_dict_key {
+            ed.spell_line_cache.clear();
+            ed.spell_cache_key = spell_dict_key;
+        }
         #[allow(clippy::needless_range_loop)] // n is also the line number.
         for n in first..last {
             if ed.heights[n] == 0.0 {
@@ -1211,18 +1544,25 @@ pub fn show(
             let l = if let Some(cached) = ed.line_layouts.get(&n) {
                 cached.clone()
             } else {
+                let hl_provisional;
                 let tokens = if ed.tex {
-                    ed.hl.tokens(n, |k| ed.doc.line(k))
+                    let toks = ed.hl.tokens_doc(&ed.doc, n);
+                    hl_provisional = ed.hl.needs_repaint();
+                    toks
                 } else if ed.path.ends_with(".bib") {
+                    hl_provisional = false;
                     super::highlight::bib_line(&text)
                 } else {
+                    hl_provisional = false;
                     Vec::new()
                 };
                 let built = lay.layout(ui, &text, &tokens);
-                if ed.line_layouts.len() > 400 {
-                    ed.line_layouts.clear();
+                if !hl_provisional {
+                    if ed.line_layouts.len() > 400 {
+                        ed.line_layouts.clear();
+                    }
+                    ed.line_layouts.insert(n, built.clone());
                 }
-                ed.line_layouts.insert(n, built.clone());
                 built
             };
             if (l.height - ed.heights[n]).abs() > 0.5 {
@@ -1263,22 +1603,24 @@ pub fn show(
                 );
             }
             let span = |a: usize, b: usize, fill: Color32| {
-                let (pa, ra) = col_pos(&l, a, cw, tab);
-                let (pb, rb) = col_pos(&l, b, cw, tab);
-                for row in ra..=rb {
-                    let y = base.y + row as f32 * lh;
-                    let x0 = if row == ra {
-                        base.x + pa.x
-                    } else {
-                        base.x + l.hang
-                    };
-                    let x1 = if row == rb { base.x + pb.x } else { right_edge };
-                    painter.rect_filled(
-                        Rect::from_min_max(pos2(x0, y), pos2(x1.max(x0 + 1.0), y + lh)),
-                        0,
-                        fill,
-                    );
-                }
+                for_each_row_segment(
+                    &l,
+                    a,
+                    b,
+                    base,
+                    lh,
+                    cw,
+                    tab,
+                    right_edge,
+                    false,
+                    |x0, x1, y| {
+                        painter.rect_filled(
+                            Rect::from_min_max(pos2(x0, y), pos2(x1.max(x0 + 1.0), y + lh)),
+                            0,
+                            fill,
+                        );
+                    },
+                );
             };
             if !needle.is_empty() {
                 // CodeMirror's .cm-selectionMatch colours.
@@ -1338,26 +1680,28 @@ pub fn show(
                 .iter()
                 .filter(|c| c.to > start && c.from < start + len)
             {
-                let (pa, ra) = col_pos(&l, c.from.max(start) - start, cw, tab);
-                let (pb, rb) = col_pos(&l, c.to.min(start + len) - start, cw, tab);
                 let fill =
                     Color32::from_rgba_unmultiplied(240, 190, 40, if c.active { 107 } else { 56 });
-                for row in ra..=rb {
-                    let y = base.y + row as f32 * lh;
-                    let x0 = if row == ra {
-                        base.x + pa.x
-                    } else {
-                        base.x + l.hang
-                    };
-                    let x1 = if row == rb { base.x + pb.x } else { right_edge };
-                    let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + lh));
-                    painter.rect_filled(r, 0, fill);
-                    painter.hline(
-                        r.x_range(),
-                        r.bottom() - 1.0,
-                        Stroke::new(2.0, Color32::from_rgba_unmultiplied(220, 160, 20, 179)),
-                    );
-                }
+                for_each_row_segment(
+                    &l,
+                    c.from.max(start) - start,
+                    c.to.min(start + len) - start,
+                    base,
+                    lh,
+                    cw,
+                    tab,
+                    right_edge,
+                    false,
+                    |x0, x1, y| {
+                        let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + lh));
+                        painter.rect_filled(r, 0, fill);
+                        painter.hline(
+                            r.x_range(),
+                            r.bottom() - 1.0,
+                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(220, 160, 20, 179)),
+                        );
+                    },
+                );
             }
             // Selections: 24 % accent; one running past the line's end fills to the right.
             for r in &ed.doc.selection.ranges {
@@ -1367,29 +1711,27 @@ pub fn show(
                 let a = r.from().max(start) - start;
                 let b = r.to().min(start + len) - start;
                 let past_end = r.to() > start + len;
-                let (pa, ra) = col_pos(&l, a, cw, tab);
-                let (pb, rb) = col_pos(&l, b, cw, tab);
                 let fill = Palette::mix(p.accent, 24.0);
-                for row in ra..=rb {
-                    let y = base.y + row as f32 * lh;
-                    let x0 = if row == ra {
-                        base.x + pa.x
-                    } else {
-                        base.x + l.hang
-                    };
-                    let x1 = if row == rb && !past_end {
-                        base.x + pb.x
-                    } else {
-                        right_edge
-                    };
-                    if x1 > x0 {
-                        painter.rect_filled(
-                            Rect::from_min_max(pos2(x0, y), pos2(x1, y + lh)),
-                            0,
-                            fill,
-                        );
-                    }
-                }
+                for_each_row_segment(
+                    &l,
+                    a,
+                    b,
+                    base,
+                    lh,
+                    cw,
+                    tab,
+                    right_edge,
+                    past_end,
+                    |x0, x1, y| {
+                        if x1 > x0 {
+                            painter.rect_filled(
+                                Rect::from_min_max(pos2(x0, y), pos2(x1, y + lh)),
+                                0,
+                                fill,
+                            );
+                        }
+                    },
+                );
             }
             painter.galley(screen(text_x + l.hang, top), l.galley.clone(), p.ink);
             // .cm-lintRange: a wavy underline under each problem on this line.
@@ -1400,28 +1742,21 @@ pub fn show(
             {
                 let a = pr.from.max(start) - start;
                 let b = (pr.to.min(start + len) - start).max(a);
-                let (pa, ra) = col_pos(&l, a, cw, tab);
-                let (pb, rb) = col_pos(&l, b, cw, tab);
-                for row in ra..=rb {
-                    let y = base.y + row as f32 * lh + lh / 2.0 + style.font.size * 0.62;
-                    let x0 = if row == ra {
-                        base.x + pa.x
-                    } else {
-                        base.x + l.hang
-                    };
-                    let x1 = if row == rb {
-                        base.x + pb.x
-                    } else {
-                        right_edge - 6.0
-                    };
-                    wavy(
-                        &painter,
-                        x0,
-                        x1.max(x0 + 6.0),
-                        y,
-                        severity_color(pr.severity, p),
-                    );
-                }
+                let color = severity_color(pr.severity, p);
+                for_each_row_segment(
+                    &l,
+                    a,
+                    b,
+                    base,
+                    lh,
+                    cw,
+                    tab,
+                    right_edge - 6.0,
+                    false,
+                    |x0, x1, y| {
+                        wavy(&painter, x0, x1.max(x0 + 6.0), y + underline_dy, color);
+                    },
+                );
             }
             // .cm-unmatched-env: a dotted --warn underline.
             if style.env_sync {
@@ -1431,53 +1766,93 @@ pub fn show(
                     .iter()
                     .filter(|u| u.1 > start && u.0 < start + len)
                 {
-                    let (pa, ra) = col_pos(&l, a.max(start) - start, cw, tab);
-                    let (pb, rb) = col_pos(&l, b.min(start + len) - start, cw, tab);
-                    for row in ra..=rb {
-                        let y = base.y + row as f32 * lh + lh / 2.0 + style.font.size * 0.62 + 1.0;
-                        let x0 = if row == ra {
-                            base.x + pa.x
-                        } else {
-                            base.x + l.hang
-                        };
-                        let x1 = if row == rb {
-                            base.x + pb.x
-                        } else {
-                            right_edge - 6.0
-                        };
-                        let mut x = x0;
-                        while x < x1 {
-                            painter.hline(x..=(x + 1.0).min(x1), y, Stroke::new(1.0, p.warn));
-                            x += 2.5;
-                        }
-                    }
+                    for_each_row_segment(
+                        &l,
+                        a.max(start) - start,
+                        b.min(start + len) - start,
+                        base,
+                        lh,
+                        cw,
+                        tab,
+                        right_edge - 6.0,
+                        false,
+                        |x0, x1, y| {
+                            let uy = y + underline_dy + 1.0;
+                            let mut x = x0;
+                            while x < x1 {
+                                painter.hline(x..=(x + 1.0).min(x1), uy, Stroke::new(1.0, p.warn));
+                                x += 2.5;
+                            }
+                        },
+                    );
                 }
             }
-            // .cm-misspelled: a wavy --error line under each misspelled prose word.
-            if ed.tex && checks.spell.lang.is_some() {
-                let mut st = ed.prose_state(n);
-                for w in crate::writing::prose::line_words(&text, &mut st, start) {
-                    if checks.spell.bad(&w.text) {
-                        let (pa, ra) = col_pos(&l, w.from - start, cw, tab);
-                        let (pb, rb) = col_pos(&l, w.to - start, cw, tab);
-                        for row in ra..=rb {
-                            let y = base.y + row as f32 * lh + lh / 2.0 + style.font.size * 0.62;
-                            let x0 = if row == ra {
-                                base.x + pa.x
+            // .cm-misspelled: a wavy --error line under each misspelled prose word (`WR-9`, `BUG-041`).
+            if spell_on {
+                let spans: Vec<(usize, usize, String)> = if let Some((ver, _, _, cached)) =
+                    ed.spell_line_cache.get(&n)
+                    && *ver == ed.doc.version
+                {
+                    cached.clone()
+                } else {
+                    let (mut st, incomplete) = ed
+                        .prose
+                        .state_at(n, |k, s| advance_prose_line(&ed.doc, k, s));
+                    let line_hash = hash(&text);
+                    let hit = ed
+                        .spell_line_cache
+                        .get_mut(&n)
+                        .and_then(|(ver, h, cst, cached)| {
+                            if *h == line_hash && *cst == st {
+                                if !incomplete {
+                                    *ver = ed.doc.version;
+                                }
+                                Some(cached.clone())
                             } else {
-                                base.x + l.hang
-                            };
-                            let x1 = if row == rb {
-                                base.x + pb.x
-                            } else {
-                                right_edge - 6.0
-                            };
-                            if x1 > x0 {
-                                wavy(&painter, x0, x1, y, p.error);
+                                None
                             }
+                        });
+                    if let Some(spans) = hit {
+                        spans
+                    } else {
+                        let st_in = st;
+                        let (computed, has_pending) =
+                            misspelled_on_line(&text, &mut st, &mut checks.spell);
+                        if !incomplete && !has_pending {
+                            if ed.spell_line_cache.len() >= 512
+                                && !ed.spell_line_cache.contains_key(&n)
+                            {
+                                let lo = first.saturating_sub(64);
+                                let hi = last + 64;
+                                ed.spell_line_cache.retain(|&k, _| k >= lo && k <= hi);
+                                if ed.spell_line_cache.len() >= 512 {
+                                    ed.spell_line_cache.clear();
+                                }
+                            }
+                            ed.spell_line_cache
+                                .insert(n, (ed.doc.version, line_hash, st_in, computed.clone()));
                         }
-                        spell_words.push((w.from, w.to, w.text));
+                        computed
                     }
+                };
+                for (col_from, col_to, word) in spans {
+                    for_each_row_segment(
+                        &l,
+                        col_from,
+                        col_to,
+                        base,
+                        lh,
+                        cw,
+                        tab,
+                        right_edge - 6.0,
+                        false,
+                        |x0, x1, y| {
+                            if x1 > x0 {
+                                wavy(&painter, x0, x1, y + underline_dy, p.error);
+                            }
+                        },
+                    );
+                    spell_words.push((start + col_from, start + col_to, word));
                 }
             }
             // .cm-grammar: a dotted 2 px accent line under grammar findings.
@@ -1487,30 +1862,29 @@ pub fn show(
                 .iter()
                 .filter(|g| g.to > start && g.from < start + len)
             {
-                let (pa, ra) = col_pos(&l, g.from.max(start) - start, cw, tab);
-                let (pb, rb) = col_pos(&l, g.to.min(start + len) - start, cw, tab);
-                for row in ra..=rb {
-                    let y = base.y + row as f32 * lh + lh / 2.0 + style.font.size * 0.62 + 1.0;
-                    let x0 = if row == ra {
-                        base.x + pa.x
-                    } else {
-                        base.x + l.hang
-                    };
-                    let x1 = if row == rb {
-                        base.x + pb.x
-                    } else {
-                        right_edge - 6.0
-                    };
-                    let mut x = x0;
-                    while x < x1 {
-                        painter.rect_filled(
-                            Rect::from_min_size(pos2(x, y - 1.0), vec2(2.0, 2.0)),
-                            0,
-                            p.accent,
-                        );
-                        x += 4.0;
-                    }
-                }
+                for_each_row_segment(
+                    &l,
+                    g.from.max(start) - start,
+                    g.to.min(start + len) - start,
+                    base,
+                    lh,
+                    cw,
+                    tab,
+                    right_edge - 6.0,
+                    false,
+                    |x0, x1, y| {
+                        let uy = y + underline_dy + 1.0;
+                        let mut x = x0;
+                        while x < x1 {
+                            painter.rect_filled(
+                                Rect::from_min_size(pos2(x, uy - 1.0), vec2(2.0, 2.0)),
+                                0,
+                                p.accent,
+                            );
+                            x += 4.0;
+                        }
+                    },
+                );
             }
             // .cm-lint-marker in the gutter, the worst problem of the line.
             if let Some(&worst) = worst_of.get(&n) {
@@ -1620,25 +1994,30 @@ pub fn show(
         }
 
         let mut tooltip_shown = ed.spell_menu.is_some();
+        let mut hovered_problem_line: Option<usize> = None;
         // The problems of a line, on hovering its marker.
         if !tooltip_shown
             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
             && let Some(&(r, n)) = lint_marks.iter().find(|(r, _)| r.contains(pos))
         {
-            let actions = look
+            hovered_problem_line = Some(n);
+            let has_cached = look
                 .code_actions
                 .as_ref()
-                .filter(|ca| ca.0 == ed.path && ca.1 == ed.doc.version && ca.2 == n)
-                .map(|ca| ca.3.as_slice())
-                .unwrap_or(&[]);
-            if ed.tex
-                && actions.is_empty()
-                && look
-                    .code_actions
+                .is_some_and(|ca| ca.0 == ed.path && ca.1 == ed.doc.version && ca.2 == n);
+            if has_cached {
+                ed.awaiting_code_actions = None;
+            }
+            let actions = if has_cached {
+                look.code_actions
                     .as_ref()
-                    .is_none_or(|ca| ca.0 != ed.path || ca.1 != ed.doc.version || ca.2 != n)
-            {
+                    .map_or(&[][..], |ca| ca.3.as_slice())
+            } else {
+                &[]
+            };
+            if ed.tex && !has_cached && ed.awaiting_code_actions != Some((ed.doc.version, n)) {
                 out.server_code_actions = Some((n, 0, ed.doc.line_len(n)));
+                ed.awaiting_code_actions = Some((ed.doc.version, n));
             }
             if let Some(act) = problem_tooltip(
                 ui,
@@ -1652,25 +2031,68 @@ pub fn show(
             tooltip_shown = true;
         }
 
-        // The maths under the cursor, previewed above it (writing/math.ts).
-        if ed.tex && focused && main.is_empty() && style.math_preview {
-            if ed.math_cache.0 != ed.doc.version || ed.math_cache.1 != main.head {
+        // The maths under the cursor (or intra-math selection / adjacent delimiter), previewed
+        // above or below (`WR-2`, `WR-3`).
+        if ed.tex && focused && ed.doc.selection.ranges.len() == 1 && style.math_preview {
+            let (sel_from, sel_to) = (main.from(), main.to());
+            if ed.math_cache.0 != ed.doc.version
+                || ed.math_cache.1 != sel_from
+                || ed.math_cache.2 != sel_to
+            {
                 ed.math_cache = (
                     ed.doc.version,
-                    main.head,
-                    crate::writing::math::math_at(&ed.doc, main.head),
+                    sel_from,
+                    sel_to,
+                    crate::writing::math::preview_math_at(&ed.doc, sel_from, sel_to),
                 );
             }
-            if let Some(span) = ed.math_cache.2.clone()
-                && !span.tex.trim().is_empty()
-            {
-                // Inline maths is anchored at its start; tall display maths at the cursor.
-                let anchor_pos = if span.display { main.head } else { span.from };
-                let n = ed.doc.line_of(anchor_pos);
-                if let Some(l) = geo.layouts.get(&n) {
-                    let pt = col_pos(l, anchor_pos - ed.doc.line_start(n), cw, tab).0;
-                    let at = screen(text_x, tops[n]) + pt.to_vec2();
-                    math_preview(ui, p, ed, &span.tex, span.display, at, style.font.size, lh);
+            if let Some(span) = ed.math_cache.3.clone() {
+                let (primary_tex, fallback_tex) = span.render_input();
+                if !primary_tex.trim().is_empty()
+                    || fallback_tex.is_some_and(|f| !f.trim().is_empty())
+                {
+                    let anchor = if span.display {
+                        // Stationary display-block anchor at `line_of(span.from)` (above) or
+                        // `line_of(span.to)` (below), clamped to `visible` (`WR-3`).
+                        let start_line = ed.doc.line_of(span.from.min(ed.doc.len()));
+                        let end_line = ed.doc.line_of(span.to.min(ed.doc.len()));
+                        let anchor_x = geo
+                            .layouts
+                            .get(&start_line)
+                            .map(|l| {
+                                let col = span.from.saturating_sub(ed.doc.line_start(start_line));
+                                screen(text_x, tops[start_line]).x + col_pos(l, col, cw, tab).0.x
+                            })
+                            .unwrap_or_else(|| screen(text_x, 0.0).x);
+                        let top_y = screen(0.0, tops[start_line])
+                            .y
+                            .clamp(visible.top(), visible.bottom());
+                        let bot_y = (screen(0.0, tops[end_line]).y + ed.heights[end_line].max(lh))
+                            .clamp(visible.top(), visible.bottom());
+                        Some((anchor_x, top_y, bot_y))
+                    } else {
+                        let n = ed.doc.line_of(span.from.min(ed.doc.len()));
+                        geo.layouts.get(&n).map(|l| {
+                            let pt =
+                                col_pos(l, span.from.saturating_sub(ed.doc.line_start(n)), cw, tab)
+                                    .0;
+                            let at = screen(text_x, tops[n]) + pt.to_vec2();
+                            (at.x, at.y, at.y + lh)
+                        })
+                    };
+                    if let Some((anchor_x, top_y, bot_y)) = anchor {
+                        math_preview(
+                            ui,
+                            p,
+                            ed,
+                            &span,
+                            anchor_x,
+                            top_y,
+                            bot_y,
+                            visible,
+                            style.font.size,
+                        );
+                    }
                 }
             }
         }
@@ -1843,16 +2265,24 @@ pub fn show(
                 .filter(|pr| at >= pr.from && at <= pr.to && pr.to > pr.from)
                 .collect();
             if !here.is_empty() {
-                let actions = look
+                hovered_problem_line = Some(line_n);
+                let has_cached = look
                     .code_actions
                     .as_ref()
-                    .filter(|ca| ca.0 == ed.path && ca.1 == ed.doc.version && ca.2 == line_n)
-                    .map(|ca| ca.3.as_slice())
-                    .unwrap_or(&[]);
+                    .is_some_and(|ca| ca.0 == ed.path && ca.1 == ed.doc.version && ca.2 == line_n);
+                if has_cached {
+                    ed.awaiting_code_actions = None;
+                }
+                let actions = if has_cached {
+                    look.code_actions
+                        .as_ref()
+                        .map_or(&[][..], |ca| ca.3.as_slice())
+                } else {
+                    &[]
+                };
                 if ed.tex
-                    && look.code_actions.as_ref().is_none_or(|ca| {
-                        ca.0 != ed.path || ca.1 != ed.doc.version || ca.2 != line_n
-                    })
+                    && !has_cached
+                    && ed.awaiting_code_actions != Some((ed.doc.version, line_n))
                 {
                     let line_start = ed.doc.line_start(line_n);
                     let pr0 = here[0];
@@ -1862,6 +2292,7 @@ pub fn show(
                         .saturating_sub(line_start)
                         .min(ed.doc.line_len(line_n));
                     out.server_code_actions = Some((line_n, c0, c1));
+                    ed.awaiting_code_actions = Some((ed.doc.version, line_n));
                 }
                 if let Some(act) =
                     problem_tooltip(ui, p, pos + vec2(0.0, 12.0), here.into_iter(), actions)
@@ -1874,7 +2305,13 @@ pub fn show(
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(320));
         }
+        // Clear `awaiting_code_actions` once the pointer leaves the problem line so hovering back
+        // retries cleanly if texlab was still starting or an earlier request expired (`BUG-115`).
+        if hovered_problem_line.is_none() {
+            ed.awaiting_code_actions = None;
+        }
         // Hover cards (editor/hover.ts): after resting 300 ms on a \ref, \cite, image or input.
+        let mut hovered_lsp_span: Option<(u64, usize, usize, usize)> = None;
         if ed.tex && !tooltip_shown {
             let rested = ui.input(|i| i.pointer.time_since_last_movement()) > 0.3;
             let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -1902,29 +2339,62 @@ pub fn show(
                 None if on_card => {}
                 None => {
                     ed.hover = None;
-                    // Anything else texlab may know about (a package, a command): ask it.
-                    if rested && let Some(pos) = response.hover_pos() {
+                    // Anything else texlab may know about (a package, a command): ask once per
+                    // word span and reuse across the entire command/word (`ED-13`, `BUG-115`).
+                    if let Some(pos) = response.hover_pos() {
                         let (at, n, _) = hit(&mut geo, ui, &ed.doc, pos);
                         let col = at - ed.doc.line_start(n);
                         let line_text = ed.doc.line(n);
-                        let on_word = line_text
-                            .chars()
-                            .nth(col)
-                            .is_some_and(|c| c.is_alphanumeric() || c == '\\');
-                        match &look.hover {
-                            Some((path, ver, l, c, text))
-                                if *path == ed.path
+                        if let Some((col_from, col_to)) =
+                            super::hover::lsp_hover_span(&line_text, col)
+                        {
+                            let span_key = (ed.doc.version, n, col_from, col_to);
+                            hovered_lsp_span = Some(span_key);
+                            if rested {
+                                if let Some((path, ver, l, c, text)) = &look.hover
+                                    && *path == ed.path
                                     && *ver == ed.doc.version
                                     && *l == n
-                                    && *c == col =>
-                            {
-                                if !text.is_empty() {
-                                    problem_tooltip_text(ui, p, pos + vec2(0.0, 14.0), text);
-                                    tooltip_shown = true;
+                                    && *c >= col_from
+                                    && *c < col_to
+                                {
+                                    if ed.lsp_hover_cache.as_ref().is_none_or(|e| {
+                                        !e.matches(&ed.path, ed.doc.version, n, col)
+                                            || e.text != *text
+                                    }) {
+                                        ed.lsp_hover_cache =
+                                            Some(super::hover::LspHoverEntry::new(
+                                                path.clone(),
+                                                *ver,
+                                                *l,
+                                                col_from,
+                                                col_to,
+                                                text.clone(),
+                                            ));
+                                    }
+                                    if ed.awaiting_hover == Some(span_key) {
+                                        ed.awaiting_hover = None;
+                                    }
+                                }
+                                if let Some(entry) = ed
+                                    .lsp_hover_cache
+                                    .as_ref()
+                                    .filter(|e| e.matches(&ed.path, ed.doc.version, n, col))
+                                {
+                                    if !entry.text.is_empty() {
+                                        problem_tooltip_text(
+                                            ui,
+                                            p,
+                                            pos + vec2(0.0, 14.0),
+                                            &entry.text,
+                                        );
+                                        tooltip_shown = true;
+                                    }
+                                } else if ed.awaiting_hover != Some(span_key) {
+                                    out.server_hover = Some((n, col));
+                                    ed.awaiting_hover = Some(span_key);
                                 }
                             }
-                            _ if on_word => out.server_hover = Some((n, col)),
-                            _ => {}
                         }
                     }
                 }
@@ -1937,7 +2407,15 @@ pub fn show(
             {
                 let pt = col_pos(l, t.from.min(ed.doc.line(n).chars().count()), cw, tab).0;
                 let at = screen(text_x, tops[n]) + pt.to_vec2() + vec2(0.0, lh);
-                let ready = super::hover::preview_ready(ui.ctx(), &t, look, &look.root);
+                let current_file = (!ed.path.is_empty()).then_some(ed.path.as_str());
+                let ready = super::hover::preview_ready_in(
+                    ui.ctx(),
+                    &t,
+                    look,
+                    &look.root,
+                    current_file,
+                    &look.graphicspaths,
+                );
                 let r = egui::Area::new(egui::Id::unique(("hover-card", n, t.from, t.to, ready)))
                     .order(egui::Order::Tooltip)
                     .fixed_pos(at)
@@ -1955,9 +2433,15 @@ pub fn show(
                                 egui::ScrollArea::vertical()
                                     .max_height(screen_r.height() * 0.5)
                                     .show(ui, |ui| {
-                                        if let Some(s) =
-                                            super::hover::card(ui, p, &t, look, &look.root)
-                                        {
+                                        if let Some(s) = super::hover::card_in(
+                                            ui,
+                                            p,
+                                            &t,
+                                            look,
+                                            &look.root,
+                                            current_file,
+                                            &look.graphicspaths,
+                                        ) {
                                             out.hover_search = Some(s);
                                         }
                                     });
@@ -1975,6 +2459,11 @@ pub fn show(
             }
         } else if tooltip_shown {
             ed.hover = None;
+        }
+        // Clear `awaiting_hover` once the pointer leaves the hovered word span so returning to it
+        // retries cleanly if texlab was still starting or an earlier request timed out (`BUG-115`).
+        if ed.awaiting_hover.is_some() && ed.awaiting_hover != hovered_lsp_span {
+            ed.awaiting_hover = None;
         }
         // Files dropped from the computer onto a .tex file: figures where they were dropped.
         if ed.tex
@@ -2006,8 +2495,8 @@ pub fn show(
                 .find(|c| at >= c.from && at < c.to)
                 .map(|c| c.id.clone());
         }
-        // Right-click: Cut, Copy, Paste; on a misspelled word also suggestions and "Add to
-        // dictionary". Outside the selection the caret moves there first, as in other editors.
+        // Right-click: Cut, Copy, Paste; on a misspelled word also pooled suggestions, session
+        // ignore, and personal/project dictionary actions (`WR-8`, `WR-10`).
         if response.secondary_clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
@@ -2022,38 +2511,35 @@ pub fn show(
             {
                 ed.doc.selection = Selection::cursor(at);
             }
+            let doc_version = ed.doc.version;
             let plain = || SpellMenu {
+                doc_version,
                 word: String::new(),
+                raw: String::new(),
                 from: at,
                 to: at,
                 at: pos,
+                quick_fix: false,
+                selected: 0,
                 suggestions: std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new()))),
             };
+            ed.grammar_tip = None;
             ed.spell_menu = Some(
                 spell_words
                     .iter()
                     .find(|w| at >= w.0 && at <= w.1)
                     .map(|(from, to, word)| {
-                        let cell = std::sync::Arc::new(std::sync::Mutex::new(None));
-                        if let Some(shell) = checks.spell.shell.clone() {
-                            let (c, w, ctx) = (cell.clone(), word.clone(), ui.ctx().clone());
-                            std::thread::spawn(move || {
-                                let suggestions =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        shell.spell_suggest(w)
-                                    }))
-                                    .unwrap_or_default();
-                                *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(suggestions);
-                                ctx.request_repaint();
-                            });
-                        } else {
-                            *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-                        }
+                        let raw = ed.doc.slice(*from, *to);
+                        let cell = checks.spell.suggest_async(word, ui.ctx());
                         SpellMenu {
+                            doc_version,
                             word: word.clone(),
+                            raw,
                             from: *from,
                             to: *to,
                             at: pos,
+                            quick_fix: false,
+                            selected: 0,
                             suggestions: cell,
                         }
                     })
@@ -2062,6 +2548,7 @@ pub fn show(
         }
         // Hovering a grammar finding: its message, the fixes, and "Ignore this rule".
         if !tooltip_shown
+            && ed.grammar_tip.as_ref().is_none_or(|t| !t.keyboard)
             && let Some(pos) = response.hover_pos()
             && ui.input(|i| i.pointer.time_since_last_movement()) > 0.3
         {
@@ -2081,100 +2568,16 @@ pub fn show(
                     tab,
                 )
                 .0;
-                ed.grammar_tip = Some((g, screen(text_x, tops[n]) + pt.to_vec2()));
+                ed.grammar_tip = Some(GrammarTip {
+                    doc_version: ed.doc.version,
+                    mark: g,
+                    at: screen(text_x, tops[n]) + pt.to_vec2(),
+                    keyboard: false,
+                    selected: 0,
+                });
             }
-        } else if tooltip_shown {
+        } else if tooltip_shown && ed.grammar_tip.as_ref().is_some_and(|t| !t.keyboard) {
             ed.grammar_tip = None;
-        }
-        if !tooltip_shown && let Some((g, at)) = ed.grammar_tip.clone() {
-            let mut keep = false;
-            let r = egui::Area::new(egui::Id::unique("grammar-tip"))
-                .order(egui::Order::Tooltip)
-                .pivot(egui::Align2::LEFT_BOTTOM)
-                .fixed_pos(at - vec2(0.0, 2.0))
-                .constrain_to(ui.ctx().content_rect().shrink(4.0))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(8)
-                        .shadow(p.shadow)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_max_width(340.0);
-                            ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-                            ui.label(egui::RichText::new(&g.message).size(13.0).color(p.ink));
-                            ui.horizontal_wrapped(|ui| {
-                                let button = |ui: &mut Ui, label: &str| {
-                                    let galley = ui.painter().layout_no_wrap(
-                                        label.into(),
-                                        FontId::proportional(12.0),
-                                        p.ink,
-                                    );
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        galley.size() + vec2(16.0, 6.0),
-                                        Sense::click(),
-                                    );
-                                    let fill = if resp.hovered() {
-                                        p.surface_3
-                                    } else {
-                                        p.surface_2
-                                    };
-                                    ui.painter().rect(
-                                        r,
-                                        crate::theme::R_SM,
-                                        fill,
-                                        Stroke::new(1.0, p.border),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    ui.painter().galley(r.min + vec2(8.0, 3.0), galley, p.ink);
-                                    resp.widget_info(|| {
-                                        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-                                    });
-                                    resp.clicked()
-                                };
-                                if g.editable {
-                                    for rep_ in &g.replacements {
-                                        if button(
-                                            ui,
-                                            if rep_.is_empty() { "(delete)" } else { rep_ },
-                                        ) && ed.doc.slice(g.from, g.to) == g.flagged
-                                        {
-                                            ed.doc.apply(
-                                                super::buffer::ChangeSet::new(vec![
-                                                    super::buffer::Change {
-                                                        from: g.from,
-                                                        to: g.to,
-                                                        insert: rep_.clone(),
-                                                    },
-                                                ]),
-                                                ed.doc.selection.clone(),
-                                                super::buffer::EditKind::Other,
-                                            );
-                                            keep = false;
-                                            ed.grammar_tip = None;
-                                            return;
-                                        }
-                                    }
-                                }
-                                if button(ui, "Ignore this rule") {
-                                    out.ignore_rule = Some(g.rule.clone());
-                                    ed.grammar_tip = None;
-                                }
-                            });
-                        });
-                })
-                .response
-                .rect;
-            // The tip stays while the pointer is on the finding or on the tip itself.
-            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                let (at, _, _) = hit(&mut geo, ui, &ed.doc, pos);
-                keep = r.expand(6.0).contains(pos)
-                    || (at >= g.from && at < g.to && response.hovered());
-            }
-            if !keep {
-                ed.grammar_tip = None;
-            }
         }
         if response.is_pointer_button_down_on()
             && !fold_hit
@@ -2254,9 +2657,39 @@ pub fn show(
         if !ui.input(|i| i.pointer.any_down()) {
             ed.drag = None;
         }
-        (visible, origin)
+        (
+            visible,
+            origin,
+            spell_words,
+            response.hovered(),
+            tooltip_shown,
+        )
     });
-    let (visible, scroll_origin) = scrolled.inner;
+    let (visible, scroll_origin, spell_words, editor_hovered, tooltip_shown) = scrolled.inner;
+
+    let hit_outside = |geo: &mut Geo, ui: &Ui, d: &Doc, pos: Pos2| -> (usize, usize, f32) {
+        let y = pos.y - scroll_origin.y;
+        let n = tops
+            .partition_point(|&t| t <= y)
+            .saturating_sub(1)
+            .min(d.line_count() - 1);
+        let local = vec2(pos.x - (scroll_origin.x + text_x), (y - tops[n]).max(0.0));
+        let (cw, tab) = (geo.lay.cw, geo.tab);
+        let col = col_at(geo.line(ui, d, n), local, cw, tab);
+        (
+            d.line_start(n) + col.min(d.line(n).chars().count()),
+            n,
+            local.x,
+        )
+    };
+    let pos_anchor = |geo: &mut Geo, ui: &Ui, d: &Doc, pos: usize| -> Pos2 {
+        let clamped = pos.min(d.len());
+        let n = d.line_of(clamped);
+        let col = clamped.saturating_sub(d.line_start(n));
+        let pt = col_pos(geo.line(ui, d, n), col, cw, tab).0;
+        let line_top = tops.get(n).copied().unwrap_or(0.0);
+        scroll_origin + vec2(text_x, line_top) + pt.to_vec2()
+    };
 
     // The keyboard.
     if ui.memory(|m| m.has_focus(id)) {
@@ -2273,7 +2706,55 @@ pub fn show(
         });
         let events = ui.input(|i| i.events.clone());
         let page = (visible.height() / style.line_height).floor().max(1.0) as usize;
-        if let Some(q) = ed.queued.take() {
+        let mut quick_fix_consumed = false;
+        let mut open_quick_fix = |ed: &mut Editor, geo: &mut Geo| {
+            let head = ed.doc.selection.main().head;
+            if let Some(&(from, to, ref word)) =
+                spell_words.iter().find(|w| head >= w.0 && head <= w.1)
+            {
+                let raw = ed.doc.slice(from, to);
+                let cell = checks.spell.suggest_async(word, ui.ctx());
+                let at = pos_anchor(geo, ui, &ed.doc, from) + vec2(0.0, style.line_height);
+                ed.grammar_tip = None;
+                ed.completion = None;
+                ed.hover = None;
+                ed.spell_menu = Some(SpellMenu {
+                    doc_version: ed.doc.version,
+                    word: word.clone(),
+                    raw,
+                    from,
+                    to,
+                    at,
+                    quick_fix: true,
+                    selected: 0,
+                    suggestions: cell,
+                });
+            } else if let Some(g) = ed
+                .grammar_marks
+                .1
+                .iter()
+                .find(|g| head >= g.from && head <= g.to)
+                .cloned()
+            {
+                let at = pos_anchor(geo, ui, &ed.doc, g.from);
+                ed.spell_menu = None;
+                ed.completion = None;
+                ed.hover = None;
+                ed.grammar_tip = Some(GrammarTip {
+                    doc_version: ed.doc.version,
+                    mark: g,
+                    at,
+                    keyboard: true,
+                    selected: 0,
+                });
+            }
+        };
+
+        if ed.queued == Some("quick-fix") {
+            ed.queued = None;
+            open_quick_fix(ed, &mut geo);
+            quick_fix_consumed = true;
+        } else if let Some(q) = ed.queued.take() {
             let indent = style.indent;
             key_press(
                 ui,
@@ -2288,31 +2769,225 @@ pub fn show(
                 Some(q),
             );
         }
+
+        // Pre-pass for keyboard quick-fix trigger (`Alt+Enter` / macOS `Cmd+.`) and popover
+        // navigation (`↑`/`↓`/`Enter`/`Esc`/`1`–`6`/`I`), suppressing paired `Event::Text` so
+        // digits or `i` never leak into `ed.doc` (`WR-10`). Also consumes `Escape` (or closes on
+        // typing) for mouse right-click `SpellMenu` so Escape doesn't also dismiss Find/selections.
         for e in &events {
-            // An edit inside a \begin or \end name renames its partner in the same undo step.
-            let sync = ed.tex
-                && style.env_sync
-                && matches!(
-                    e,
-                    Event::Text(_)
-                        | Event::Paste(_)
-                        | Event::Key {
-                            key: Key::Backspace | Key::Delete,
-                            pressed: true,
-                            ..
-                        }
-                )
-                && cmd_is_plain(e)
-                && envs::near_token(&ed.doc, ed.doc.line_of(ed.doc.selection.main().head));
-            let before = sync.then(|| (envs::tokens(&ed.doc), ed.doc.journal.len()));
-            if handle_event(ui, ed, style, e, &mut geo, page, &mut out) {
-                ed.last_activity = now;
+            let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = e
+            else {
+                continue;
+            };
+            if shortcuts::pressed("quick-fix", *modifiers, *key) {
+                open_quick_fix(ed, &mut geo);
+                quick_fix_consumed = true;
+                break;
             }
-            if let Some((toks, len)) = before
-                && ed.doc.journal.len() == len + 1
-                && let Some(p) = envs::paired_edit(&toks, &ed.doc.journal[len].clone(), &ed.doc)
+            let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
+            let num_idx = (!modifiers.shift)
+                .then_some(match key {
+                    Key::Num1 => Some(0usize),
+                    Key::Num2 => Some(1),
+                    Key::Num3 => Some(2),
+                    Key::Num4 => Some(3),
+                    Key::Num5 => Some(4),
+                    Key::Num6 => Some(5),
+                    _ => None,
+                })
+                .flatten();
+            if let Some(m) = &ed.spell_menu
+                && !m.quick_fix
             {
-                ed.doc.apply_merged(p);
+                ed.spell_menu = None;
+                if *key == Key::Escape {
+                    quick_fix_consumed = true;
+                    break;
+                }
+            } else if ed.spell_menu.as_ref().is_some_and(|m| m.quick_fix) {
+                let (word, raw, from, to, suggestions, selected) = {
+                    let m = ed.spell_menu.as_ref().unwrap();
+                    let sugs = match m.suggestions.lock() {
+                        Ok(g) => g.clone(),
+                        Err(e) => e.into_inner().clone().or_else(|| Some(Vec::new())),
+                    };
+                    (
+                        m.word.clone(),
+                        m.raw.clone(),
+                        m.from,
+                        m.to,
+                        sugs,
+                        m.selected,
+                    )
+                };
+                let sug_count = suggestions.as_ref().map_or(0, |l| l.len().min(6));
+                let total = sug_count + 3;
+                if *key == Key::Escape {
+                    ed.spell_menu = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && *key == Key::I && !word.is_empty() {
+                    checks.spell.ignore_session(&word);
+                    ed.spell_menu = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain
+                    && let Some(idx) = num_idx
+                    && let Some(list) = &suggestions
+                    && let Some(sgn) = list.get(idx)
+                {
+                    if apply_spell_replacement(ed, from, to, &raw, sgn) {
+                        ed.last_activity = now;
+                        ed.reveal = true;
+                    }
+                    ed.spell_menu = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && !modifiers.shift && *key == Key::ArrowDown {
+                    if let Some(m) = &mut ed.spell_menu {
+                        m.selected = (selected + 1) % total;
+                    }
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && !modifiers.shift && *key == Key::ArrowUp {
+                    if let Some(m) = &mut ed.spell_menu {
+                        m.selected = if selected == 0 {
+                            total - 1
+                        } else {
+                            (selected.min(total - 1)) - 1
+                        };
+                    }
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && !modifiers.shift && *key == Key::Enter {
+                    let sel = selected.min(total - 1);
+                    if let Some(list) = &suggestions
+                        && let Some(sgn) = list.get(sel)
+                    {
+                        if apply_spell_replacement(ed, from, to, &raw, sgn) {
+                            ed.last_activity = now;
+                            ed.reveal = true;
+                        }
+                    } else if sel == sug_count {
+                        checks.spell.ignore_session(&word);
+                    } else if sel == sug_count + 1 {
+                        checks.spell.mark_known(&word);
+                        out.add_word = Some(word);
+                    } else {
+                        checks.spell.mark_known(&word);
+                        out.add_project_word = Some(word);
+                    }
+                    ed.spell_menu = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else {
+                    ed.spell_menu = None;
+                }
+            } else if ed.grammar_tip.as_ref().is_some_and(|t| t.keyboard) {
+                let (mark, selected) = {
+                    let t = ed.grammar_tip.as_ref().unwrap();
+                    (t.mark.clone(), t.selected)
+                };
+                let rep_count = if mark.editable {
+                    mark.replacements.len().min(6)
+                } else {
+                    0
+                };
+                let total = rep_count + 1;
+                if *key == Key::Escape {
+                    ed.grammar_tip = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && *key == Key::I {
+                    out.ignore_rule = Some(mark.rule);
+                    ed.grammar_tip = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain
+                    && mark.editable
+                    && let Some(idx) = num_idx
+                    && let Some(rep) = mark.replacements.get(idx)
+                {
+                    if apply_grammar_replacement(ed, &mark, rep) {
+                        ed.last_activity = now;
+                        ed.reveal = true;
+                    }
+                    ed.grammar_tip = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain
+                    && !modifiers.shift
+                    && matches!(key, Key::ArrowDown | Key::ArrowRight)
+                {
+                    if let Some(t) = &mut ed.grammar_tip {
+                        t.selected = (selected + 1) % total;
+                    }
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && !modifiers.shift && matches!(key, Key::ArrowUp | Key::ArrowLeft)
+                {
+                    if let Some(t) = &mut ed.grammar_tip {
+                        t.selected = if selected == 0 {
+                            total - 1
+                        } else {
+                            (selected.min(total - 1)) - 1
+                        };
+                    }
+                    quick_fix_consumed = true;
+                    break;
+                } else if plain && !modifiers.shift && *key == Key::Enter {
+                    let sel = selected.min(total - 1);
+                    if mark.editable
+                        && let Some(rep) = mark.replacements.get(sel)
+                    {
+                        if apply_grammar_replacement(ed, &mark, rep) {
+                            ed.last_activity = now;
+                            ed.reveal = true;
+                        }
+                    } else {
+                        out.ignore_rule = Some(mark.rule);
+                    }
+                    ed.grammar_tip = None;
+                    quick_fix_consumed = true;
+                    break;
+                } else {
+                    ed.grammar_tip = None;
+                }
+            }
+        }
+
+        if !quick_fix_consumed {
+            for e in &events {
+                // An edit inside a \begin or \end name renames its partner in the same undo step.
+                let sync = ed.tex
+                    && style.env_sync
+                    && matches!(
+                        e,
+                        Event::Text(_)
+                            | Event::Paste(_)
+                            | Event::Key {
+                                key: Key::Backspace | Key::Delete,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                    && cmd_is_plain(e)
+                    && envs::near_token(&ed.doc, ed.doc.line_of(ed.doc.selection.main().head));
+                let before = sync.then(|| (envs::tokens(&ed.doc), ed.doc.journal.len()));
+                if handle_event(ui, ed, style, e, &mut geo, page, &mut out) {
+                    ed.last_activity = now;
+                }
+                if let Some((toks, len)) = before
+                    && ed.doc.journal.len() == len + 1
+                    && let Some(p) = envs::paired_edit(&toks, &ed.doc.journal[len].clone(), &ed.doc)
+                {
+                    ed.doc.apply_merged(p);
+                }
             }
         }
     }
@@ -2377,15 +3052,19 @@ pub fn show(
                 })
         })
     {
+        // Patch highlighter before querying verbatim state so edits typed earlier in this frame
+        // never read stale states (`ED-1`, `ED-10`).
+        sync_line_caches(ed);
+        let in_verbatim = ed.tex && ed.hl.is_verbatim_line(&ed.doc, ed.doc.line_of(main.head));
         let mut found: Vec<complete::Found> = [
-            complete::latex(&ed.doc, main.head, look, explicit),
-            complete::snippets(&ed.doc, main.head, look),
+            complete::latex_with_verbatim(&ed.doc, main.head, look, explicit, in_verbatim),
+            complete::snippets_with_verbatim(&ed.doc, main.head, look, in_verbatim),
         ]
         .into_iter()
         .flatten()
         .collect();
         // texlab's extra commands arrive on their own and join the list (lspCommandCompletions, ED-4).
-        if complete::wants_server(&ed.doc, main.head, explicit) {
+        if complete::wants_server_with_verbatim(&ed.doc, main.head, explicit, in_verbatim) {
             let (cur_from, cur_to, cur_typed) = cmd_span(&ed.doc, main.head);
             match &look.server {
                 Some(cache) if cache.matches(&ed.path, cur_from, &cur_typed) => {
@@ -2512,12 +3191,157 @@ pub fn show(
         }
     }
 
+    // Grammar tooltip / keyboard quick-fix popover (`BUG-038`, `WR-10`).
+    if let Some(tip) = ed.grammar_tip.clone()
+        && (!tooltip_shown || tip.keyboard)
+    {
+        let g = &tip.mark;
+        let rep_count = if g.editable {
+            g.replacements.len().min(6)
+        } else {
+            0
+        };
+        let sel = tip.selected.min(rep_count);
+        let mut keep = tip.keyboard;
+        let mut closed_by_action = false;
+        let r = egui::Area::new(egui::Id::unique("grammar-tip"))
+            .order(if tip.keyboard {
+                egui::Order::Foreground
+            } else {
+                egui::Order::Tooltip
+            })
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(tip.at - vec2(0.0, 2.0))
+            .constrain_to(ui.ctx().content_rect().shrink(4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .shadow(p.shadow)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(340.0);
+                        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                        ui.label(egui::RichText::new(&g.message).size(13.0).color(p.ink));
+                        if !g.editable && !g.replacements.is_empty() {
+                            let preview = g
+                                .replacements
+                                .iter()
+                                .take(3)
+                                .map(|s| if s.is_empty() { "(delete)" } else { s.as_str() })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Suggested: {preview} (contains LaTeX markup — edit manually)"
+                                ))
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let button =
+                                |ui: &mut Ui, label: &str, badge: Option<&str>, active: bool| {
+                                    let shown = match badge {
+                                        Some(b) => format!("{b}  {label}"),
+                                        None => label.to_owned(),
+                                    };
+                                    let galley = ui.painter().layout_no_wrap(
+                                        shown,
+                                        FontId::proportional(12.0),
+                                        p.ink,
+                                    );
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        galley.size() + vec2(16.0, 6.0),
+                                        Sense::click(),
+                                    );
+                                    let fill = if active {
+                                        p.accent_soft
+                                    } else if resp.hovered() {
+                                        p.surface_3
+                                    } else {
+                                        p.surface_2
+                                    };
+                                    let stroke_c = if active { p.accent } else { p.border };
+                                    ui.painter().rect(
+                                        r,
+                                        crate::theme::R_SM,
+                                        fill,
+                                        Stroke::new(1.0, stroke_c),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().galley(r.min + vec2(8.0, 3.0), galley, p.ink);
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+                                    });
+                                    resp.clicked()
+                                };
+                            if g.editable {
+                                for (idx, rep_) in g.replacements.iter().take(6).enumerate() {
+                                    let badge = tip.keyboard.then(|| (idx + 1).to_string());
+                                    if button(
+                                        ui,
+                                        if rep_.is_empty() { "(delete)" } else { rep_ },
+                                        badge.as_deref(),
+                                        tip.keyboard && sel == idx,
+                                    ) {
+                                        apply_grammar_replacement(ed, g, rep_);
+                                        closed_by_action = true;
+                                        ed.grammar_tip = None;
+                                        return;
+                                    }
+                                }
+                            }
+                            if button(
+                                ui,
+                                "Ignore this rule",
+                                tip.keyboard.then_some("I"),
+                                tip.keyboard && sel == rep_count,
+                            ) {
+                                out.ignore_rule = Some(g.rule.clone());
+                                closed_by_action = true;
+                                ed.grammar_tip = None;
+                            }
+                        });
+                    });
+            })
+            .response
+            .rect;
+        if !closed_by_action {
+            if tip.keyboard {
+                if ui.input(|i| i.pointer.any_pressed())
+                    && ui
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|pt| !r.contains(pt))
+                {
+                    keep = false;
+                }
+            } else if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                let (at, _, _) = hit_outside(&mut geo, ui, &ed.doc, pos);
+                keep = r.expand(6.0).contains(pos) || (at >= g.from && at < g.to && editor_hovered);
+            }
+            if !keep {
+                ed.grammar_tip = None;
+            }
+        }
+    }
+
     if let Some(menu) = &ed.spell_menu {
         let suggestions = match menu.suggestions.lock() {
             Ok(g) => g.clone(),
             Err(e) => e.into_inner().clone().or_else(|| Some(Vec::new())),
         };
-        let (word, from, to) = (menu.word.clone(), menu.from, menu.to);
+        let (word, raw, from, to, quick_fix, selected) = (
+            menu.word.clone(),
+            menu.raw.clone(),
+            menu.from,
+            menu.to,
+            menu.quick_fix,
+            menu.selected,
+        );
+        let sug_count = suggestions.as_ref().map_or(0, |l| l.len().min(6));
+        let sel = selected.min(sug_count + 2);
         let mut close = ui.input(|i| i.key_pressed(Key::Escape));
         let r = egui::Area::new(egui::Id::unique("spell-menu"))
             .order(egui::Order::Foreground)
@@ -2531,7 +3355,7 @@ pub fn show(
                     .shadow(p.shadow)
                     .inner_margin(egui::Margin::same(5))
                     .show(ui, |ui| {
-                        ui.set_min_width(200.0);
+                        ui.set_min_width(220.0);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let muted = |ui: &mut Ui, t: &str| {
                             egui::Frame::NONE
@@ -2540,10 +3364,23 @@ pub fn show(
                                     ui.label(egui::RichText::new(t).size(12.0).color(p.muted));
                                 });
                         };
-                        let item = |ui: &mut Ui, t: &str, color: Color32| {
-                            let w = ui.available_width().max(200.0);
+                        let item = |ui: &mut Ui,
+                                    t: &str,
+                                    color: Color32,
+                                    badge: Option<&str>,
+                                    active: bool| {
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(t.into(), FontId::proportional(13.0), color)
+                                .size()
+                                .x;
+                            let extra = if badge.is_some() { 34.0 } else { 20.0 };
+                            let w = ui.available_width().max(220.0).max(text_w + extra);
                             let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                            if resp.hovered() {
+                            if active {
+                                ui.painter()
+                                    .rect_filled(r, crate::theme::R_SM, p.accent_soft);
+                            } else if resp.hovered() {
                                 ui.painter().rect_filled(r, crate::theme::R_SM, p.surface_3);
                             }
                             ui.painter().text(
@@ -2553,54 +3390,61 @@ pub fn show(
                                 FontId::proportional(13.0),
                                 color,
                             );
+                            if let Some(b) = badge {
+                                ui.painter().text(
+                                    pos2(r.right() - 10.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    b,
+                                    FontId::monospace(11.0),
+                                    p.muted,
+                                );
+                            }
                             resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::Role::MenuItem, true, t)
                             });
                             resp.clicked()
                         };
-                        // Cut and Copy are always enabled (matching Ctrl+X/Ctrl+C cutting/copying the current line).
-                        for (label, enabled, cmd) in [
-                            ("Cut", true, egui::ViewportCommand::RequestCut),
-                            ("Copy", true, egui::ViewportCommand::RequestCopy),
-                            ("Paste", true, egui::ViewportCommand::RequestPaste),
-                        ] {
-                            let color = if enabled { p.ink } else { p.faint };
-                            if item(ui, label, color) && enabled {
-                                ui.ctx().send_viewport_cmd(cmd);
-                                close = true;
+                        if !quick_fix {
+                            // Cut and Copy are always enabled (matching Ctrl+X/Ctrl+C cutting/copying the current line).
+                            for (label, enabled, cmd) in [
+                                ("Cut", true, egui::ViewportCommand::RequestCut),
+                                ("Copy", true, egui::ViewportCommand::RequestCopy),
+                                ("Paste", true, egui::ViewportCommand::RequestPaste),
+                            ] {
+                                let color = if enabled { p.ink } else { p.faint };
+                                if item(ui, label, color, None, false) && enabled {
+                                    ui.ctx().send_viewport_cmd(cmd);
+                                    close = true;
+                                }
                             }
                         }
                         if word.is_empty() {
                             return;
                         }
-                        ui.add_space(4.0);
-                        let line_y = ui.cursor().top();
-                        ui.painter().hline(
-                            ui.min_rect().x_range(),
-                            line_y,
-                            Stroke::new(1.0, p.border),
-                        );
-                        ui.add_space(4.0);
+                        if !quick_fix {
+                            ui.add_space(4.0);
+                            let line_y = ui.cursor().top();
+                            ui.painter().hline(
+                                ui.min_rect().x_range(),
+                                line_y,
+                                Stroke::new(1.0, p.border),
+                            );
+                            ui.add_space(4.0);
+                        }
                         match &suggestions {
                             None => muted(ui, "Finding suggestions…"),
                             Some(list) if list.is_empty() => muted(ui, "No suggestions"),
                             Some(list) => {
-                                for sgn in list {
-                                    if item(ui, sgn, p.ink) {
-                                        // The word may have moved if the user typed meanwhile.
-                                        if ed.doc.slice(from, to) == word {
-                                            ed.doc.apply(
-                                                super::buffer::ChangeSet::new(vec![
-                                                    super::buffer::Change {
-                                                        from,
-                                                        to,
-                                                        insert: sgn.clone(),
-                                                    },
-                                                ]),
-                                                Selection::cursor(from + sgn.chars().count()),
-                                                super::buffer::EditKind::Other,
-                                            );
-                                        }
+                                for (idx, sgn) in list.iter().take(6).enumerate() {
+                                    let badge = quick_fix.then(|| (idx + 1).to_string());
+                                    if item(
+                                        ui,
+                                        sgn,
+                                        p.ink,
+                                        badge.as_deref(),
+                                        quick_fix && sel == idx,
+                                    ) {
+                                        apply_spell_replacement(ed, from, to, &raw, sgn);
                                         close = true;
                                     }
                                 }
@@ -2614,9 +3458,36 @@ pub fn show(
                             Stroke::new(1.0, p.border),
                         );
                         ui.add_space(4.0);
-                        if item(ui, &format!("Add “{word}” to dictionary"), p.muted) {
-                            checks.spell.add(&word);
+                        if item(
+                            ui,
+                            &format!("Ignore “{word}” for this session"),
+                            p.muted,
+                            quick_fix.then_some("I"),
+                            quick_fix && sel == sug_count,
+                        ) {
+                            checks.spell.ignore_session(&word);
+                            close = true;
+                        }
+                        if item(
+                            ui,
+                            &format!("Add “{word}” to personal dictionary"),
+                            p.muted,
+                            None,
+                            quick_fix && sel == sug_count + 1,
+                        ) {
+                            checks.spell.mark_known(&word);
                             out.add_word = Some(word.clone());
+                            close = true;
+                        }
+                        if item(
+                            ui,
+                            &format!("Add “{word}” to project dictionary"),
+                            p.muted,
+                            None,
+                            quick_fix && sel == sug_count + 2,
+                        ) {
+                            checks.spell.mark_known(&word);
+                            out.add_project_word = Some(word.clone());
                             close = true;
                         }
                     });
@@ -2651,6 +3522,9 @@ pub fn show(
         ed.folds.reveal(head);
         ed.folds_gen += 1;
         ed.reveal = true;
+        ui.ctx().request_repaint();
+    }
+    if ed.hl.needs_repaint() || ed.prose.needs_repaint() {
         ui.ctx().request_repaint();
     }
 
@@ -2775,25 +3649,50 @@ fn handle_event(
             false
         }
         Event::Paste(t) => {
-            // Cells copied from a spreadsheet become a table, which a toast can turn back.
-            match ed
-                .tex
-                .then(|| crate::writing::table::tsv_to_tabular(t))
+            // Cells copied from a spreadsheet become a booktabs table outside tabular envs, or
+            // bare rows inside an existing tabular-family env (`WR-5`); a toast can revert to plain text.
+            let from = ed.doc.selection.main().from();
+            match (ed.tex && ed.doc.selection.ranges.len() == 1)
+                .then(|| crate::writing::table::tsv_for_context(&ed.doc, from, t))
                 .flatten()
             {
-                Some(table) => {
-                    let unit = indent.unit();
-                    let table: String = table
-                        .split('\n')
-                        .map(|l| {
-                            let n = l.chars().take_while(|c| *c == ' ').count() / 2;
-                            format!("{}{}", unit.repeat(n), &l[n * 2..])
-                        })
-                        .collect::<Vec<_>>()
-                        .join(ed.doc.eol);
-                    let from = ed.doc.selection.main().from();
-                    cmd::insert_text(&mut ed.doc, &table);
-                    out.needs_package = Some("booktabs".into());
+                Some((raw_table, needs_booktabs)) => {
+                    let table: String = if needs_booktabs {
+                        let unit = indent.unit();
+                        raw_table
+                            .split('\n')
+                            .map(|l| {
+                                let n = l.chars().take_while(|c| *c == ' ').count() / 2;
+                                format!("{}{}", unit.repeat(n), &l[n * 2..])
+                            })
+                            .collect::<Vec<_>>()
+                            .join(ed.doc.eol)
+                    } else {
+                        let line_n = ed.doc.line_of(from);
+                        let line_start = ed.doc.line_start(line_n);
+                        let before = ed.doc.slice(line_start, from);
+                        let lead: String = before
+                            .chars()
+                            .take_while(|c| *c == ' ' || *c == '\t')
+                            .collect();
+                        raw_table
+                            .split('\n')
+                            .enumerate()
+                            .map(|(idx, l)| {
+                                if idx == 0 {
+                                    l.to_owned()
+                                } else {
+                                    format!("{lead}{l}")
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(ed.doc.eol)
+                    };
+                    // Use `cmd::paste` (`EditKind::Other`) so Ctrl+Z undoes just the table paste.
+                    cmd::paste(&mut ed.doc, &table);
+                    if needs_booktabs {
+                        out.needs_package = Some("booktabs".into());
+                    }
                     out.pasted_table = Some((from, table, t.clone()));
                 }
                 None => cmd::paste(&mut ed.doc, t),
@@ -3080,12 +3979,7 @@ fn key_press(
             return true;
         }
         if on("fold-all") {
-            for n in 0..ed.doc.line_count() {
-                if fold::fold_lines(&ed.doc, n).is_some() && ed.folds.starting(&ed.doc, n).is_none()
-                {
-                    ed.folds.fold(&ed.doc, n);
-                }
-            }
+            ed.folds.fold_all(&ed.doc);
             // Nested folds inside an outer one stay folded; the cursor's own block opens.
             let h = ed.doc.selection.main().head;
             ed.folds.reveal(h);
@@ -3319,32 +4213,55 @@ fn skip_folds(ed: &mut Editor, forward: bool) {
     ed.doc.selection = Selection::normalized(ranges, ed.doc.selection.main);
 }
 
-/// `.cm-math-preview`: the formula above `at`; on an error, the last good one faded with the
-/// message under it.
+/// `.cm-math-preview`: the formula above or below its anchor (`WR-2`, `WR-3`); on an error,
+/// shows the last good render ONLY for the same `(span.from, span.display)` faded with the
+/// prelude-adjusted error message underneath.
 #[allow(clippy::too_many_arguments)]
 fn math_preview(
     ui: &Ui,
     p: &Palette,
     ed: &mut Editor,
-    tex: &str,
-    display: bool,
-    at: Pos2,
+    span: &crate::writing::math::Span,
+    anchor_x: f32,
+    top_y: f32,
+    bot_y: f32,
+    visible: Rect,
     font_size: f32,
-    line_h: f32,
 ) {
     use crate::writing::render;
     let size = font_size * 1.1 * 1.21;
-    let result = render::render(ui.ctx(), tex, display, size, p.ink);
+    let (primary_tex, fallback_tex) = span.render_input();
+    let result = render::render_live(
+        ui.ctx(),
+        primary_tex,
+        fallback_tex,
+        span.display,
+        size,
+        p.ink,
+    );
     if let Ok(m) = &result {
-        ed.last_math = Some(m.clone());
+        ed.last_math = Some((span.from, span.display, m.clone()));
     }
-    // Above the line, or below it when there is no room (strictSide: false).
-    let h = result.as_ref().map_or(60.0, |m| m.size.y) + 22.0;
-    let above = at.y - 4.0 - h >= ui.ctx().content_rect().top();
+    let fit = |sz: Vec2| render::fit_preview(sz, visible.size());
+    let prev = ed
+        .last_math
+        .as_ref()
+        .filter(|(from, disp, _)| *from == span.from && *disp == span.display)
+        .map(|(_, _, m)| m);
+    // Above the block/line, or below it when there is no room (strictSide: false).
+    let preview_h = match &result {
+        Ok(m) => fit(m.size).y,
+        Err(_) => prev.map_or(60.0, |m| fit(m.size).y + 20.0),
+    };
+    let h = preview_h + 22.0;
+    let above = top_y - 4.0 - h >= visible.top();
     let (pivot, pos) = if above {
-        (egui::Align2::LEFT_BOTTOM, at - vec2(14.0, 4.0))
+        (
+            egui::Align2::LEFT_BOTTOM,
+            pos2(anchor_x - 14.0, top_y - 4.0),
+        )
     } else {
-        (egui::Align2::LEFT_TOP, at + vec2(-14.0, line_h + 4.0))
+        (egui::Align2::LEFT_TOP, pos2(anchor_x - 14.0, bot_y + 4.0))
     };
     egui::Area::new(egui::Id::unique("math-preview"))
         .order(egui::Order::Tooltip)
@@ -3363,12 +4280,12 @@ fn math_preview(
                     ui.set_max_width(ui.ctx().content_rect().width() * 0.7);
                     match &result {
                         Ok(m) => {
-                            ui.image((m.texture.id(), m.size));
+                            ui.image((m.texture.id(), fit(m.size)));
                         }
                         Err(e) => {
-                            if let Some(old) = &ed.last_math {
+                            if let Some(old) = prev {
                                 ui.add(
-                                    egui::Image::new((old.texture.id(), old.size))
+                                    egui::Image::new((old.texture.id(), fit(old.size)))
                                         .tint(Color32::from_white_alpha(115)),
                                 );
                             }
@@ -3732,23 +4649,13 @@ fn add_cursor_vertical(ed: &mut Editor, geo: &mut Geo, ui: &Ui, down: bool) {
     ed.doc.selection = Selection::normalized(ranges, n);
 }
 
-/// Highlighting and line heights after whatever changed since the last frame: an edit patches the
-/// lines it touched, anything else (a resize, folds, a new font) measures every line again.
+/// Highlighting, prose state, and line heights after whatever changed since the last frame: an
+/// edit patches the lines it touched, anything else (a resize, folds, a new font) measures every
+/// line again (`ED-10`, `WR-9`, `BUG-107`).
 fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
     let (style, cw, text_w) = (lay.style, lay.cw, lay.text_w);
-    // Highlighting starts over from the first changed line.
-    let seen_version = ed.hl_version;
-    let edit = if ed.hl_version != ed.doc.version {
-        let edit = ed.doc.take_edit();
-        ed.hl.invalidate_from(match edit {
-            Some((from, _)) if ed.hl_version != u64::MAX => from,
-            _ => 0,
-        });
-        ed.hl_version = ed.doc.version;
-        edit
-    } else {
-        None
-    };
+    sync_line_caches(ed);
+    let edit = ed.pending_height_edit.take();
 
     // Line heights, from the cache by text; a line is laid out only when it is new.
     let key = (
@@ -3818,7 +4725,13 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
     // After an edit only the lines between the change and the untouched end are measured again;
     // with folds (which hide lines) the whole pass below runs instead.
     if let Some((from, tail)) = edit
-        && ed.heights_key == (seen_version, key.0, key.1, key.2, key.3)
+        && ed.heights_key.0 != u64::MAX
+        && (
+            ed.heights_key.1,
+            ed.heights_key.2,
+            ed.heights_key.3,
+            ed.heights_key.4,
+        ) == key
         && ed.heights_folds == ed.folds_gen
         && ed.folds.0.is_empty()
     {
@@ -3841,7 +4754,7 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
                     }
                 }
                 if ed.hidden.len() != n {
-                    ed.hidden.resize(n, false);
+                    Arc::make_mut(&mut ed.hidden).resize(n, false);
                 }
                 if any_changed {
                     ed.tops_dirty = true;
@@ -3860,8 +4773,9 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
                     ed.heights.push(h);
                 }
                 ed.heights.extend(kept);
-                ed.hidden.clear();
-                ed.hidden.resize(n, false);
+                let hidden = Arc::make_mut(&mut ed.hidden);
+                hidden.clear();
+                hidden.resize(n, false);
                 ed.tops_dirty = true;
             }
             ed.heights_key = hkey;
@@ -3871,7 +4785,7 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
         || ed.heights.len() != ed.doc.line_count()
         || ed.heights_folds != ed.folds_gen
     {
-        ed.hidden = ed.folds.hidden(&ed.doc);
+        ed.hidden = Arc::new(ed.folds.hidden(&ed.doc));
         ed.heights_folds = ed.folds_gen;
         ed.heights.clear();
         for (i, len) in ed.doc.line_lens().enumerate() {
@@ -4341,6 +5255,116 @@ mod tests {
         assert!(ms(commands[5]) < SCANNING_MS, "commands: {commands:?}");
         assert!(ms(renaming[5]) < SCANNING_MS, "renaming: {renaming:?}");
         assert!(ms(resizing[5]) < RESIZING_MS, "resizing: {resizing:?}");
+
+        // Warm highlighter states past line 15,000 so the converging jump tests true O(1)
+        // convergence rather than cold-cache catch-up (`ED-10`).
+        h.state_mut().center_line = Some(15_000);
+        for _ in 0..40 {
+            h.step();
+            if !h.state().hl.needs_repaint() {
+                break;
+            }
+        }
+        assert!(
+            !h.state().hl.needs_repaint(),
+            "highlighter must converge after initial jump to 15k"
+        );
+        h.state_mut().center_line = Some(50);
+        h.step();
+
+        // Converging 15k-line jump (`ED-10`): edit plain prose at line 50, jump to line 15,000.
+        let line50 = h.state().doc.line_start(50);
+        h.state_mut().doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                from: line50,
+                to: line50,
+                insert: "edited ".into(),
+            }]),
+            Selection::cursor(line50 + 7),
+            super::super::buffer::EditKind::Input,
+        );
+        h.state_mut().center_line = Some(15_000);
+        let conv_jump = frame(&mut h);
+        assert!(
+            !h.state().hl.needs_repaint(),
+            "converging edit at line 50 must keep line 15,000 converged without catch-up"
+        );
+
+        // Non-converging 15k-line jump (`ED-10`): open `\begin{verbatim}` at line 50, jump to 15,000.
+        let line50_b = h.state().doc.line_start(50);
+        h.state_mut().doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                from: line50_b,
+                to: line50_b,
+                insert: "\\begin{verbatim}\n".into(),
+            }]),
+            Selection::cursor(line50_b),
+            super::super::buffer::EditKind::Input,
+        );
+        h.state_mut().center_line = Some(15_000);
+        let nonconv_jump = frame(&mut h);
+        assert!(
+            h.state().hl.needs_repaint(),
+            "non-converging 15k-line verbatim edit must defer catch-up instead of stalling"
+        );
+
+        // 20k-line O(N) `fold_all` (`ED-12`).
+        let fold_t = std::time::Instant::now();
+        {
+            let ed = h.state_mut();
+            ed.folds.fold_all(&ed.doc);
+        }
+        let fold_elapsed = fold_t.elapsed();
+
+        // 20k-line viewport grammar extraction (`WR-9`, `BUG-114`).
+        let gram_t = std::time::Instant::now();
+        let paras = crate::writing::grammar::paragraphs_in_range(
+            &h.state().doc,
+            14_940,
+            15_090,
+            lemmata_project::prose::State::default(),
+        );
+        let gram_elapsed = gram_t.elapsed();
+
+        eprintln!(
+            "20k lines extra: conv_jump {:.1} ms, nonconv_jump {:.1} ms, fold_all {:.1} ms, viewport_grammar {:.2} ms ({} paras)",
+            ms(conv_jump),
+            ms(nonconv_jump),
+            ms(fold_elapsed),
+            ms(gram_elapsed),
+            paras.len()
+        );
+        let jump_limit = if cfg!(debug_assertions) {
+            SCANNING_MS
+        } else {
+            16.0
+        };
+        let fold_limit = if cfg!(debug_assertions) {
+            SCANNING_MS
+        } else {
+            16.0
+        };
+        let gram_limit = if cfg!(debug_assertions) { 15.0 } else { 2.0 };
+        assert!(
+            ms(conv_jump) < jump_limit,
+            "converging jump too slow: {:.1} ms",
+            ms(conv_jump)
+        );
+        assert!(
+            ms(nonconv_jump) < jump_limit,
+            "non-converging jump too slow: {:.1} ms",
+            ms(nonconv_jump)
+        );
+        assert!(
+            ms(fold_elapsed) < fold_limit,
+            "20k fold_all too slow: {:.1} ms",
+            ms(fold_elapsed)
+        );
+        assert!(
+            ms(gram_elapsed) < gram_limit,
+            "viewport grammar too slow: {:.2} ms",
+            ms(gram_elapsed)
+        );
     }
 
     /// A shortcut's command from the palette does what its keys do.
@@ -4505,7 +5529,12 @@ mod tests {
         h.run();
         h.run();
         let start = std::time::Instant::now();
-        while h.state().last_math.as_ref().is_none_or(|m| m.size.x < 80.0) {
+        while h
+            .state()
+            .last_math
+            .as_ref()
+            .is_none_or(|(_, _, m)| m.size.x < 80.0)
+        {
             assert!(start.elapsed() < std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(10));
             h.step();
@@ -4846,10 +5875,14 @@ mod tests {
         assert!(cell.is_poisoned());
         let mut ed = Editor::new("mispelled", true);
         ed.spell_menu = Some(SpellMenu {
+            doc_version: ed.doc.version,
             word: "mispelled".into(),
+            raw: "mispelled".into(),
             from: 0,
             to: 9,
             at: pos2(20.0, 20.0),
+            quick_fix: false,
+            selected: 0,
             suggestions: cell,
         });
         let mut h = egui_kittest::Harness::builder()
@@ -4887,11 +5920,16 @@ mod tests {
         })
         .join();
         assert!(cell_empty.is_poisoned());
+        let ver = h.state().doc.version;
         h.state_mut().spell_menu = Some(SpellMenu {
+            doc_version: ver,
             word: "mispelled".into(),
+            raw: "mispelled".into(),
             from: 0,
             to: 9,
             at: pos2(20.0, 20.0),
+            quick_fix: false,
+            selected: 0,
             suggestions: cell_empty,
         });
         h.run_steps(2);
@@ -5337,5 +6375,1282 @@ mod tests {
             super::super::buffer::EditKind::Input,
         );
         assert_eq!(ed.server_prefix_for(1, 3), None);
+    }
+
+    #[test]
+    fn wr9_per_line_spell_cache_zero_lexes_on_idle_and_invalidates_on_edit_and_words_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = std::sync::Arc::new(lemmata_shell::Shell::new(
+            lemmata_shell::Dirs {
+                resources: tmp.path().join("resources"),
+                data: tmp.path().join("data"),
+                cache: tmp.path().join("cache"),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        ));
+        let mut checks = crate::writing::Checks::default();
+        checks.spell.shell = Some(shell.clone());
+        checks.spell.lang = Some("en".into());
+        checks
+            .spell
+            .seed_for_test("wrld", false, vec!["world".into()]);
+        checks.spell.seed_for_test("Hello", true, vec![]);
+        checks.spell.seed_for_test("line", true, vec![]);
+
+        let src: String = (0..10).map(|i| format!("Hello wrld line {i}.\n")).collect();
+        let ed = Editor::new(&src, true);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 420.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks): &mut (Editor, crate::writing::Checks)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr9-spell-cache"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                },
+                (ed, checks),
+            );
+        // Warm cache.
+        h.run_steps(2);
+        h.get_by_label("Editor").focus();
+        h.run_steps(2);
+
+        // Idle & cursor-blink frames must invoke 0 prose lexes (`WR-9`, `BUG-041`).
+        SPELL_LINE_LEXES.with(|n| n.set(0));
+        for _ in 0..5 {
+            h.input_mut().time = Some(h.input().time.unwrap_or(0.0) + 0.7);
+            h.step();
+        }
+        assert_eq!(
+            SPELL_LINE_LEXES.with(|n| n.get()),
+            0,
+            "idle/blink frames must not re-lex cached visible lines"
+        );
+
+        // Editing a single line re-lexes ONLY that line.
+        let pos = h.state().0.doc.line_start(3);
+        h.state_mut().0.doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                from: pos,
+                to: pos,
+                insert: "a ".into(),
+            }]),
+            Selection::cursor(pos + 2),
+            super::super::buffer::EditKind::Input,
+        );
+        SPELL_LINE_LEXES.with(|n| n.set(0));
+        h.step();
+        assert_eq!(
+            SPELL_LINE_LEXES.with(|n| n.get()),
+            1,
+            "editing one line should re-lex only that line"
+        );
+
+        // Bumping `shell.spell_words_version()` (e.g. from Preferences) invalidates the cache.
+        SPELL_LINE_LEXES.with(|n| n.set(0));
+        shell.spell_add_user_word("wrld".into()).unwrap();
+        h.step();
+        assert!(
+            SPELL_LINE_LEXES.with(|n| n.get()) >= 10,
+            "shell.spell_words_version bump must invalidate cached spell spans"
+        );
+    }
+
+    #[test]
+    fn wr9_bug114_viewport_grammar_scopes_to_visible_window_and_tracks_scroll() {
+        let src: String = (0..1_200)
+            .map(|i| {
+                if i % 10 == 0 {
+                    format!("Paragraph {i} has sample prose text.\n\n")
+                } else {
+                    format!("Line {i}.\n")
+                }
+            })
+            .collect();
+        let mut checks = crate::writing::Checks::default();
+        checks
+            .grammar
+            .configure("custom", "http://127.0.0.1:8010/v2/check", "en");
+        let ed = Editor::new(&src, true);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 260.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks, last_out): &mut (Editor, crate::writing::Checks, Output)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    *last_out = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr9-viewport-grammar"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                },
+                (ed, checks, Output::default()),
+            );
+        h.run_steps(2);
+        let (ver, w_first, w_last) = h.state().0.grammar_paras.0;
+        assert_eq!(ver, h.state().0.doc.version);
+        assert_eq!(w_first, 0);
+        assert!(
+            w_last < 150,
+            "viewport grammar window must stay bounded near viewport, got 0..={w_last}"
+        );
+        assert!(
+            !h.state().0.grammar_paras.1.is_empty() && h.state().0.grammar_paras.1.len() < 40,
+            "must extract only viewport-window paragraphs, got {}",
+            h.state().0.grammar_paras.1.len()
+        );
+
+        // Jump far down the document: grammar window must re-scope around line 900.
+        h.state_mut().0.center_line = Some(900);
+        h.run_steps(3);
+        let (_, w_first2, w_last2) = h.state().0.grammar_paras.0;
+        assert!(
+            w_first2 > 700 && w_last2 > 900,
+            "scrolling to line 900 must shift grammar window, got {w_first2}..={w_last2}"
+        );
+        assert!(
+            h.state().0.grammar_paras.1.iter().any(|p| p
+                .text
+                .iter()
+                .collect::<String>()
+                .contains("Paragraph")),
+            "shifted window should contain paragraphs near line 900"
+        );
+    }
+
+    #[test]
+    fn wr10_alt_enter_spell_quick_fix_replaces_ignores_and_splits_personal_vs_project_dict() {
+        let make = |text: &str, caret: usize, bad_word: &str, sugs: Vec<String>| {
+            let mut checks = crate::writing::Checks::default();
+            checks.spell.lang = Some("en".into());
+            checks.spell.seed_for_test("See", true, vec![]);
+            checks.spell.seed_for_test("cat", true, vec![]);
+            checks.spell.seed_for_test(bad_word, false, sugs);
+            let mut ed = Editor::new(text, true);
+            ed.doc.selection = Selection::cursor(caret);
+            let p = theme::LIGHT;
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([520.0, 280.0])
+                .with_context_setup(move |ctx| {
+                    theme::install_fonts(ctx);
+                    theme::apply(ctx, &p);
+                })
+                .build_ui_state(
+                    move |ui, (ed, checks, out): &mut (Editor, crate::writing::Checks, Output)| {
+                        let rect = ui.ctx().content_rect();
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        let o = show(
+                            &mut child,
+                            &p,
+                            ed,
+                            &style(),
+                            egui::Id::unique(("ed-wr10-spell", ed.doc.len())),
+                            "Editor",
+                            &Lookups::default(),
+                            checks,
+                        );
+                        if o.add_word.is_some() {
+                            out.add_word = o.add_word;
+                        }
+                        if o.add_project_word.is_some() {
+                            out.add_project_word = o.add_project_word;
+                        }
+                    },
+                    (ed, checks, Output::default()),
+                );
+            h.run_steps(2);
+            h.get_by_label("Editor").focus();
+            h.run_steps(2);
+            h
+        };
+
+        // 1. Alt+Enter opens keyboard quick-fix (omitting Cut/Copy/Paste); Num1 + paired Text("1")
+        // replaces the word cleanly without typing "1" into the document.
+        let mut h = make("See teh cat.", 5, "teh", vec!["the".into(), "ten".into()]);
+        h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.state().0.spell_menu.as_ref().is_some_and(|m| m.quick_fix));
+        assert!(h.query_by_label("Cut").is_none());
+        assert!(h.query_by_label("the").is_some());
+        assert!(h.query_by_label("Ignore “teh” for this session").is_some());
+        assert!(
+            h.query_by_label("Add “teh” to personal dictionary")
+                .is_some()
+        );
+        assert!(
+            h.query_by_label("Add “teh” to project dictionary")
+                .is_some()
+        );
+
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.input_mut().events.push(egui::Event::Text("1".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().0.doc.text(), "See the cat.");
+        assert!(h.state().0.spell_menu.is_none());
+
+        // 2. Pressing `I` + paired Text("i") ignores the word for this session without typing "i"
+        // or mutating personal/project dictionaries.
+        let mut h_ign = make("See fubar cat.", 5, "fubar", vec![]);
+        h_ign.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h_ign.run_steps(2);
+        h_ign.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::I,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h_ign.input_mut().events.push(egui::Event::Text("i".into()));
+        h_ign.run_steps(2);
+        assert_eq!(h_ign.state().0.doc.text(), "See fubar cat.");
+        assert!(h_ign.state().1.spell.is_session_ignored("fubar"));
+        assert!(h_ign.state().2.add_word.is_none());
+        assert!(h_ign.state().2.add_project_word.is_none());
+
+        // 3. Personal dictionary sets `out.add_word` only; project dictionary sets `out.add_project_word` only.
+        let mut h_pers = make("See eigenval cat.", 6, "eigenval", vec![]);
+        h_pers.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h_pers.run_steps(2);
+        h_pers
+            .get_by_label("Add “eigenval” to personal dictionary")
+            .click();
+        h_pers.run_steps(2);
+        assert_eq!(h_pers.state().2.add_word.as_deref(), Some("eigenval"));
+        assert_eq!(h_pers.state().2.add_project_word, None);
+
+        let mut h_proj = make("See qubitz cat.", 6, "qubitz", vec![]);
+        h_proj.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h_proj.run_steps(2);
+        h_proj
+            .get_by_label("Add “qubitz” to project dictionary")
+            .click();
+        h_proj.run_steps(2);
+        assert_eq!(h_proj.state().2.add_word, None);
+        assert_eq!(h_proj.state().2.add_project_word.as_deref(), Some("qubitz"));
+    }
+
+    #[test]
+    fn wr10_bug038_grammar_alt_enter_selection_safe_replacement_and_readonly_hint() {
+        // Direct selection-safe replacement check (`BUG-038`): shrinking and growing replacements
+        // shift a downstream selection cleanly so it still selects `"tail"`.
+        let mut ed = Editor::new("This are a test with tail.", true);
+        let tail_from = "This are a test with ".len();
+        let tail_to = tail_from + "tail".len();
+        ed.doc.selection = Selection::single(Range::new(tail_from, tail_to));
+        let mark_shrink = GrammarMark {
+            from: 5,
+            to: 8,
+            editable: true,
+            flagged: "are".into(),
+            message: "Subject-verb agreement".into(),
+            replacements: vec!["is".into()],
+            rule: "EN_AGREE".into(),
+        };
+        assert!(apply_grammar_replacement(&mut ed, &mark_shrink, "is"));
+        assert_eq!(ed.doc.text(), "This is a test with tail.");
+        assert_eq!(ed.selected_text(), "tail");
+
+        let mark_grow = GrammarMark {
+            from: 5,
+            to: 7,
+            editable: true,
+            flagged: "is".into(),
+            message: "Grow test".into(),
+            replacements: vec!["becomes".into()],
+            rule: "EN_GROW".into(),
+        };
+        assert!(apply_grammar_replacement(&mut ed, &mark_grow, "becomes"));
+        assert_eq!(ed.doc.text(), "This becomes a test with tail.");
+        assert_eq!(ed.selected_text(), "tail");
+
+        // UI Alt+Enter on an editable grammar finding: Num1 + paired Text("1") applies fix cleanly.
+        let mut checks = crate::writing::Checks::default();
+        checks
+            .grammar
+            .configure("custom", "http://127.0.0.1:8010/v2/check", "en");
+        checks.grammar.store(
+            "This are a test.".into(),
+            vec![lemmata_grammar::Match {
+                offset: 5,
+                length: 3,
+                message: "Use 'is'".into(),
+                short_message: String::new(),
+                replacements: vec!["is".into()],
+                rule_id: "EN_AGREE".into(),
+                category: String::new(),
+            }],
+        );
+        let mut ed_ui = Editor::new("This are a test.", true);
+        ed_ui.doc.selection = Selection::cursor(6);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 260.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks, out): &mut (Editor, crate::writing::Checks, Output)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let o = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr10-grammar-edit"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                    if o.ignore_rule.is_some() {
+                        out.ignore_rule = o.ignore_rule;
+                    }
+                },
+                (ed_ui, checks, Output::default()),
+            );
+        h.run_steps(2);
+        h.get_by_label("Editor").focus();
+        h.run_steps(2);
+        assert_eq!(h.state().0.grammar_marks.1.len(), 1);
+        h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.state().0.grammar_tip.as_ref().is_some_and(|t| t.keyboard));
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.input_mut().events.push(egui::Event::Text("1".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().0.doc.text(), "This is a test.");
+        assert!(h.state().0.grammar_tip.is_none());
+
+        // Non-editable grammar finding (`WR-10`): shows muted read-only hint, ignores `I` works.
+        let mut checks_ro = crate::writing::Checks::default();
+        checks_ro
+            .grammar
+            .configure("custom", "http://127.0.0.1:8010/v2/check", "en");
+        let src_ro = "This \\emph{are} bad.";
+        let paras_ro = crate::writing::grammar::paragraphs(src_ro);
+        let plain_ro: String = paras_ro[0].text.iter().collect();
+        let off_ro = plain_ro
+            .find("this")
+            .or_else(|| plain_ro.find("This"))
+            .unwrap();
+        let len_ro = plain_ro.find("are").unwrap() + 3 - off_ro;
+        checks_ro.grammar.store(
+            plain_ro,
+            vec![lemmata_grammar::Match {
+                offset: off_ro,
+                length: len_ro,
+                message: "Spans LaTeX command".into(),
+                short_message: String::new(),
+                replacements: vec!["This is".into()],
+                rule_id: "SPAN_RULE".into(),
+                category: String::new(),
+            }],
+        );
+        let mut ed_ro = Editor::new(src_ro, true);
+        ed_ro.doc.selection = Selection::cursor(2);
+        let mut h_ro = egui_kittest::Harness::builder()
+            .with_size([520.0, 260.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks, out): &mut (Editor, crate::writing::Checks, Output)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let o = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr10-grammar-ro"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                    if o.ignore_rule.is_some() {
+                        out.ignore_rule = o.ignore_rule;
+                    }
+                },
+                (ed_ro, checks_ro, Output::default()),
+            );
+        h_ro.run_steps(2);
+        h_ro.get_by_label("Editor").focus();
+        h_ro.run_steps(2);
+        assert_eq!(h_ro.state().0.grammar_marks.1.len(), 1);
+        assert!(!h_ro.state().0.grammar_marks.1[0].editable);
+        h_ro.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h_ro.run_steps(2);
+        assert!(
+            h_ro.query_by_label("Suggested: This is (contains LaTeX markup — edit manually)")
+                .is_some(),
+            "non-editable grammar finding must render a muted read-only hint"
+        );
+        h_ro.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::I,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h_ro.input_mut().events.push(egui::Event::Text("i".into()));
+        h_ro.run_steps(2);
+        assert_eq!(h_ro.state().0.doc.text(), src_ro);
+        assert_eq!(h_ro.state().2.ignore_rule.as_deref(), Some("SPAN_RULE"));
+    }
+
+    #[test]
+    fn wr3_last_math_keying_stationary_display_anchor_and_selection_reveal() {
+        // 1. Strict `(span.from, span.display)` keying: two inline formulas on the same line
+        // carry distinct `from` offsets so `last_math` from the first cannot match the second.
+        let mut h = editor_harness_with_lookups("$x^2$ and $\\invalidcmd{", 2, Lookups::default());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().last_math.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out rendering first inline math"
+            );
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            h.state().last_math.as_ref().map(|(f, d, _)| (*f, *d)),
+            Some((0, false))
+        );
+        // Move into second formula on the same line (starts at char 10).
+        h.state_mut().doc.selection = Selection::cursor(13);
+        h.run_steps(3);
+        let second_span = h.state().math_cache.3.clone().expect("second math span");
+        assert_eq!(second_span.from, 10);
+        assert!(!second_span.display);
+        assert_ne!(
+            h.state().last_math.as_ref().map(|(f, d, _)| (*f, *d)),
+            Some((second_span.from, second_span.display)),
+            "stale last_math from formula 1 must not match formula 2 on the same line"
+        );
+
+        // 2. Stationary display-block anchoring: moving cursor up/down inside a multi-line
+        // equation keeps the `math-preview` area vertical position fixed.
+        let disp = "Line 0\nLine 1\nLine 2\nLine 3\n\\begin{equation}\n  a = b\n  + c\n  + d\n\\end{equation}\nAfter\n";
+        let line5 = disp.find("  a = b").unwrap() + 2;
+        let line6 = disp.find("  + c").unwrap() + 2;
+        let line7 = disp.find("  + d").unwrap() + 2;
+        let mut hd = editor_harness_with_lookups(disp, line5, Lookups::default());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hd.state().last_math.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out rendering display math"
+            );
+            hd.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        hd.run_steps(2);
+        let y_line5 = hd
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("math-preview")))
+            .expect("math-preview rect at line 5")
+            .min
+            .y;
+        hd.state_mut().doc.selection = Selection::cursor(line6);
+        hd.run_steps(2);
+        let y_line6 = hd
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("math-preview")))
+            .expect("math-preview rect at line 6")
+            .min
+            .y;
+        hd.state_mut().doc.selection = Selection::cursor(line7);
+        hd.run_steps(2);
+        let y_line7 = hd
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("math-preview")))
+            .expect("math-preview rect at line 7")
+            .min
+            .y;
+        assert!(
+            (y_line5 - y_line6).abs() < 0.5 && (y_line6 - y_line7).abs() < 0.5,
+            "display math preview jumped vertically across lines: {y_line5}, {y_line6}, {y_line7}"
+        );
+
+        // 3. Intra-math selection & delimiter-adjacent reveal (`WR-3`).
+        let mut hs = editor_harness_with_lookups("Text $a + b$ end.", 5, Lookups::default());
+        // Caret immediately before `$` (`|$a + b$`): reveals preview.
+        hs.run_steps(2);
+        assert_eq!(hs.state().math_cache.3.as_ref().map(|s| s.from), Some(5));
+        // Caret immediately after `$` (`$a + b$|`): reveals preview.
+        hs.state_mut().doc.selection = Selection::cursor(12);
+        hs.run_steps(2);
+        assert_eq!(hs.state().math_cache.3.as_ref().map(|s| s.from), Some(5));
+        // Non-empty selection inside the formula keeps preview active.
+        hs.state_mut().doc.selection = Selection::single(Range::new(6, 11));
+        hs.run_steps(2);
+        assert_eq!(hs.state().math_cache.3.as_ref().map(|s| s.from), Some(5));
+        // Selection crossing outside hides preview.
+        hs.state_mut().doc.selection = Selection::single(Range::new(0, 8));
+        hs.run_steps(2);
+        assert!(hs.state().math_cache.3.is_none());
+    }
+
+    #[test]
+    fn wr5_tsv_paste_inside_tabular_inserts_rows_without_booktabs() {
+        let p = theme::LIGHT;
+        let run_paste = |src: &str, caret: usize, tsv: &str| -> (String, Output) {
+            let mut ed = Editor::new(src, true);
+            ed.doc.selection = Selection::cursor(caret);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([520.0, 260.0])
+                .with_context_setup(move |ctx| {
+                    theme::install_fonts(ctx);
+                    theme::apply(ctx, &p);
+                })
+                .build_ui_state(
+                    move |ui, (ed, out): &mut (Editor, Output)| {
+                        let rect = ui.ctx().content_rect();
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        let o = show(
+                            &mut child,
+                            &p,
+                            ed,
+                            &style(),
+                            egui::Id::unique(("ed-wr5-paste", src.len())),
+                            "Editor",
+                            &Lookups::default(),
+                            &mut crate::writing::Checks::default(),
+                        );
+                        if o.pasted_table.is_some() {
+                            *out = o;
+                        }
+                    },
+                    (ed, Output::default()),
+                );
+            h.run_steps(2);
+            h.get_by_label("Editor").focus();
+            h.run_steps(2);
+            h.input_mut().events.push(egui::Event::Paste(tsv.into()));
+            h.run_steps(2);
+            let st = h.state();
+            (
+                st.0.doc.text(),
+                Output {
+                    needs_package: st.1.needs_package.clone(),
+                    pasted_table: st.1.pasted_table.clone(),
+                    ..Output::default()
+                },
+            )
+        };
+
+        // Inside `tabular`: bare rows indented to line's leading whitespace, NO `booktabs`.
+        let inside = "\\begin{tabular}{ll}\n  \n\\end{tabular}";
+        let caret = "\\begin{tabular}{ll}\n  ".len();
+        let (txt, out) = run_paste(inside, caret, "A\tB\n$x_1$\t2");
+        assert_eq!(
+            txt,
+            "\\begin{tabular}{ll}\n  A & B \\\\\n  $x_1$ & 2 \\\\\n\\end{tabular}"
+        );
+        assert!(out.needs_package.is_none());
+        assert!(out.pasted_table.is_some());
+
+        // Outside `tabular`: full booktabs table + requests `booktabs`.
+        let (txt2, out2) = run_paste("", 0, "A\tB\n1\t2");
+        assert!(txt2.contains("\\begin{table}") && txt2.contains("\\toprule"));
+        assert_eq!(out2.needs_package.as_deref(), Some("booktabs"));
+        assert!(out2.pasted_table.is_some());
+    }
+
+    #[test]
+    fn ed1_bug115_verbatim_completion_word_span_hover_and_code_action_dedup() {
+        // 1. ED-1: completion suppressed inside verbatim via `ed.hl.is_verbatim_line`,
+        // except `\end{` which still completes the open environment.
+        let vsrc = "\\begin{verbatim}\n\\sec\n\\end{ver\n\\end{verbatim}";
+        let caret_cmd = "\\begin{verbatim}\n\\sec".len();
+        let mut hv = editor_harness_with_lookups(vsrc, caret_cmd, Lookups::default());
+        hv.state_mut().complete_wanted = Some(true);
+        hv.run_steps(2);
+        assert!(
+            hv.state().completion.is_none(),
+            "commands inside verbatim must suppress completion"
+        );
+        let caret_end = "\\begin{verbatim}\n\\sec\n\\end{ver".len();
+        hv.state_mut().doc.selection = Selection::cursor(caret_end);
+        hv.state_mut().complete_wanted = Some(true);
+        hv.run_steps(2);
+        assert!(
+            hv.state()
+                .completion
+                .as_ref()
+                .is_some_and(|c| c.items.iter().any(|(it, _)| it.label == "verbatim")),
+            "\\end{{ inside verbatim must still offer closing environment completion"
+        );
+
+        // 2. BUG-115: LSP hover fires once per word span (`awaiting_hover`) and reuses cached
+        // `LspHoverEntry` across every column of `\section`.
+        let p = theme::LIGHT;
+        let mut ed = Editor::new("\\section{Intro}\n", true);
+        ed.path = "main.tex".into();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, look, hover_reqs, ca_reqs): &mut (Editor, Lookups, usize, usize)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let o = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-bug115"),
+                        "Editor",
+                        look,
+                        &mut crate::writing::Checks::default(),
+                    );
+                    if o.server_hover.is_some() {
+                        *hover_reqs += 1;
+                    }
+                    if o.server_code_actions.is_some() {
+                        *ca_reqs += 1;
+                    }
+                },
+                (ed, Lookups::default(), 0usize, 0usize),
+            );
+        h.run_steps(2);
+        // Hover over col ~2 of `\section` and let 0.4s pass without movement.
+        let pt_col2 = pos2(95.0, 20.0);
+        h.hover_at(pt_col2);
+        h.input_mut().time = Some(1.0);
+        h.step();
+        h.input_mut().time = Some(1.5);
+        h.step();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        assert_eq!(
+            h.state().2,
+            1,
+            "LSP hover must fire at most once while in flight (BUG-115)"
+        );
+
+        // Supply LSP reply for col 2 and move pointer to col ~5 inside `\section`: zero new reqs.
+        let ver = h.state().0.doc.version;
+        let (_, line, col_from, col_to) = h.state().0.awaiting_hover.expect("awaiting_hover set");
+        assert_eq!((line, col_from, col_to), (0, 0, 8));
+        h.state_mut().1.hover = Some(("main.tex".into(), ver, 0, 2, "Starts a section".into()));
+        h.hover_at(pos2(115.0, 20.0));
+        h.input_mut().time = Some(2.5);
+        h.step();
+        h.input_mut().time = Some(3.0);
+        h.step();
+        h.input_mut().time = Some(3.5);
+        h.step();
+        assert_eq!(
+            h.state().2,
+            1,
+            "moving within the same \\section word span must reuse cached LspHoverEntry"
+        );
+        assert!(
+            h.state().0.lsp_hover_cache.is_some(),
+            "lsp_hover_cache should be populated"
+        );
+        assert!(h.query_by_label("Starts a section").is_some());
+
+        // 3. BUG-115: code actions request fires at most once per `(doc_version, line)` while in flight.
+        h.state_mut().0.set_problems(
+            1,
+            &[(
+                1,
+                Some((0, 8)),
+                Severity::Error,
+                "Undefined control sequence".into(),
+            )],
+        );
+        h.hover_at(pos2(95.0, 20.0));
+        h.input_mut().time = Some(3.5);
+        h.step();
+        h.input_mut().time = Some(4.0);
+        h.step();
+        h.input_mut().time = Some(4.5);
+        h.step();
+        assert_eq!(
+            h.state().3,
+            1,
+            "code actions must fire at most once per (version, line) while in flight (BUG-115)"
+        );
+    }
+
+    #[test]
+    fn ed10_ed12_nonconverging_jump_progressive_catchup_does_not_poison_line_layouts() {
+        let mut text = String::new();
+        for i in 0..2_000 {
+            text.push_str(&format!("\\section{{S{i}}} line {i}\n"));
+        }
+        let mut ed = Editor::new(&text, true);
+        ed.center_line = Some(1_500);
+        let mut h = harness(ed, [720.0, 360.0]);
+        h.run_steps(5);
+        // After initial convergence, insert `\begin{verbatim}` at line 10 (non-converging!)
+        // and jump to line 1,500.
+        let at10 = h.state().doc.line_start(10);
+        h.state_mut().doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                from: at10,
+                to: at10,
+                insert: "\\begin{verbatim}\n".into(),
+            }]),
+            Selection::cursor(at10),
+            super::super::buffer::EditKind::Input,
+        );
+        h.state_mut().center_line = Some(1_500);
+        h.step();
+        assert!(
+            h.state().hl.needs_repaint(),
+            "first frame after non-converging edit 1,490 lines above must stay bounded and request repaint"
+        );
+        assert!(
+            h.state().line_layouts.is_empty(),
+            "provisional layouts during bounded catch-up must NOT poison ed.line_layouts"
+        );
+
+        // Drive progressive catch-up frames until converged.
+        for _ in 0..20 {
+            if !h.state().hl.needs_repaint() {
+                break;
+            }
+            h.step();
+        }
+        assert!(
+            !h.state().hl.needs_repaint(),
+            "bounded catch-up must converge within a few frames"
+        );
+        assert!(
+            !h.state().line_layouts.is_empty(),
+            "exact layouts must populate ed.line_layouts once converged"
+        );
+        let is_verb = {
+            let ed = h.state_mut();
+            ed.hl.is_verbatim_line(&ed.doc, 1_500)
+        };
+        assert!(
+            is_verb,
+            "line 1,500 must be recognized as verbatim after progressive catch-up"
+        );
+    }
+
+    #[test]
+    fn wr9_bug124_spell_line_cache_does_not_freeze_unverified_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = std::sync::Arc::new(lemmata_shell::Shell::new(
+            lemmata_shell::Dirs {
+                resources: tmp.path().join("resources"),
+                data: tmp.path().join("data"),
+                cache: tmp.path().join("cache"),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        ));
+        let mut checks = crate::writing::Checks::default();
+        checks.spell.shell = Some(shell);
+        checks.spell.lang = Some("en".into());
+        // Simulate a slow in-flight worker so the word is deterministically pending on Frame 1.
+        checks.spell.mark_pending_for_test("unverifiedword");
+        let ed = Editor::new("unverifiedword\n", true);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks): &mut (Editor, crate::writing::Checks)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-bug124-spell-cache"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                },
+                (ed, checks),
+            );
+        // Frame 1: `unverifiedword` is pending -> line 0 MUST NOT be falsely cached as clean.
+        h.step();
+        assert!(
+            !h.state().0.spell_line_cache.contains_key(&0),
+            "line with pending words must not enter spell_line_cache before verdicts arrive"
+        );
+        // Simulate worker panic draining `in_flight` WITHOUT bumping `generation` (`BUG-124`):
+        // because line 0 was not falsely cached, the next frame re-queues `unverifiedword`.
+        h.state_mut()
+            .1
+            .spell
+            .simulate_panic_drain_for_test("unverifiedword");
+        assert!(!h.state().1.spell.is_in_flight_for_test("unverifiedword"));
+        h.step();
+        assert!(
+            !h.state().0.spell_line_cache.contains_key(&0),
+            "re-queued word stays uncached until verdict settles"
+        );
+        // Once verdict arrives, line 0 caches cleanly.
+        h.state_mut()
+            .1
+            .spell
+            .seed_for_test("unverifiedword", false, vec!["verified".into()]);
+        h.step();
+        assert!(
+            h.state().0.spell_line_cache.contains_key(&0),
+            "line with settled verdicts must populate spell_line_cache"
+        );
+    }
+
+    #[test]
+    fn wr9_grammar_marks_track_edits_during_debounce_and_requeue_on_target_change() {
+        let mut checks = crate::writing::Checks::default();
+        checks
+            .grammar
+            .configure("custom", "http://127.0.0.1:8010/v2/check", "en");
+        checks.grammar.store(
+            "This are a test.".into(),
+            vec![lemmata_grammar::Match {
+                offset: 5,
+                length: 3,
+                message: "Use 'is'".into(),
+                short_message: String::new(),
+                replacements: vec!["is".into()],
+                rule_id: "EN_AGREE".into(),
+                category: String::new(),
+            }],
+        );
+        let ed = Editor::new("This are a test.", true);
+        let p = theme::LIGHT;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui,
+                      (ed, checks, last_sent): &mut (
+                    Editor,
+                    crate::writing::Checks,
+                    Vec<String>,
+                )| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let o = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr9-gram-track"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                    if !o.grammar_check.is_empty() {
+                        *last_sent = o.grammar_check;
+                    }
+                },
+                (ed, checks, Vec::new()),
+            );
+        h.input_mut().time = Some(10.0);
+        h.step();
+        assert_eq!(h.state().0.grammar_marks.1.len(), 1);
+        assert_eq!(
+            (
+                h.state().0.grammar_marks.1[0].from,
+                h.state().0.grammar_marks.1[0].to
+            ),
+            (5, 8)
+        );
+
+        // Switching LanguageTool language clears `asked` and MUST immediately re-queue viewport
+        // paragraphs without requiring a document edit or scroll.
+        h.state_mut().2.clear();
+        h.state_mut()
+            .1
+            .grammar
+            .configure("custom", "http://127.0.0.1:8010/v2/check", "de");
+        h.input_mut().time = Some(10.1);
+        h.step();
+        assert_eq!(
+            h.state().2,
+            vec!["This are a test.".to_owned()],
+            "changing grammar target must immediately re-queue viewport paragraphs"
+        );
+
+        // Re-populate finding and insert a prefix at offset 0 during the 1.5s debounce:
+        // the mark MUST shift immediately to 12..15 instead of staying stale at 5..8.
+        h.state_mut().1.grammar.store(
+            "This are a test.".into(),
+            vec![lemmata_grammar::Match {
+                offset: 5,
+                length: 3,
+                message: "Use 'is'".into(),
+                short_message: String::new(),
+                replacements: vec!["is".into()],
+                rule_id: "EN_AGREE".into(),
+                category: String::new(),
+            }],
+        );
+        h.input_mut().time = Some(10.2);
+        h.step();
+        assert_eq!(
+            (
+                h.state().0.grammar_marks.1[0].from,
+                h.state().0.grammar_marks.1[0].to
+            ),
+            (5, 8)
+        );
+        h.state_mut().0.last_activity = 10.2;
+        h.state_mut().0.doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                from: 0,
+                to: 0,
+                insert: "Prefix ".into(),
+            }]),
+            Selection::cursor(7),
+            super::super::buffer::EditKind::Input,
+        );
+        h.input_mut().time = Some(10.3);
+        h.step();
+        assert_eq!(h.state().0.grammar_marks.1.len(), 1);
+        assert_eq!(
+            (
+                h.state().0.grammar_marks.1[0].from,
+                h.state().0.grammar_marks.1[0].to
+            ),
+            (12, 15),
+            "grammar mark must shift immediately through Doc::journal during 1.5s debounce"
+        );
+    }
+
+    #[test]
+    fn wr10_quick_fix_enter_while_loading_shift_num_crlf_accent_and_right_click_escape() {
+        let p = theme::LIGHT;
+        // 1. Alt+Enter while `suggestions` is still `None` (in flight): ArrowDown -> Enter must
+        // still trigger "Add to personal dictionary".
+        let mut checks = crate::writing::Checks::default();
+        checks.spell.lang = Some("en".into());
+        checks.spell.seed_for_test("fubar", false, vec![]);
+        let mut ed = Editor::new("fubar", true);
+        ed.doc.selection = Selection::cursor(2);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 240.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks, out): &mut (Editor, crate::writing::Checks, Output)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let o = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr10-loading"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                    if o.add_word.is_some() {
+                        out.add_word = o.add_word;
+                    }
+                },
+                (ed, checks, Output::default()),
+            );
+        h.run_steps(2);
+        h.get_by_label("Editor").focus();
+        h.run_steps(2);
+        let ver = h.state().0.doc.version;
+        h.state_mut().0.spell_menu = Some(SpellMenu {
+            doc_version: ver,
+            word: "fubar".into(),
+            raw: "fubar".into(),
+            from: 0,
+            to: 5,
+            at: pos2(20.0, 40.0),
+            quick_fix: true,
+            selected: 0,
+            // Explicitly pending (`None`).
+            suggestions: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        });
+        h.key_press(egui::Key::ArrowDown);
+        h.step();
+        h.key_press(egui::Key::Enter);
+        h.step();
+        assert_eq!(
+            h.state().2.add_word.as_deref(),
+            Some("fubar"),
+            "Enter on 'Add to personal dictionary' must work while suggestions are still loading"
+        );
+        assert!(h.state().0.spell_menu.is_none());
+
+        // 2. Shift+1 (`!`) while quick-fix is open must NOT fire suggestion #1.
+        h.state_mut().0.doc.selection = Selection::cursor(5);
+        let ver2 = h.state().0.doc.version;
+        h.state_mut().0.spell_menu = Some(SpellMenu {
+            doc_version: ver2,
+            word: "fubar".into(),
+            raw: "fubar".into(),
+            from: 0,
+            to: 5,
+            at: pos2(20.0, 40.0),
+            quick_fix: true,
+            selected: 0,
+            suggestions: std::sync::Arc::new(std::sync::Mutex::new(Some(vec!["foobar".into()]))),
+        });
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        h.input_mut().events.push(egui::Event::Text("!".into()));
+        h.step();
+        assert_eq!(h.state().0.doc.text(), "fubar!");
+        assert!(h.state().0.spell_menu.is_none());
+
+        // 3. Right-click SpellMenu (`quick_fix == false`) consumes Escape without closing Find.
+        h.state_mut().0.search = Some(Search::open(None, "fubar", false));
+        let ver3 = h.state().0.doc.version;
+        h.state_mut().0.spell_menu = Some(SpellMenu {
+            doc_version: ver3,
+            word: String::new(),
+            raw: String::new(),
+            from: 0,
+            to: 0,
+            at: pos2(20.0, 40.0),
+            quick_fix: false,
+            selected: 0,
+            suggestions: std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new()))),
+        });
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert!(h.state().0.spell_menu.is_none());
+        assert!(
+            h.state().0.search.is_some(),
+            "Escape on right-click menu must not also close Find"
+        );
+
+        // 4. CRLF + multibyte UTF-8 + TeX-accented misspelled word `\"Ubber` -> `"Über"`.
+        let mut checks_ac = crate::writing::Checks::default();
+        checks_ac.spell.lang = Some("de".into());
+        checks_ac.spell.seed_for_test("Größe", true, vec![]);
+        checks_ac
+            .spell
+            .seed_for_test("Übber", false, vec!["Über".into()]);
+        let crlf_src = "Größe\r\n\\\"Ubber ok.";
+        let caret_ac = "Größe\r\n\\\"Ub".chars().count();
+        let mut ed_ac = Editor::new(crlf_src, true);
+        ed_ac.doc.selection = Selection::cursor(caret_ac);
+        let mut h_ac = egui_kittest::Harness::builder()
+            .with_size([520.0, 240.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, checks): &mut (Editor, crate::writing::Checks)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-wr10-crlf-accent"),
+                        "Editor",
+                        &Lookups::default(),
+                        checks,
+                    );
+                },
+                (ed_ac, checks_ac),
+            );
+        h_ac.run_steps(2);
+        h_ac.get_by_label("Editor").focus();
+        h_ac.run_steps(2);
+        h_ac.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Enter);
+        h_ac.run_steps(2);
+        assert_eq!(
+            h_ac.state().0.spell_menu.as_ref().map(|m| m.word.as_str()),
+            Some("Übber")
+        );
+        h_ac.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h_ac.input_mut().events.push(egui::Event::Text("1".into()));
+        h_ac.run_steps(2);
+        assert_eq!(h_ac.state().0.doc.text(), "Größe\r\nÜber ok.");
+    }
+
+    #[test]
+    fn bug115_awaiting_hover_and_code_actions_reset_after_leaving_target() {
+        let p = theme::LIGHT;
+        let mut ed = Editor::new("\\section{Intro}\n\n", true);
+        ed.path = "main.tex".into();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, (ed, hover_reqs, ca_reqs): &mut (Editor, usize, usize)| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let o = show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-bug115-reset"),
+                        "Editor",
+                        &Lookups::default(),
+                        &mut crate::writing::Checks::default(),
+                    );
+                    if o.server_hover.is_some() {
+                        *hover_reqs += 1;
+                    }
+                    if o.server_code_actions.is_some() {
+                        *ca_reqs += 1;
+                    }
+                },
+                (ed, 0usize, 0usize),
+            );
+        h.run_steps(2);
+        // Hover `\section`: fires once while resting, resets when pointer moves to blank line 2,
+        // and retries cleanly upon hovering `\section` again.
+        h.hover_at(pos2(95.0, 20.0));
+        h.input_mut().time = Some(1.0);
+        h.step();
+        h.input_mut().time = Some(1.5);
+        h.step();
+        assert_eq!(h.state().1, 1);
+
+        h.hover_at(pos2(95.0, 65.0));
+        h.input_mut().time = Some(2.0);
+        h.step();
+        assert!(h.state().0.awaiting_hover.is_none());
+
+        h.hover_at(pos2(95.0, 20.0));
+        h.input_mut().time = Some(2.5);
+        h.step();
+        h.input_mut().time = Some(3.0);
+        h.step();
+        assert_eq!(
+            h.state().1,
+            2,
+            "returning to a word after leaving must retry LSP hover"
+        );
+
+        // Same for `awaiting_code_actions`.
+        h.state_mut()
+            .0
+            .set_problems(1, &[(1, Some((0, 8)), Severity::Error, "Undefined".into())]);
+        h.hover_at(pos2(95.0, 20.0));
+        h.input_mut().time = Some(3.5);
+        h.step();
+        h.input_mut().time = Some(4.0);
+        h.step();
+        assert_eq!(h.state().2, 1);
+
+        h.hover_at(pos2(95.0, 65.0));
+        h.input_mut().time = Some(4.5);
+        h.step();
+        assert!(h.state().0.awaiting_code_actions.is_none());
+
+        h.hover_at(pos2(95.0, 20.0));
+        h.input_mut().time = Some(5.0);
+        h.step();
+        h.input_mut().time = Some(5.5);
+        h.step();
+        assert_eq!(
+            h.state().2,
+            2,
+            "returning to a problem line after leaving must retry code actions"
+        );
+    }
+
+    #[test]
+    fn wr5_multicursor_paste_and_separate_undo_for_tsv_table() {
+        // 1. Single-cursor TSV paste after typing is its own undo step (`EditKind::Other`).
+        let mut h = editor_harness_with_lookups("", 0, Lookups::default());
+        h.input_mut().events.push(egui::Event::Text("x".into()));
+        h.step();
+        h.input_mut()
+            .events
+            .push(egui::Event::Paste("A\tB\n1\t2".into()));
+        h.step();
+        assert!(h.state().doc.text().contains("\\begin{table}"));
+        h.state_mut().doc.undo();
+        assert_eq!(
+            h.state().doc.text(),
+            "x",
+            "undoing a TSV table paste must not also undo prior typing"
+        );
+
+        // 2. Multi-cursor paste of 2 tab-containing lines pastes one line per cursor instead of
+        // inserting two `\begin{table}` blocks.
+        let mut h2 = editor_harness_with_lookups("L1: \nL2: ", 4, Lookups::default());
+        h2.state_mut().doc.selection =
+            Selection::normalized(vec![Range::cursor(4), Range::cursor(9)], 0);
+        h2.input_mut()
+            .events
+            .push(egui::Event::Paste("a\tb\nc\td".into()));
+        h2.step();
+        assert_eq!(h2.state().doc.text(), "L1: a\tb\nL2: c\td");
     }
 }

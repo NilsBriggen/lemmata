@@ -7,7 +7,7 @@ use crate::pdf::pane::{self, Action as PaneAction};
 use crate::store::Settings;
 use lemmata_log::{Diagnostic, Kind, Severity};
 use lemmata_tex::{Outcome, PdfFreshness, Status};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// The PDF's lines come from the last build: a file with unsaved changes may be off by some lines.
@@ -327,9 +327,18 @@ pub struct BuildState {
     arxiv: Option<(u64, bool)>,
     pub(crate) export_check: Option<Save>,
     pub(crate) export: Option<(u64, Save)>,
-    /// Closed files' text for the excerpts under errors, read once per build (`diag_gen`), not
-    /// on every frame.
+    /// Closed files' text for the excerpts under errors, read off-thread once per build
+    /// (`diag_gen`), not synchronously on the UI thread (`BUG-163`).
     sources: std::cell::RefCell<(u64, HashMap<String, Option<String>>)>,
+    /// Files already queued for background excerpt reads for the current `diag_gen` (`BUG-163`).
+    sources_pending: std::cell::RefCell<(u64, HashSet<String>)>,
+    /// Newly requested excerpt files waiting to be dispatched to `Workspace::job` (`BUG-163`).
+    sources_missing: std::cell::RefCell<Vec<String>>,
+    /// Cached merged build + texlab diagnostics for the Problems sidebar and PDF pane, keyed by
+    /// `diag_gen` (`BUG-160`).
+    panel_diagnostics: Option<(u64, Vec<Diagnostic>)>,
+    #[cfg(test)]
+    panel_diagnostics_builds: usize,
 }
 
 impl Default for BuildState {
@@ -357,6 +366,11 @@ impl Default for BuildState {
             export_check: None,
             export: None,
             sources: std::cell::RefCell::new((0, HashMap::new())),
+            sources_pending: std::cell::RefCell::new((0, HashSet::new())),
+            sources_missing: std::cell::RefCell::new(Vec::new()),
+            panel_diagnostics: None,
+            #[cfg(test)]
+            panel_diagnostics_builds: 0,
         }
     }
 }
@@ -420,37 +434,118 @@ impl BuildState {
             *f = super::files::remap(f, from, to);
         }
     }
+}
 
-    /// Lines `from..=to` (1-based, inclusive) of `file` as read for the current diagnostic
-    /// generation. Cached per `diag_gen` so closed files aren't re-read on every frame.
-    pub(crate) fn source_excerpt(
-        &self,
-        root: &std::path::Path,
-        file: &str,
-        from: usize,
-        to: usize,
-    ) -> Vec<String> {
+/// Slices 1-based inclusive line range `from..=to` from `text`, stripping trailing `\r`.
+fn slice_excerpt(text: &str, from: usize, to: usize) -> Vec<String> {
+    if from == 0 || to < from {
+        return Vec::new();
+    }
+    let start = from.saturating_sub(1);
+    let count = to.saturating_sub(from).saturating_add(1);
+    text.split('\n')
+        .skip(start)
+        .take(count)
+        .map(|l| l.trim_end_matches('\r').to_owned())
+        .collect()
+}
+
+impl BuildState {
+    /// Lines `from..=to` (1-based, inclusive) of `file` from the per-`diag_gen` cache (`BUG-163`).
+    /// Never performs synchronous disk I/O on the UI thread; on cache miss, queues `file` to be
+    /// read by [`Self::flush_missing_sources`] via `Workspace::job` and returns empty until ready.
+    pub(crate) fn cached_source_excerpt(&self, file: &str, from: usize, to: usize) -> Vec<String> {
         if from == 0 || to < from {
             return Vec::new();
         }
-        // The file as the build read it, not the editor: lines typed since shift the excerpt.
         let mut cache = self.sources.borrow_mut();
         if cache.0 != self.diag_gen {
             *cache = (self.diag_gen, Default::default());
         }
-        let text = cache
-            .1
-            .entry(file.to_owned())
-            .or_insert_with(|| lemmata_env::fs::read_text(root.join(file)).ok());
-        let start = from.saturating_sub(1);
-        let count = to.saturating_sub(from).saturating_add(1);
-        text.as_deref().map_or(Vec::new(), |t| {
-            t.split('\n')
-                .skip(start)
-                .take(count)
-                .map(|l| l.trim_end_matches('\r').to_owned())
-                .collect()
-        })
+        if let Some(text) = cache.1.get(file) {
+            return text
+                .as_deref()
+                .map_or(Vec::new(), |t| slice_excerpt(t, from, to));
+        }
+        let mut pending = self.sources_pending.borrow_mut();
+        if pending.0 != self.diag_gen {
+            *pending = (self.diag_gen, HashSet::new());
+            self.sources_missing.borrow_mut().clear();
+        }
+        if pending.1.insert(file.to_owned()) {
+            self.sources_missing.borrow_mut().push(file.to_owned());
+        }
+        Vec::new()
+    }
+
+    /// Dispatches any newly requested excerpt files to a background `Workspace::job` (`BUG-163`).
+    pub(crate) fn flush_missing_sources(&self, backend: &Backend, root: &std::path::Path) {
+        let files: Vec<String> = {
+            let mut missing = self.sources_missing.borrow_mut();
+            if missing.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *missing)
+        };
+        let diag_gen = self.diag_gen;
+        let root = root.to_owned();
+        Workspace::job(
+            backend,
+            move |_| {
+                files
+                    .into_iter()
+                    .map(|f| {
+                        let text = lemmata_env::fs::read_text(root.join(&f)).ok();
+                        (f, text)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |ws, _, loaded| {
+                if ws.build.diag_gen != diag_gen {
+                    return;
+                }
+                let mut cache = ws.build.sources.borrow_mut();
+                if cache.0 != diag_gen {
+                    *cache = (diag_gen, HashMap::new());
+                }
+                for (f, text) in loaded {
+                    cache.1.insert(f, text);
+                }
+            },
+        );
+    }
+
+    /// Pre-loads source files for the top build error cards off-thread so excerpts are ready
+    /// without blocking the UI thread when Problems is displayed (`BUG-163`).
+    fn prefetch_diagnostic_sources(&self, backend: &Backend, root: &std::path::Path) {
+        {
+            let mut pending = self.sources_pending.borrow_mut();
+            if pending.0 != self.diag_gen {
+                *pending = (self.diag_gen, HashSet::new());
+                self.sources_missing.borrow_mut().clear();
+            }
+            let mut missing = self.sources_missing.borrow_mut();
+            for d in self
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .take(12)
+            {
+                if let Some(f) = d.file.as_deref().map(|f| f.strip_prefix("./").unwrap_or(f))
+                    && pending.1.insert(f.to_owned())
+                {
+                    missing.push(f.to_owned());
+                }
+            }
+        }
+        self.flush_missing_sources(backend, root);
+    }
+
+    fn panel_diagnostics_slice(&self) -> &[Diagnostic] {
+        self.panel_diagnostics
+            .as_ref()
+            .filter(|(g, _)| *g == self.diag_gen)
+            .map_or(&[], |(_, v)| v.as_slice())
     }
 
     /// Builds the `pane::Build` view shared by `problems_sidebar` and `pdf_pane`, always keying
@@ -545,9 +640,41 @@ impl Workspace {
         list
     }
 
-    /// Build diagnostics combined with non-masked live texlab diagnostics for the Problems panel.
-    fn all_panel_diagnostics(&self) -> Vec<Diagnostic> {
+    /// Build diagnostics combined with non-masked live texlab diagnostics for the Problems panel,
+    /// cached on `BuildState` keyed by `diag_gen` so per-frame redraws do zero cloning/merging
+    /// (`BUG-160`).
+    fn ensure_panel_diagnostics(&mut self) {
+        if self
+            .build
+            .panel_diagnostics
+            .as_ref()
+            .is_some_and(|(g, _)| *g == self.build.diag_gen)
+        {
+            return;
+        }
+        let sev_rank = |s: Severity| match s {
+            Severity::Error => 0u8,
+            Severity::Warning => 1,
+            Severity::Info => 2,
+        };
         let mut out = self.build.diagnostics.clone();
+        // Index build diagnostics by `(normalized_file, line)` once in O(N) instead of O(N*M).
+        let mut build_by_loc: HashMap<(&str, u32), (u8, Vec<&str>)> = HashMap::new();
+        let mut seen: HashSet<(String, u32, u8, String)> = HashSet::with_capacity(out.len());
+        for b in &self.build.diagnostics {
+            if let (Some(f), Some(line)) = (
+                b.file.as_deref().map(|f| f.strip_prefix("./").unwrap_or(f)),
+                b.line,
+            ) {
+                let rank = sev_rank(b.severity);
+                let entry = build_by_loc
+                    .entry((f, line))
+                    .or_insert_with(|| (rank, Vec::new()));
+                entry.0 = entry.0.min(rank);
+                entry.1.push(b.message.as_str());
+                seen.insert((f.to_owned(), line, rank, b.message.clone()));
+            }
+        }
         let mut lsp_paths: Vec<&String> = self.lsp.diagnostics.keys().collect();
         lsp_paths.sort();
         for path in lsp_paths {
@@ -560,17 +687,14 @@ impl Workspace {
                     crate::lsp::Severity::Warning => Severity::Warning,
                     crate::lsp::Severity::Info => Severity::Info,
                 };
-                let sev_rank = |s: Severity| match s {
-                    Severity::Error => 0u8,
-                    Severity::Warning => 1,
-                    Severity::Info => 2,
-                };
-                let masked = self.build.diagnostics.iter().any(|b| {
-                    b.file.as_deref().map(|f| f.strip_prefix("./").unwrap_or(f))
-                        == Some(path.as_str())
-                        && b.line == Some(d.line as u32)
-                        && (sev_rank(b.severity) <= sev_rank(sev) || b.message == d.message)
-                });
+                let rank = sev_rank(sev);
+                let line = d.line as u32;
+                let masked =
+                    build_by_loc
+                        .get(&(path.as_str(), line))
+                        .is_some_and(|(worst, msgs)| {
+                            *worst <= rank || msgs.iter().any(|&m| m == d.message)
+                        });
                 if !masked {
                     let msg = if let (Some(a), Some(b), Some(ed)) =
                         (d.start_col, d.end_col, self.editors.get(path))
@@ -595,22 +719,12 @@ impl Workspace {
                     } else {
                         d.message.clone()
                     };
-                    let dup = out.iter().any(|existing| {
-                        existing
-                            .file
-                            .as_deref()
-                            .map(|f| f.strip_prefix("./").unwrap_or(f))
-                            == Some(path.as_str())
-                            && existing.line == Some(d.line as u32)
-                            && existing.severity == sev
-                            && existing.message == msg
-                    });
-                    if !dup {
+                    if seen.insert((path.clone(), line, rank, msg.clone())) {
                         out.push(Diagnostic {
                             severity: sev,
                             kind: Kind::Other,
                             file: Some(path.clone()),
-                            line: Some(d.line as u32),
+                            line: Some(line),
                             message: msg,
                             hint: Some("Live check (texlab)".into()),
                             fix: None,
@@ -620,7 +734,17 @@ impl Workspace {
                 }
             }
         }
-        out
+        self.build.panel_diagnostics = Some((self.build.diag_gen, out));
+        #[cfg(test)]
+        {
+            self.build.panel_diagnostics_builds += 1;
+        }
+    }
+
+    #[cfg(test)]
+    fn all_panel_diagnostics(&mut self) -> &[Diagnostic] {
+        self.ensure_panel_diagnostics();
+        self.build.panel_diagnostics_slice()
     }
 
     pub fn next_build_problem(&mut self, backend: &Backend, direction: i8) {
@@ -962,12 +1086,13 @@ impl Workspace {
         backend: &Backend,
         settings: &mut Settings,
     ) -> bool {
-        let combined_diags = self.all_panel_diagnostics();
-        let root = &self.info.root;
+        self.ensure_panel_diagnostics();
         let build = &self.build;
-        let source = |f: &str, from: usize, to: usize| build.source_excerpt(root, f, from, to);
-        let b = build.pane_build(&combined_diags, true, &source);
+        let combined_diags = build.panel_diagnostics_slice();
+        let source = |f: &str, from: usize, to: usize| build.cached_source_excerpt(f, from, to);
+        let b = build.pane_build(combined_diags, true, &source);
         let actions = self.pane.problems.show_sidebar(ui, p, &b);
+        self.build.flush_missing_sources(backend, &self.info.root);
         self.handle_pane_actions(ui.ctx(), actions, backend, settings)
     }
 
@@ -981,17 +1106,18 @@ impl Workspace {
     ) -> bool {
         self.pane.view.dark = settings.pdf_dark && p.dark;
         self.pane.view.layout = crate::pdf::view::Layout::from_setting(&settings.pdf_layout);
-        let combined_diags = self.all_panel_diagnostics();
+        self.ensure_panel_diagnostics();
         let problems_open = settings.sidebar_open
             && !self.focus_mode
             && self.side_panel == super::panels::SidePanel::Problems;
-        let root = &self.info.root;
         let build = &self.build;
-        let source = |f: &str, from: usize, to: usize| build.source_excerpt(root, f, from, to);
-        let b = build.pane_build(&combined_diags, problems_open, &source);
+        let combined_diags = build.panel_diagnostics_slice();
+        let source = |f: &str, from: usize, to: usize| build.cached_source_excerpt(f, from, to);
+        let b = build.pane_build(combined_diags, problems_open, &source);
         self.pane.allow_shortcuts =
             !self.modal_open() && !self.app_modal_open && self.menu.is_none();
         let actions = self.pane.show(ui, p, &b);
+        self.build.flush_missing_sources(backend, &self.info.root);
         self.handle_pane_actions(ui.ctx(), actions, backend, settings)
     }
 
@@ -1057,7 +1183,7 @@ impl Workspace {
                 PaneAction::OpenExternally => {
                     self.spawn(backend, |shell| Msg::Done(shell.open_pdf_externally()));
                 }
-                PaneAction::Present => self.present(ctx),
+                PaneAction::Present => self.present_with(ctx, backend),
                 PaneAction::Layout(l) => {
                     settings.pdf_layout = l.into();
                     settings_changed = true;
@@ -1155,6 +1281,8 @@ impl Workspace {
                     Ok(o) => {
                         self.build.diagnostics = o.diagnostics.clone();
                         self.build.diag_gen += 1;
+                        self.build
+                            .prefetch_diagnostic_sources(backend, &self.info.root);
                         self.build.finished_at = Some(std::time::SystemTime::now());
                         let prev_freshness = self.build.pdf_freshness;
                         self.build.pdf_freshness = o.pdf_freshness;
@@ -1305,22 +1433,24 @@ impl Workspace {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let payload = self.pending_annotated_export.take().or_else(|| {
-                    let bytes = self.pane.view.shown_bytes()?;
-                    let store = crate::pdf::present::PresenterStore::load(
-                        std::path::Path::new(&self.info.root),
-                    );
-                    Some((bytes, store))
-                });
-                let Some((bytes, store)) = payload else {
-                    self.notice("There is no PDF to export.", Tone::Error);
-                    return None;
+                let (bytes, preloaded_store) = match self.pending_annotated_export.take() {
+                    Some((bytes, store)) => (bytes, Some(store)),
+                    None => {
+                        let Some(bytes) = self.pane.view.shown_bytes() else {
+                            self.notice("There is no PDF to export.", Tone::Error);
+                            return None;
+                        };
+                        (bytes, None)
+                    }
                 };
                 if let Some(pres) = &mut self.presentation {
                     pres.set_status("Exporting annotated PDF…");
                 }
                 let what = Save::AnnotatedPdf { include_notes };
+                let root = self.info.root.clone();
                 self.spawn(backend, move |_shell| {
+                    let store = preloaded_store
+                        .unwrap_or_else(|| crate::pdf::present::PresenterStore::load(&root));
                     let res = crate::pdf::present::export_annotated_pdf(
                         &bytes,
                         &store.annotations,
@@ -1647,33 +1777,27 @@ mod tests {
     #[test]
     fn source_excerpt_handles_zero_inverted_and_huge_bounds_without_panicking() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("main.tex"), "one\r\ntwo\nthree\r\nfour").unwrap();
-        let mut b = BuildState {
-            diag_gen: 1,
-            ..Default::default()
-        };
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("chap.tex"), "one\r\ntwo\nthree\r\nfour").unwrap();
+
+        // Direct pure slicing checks.
+        let raw = "one\r\ntwo\nthree\r\nfour";
+        assert_eq!(slice_excerpt(raw, 0, 0), Vec::<String>::new());
+        assert_eq!(slice_excerpt(raw, 0, 3), Vec::<String>::new());
+        assert_eq!(slice_excerpt(raw, 4, 2), Vec::<String>::new());
+        assert_eq!(slice_excerpt(raw, 1, 1), vec!["one".to_owned()]);
         assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 0, 0),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 0, 3),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 4, 2),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 1, 1),
-            vec!["one".to_owned()]
-        );
-        assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 2, 3),
+            slice_excerpt(raw, 2, 3),
             vec!["two".to_owned(), "three".to_owned()]
         );
         assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 1, usize::MAX),
+            slice_excerpt(raw, 1, usize::MAX),
             vec![
                 "one".to_owned(),
                 "two".to_owned(),
@@ -1682,25 +1806,197 @@ mod tests {
             ]
         );
         assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", usize::MAX, usize::MAX),
+            slice_excerpt(raw, usize::MAX, usize::MAX),
+            Vec::<String>::new()
+        );
+
+        // Off-thread excerpt caching via `Workspace::job` (`BUG-163`).
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = Settings::default();
+        ws.build.diag_gen = 1;
+
+        // Cache miss returns empty without blocking UI thread, then queues background load.
+        assert_eq!(
+            ws.build.cached_source_excerpt("chap.tex", 1, 1),
             Vec::<String>::new()
         );
         assert_eq!(
-            b.source_excerpt(tmp.path(), "missing.tex", 1, 3),
+            ws.build.cached_source_excerpt("missing.tex", 1, 3),
             Vec::<String>::new()
         );
+        ws.build.flush_missing_sources(&backend, &ws.info.root);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.build.cached_source_excerpt("chap.tex", 1, 1).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out loading source excerpt"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            ws.build.cached_source_excerpt("chap.tex", 2, 3),
+            vec!["two".to_owned(), "three".to_owned()]
+        );
+        assert_eq!(
+            ws.build.cached_source_excerpt("missing.tex", 1, 3),
+            Vec::<String>::new()
+        );
+
         // Updating the file refreshes the excerpt once `diag_gen` advances.
-        std::fs::write(tmp.path().join("main.tex"), "updated\nline").unwrap();
+        std::fs::write(proj.join("chap.tex"), "updated\nline").unwrap();
         assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 1, 1),
+            ws.build.cached_source_excerpt("chap.tex", 1, 1),
             vec!["one".to_owned()],
             "cached within the same diag_gen"
         );
-        b.diag_gen = 2;
+        ws.build.diag_gen = 2;
         assert_eq!(
-            b.source_excerpt(tmp.path(), "main.tex", 1, 1),
+            ws.build.cached_source_excerpt("chap.tex", 1, 1),
+            Vec::<String>::new()
+        );
+        ws.build.flush_missing_sources(&backend, &ws.info.root);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.build.cached_source_excerpt("chap.tex", 1, 1).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out refreshing source excerpt"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            ws.build.cached_source_excerpt("chap.tex", 1, 1),
             vec!["updated".to_owned()]
         );
+    }
+
+    #[test]
+    fn all_panel_diagnostics_caches_by_diag_gen_and_merges_lsp_without_duplicates() {
+        // BUG-160: merged diagnostics are cached on `BuildState` keyed by `diag_gen`, avoiding
+        // per-frame cloning and nested scans across `problems_sidebar` and `pdf_pane`.
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\badcmd\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        ws.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new(
+                "\\documentclass{article}\n\\begin{document}\n\\badcmd\n\\end{document}\n",
+                true,
+            ),
+        );
+        ws.build.diagnostics = vec![
+            Diagnostic {
+                severity: Severity::Error,
+                kind: Kind::Other,
+                file: Some("./main.tex".into()),
+                line: Some(2),
+                message: "Build error".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+            Diagnostic {
+                severity: Severity::Warning,
+                kind: Kind::Other,
+                file: Some("main.tex".into()),
+                line: Some(3),
+                message: "Build warning".into(),
+                hint: None,
+                fix: None,
+                secondary: false,
+            },
+        ];
+        ws.lsp.diagnostics.insert(
+            "main.tex".into(),
+            vec![
+                // Masked by build Error on line 2.
+                crate::lsp::Diagnostic {
+                    line: 2,
+                    start_col: None,
+                    end_col: None,
+                    severity: crate::lsp::Severity::Warning,
+                    message: "LSP warning masked".into(),
+                },
+                // NOT masked: LSP Error outranks build Warning on line 3.
+                crate::lsp::Diagnostic {
+                    line: 3,
+                    start_col: Some(0),
+                    end_col: Some(7),
+                    severity: crate::lsp::Severity::Error,
+                    message: "Undefined control sequence".into(),
+                },
+                // Duplicate of the previous LSP Error on line 3.
+                crate::lsp::Diagnostic {
+                    line: 3,
+                    start_col: Some(0),
+                    end_col: Some(7),
+                    severity: crate::lsp::Severity::Error,
+                    message: "Undefined control sequence".into(),
+                },
+            ],
+        );
+        ws.build.diag_gen = 1;
+
+        let first_len = {
+            let merged = ws.all_panel_diagnostics();
+            assert_eq!(merged.len(), 3, "2 build + 1 unique unmasked LSP error");
+            assert_eq!(merged[2].message, "Undefined control sequence (\\badcmd)");
+            merged.len()
+        };
+        assert_eq!(ws.build.panel_diagnostics_builds, 1);
+
+        // 10 repeated frames at the same `diag_gen`: zero rebuilds!
+        for _ in 0..10 {
+            assert_eq!(ws.all_panel_diagnostics().len(), first_len);
+        }
+        assert_eq!(
+            ws.build.panel_diagnostics_builds, 1,
+            "BUG-160: repeated calls within the same diag_gen must hit cache"
+        );
+
+        // Bumping `diag_gen` invalidates and rebuilds once.
+        ws.lsp.diagnostics.clear();
+        ws.build.diag_gen = 2;
+        assert_eq!(ws.all_panel_diagnostics().len(), 2);
+        assert_eq!(ws.build.panel_diagnostics_builds, 2);
     }
 
     #[test]

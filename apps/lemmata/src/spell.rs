@@ -1,25 +1,5 @@
-//! Spell checking. The checking itself is lemmata-spell's; this side knows the languages.
+//! Spell checking. The checking itself is lemmata-spell's; this side re-exports its single
+//! source-of-truth language registry (`WR-8`, `BUG-117`).
 
-/// Languages with a dictionary, bundled or downloaded on demand (lemmata-spell's manifest), in
-/// the order the Svelte app listed them.
-pub const LANGUAGES: [(&str, &str); 19] = [
-    ("en", "English (US)"),
-    ("en-GB", "English (UK)"),
-    ("de", "Deutsch"),
-    ("de-CH", "Deutsch (Schweiz)"),
-    ("fr", "Français"),
-    ("es", "Español"),
-    ("it", "Italiano"),
-    ("pt-PT", "Português (Portugal)"),
-    ("pt-BR", "Português (Brasil)"),
-    ("nl", "Nederlands"),
-    ("pl", "Polski"),
-    ("sv", "Svenska"),
-    ("da", "Dansk"),
-    ("nb", "Norsk bokmål"),
-    ("cs", "Čeština"),
-    ("ru", "Русский"),
-    ("uk", "Українська"),
-    ("tr", "Türkçe"),
-    ("el", "Ελληνικά"),
-];
+/// Languages with a dictionary, bundled or downloaded on demand (lemmata-spell's registry).
+pub use lemmata_spell::ALL_LANGUAGES as LANGUAGES;

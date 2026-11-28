@@ -15,6 +15,12 @@ pub enum PrefsMsg {
     Dictionaries(Vec<lemmata_spell::Available>),
     Downloaded(String, Result<(), String>),
     Grammar(Result<(), String>),
+    /// Result of loading or removing a word from `<app_data>/personal.dic` via `Shell` (`WR-8`).
+    PersonalWords {
+        op: u64,
+        removed: bool,
+        result: Result<Vec<String>, String>,
+    },
 }
 
 /// The self-updater's answers.

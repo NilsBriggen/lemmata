@@ -559,12 +559,17 @@ fn reference_regex(rel: &str) -> Regex {
     .unwrap()
 }
 
-fn import_regex() -> Regex {
-    Regex::new(r"(\\(?:import|subimport)\*?\s*\{)([^{}]*)(\}\s*\{)([^{}]*)(\})").unwrap()
+fn import_regex() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(\\(?:import|subimport)\*?\s*\{)([^{}]*)(\}\s*\{)([^{}]*)(\})").unwrap()
+    });
+    &RE
 }
 
-fn bib_list_regex() -> Regex {
-    Regex::new(r"(\\bibliography\s*\{)([^{}]*)(\})").unwrap()
+fn bib_list_regex() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(\\bibliography\s*\{)([^{}]*)(\})").unwrap());
+    &RE
 }
 
 fn rewrite_target(item: &str, from: &str, to: &str) -> Option<String> {
@@ -2179,5 +2184,24 @@ mod tests {
         std::fs::remove_file(&lower).unwrap();
         std::fs::write(&lower, "b").unwrap();
         assert!(!is_same_file(&upper, &lower));
+    }
+
+    #[test]
+    fn reference_line_regexes_are_hoisted_in_lazy_lock() {
+        // BUG-125: `import_regex` and `bib_list_regex` are compiled once via `LazyLock`.
+        assert!(std::ptr::eq(import_regex(), import_regex()));
+        assert!(std::ptr::eq(bib_list_regex(), bib_list_regex()));
+        let re = reference_regex("chapters/a.tex");
+        assert!(matches_reference_line(
+            r"\import{chapters/}{a}",
+            &re,
+            "chapters/a.tex"
+        ));
+        let re_bib = reference_regex("refs.bib");
+        assert!(matches_reference_line(
+            r"\bibliography{other, refs}",
+            &re_bib,
+            "refs.bib"
+        ));
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::editor::buffer::Doc;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 /// Environments whose content is maths.
@@ -13,12 +13,16 @@ pub const MATH_ENVS: &[&str] = &[
     "equation*",
     "align",
     "align*",
+    "aligned",
     "alignat",
     "alignat*",
+    "alignedat",
     "gather",
     "gather*",
+    "gathered",
     "multline",
     "multline*",
+    "multlined",
     "flalign",
     "flalign*",
     "eqnarray",
@@ -27,32 +31,49 @@ pub const MATH_ENVS: &[&str] = &[
     "math",
     "split",
     "cases",
+    "cases*",
+    "dcases",
+    "dcases*",
+    "rcases",
+    "rcases*",
+    "drcases",
+    "drcases*",
     "array",
     "matrix",
+    "matrix*",
     "pmatrix",
+    "pmatrix*",
     "bmatrix",
+    "bmatrix*",
     "vmatrix",
+    "vmatrix*",
     "Vmatrix",
+    "Vmatrix*",
     "Bmatrix",
+    "Bmatrix*",
     "smallmatrix",
+    "smallmatrix*",
 ];
 
 /// Commands whose braced argument is ordinary text even inside maths.
 static TEXT_COMMANDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\\(?:text|textrm|textbf|textit|textsf|texttt|mbox|intertext|label|ref|eqref|cref|cite)\b").unwrap()
+    Regex::new(
+        r"^\\(?:text|textrm|textbf|textit|textsf|texttt|textnormal|textup|textsl|textsc|mbox|hbox|intertext|shortintertext|label|ref|eqref|cref|Cref|cite|tag)\b",
+    )
+    .unwrap()
 });
 static BEGIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\\begin\{([A-Za-z]+\*?)\}").unwrap());
 static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\\end\{([A-Za-z]+\*?)\}").unwrap());
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Inline,
     Display,
     Env,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     pub kind: Kind,
     /// How it was opened: `$`, `$$`, `\(`, `\[` or `begin`.
@@ -65,6 +86,15 @@ pub struct Context {
 }
 
 const MAX_LINES: usize = 120;
+
+/// BFS depth cap for selective transitive macro preludes (`WR-1`).
+pub const MAX_MACRO_DEPTH: usize = 8;
+/// Maximum macros included in a single formula's prelude (`WR-1`).
+pub const MAX_PRELUDE_MACROS: usize = 64;
+/// Maximum pre-expansion passes for default-arg and paired-delimiter macros (`WR-1`).
+pub const MAX_EXPAND_ROUNDS: usize = 8;
+/// Maximum output byte length during macro pre-expansion (`WR-1`).
+pub const MAX_EXPAND_BYTES: usize = 16 * 1024;
 
 /// The line with everything from an unescaped % on blanked out (offsets kept).
 fn without_comment(line: &[char]) -> Vec<char> {
@@ -85,6 +115,7 @@ fn without_comment(line: &[char]) -> Vec<char> {
 }
 
 pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
+    let pos = pos.min(d.len());
     let n = d.line_of(pos);
     let line: Vec<char> = d.line(n).chars().collect();
     let col = pos - d.line_start(n);
@@ -100,6 +131,7 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
     let base = d.line_start(first);
     let mut src: Vec<char> = Vec::new();
     for k in first..=n {
+        let line_start = d.line_start(k);
         let l: Vec<char> = d.line(k).chars().collect();
         let part = if k == n {
             &l[..col.min(l.len())]
@@ -108,14 +140,26 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
         };
         src.extend(without_comment(part));
         if k < n {
-            src.push('\n');
+            // Preserve the exact line-break length from `d.rope` (`\r\n` is 2 chars, `\n` is 1)
+            // so `base + i` matches `d`'s char offsets on CRLF files (`BUG-035`).
+            let eol_start = line_start + l.len();
+            let eol_end = d.line_start(k + 1);
+            if eol_end > eol_start {
+                src.extend(d.rope.slice(eol_start..eol_end).chars());
+            } else {
+                src.push('\n');
+            }
         }
     }
 
     let mut cur: Option<Context> = None;
-    // Brace depth inside a \text{…} within maths; > 0 means "in text".
+    // Nesting depth for identical math environments (e.g. `\begin{pmatrix}` inside `pmatrix`).
+    let mut env_depth = 0usize;
+    // Brace depth inside a \text{…} / \intertext{…} within maths; > 0 means "in text".
     let mut text_depth = 0usize;
     let mut pending_text = false;
+    // Nested inline math (`$...$` or `\(...\)`) inside `\text{...}` (`WR-2`).
+    let mut inner_ctx: Option<Context> = None;
     let open = |o: &'static str, i: usize, len: usize, env: Option<String>| Context {
         kind: match o {
             "$" | "\\(" => Kind::Inline,
@@ -133,6 +177,17 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
         if c == '\\' {
             let rest: String = src[i..(i + 40).min(src.len())].iter().collect();
             let next = src.get(i + 1).copied();
+            if text_depth > 0 {
+                // Inside `\text{...}`: handle nested `\(...\)` without disturbing outer math.
+                if next == Some('(') && inner_ctx.is_none() {
+                    inner_ctx = Some(open("\\(", i, 2, None));
+                } else if next == Some(')') && inner_ctx.as_ref().is_some_and(|ic| ic.open == "\\(")
+                {
+                    inner_ctx = None;
+                }
+                i += 2;
+                continue;
+            }
             let o = cur.as_ref().map(|c| c.open);
             if next == Some('(') && cur.is_none() {
                 cur = Some(open("\\(", i, 2, None));
@@ -145,19 +200,32 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
             } else {
                 if let Some(b) = BEGIN.captures(&rest)
                     && MATH_ENVS.contains(&&b[1])
-                    && cur.is_none()
                 {
                     let len = b[0].chars().count();
-                    cur = Some(open("begin", i, len, Some(b[1].to_owned())));
-                    i += len;
-                    continue;
+                    if cur.is_none() {
+                        cur = Some(open("begin", i, len, Some(b[1].to_owned())));
+                        env_depth = 0;
+                        i += len;
+                        continue;
+                    } else if cur
+                        .as_ref()
+                        .is_some_and(|c| c.open == "begin" && c.env.as_deref() == Some(&b[1]))
+                    {
+                        env_depth += 1;
+                        i += len;
+                        continue;
+                    }
                 }
                 if let Some(e) = END.captures(&rest)
                     && cur
                         .as_ref()
                         .is_some_and(|c| c.open == "begin" && c.env.as_deref() == Some(&e[1]))
                 {
-                    cur = None;
+                    if env_depth > 0 {
+                        env_depth -= 1;
+                    } else {
+                        cur = None;
+                    }
                     i += e[0].chars().count();
                     continue;
                 }
@@ -169,6 +237,7 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
                     continue;
                 }
             }
+            pending_text = false;
             i += 2; // also skips \$, \%, \\ and friends
             continue;
         }
@@ -181,10 +250,27 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
             }
         } else if cur.is_some() && c == '}' && text_depth > 0 {
             text_depth -= 1;
-        } else if c != ' ' && c != '[' && pending_text {
-            pending_text = false; // an optional argument may sit between, anything else cancels
+            if text_depth == 0 {
+                inner_ctx = None;
+            }
+        } else if !c.is_ascii_whitespace() && c != '[' && c != '*' && pending_text {
+            pending_text = false; // an optional argument or `*` may sit between, anything else cancels
         }
         if c == '$' {
+            if text_depth > 0 {
+                // Inside `\text{...}`: `$` toggles nested inline math without closing outer math.
+                if src.get(i + 1) == Some(&'$') {
+                    i += 2;
+                    continue;
+                }
+                match inner_ctx.as_ref().map(|ic| ic.open) {
+                    Some("$") => inner_ctx = None,
+                    None => inner_ctx = Some(open("$", i, 1, None)),
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
             if src.get(i + 1) == Some(&'$') {
                 match cur.as_ref().map(|c| c.open) {
                     Some("$$") => cur = None,
@@ -202,15 +288,29 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
         }
         i += 1;
     }
-    cur.filter(|_| text_depth == 0)
+    if text_depth == 0 { cur } else { inner_ctx }
 }
 
 pub fn in_math(d: &Doc, pos: usize) -> bool {
     context_at(d, pos).is_some()
 }
 
+/// Counts consecutive `\` characters immediately preceding `pos` on its line.
+fn preceding_backslashes(d: &Doc, pos: usize) -> usize {
+    let at = d.line_of(pos);
+    let start = d.line_start(at);
+    let mut p = pos;
+    let mut count = 0;
+    while p > start && d.rope.char(p - 1) == '\\' {
+        count += 1;
+        p -= 1;
+    }
+    count
+}
+
 /// Where the maths that `ctx` opened ends: the start and end of its closing delimiter.
 pub fn closing_of(d: &Doc, ctx: &Context, pos: usize) -> Option<(usize, usize)> {
+    let pos = pos.min(d.len());
     let closer: Vec<char> = match ctx.open {
         "$" => "$".into(),
         "$$" => "$$".into(),
@@ -220,6 +320,11 @@ pub fn closing_of(d: &Doc, ctx: &Context, pos: usize) -> Option<(usize, usize)> 
     }
     .chars()
     .collect();
+    let opener: Option<Vec<char>> = (ctx.open == "begin").then(|| {
+        format!("\\begin{{{}}}", ctx.env.clone().unwrap_or_default())
+            .chars()
+            .collect()
+    });
     let at = d.line_of(pos);
     let mut last = at;
     while last + 1 < d.line_count() && last - at < MAX_LINES && !d.line(last + 1).trim().is_empty()
@@ -227,17 +332,88 @@ pub fn closing_of(d: &Doc, ctx: &Context, pos: usize) -> Option<(usize, usize)> 
         last += 1;
     }
     let tail: Vec<char> = d.slice(pos, d.line_end(last)).chars().collect();
-    let mut i = 0;
-    while i < tail.len() {
-        if tail[i..].starts_with(&closer) && !(closer == ['$'] && tail.get(i + 1) == Some(&'$')) {
-            return Some((pos + i, pos + i + closer.len()));
+    let bs = preceding_backslashes(d, pos);
+    // If the caret splits the closing delimiter itself (e.g. `\(x \|)` or `$$x $|$`), return that
+    // closer directly instead of skipping past it into unrelated following math.
+    if closer.first() == Some(&'\\') && bs % 2 == 1 && pos > ctx.content_from {
+        let rest = &closer[1..];
+        if tail.starts_with(rest) {
+            return Some((pos - 1, pos - 1 + closer.len()));
         }
-        if tail[i] == '\\' {
-            i += 1; // \$, \% and other escapes
-        } else if tail[i] == '%' {
-            match tail[i..].iter().position(|c| *c == '\n') {
-                Some(nl) => i += nl,
+    } else if closer == ['$', '$']
+        && bs.is_multiple_of(2)
+        && pos > ctx.content_from
+        && d.rope.char(pos - 1) == '$'
+        && preceding_backslashes(d, pos - 1).is_multiple_of(2)
+        && tail.first() == Some(&'$')
+    {
+        return Some((pos - 1, pos + 1));
+    }
+    // If an odd number of backslashes precede `pos`, `tail[0]` is escaped (e.g. `\$` or `\\)`).
+    let mut i = if bs % 2 == 1 { 1 } else { 0 };
+    let track_text = ctx.open != "begin";
+    let mut env_depth = 0usize;
+    let mut text_depth = 0usize;
+    let mut pending_text = false;
+    while i < tail.len() {
+        let c = tail[i];
+        if c == '\\' {
+            if let Some(op) = &opener
+                && tail[i..].starts_with(op)
+            {
+                env_depth += 1;
+                i += op.len();
+                continue;
+            }
+            if (text_depth == 0 || !track_text) && tail[i..].starts_with(&closer) {
+                if env_depth > 0 {
+                    env_depth -= 1;
+                    i += closer.len();
+                    continue;
+                }
+                return Some((pos + i, pos + i + closer.len()));
+            }
+            if track_text && text_depth == 0 {
+                let rest: String = tail[i..(i + 40).min(tail.len())].iter().collect();
+                if let Some(m) = TEXT_COMMANDS.find(&rest) {
+                    pending_text = true;
+                    i += m.as_str().chars().count();
+                    continue;
+                }
+            }
+            pending_text = false;
+            i += 2; // \$, \%, \\ and other escapes
+            continue;
+        }
+        if c == '%' {
+            match tail[i..].iter().position(|ch| *ch == '\n' || *ch == '\r') {
+                Some(nl) => i += nl + 1,
                 None => break,
+            }
+            continue;
+        }
+        if track_text {
+            if c == '{' {
+                if text_depth > 0 {
+                    text_depth += 1;
+                } else if pending_text {
+                    text_depth = 1;
+                    pending_text = false;
+                }
+            } else if c == '}' && text_depth > 0 {
+                text_depth -= 1;
+            } else if !c.is_ascii_whitespace() && c != '[' && c != '*' && pending_text {
+                pending_text = false;
+            }
+        }
+        if c == '$' && text_depth == 0 {
+            if closer == ['$'] && tail.get(i + 1) == Some(&'$') {
+                // Skip `$$` pair so the second `$` isn't mistaken for a single closing `$`.
+                i += 2;
+                continue;
+            }
+            if tail[i..].starts_with(&closer) {
+                return Some((pos + i, pos + i + closer.len()));
             }
         }
         i += 1;
@@ -252,23 +428,39 @@ fn katex_env(env: &str) -> Option<&'static str> {
     Some(match env {
         "align" | "align*" | "flalign" | "flalign*" | "alignat" | "alignat*" | "eqnarray"
         | "eqnarray*" => "aligned",
-        "gather" | "gather*" | "multline" | "multline*" => "gathered",
+        "gather" | "gather*" | "multline" | "multline*" | "multlined" => "gathered",
         _ => return None,
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
     pub from: usize,
     pub to: usize,
     pub tex: String,
+    /// Untrimmed TeX keeping a trailing command at the cursor (such as a user macro `\R` or a
+    /// command still being typed like `\al`). `render_live` tries `raw_tex` first and falls back
+    /// to `tex` inside a single worker job (`WR-2`).
+    pub raw_tex: Option<String>,
     pub display: bool,
 }
 
-/// Drops `%` comments, which the renderer would choke on.
+impl Span {
+    /// Returns `(primary_tex, fallback_tex)` for single-job live rendering (`WR-2`).
+    #[allow(dead_code)]
+    pub fn render_input(&self) -> (&str, Option<&str>) {
+        match &self.raw_tex {
+            Some(raw) => (raw.as_str(), Some(self.tex.as_str())),
+            None => (self.tex.as_str(), None),
+        }
+    }
+}
+
+/// Drops `%` comments (and normalizes CRLF `\r`), which the renderer would choke on.
 pub(super) fn strip_comments(tex: &str) -> String {
     tex.split('\n')
-        .map(|l| {
+        .map(|raw| {
+            let l = raw.trim_end_matches('\r');
             let c: Vec<char> = l.chars().collect();
             let mut i = 0;
             while i < c.len() {
@@ -287,51 +479,481 @@ pub(super) fn strip_comments(tex: &str) -> String {
         .join("\n")
 }
 
-static LABELS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\(label|nonumber|notag)\b(\{[^}]*\})?").unwrap());
-static TYPING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\[A-Za-z]*$").unwrap());
+/// Skips ASCII whitespace starting at byte index `i`.
+fn skip_ws(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Reads a balanced `{...}` group starting at byte index `i`, skipping `\` escapes.
+/// Returns `(inner_content, next_byte_index)`.
+fn braced(s: &str, i: usize) -> Option<(String, usize)> {
+    if !s.get(i..)?.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (k, c) in s[i..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((s[i + 1..i + k].to_owned(), i + k + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reads a balanced `[...]` optional argument starting at byte index `i`, respecting `{...}` brace
+/// nesting and `\` escapes. Returns `(inner_content, next_byte_index)`.
+fn bracketed(s: &str, i: usize) -> Option<(String, usize)> {
+    if !s.get(i..)?.starts_with('[') {
+        return None;
+    }
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut escaped = false;
+    for (k, c) in s[i..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' if brace_depth == 0 => bracket_depth += 1,
+            ']' if brace_depth == 0 => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return Some((s[i + 1..i + k].to_owned(), i + k + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reads a control word (`\[A-Za-z]+`) starting at byte index `i`.
+fn read_control_word(s: &str, i: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(i) != Some(&b'\\') {
+        return None;
+    }
+    let mut end = i + 1;
+    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+        end += 1;
+    }
+    if end == i + 1 {
+        return None;
+    }
+    Some((&s[i..end], end))
+}
+
+/// Strips non-visual math layout/numbering directives with balanced-brace scanning (`WR-2`):
+/// `\label{...}`, `\nonumber`, `\notag`, `\tag*{...}`, `\tag{...}`, `\intertext{...}`,
+/// `\shortintertext{...}`, `\allowdisplaybreaks[...]`, and `\qedhere`.
+pub fn strip_math_directives(tex: &str) -> String {
+    let mut out = String::with_capacity(tex.len());
+    let bytes = tex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((cmd, cmd_end)) = read_control_word(tex, i) {
+                match cmd {
+                    "\\nonumber" | "\\notag" | "\\qedhere" => {
+                        i = cmd_end;
+                        continue;
+                    }
+                    "\\allowdisplaybreaks" => {
+                        let after_ws = skip_ws(tex, cmd_end);
+                        if let Some((_, after_opt)) = bracketed(tex, after_ws) {
+                            i = after_opt;
+                        } else {
+                            i = cmd_end;
+                        }
+                        continue;
+                    }
+                    "\\label" | "\\intertext" | "\\shortintertext" => {
+                        let after_ws = skip_ws(tex, cmd_end);
+                        if let Some((_, after_arg)) = braced(tex, after_ws) {
+                            i = after_arg;
+                            continue;
+                        }
+                    }
+                    "\\tag" => {
+                        let mut p = cmd_end;
+                        if bytes.get(p) == Some(&b'*') {
+                            p += 1;
+                        }
+                        let after_ws = skip_ws(tex, p);
+                        if let Some((_, after_arg)) = braced(tex, after_ws) {
+                            i = after_arg;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                out.push_str(cmd);
+                i = cmd_end;
+                continue;
+            }
+            // Escape sequence (`\\`, `\{`, `\%`, etc.): copy `\` and the next char together so
+            // `\\label` is never mistaken for `\label`.
+            out.push('\\');
+            i += 1;
+            if let Some(ch) = tex[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = tex[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Wraps the second column of each row in a `mathtools` starred `cases*` / `dcases*` / `rcases*` /
+/// `drcases*` body in `\text{...}` so plain text and inline `$...$` render in RaTeX.
+fn wrap_starred_cases_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut rows: Vec<&str> = Vec::new();
+    let mut seps: Vec<&str> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut row_start = 0;
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\\') && brace_depth == 0 && env_depth == 0 {
+                // Row break `\\`, optionally followed by `*` and `[dim]`.
+                let sep_start = i;
+                let mut sep_end = i + 2;
+                if bytes.get(sep_end) == Some(&b'*') {
+                    sep_end += 1;
+                }
+                let after_ws = skip_ws(body, sep_end);
+                if let Some((_, after_opt)) = bracketed(body, after_ws) {
+                    sep_end = after_opt;
+                }
+                rows.push(&body[row_start..sep_start]);
+                seps.push(&body[sep_start..sep_end]);
+                row_start = sep_end;
+                i = sep_end;
+                continue;
+            }
+            if let Some((cmd, cmd_end)) = read_control_word(body, i) {
+                if cmd == "\\begin" {
+                    if let Some((_, after)) = braced(body, skip_ws(body, cmd_end)) {
+                        env_depth += 1;
+                        i = after;
+                        continue;
+                    }
+                } else if cmd == "\\end"
+                    && let Some((_, after)) = braced(body, skip_ws(body, cmd_end))
+                {
+                    env_depth = env_depth.saturating_sub(1);
+                    i = after;
+                    continue;
+                }
+                i = cmd_end;
+                continue;
+            }
+            i += 1;
+            if let Some(ch) = body[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    rows.push(&body[row_start..]);
+
+    for (idx, row) in rows.iter().enumerate() {
+        // Find the first top-level unescaped `&` in this row.
+        let rb = row.as_bytes();
+        let mut j = 0;
+        let mut bd = 0usize;
+        let mut ed = 0usize;
+        let mut amp = None;
+        while j < rb.len() {
+            if rb[j] == b'\\' {
+                if let Some((cmd, cmd_end)) = read_control_word(row, j) {
+                    if cmd == "\\begin" {
+                        if let Some((_, after)) = braced(row, skip_ws(row, cmd_end)) {
+                            ed += 1;
+                            j = after;
+                            continue;
+                        }
+                    } else if cmd == "\\end"
+                        && let Some((_, after)) = braced(row, skip_ws(row, cmd_end))
+                    {
+                        ed = ed.saturating_sub(1);
+                        j = after;
+                        continue;
+                    }
+                    j = cmd_end;
+                    continue;
+                }
+                j += 1;
+                if let Some(ch) = row[j..].chars().next() {
+                    j += ch.len_utf8();
+                }
+                continue;
+            }
+            match rb[j] {
+                b'{' => bd += 1,
+                b'}' => bd = bd.saturating_sub(1),
+                b'&' if bd == 0 && ed == 0 => {
+                    amp = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if let Some(pos) = amp {
+            out.push_str(&row[..=pos]);
+            let col2 = &row[pos + 1..];
+            let trimmed = col2.trim();
+            if trimmed.is_empty() || is_single_text_group(trimmed) {
+                out.push_str(col2);
+            } else {
+                out.push(' ');
+                out.push_str("\\text{");
+                out.push_str(trimmed);
+                out.push('}');
+            }
+        } else {
+            out.push_str(row);
+        }
+        if let Some(sep) = seps.get(idx) {
+            out.push_str(sep);
+        }
+    }
+    out
+}
+
+/// Whether `s` is already wrapped in a single `\text{...}` spanning its entire length.
+fn is_single_text_group(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("\\text") {
+        let ws = skip_ws(rest, 0);
+        if let Some((_, end)) = braced(rest, ws) {
+            return end == rest.len();
+        }
+    }
+    false
+}
+
+/// Finds the byte span `(body_end, end_after)` of the matching `\end{env_name}` starting at `start`.
+fn find_matching_end(s: &str, start: usize, env_name: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((cmd, cmd_end)) = read_control_word(s, i) {
+                if (cmd == "\\begin" || cmd == "\\end")
+                    && let Some((name, after)) = braced(s, skip_ws(s, cmd_end))
+                    && name == env_name
+                {
+                    if cmd == "\\begin" {
+                        depth += 1;
+                    } else {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((i, after));
+                        }
+                    }
+                    i = after;
+                    continue;
+                }
+                i = cmd_end;
+                continue;
+            }
+            i += 1;
+            if let Some(ch) = s[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Translates `mathtools` environments that RaTeX does not natively accept (`dcases*`, `cases*`,
+/// `rcases*`, `drcases*`, `smallmatrix*`, `multlined`), both top-level and nested (`WR-2`).
+/// Note: `dcases`, `rcases`, `drcases`, `pmatrix*`, `bmatrix*`, `Bmatrix*`, `vmatrix*`, `Vmatrix*`
+/// are natively supported by RaTeX and pass through unchanged.
+pub fn normalize_mathtools_envs(tex: &str) -> String {
+    let mut out = String::with_capacity(tex.len());
+    let bytes = tex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((cmd, cmd_end)) = read_control_word(tex, i) {
+                if cmd == "\\begin"
+                    && let Some((env, after_name)) = braced(tex, skip_ws(tex, cmd_end))
+                {
+                    match env.as_str() {
+                        "smallmatrix*" => {
+                            let mut body_start = after_name;
+                            let after_ws = skip_ws(tex, body_start);
+                            if let Some((_, after_opt)) = bracketed(tex, after_ws) {
+                                body_start = after_opt;
+                            }
+                            if let Some((body_end, end_after)) =
+                                find_matching_end(tex, body_start, "smallmatrix*")
+                            {
+                                let inner = normalize_mathtools_envs(&tex[body_start..body_end]);
+                                out.push_str("\\begin{smallmatrix}");
+                                out.push_str(&inner);
+                                out.push_str("\\end{smallmatrix}");
+                                i = end_after;
+                                continue;
+                            }
+                        }
+                        "multlined" => {
+                            // `multlined` accepts up to two optional args: `[pos][width]`.
+                            let mut body_start = after_name;
+                            for _ in 0..2 {
+                                let after_ws = skip_ws(tex, body_start);
+                                if let Some((_, after_opt)) = bracketed(tex, after_ws) {
+                                    body_start = after_opt;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some((body_end, end_after)) =
+                                find_matching_end(tex, body_start, "multlined")
+                            {
+                                let inner = normalize_mathtools_envs(&tex[body_start..body_end]);
+                                out.push_str("\\begin{gathered}");
+                                out.push_str(&inner);
+                                out.push_str("\\end{gathered}");
+                                i = end_after;
+                                continue;
+                            }
+                        }
+                        "cases*" | "dcases*" | "rcases*" | "drcases*" => {
+                            let target = env.trim_end_matches('*');
+                            if let Some((body_end, end_after)) =
+                                find_matching_end(tex, after_name, &env)
+                            {
+                                let inner = normalize_mathtools_envs(&tex[after_name..body_end]);
+                                let wrapped = wrap_starred_cases_body(&inner);
+                                out.push_str("\\begin{");
+                                out.push_str(target);
+                                out.push('}');
+                                out.push_str(&wrapped);
+                                out.push_str("\\end{");
+                                out.push_str(target);
+                                out.push('}');
+                                i = end_after;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(cmd);
+                i = cmd_end;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            if let Some(ch) = tex[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = tex[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 static ALIGNAT_ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\{\d+\}").unwrap());
+
+/// Finds the byte index of an unescaped trailing `\cmd` (or bare trailing `\`) at the end of
+/// `before`. Returns `None` if `before` ends with an even number of backslashes (like `\\`).
+fn trailing_command_start(before: &str) -> Option<usize> {
+    let bytes = before.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_alphabetic() {
+        i -= 1;
+    }
+    if i == 0 || bytes[i - 1] != b'\\' {
+        return None;
+    }
+    // Count consecutive backslashes ending at `i`.
+    let mut bs_start = i - 1;
+    while bs_start > 0 && bytes[bs_start - 1] == b'\\' {
+        bs_start -= 1;
+    }
+    let bs_count = i - bs_start;
+    if bs_count % 2 == 1 { Some(i - 1) } else { None }
+}
 
 /// Whether `before` ends in a whole command the palette knows (`\alpha`), as opposed to one
 /// still being typed (`\al`).
 fn ends_in_known_command(before: &str) -> bool {
-    static KNOWN: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
         super::symbols::symbols()
             .iter()
             .filter_map(|s| s.tex.strip_prefix('\\'))
             .map(|t| t.chars().take_while(char::is_ascii_alphabetic).collect())
             .collect()
     });
-    TYPING
-        .find(before)
-        .is_some_and(|m| KNOWN.contains(&m.as_str()[1..]))
+    trailing_command_start(before).is_some_and(|idx| KNOWN.contains(&before[idx + 1..]))
 }
 
-/// The maths around `pos`, closed or still being typed: inline, `$$`, `\[`, or a maths environment.
-pub fn math_at(d: &Doc, pos: usize) -> Option<Span> {
-    let ctx = context_at(d, pos)?;
-    let closing = closing_of(d, &ctx, pos);
-    // Unclosed while typing: what's there up to the end of the line.
-    let line_end = d.line_end(d.line_of(pos));
-    let content_to = closing.map_or(line_end, |c| c.0);
-    let stop = content_to.max(ctx.content_from);
-    let mut before = d.slice(ctx.content_from, pos.min(stop));
-    let after = d.slice(pos.min(stop), stop);
-    // A command still being typed (\alp|) isn't an error yet: leave it out. One that is whole and
-    // closed over by the maths' end (`$x = \alpha|$`) stays.
-    if !after.starts_with(|c: char| c.is_ascii_alphabetic())
-        && (closing.is_none() || !ends_in_known_command(&before))
-    {
-        before = TYPING.replace(&before, "").into_owned();
-    }
-    let mut tex = strip_comments(&(before + &after));
+/// Applies comment stripping, directive stripping, environment wrapping, and `mathtools` mapping.
+fn finalize_math(raw: &str, ctx: &Context) -> String {
+    let mut tex = strip_math_directives(&strip_comments(raw));
     if ctx.open == "begin"
         && let Some(env) = &ctx.env
     {
-        tex = LABELS.replace_all(&tex, "").into_owned();
         // `\begin{alignat}{2}`: the column count isn't maths.
         if env.starts_with("alignat") {
             tex = ALIGNAT_ARG.replace(&tex, "").into_owned();
+        }
+        if env == "multlined" {
+            // Strip optional `[pos][width]` before wrapping in `gathered`.
+            let mut start = 0;
+            for _ in 0..2 {
+                let after_ws = skip_ws(&tex, start);
+                if let Some((_, after_opt)) = bracketed(&tex, after_ws) {
+                    start = after_opt;
+                } else {
+                    break;
+                }
+            }
+            tex = tex[start..].to_owned();
         }
         if let Some(w) = katex_env(env) {
             tex = format!("\\begin{{{w}}}{tex}\\end{{{w}}}");
@@ -339,89 +961,760 @@ pub fn math_at(d: &Doc, pos: usize) -> Option<Span> {
             tex = format!("\\begin{{{env}}}{tex}\\end{{{env}}}");
         }
     }
+    normalize_mathtools_envs(&tex)
+}
+
+/// The maths around `pos`, closed or still being typed: inline, `$$`, `\[`, or a maths environment.
+pub fn math_at(d: &Doc, pos: usize) -> Option<Span> {
+    let pos = pos.min(d.len());
+    let ctx = context_at(d, pos)?;
+    let closing = closing_of(d, &ctx, pos);
+    // Unclosed while typing: what's there up to the end of the line.
+    let line_end = d.line_end(d.line_of(pos));
+    let content_to = closing.map_or(line_end, |c| c.0);
+    let stop = content_to.max(ctx.content_from);
+    let before = d.slice(ctx.content_from, pos.min(stop));
+    let after = d.slice(pos.min(stop), stop);
+    let raw_final = finalize_math(&(before.clone() + &after), &ctx);
+    // A command still being typed (`\al|`) shouldn't flash an error, yet a user macro (`\R|`)
+    // shouldn't be stripped either (`WR-2`): keep the trimmed version in `tex` and the untrimmed
+    // version in `raw_tex` so `render_live` tries `raw_tex` first and falls back to `tex` inside
+    // a single worker job.
+    let (tex, raw_tex) = if !after.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (closing.is_none() || !ends_in_known_command(&before))
+        && let Some(cmd_start) = trailing_command_start(&before)
+    {
+        let trimmed = finalize_math(&format!("{}{after}", &before[..cmd_start]), &ctx);
+        let raw_opt = (raw_final != trimmed).then_some(raw_final);
+        (trimmed, raw_opt)
+    } else {
+        (raw_final, None)
+    };
     Some(Span {
         from: ctx.from,
         to: closing.map_or(content_to, |c| c.1),
         tex,
+        raw_tex,
         display: ctx.kind != Kind::Inline,
     })
 }
 
-static MACRO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\(?:re)?newcommand\*?\s*\{?(\\[A-Za-z]+)\}?\s*(?:\[(\d)\])?(?:\[[^\]]*\])?\s*|\\DeclareMathOperator(\*?)\s*\{(\\[A-Za-z]+)\}\s*").unwrap()
+/// Probes immediately after an opening math delimiter starting at `pos` (`$`, `$$`, `\(`, `\[`).
+fn probe_open_delimiter(d: &Doc, pos: usize) -> Option<Span> {
+    let len = d.len();
+    if pos >= len {
+        return None;
+    }
+    let ch = d.rope.char(pos);
+    let next = (pos + 1 < len).then(|| d.rope.char(pos + 1));
+    let delta = match (ch, next) {
+        ('$', Some('$')) => Some(2),
+        ('$', _) => Some(1),
+        ('\\', Some('(' | '[')) => Some(2),
+        _ => None,
+    }?;
+    if pos + delta <= len
+        && let Some(span) = math_at(d, pos + delta)
+        && span.from == pos
+    {
+        return Some(span);
+    }
+    None
+}
+
+/// Probes immediately before a closing math delimiter ending at `pos` (`$`, `$$`, `\)`, `\]`).
+fn probe_close_delimiter(d: &Doc, pos: usize) -> Option<Span> {
+    if pos == 0 {
+        return None;
+    }
+    let prev = d.rope.char(pos - 1);
+    let prev2 = (pos >= 2).then(|| d.rope.char(pos - 2));
+    let delta = match (prev2, prev) {
+        (Some('$'), '$') => Some(2),
+        (_, '$') => Some(1),
+        (Some('\\'), ')' | ']') => Some(2),
+        _ => None,
+    }?;
+    if pos >= delta
+        && let Some(span) = math_at(d, pos - delta)
+        && span.to == pos
+    {
+        return Some(span);
+    }
+    None
+}
+
+/// Math span for live preview given a selection `[from, to]` (`WR-3`):
+/// - Keeps preview active when a non-empty selection stays inside a single formula (including
+///   when selecting the whole formula with its delimiters).
+/// - For an empty caret sitting immediately adjacent to a math delimiter (`|$x$`, `$x$|`,
+///   `|$$x$$`, `$$x$$|`, `|\(x\)`, `\(x\)|`, `|\[x\]`, `\[x\]|`), probes inside strictly for
+///   preview without changing `in_math` / `context_at` completion behavior.
+#[allow(dead_code)]
+pub fn preview_math_at(d: &Doc, from: usize, to: usize) -> Option<Span> {
+    let len = d.len();
+    let (from, to) = if from <= to {
+        (from.min(len), to.min(len))
+    } else {
+        (to.min(len), from.min(len))
+    };
+    if from < to {
+        let s1 = math_at(d, from).or_else(|| probe_open_delimiter(d, from))?;
+        if to <= s1.to {
+            let probe = if to == s1.to { to - 1 } else { to };
+            if let Some(s2) = math_at(d, probe)
+                && s1.from == s2.from
+                && s1.display == s2.display
+            {
+                return Some(s1);
+            }
+        }
+        return None;
+    }
+    let pos = from;
+    math_at(d, pos)
+        .or_else(|| probe_open_delimiter(d, pos))
+        .or_else(|| probe_close_delimiter(d, pos))
+}
+
+/// Extracts the preamble of a `.tex` document (everything before an uncommented `\begin{document}`).
+#[allow(dead_code)]
+pub fn preamble_of(src: &str) -> Option<&str> {
+    let mut offset = 0usize;
+    for line in src.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if let Some((cmd, cmd_end)) = read_control_word(body, i) {
+                    if cmd == "\\begin"
+                        && let Some((env, _)) = braced(body, skip_ws(body, cmd_end))
+                        && env == "document"
+                    {
+                        return Some(&src[..offset + i]);
+                    }
+                    i = cmd_end;
+                    continue;
+                }
+                i += 1;
+                if let Some(ch) = body[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if bytes[i] == b'%' {
+                break;
+            }
+            i += 1;
+        }
+        offset += line.len();
+    }
+    None
+}
+
+static MACRO_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\\(?:(new|renew|provide)command\b\*?|DeclareMathOperator\b(\*?)|DeclarePairedDelimiter\b(\*?))",
+    )
+    .unwrap()
 });
 
-/// A preamble macro definition with its declared arity and expansion body.
+/// A preamble macro definition with its declared arity, optional default first argument,
+/// expansion body, and optional `\DeclarePairedDelimiter` delimiter pair (`WR-1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Macro {
     pub arity: usize,
+    pub default_arg: Option<String>,
     pub body: String,
+    /// Present for `\DeclarePairedDelimiter{cmd}{left}{right}` so `\cmd*{x}` expands with
+    /// `\left`/`\right` and `\cmd[\big]{x}` expands with `\bigl`/`\bigr`.
+    pub paired: Option<(String, String)>,
 }
 
-/// `\newcommand`, `\renewcommand` and `\DeclareMathOperator` from the preamble, with arity.
+/// Infers macro arity from parameter references `#1`..`#9` in `body`, ignoring escaped `\#` and
+/// doubled `##` (`WR-1`).
+pub fn infer_arity(body: &str) -> usize {
+    let mut max_param = 0usize;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // Skip the escaped character (`\#`, `\\`, etc.).
+                let _ = chars.next();
+            }
+            '#' => match chars.peek().copied() {
+                Some('#') => {
+                    chars.next();
+                }
+                Some(d @ '1'..='9') => {
+                    chars.next();
+                    max_param = max_param.max((d as u8 - b'0') as usize);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    max_param
+}
+
+/// Reads a macro command name (either `{\foo}` or bare `\foo`) starting at byte index `i`.
+fn read_macro_name(s: &str, i: usize) -> Option<(String, usize)> {
+    let i = skip_ws(s, i);
+    if let Some((inner, next)) = braced(s, i) {
+        let t = inner.trim();
+        let (cmd, end) = read_control_word(t, 0)?;
+        if end == t.len() {
+            return Some((cmd.to_owned(), next));
+        }
+        return None;
+    }
+    let (cmd, end) = read_control_word(s, i)?;
+    Some((cmd.to_owned(), end))
+}
+
+/// `\newcommand`, `\renewcommand`, `\providecommand`, `\DeclareMathOperator`, and
+/// `\DeclarePairedDelimiter` from the preamble, with arity and optional default arguments (`WR-1`).
 pub fn collect_macro_defs(preamble: &str) -> BTreeMap<String, Macro> {
     // A commented-out definition isn't one.
     let preamble = &strip_comments(preamble);
-    let mut out = BTreeMap::new();
-    let braced = |s: &str, i: usize| -> Option<(String, usize)> {
-        if !s[i..].starts_with('{') {
-            return None;
-        }
-        let mut depth = 0usize;
-        let mut escaped = false;
-        for (k, c) in s[i..].char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match c {
-                '\\' => escaped = true,
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((s[i + 1..i + k].to_owned(), i + k + 1));
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    };
+    let mut out: BTreeMap<String, Macro> = BTreeMap::new();
     let mut at = 0;
-    while let Some(m) = MACRO.captures_at(preamble, at) {
-        let end = m.get(0).unwrap().end();
-        let Some((body, next)) = braced(preamble, end) else {
-            at = end.max(at + 1);
+    while let Some(m) = MACRO_HEAD.captures_at(preamble, at) {
+        let whole = m.get(0).unwrap();
+        let head_start = whole.start();
+        let end = whole.end();
+        // Guard against `\\newcommand` (escaped backslash before literal text).
+        let bs_before = preamble.as_bytes()[..head_start]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if bs_before % 2 == 1 {
+            at = end;
             continue;
-        };
-        if let Some(name) = m.get(1) {
-            let inferred = (1..=9)
-                .rev()
-                .find(|k| body.contains(&format!("#{k}")))
-                .unwrap_or(0);
-            let arity = m
-                .get(2)
-                .and_then(|d| d.as_str().parse::<usize>().ok())
-                .unwrap_or(inferred)
-                .max(inferred);
-            out.insert(name.as_str().to_owned(), Macro { arity, body });
-        } else if let Some(name) = m.get(4) {
-            let star = m.get(3).is_some_and(|s| !s.as_str().is_empty());
+        }
+        if let Some(kind) = m.get(1) {
+            // `\newcommand`, `\renewcommand`, `\providecommand`
+            let Some((name, mut pos)) = read_macro_name(preamble, end) else {
+                at = end;
+                continue;
+            };
+            pos = skip_ws(preamble, pos);
+            let mut declared_arity: Option<usize> = None;
+            let mut default_arg: Option<String> = None;
+            if let Some((opt1, next1)) = bracketed(preamble, pos)
+                && let Ok(n) = opt1.trim().parse::<usize>()
+                && n <= 9
+            {
+                declared_arity = Some(n);
+                pos = skip_ws(preamble, next1);
+                if n >= 1
+                    && let Some((opt2, next2)) = bracketed(preamble, pos)
+                {
+                    default_arg = Some(opt2);
+                    pos = skip_ws(preamble, next2);
+                }
+            }
+            let Some((body, next)) = braced(preamble, pos) else {
+                at = end;
+                continue;
+            };
+            let inferred = infer_arity(&body);
+            let arity = declared_arity.unwrap_or(inferred).max(inferred).min(9);
+            let mac = Macro {
+                arity,
+                default_arg,
+                body,
+                paired: None,
+            };
+            if kind.as_str() == "provide" {
+                out.entry(name).or_insert(mac);
+            } else {
+                out.insert(name, mac);
+            }
+            at = next;
+        } else if let Some(star_match) = m.get(2) {
+            // `\DeclareMathOperator` / `\DeclareMathOperator*`
+            let Some((name, pos)) = read_macro_name(preamble, end) else {
+                at = end;
+                continue;
+            };
+            let Some((body, next)) = braced(preamble, skip_ws(preamble, pos)) else {
+                at = end;
+                continue;
+            };
+            let star = !star_match.as_str().is_empty();
             out.insert(
-                name.as_str().to_owned(),
+                name,
                 Macro {
                     arity: 0,
+                    default_arg: None,
                     body: format!("\\operatorname{}{{{body}}}", if star { "*" } else { "" }),
+                    paired: None,
                 },
             );
+            at = next;
+        } else if m.get(3).is_some() {
+            // `\DeclarePairedDelimiter` / `\DeclarePairedDelimiter*`
+            let Some((name, pos)) = read_macro_name(preamble, end) else {
+                at = end;
+                continue;
+            };
+            let Some((left, pos)) = braced(preamble, skip_ws(preamble, pos)) else {
+                at = end;
+                continue;
+            };
+            let Some((right, next)) = braced(preamble, skip_ws(preamble, pos)) else {
+                at = end;
+                continue;
+            };
+            let left = left.trim().to_owned();
+            let right = right.trim().to_owned();
+            out.insert(
+                name,
+                Macro {
+                    arity: 1,
+                    default_arg: None,
+                    body: format!("{left} #1 {right}"),
+                    paired: Some((left, right)),
+                },
+            );
+            at = next;
+        } else {
+            at = end;
         }
-        at = next;
     }
     out
 }
 
-/// `\newcommand`, `\renewcommand` and `\DeclareMathOperator` from the preamble, as macro bodies.
+/// Scans all control words (`\[A-Za-z]+`) in `s`, respecting `\\` escape pairs.
+fn scan_commands(s: &str, out: &mut Vec<String>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((cmd, end)) = read_control_word(s, i) {
+                out.push(cmd.to_owned());
+                i = end;
+                continue;
+            }
+            i += 1;
+            if let Some(ch) = s[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Reads a single TeX macro argument at byte index `pos`: a balanced `{...}` group, a single
+/// control sequence (`\alpha`, `\{`, ...), a macro parameter token (`#1`..`#9` or `##`), or a
+/// single non-whitespace, non-`}` token. Returns `None` at EOF, unclosed `{`, or `}`.
+fn read_tex_arg(s: &str, pos: usize) -> Option<(String, usize)> {
+    let i = skip_ws(s, pos);
+    let rest = s.get(i..)?;
+    let first = rest.chars().next()?;
+    if first == '}' {
+        return None;
+    }
+    if first == '{' {
+        return braced(s, i);
+    }
+    if first == '\\' {
+        if let Some((cmd, end)) = read_control_word(s, i) {
+            return Some((cmd.to_owned(), end));
+        }
+        let next = rest[1..].chars().next()?;
+        let end = i + 1 + next.len_utf8();
+        return Some((s[i..end].to_owned(), end));
+    }
+    if first == '#'
+        && let Some(next @ ('1'..='9' | '#')) = rest[1..].chars().next()
+    {
+        let end = i + 1 + next.len_utf8();
+        return Some((s[i..end].to_owned(), end));
+    }
+    let end = i + first.len_utf8();
+    Some((first.to_string(), end))
+}
+
+/// Whether `s` ends with an unescaped control word (`\[A-Za-z]+`), so concatenating an ASCII
+/// letter right after it requires an intervening space.
+fn ends_with_control_word(s: &str) -> bool {
+    trailing_command_start(s).is_some_and(|idx| idx + 1 < s.len())
+}
+
+/// Simultaneously substitutes `#1`..`#9` in `body` with `args`, leaving `\#` and `##` intact.
+fn substitute_params(body: &str, args: &[String]) -> String {
+    let mut out = String::with_capacity(body.len());
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            out.push('\\');
+            i += 1;
+            if let Some(ch) = body[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            match bytes.get(i + 1).copied() {
+                Some(b'#') => {
+                    out.push_str("##");
+                    i += 2;
+                    continue;
+                }
+                Some(d @ b'1'..=b'9') => {
+                    let idx = (d - b'1') as usize;
+                    if let Some(arg) = args.get(idx) {
+                        if ends_with_control_word(&out)
+                            && arg.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                        {
+                            out.push(' ');
+                        }
+                        out.push_str(arg);
+                        if ends_with_control_word(arg)
+                            && bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic)
+                        {
+                            out.push(' ');
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Maps a `\DeclarePairedDelimiter` optional sizing command (`[\big]`, `[\Big]`, `[\bigg]`,
+/// `[\Bigg]`, etc.) into `(left_size_cmd, right_size_cmd)`.
+fn paired_size_commands(size: &str) -> (&str, &str) {
+    match size.trim() {
+        "" => ("", ""),
+        "\\big" | "\\bigl" => ("\\bigl", "\\bigr"),
+        "\\Big" | "\\Bigl" => ("\\Bigl", "\\Bigr"),
+        "\\bigg" | "\\biggl" => ("\\biggl", "\\biggr"),
+        "\\Bigg" | "\\Biggl" => ("\\Biggl", "\\Biggr"),
+        other => (other, other),
+    }
+}
+
+/// Formats a `\DeclarePairedDelimiter` delimiter side given an optional sizing prefix (`""`,
+/// `"\\left"`, `"\\bigl"`, ...), handling null `.` and empty `""` delimiters cleanly.
+fn format_paired_side(size_cmd: &str, delim: &str) -> String {
+    if size_cmd.is_empty() {
+        if delim == "." {
+            String::new()
+        } else {
+            delim.to_owned()
+        }
+    } else {
+        let d = if delim.is_empty() { "." } else { delim };
+        format!("{size_cmd}{d}")
+    }
+}
+
+/// Bounded pre-expansion of macros with optional default arguments (`default_arg.is_some()`) and
+/// `\DeclarePairedDelimiter` macros (`paired.is_some()`), capped at `MAX_EXPAND_ROUNDS` (8) and
+/// `MAX_EXPAND_BYTES` (16 KB) (`WR-1`).
+#[allow(dead_code)]
+pub fn pre_expand_macros(
+    input: &str,
+    macros: &BTreeMap<String, Macro>,
+    bad_macros: &HashSet<String>,
+) -> String {
+    let mut expanded_names = Vec::new();
+    pre_expand_macros_tracked(input, macros, bad_macros, &mut expanded_names)
+}
+
+fn pre_expand_macros_tracked(
+    input: &str,
+    macros: &BTreeMap<String, Macro>,
+    bad_macros: &HashSet<String>,
+    expanded_names: &mut Vec<String>,
+) -> String {
+    if macros
+        .iter()
+        .all(|(k, m)| bad_macros.contains(k) || (m.default_arg.is_none() && m.paired.is_none()))
+    {
+        return input.to_owned();
+    }
+    let mut cur = input.to_owned();
+    for _ in 0..MAX_EXPAND_ROUNDS {
+        let mut next = String::with_capacity(cur.len());
+        let mut changed = false;
+        let mut exceeded = false;
+        let bytes = cur.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if let Some((cmd, cmd_end)) = read_control_word(&cur, i) {
+                    if !bad_macros.contains(cmd)
+                        && let Some(mac) = macros.get(cmd)
+                        && (mac.paired.is_some() || mac.default_arg.is_some())
+                    {
+                        if let Some((left, right)) = &mac.paired {
+                            let p = skip_ws(&cur, cmd_end);
+                            let expanded = if cur.as_bytes().get(p) == Some(&b'*') {
+                                read_tex_arg(&cur, p + 1).map(|(arg, after)| {
+                                    let l = format_paired_side("\\left", left);
+                                    let r = format_paired_side("\\right", right);
+                                    (format!("{l} {arg} {r}"), after)
+                                })
+                            } else if let Some((size, after_opt)) = bracketed(&cur, p) {
+                                read_tex_arg(&cur, after_opt).map(|(arg, after)| {
+                                    let (ls, rs) = paired_size_commands(&size);
+                                    let l = format_paired_side(ls, left);
+                                    let r = format_paired_side(rs, right);
+                                    (format!("{l} {arg} {r}"), after)
+                                })
+                            } else {
+                                read_tex_arg(&cur, p).map(|(arg, after)| {
+                                    let l = format_paired_side("", left);
+                                    let r = format_paired_side("", right);
+                                    (format!("{l} {arg} {r}"), after)
+                                })
+                            };
+                            if let Some((rep, after)) = expanded {
+                                let needs_space = ends_with_control_word(&rep)
+                                    && cur
+                                        .as_bytes()
+                                        .get(after)
+                                        .is_some_and(u8::is_ascii_alphabetic);
+                                if next.len() + rep.len() + usize::from(needs_space)
+                                    > MAX_EXPAND_BYTES
+                                {
+                                    exceeded = true;
+                                    break;
+                                }
+                                if !expanded_names.iter().any(|n| n == cmd) {
+                                    expanded_names.push(cmd.to_owned());
+                                }
+                                next.push_str(&rep);
+                                if needs_space {
+                                    next.push(' ');
+                                }
+                                changed = true;
+                                i = after;
+                                continue;
+                            }
+                        } else if let Some(default) = &mac.default_arg
+                            && mac.arity >= 1
+                        {
+                            let p = skip_ws(&cur, cmd_end);
+                            let (first_arg, mut pos) = match bracketed(&cur, p) {
+                                Some((opt, after_opt)) => (opt, after_opt),
+                                None => (default.clone(), cmd_end),
+                            };
+                            let mut args = Vec::with_capacity(mac.arity);
+                            args.push(first_arg);
+                            let mut ok = true;
+                            for _ in 1..mac.arity {
+                                if let Some((arg, after)) = read_tex_arg(&cur, pos) {
+                                    args.push(arg);
+                                    pos = after;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let rep = substitute_params(&mac.body, &args);
+                                let needs_space = ends_with_control_word(&rep)
+                                    && cur.as_bytes().get(pos).is_some_and(u8::is_ascii_alphabetic);
+                                if next.len() + rep.len() + usize::from(needs_space)
+                                    > MAX_EXPAND_BYTES
+                                {
+                                    exceeded = true;
+                                    break;
+                                }
+                                if !expanded_names.iter().any(|n| n == cmd) {
+                                    expanded_names.push(cmd.to_owned());
+                                }
+                                next.push_str(&rep);
+                                if needs_space {
+                                    next.push(' ');
+                                }
+                                changed = true;
+                                i = pos;
+                                continue;
+                            }
+                        }
+                    }
+                    if next.len() + cmd.len() > MAX_EXPAND_BYTES {
+                        exceeded = true;
+                        break;
+                    }
+                    next.push_str(cmd);
+                    i = cmd_end;
+                    continue;
+                }
+                // Non-word escape (`\\`, `\{`, ...).
+                next.push('\\');
+                i += 1;
+                if let Some(ch) = cur[i..].chars().next() {
+                    next.push(ch);
+                    i += ch.len_utf8();
+                }
+                if next.len() > MAX_EXPAND_BYTES {
+                    exceeded = true;
+                    break;
+                }
+                continue;
+            }
+            let ch = cur[i..].chars().next().unwrap();
+            next.push(ch);
+            i += ch.len_utf8();
+            if next.len() > MAX_EXPAND_BYTES {
+                exceeded = true;
+                break;
+            }
+        }
+        if exceeded || !changed {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Computes the transitive set of macro/command names that `tex` (and optional `fallback_tex`)
+/// depends on for scoped cache invalidation (`WR-1`, `WR-4`). Includes direct commands in `tex`
+/// even if not yet defined, so newly added macros invalidate cached errors or formulas.
+pub fn collect_deps(
+    tex: &str,
+    fallback_tex: Option<&str>,
+    macros: &BTreeMap<String, Macro>,
+) -> Vec<String> {
+    let mut direct = Vec::new();
+    scan_commands(tex, &mut direct);
+    if let Some(fb) = fallback_tex {
+        scan_commands(fb, &mut direct);
+    }
+    let mut deps: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut visited_macros: HashSet<String> = HashSet::new();
+    for cmd in direct {
+        if deps.insert(cmd.clone())
+            && macros.contains_key(&cmd)
+            && visited_macros.insert(cmd.clone())
+        {
+            queue.push_back((cmd, 0));
+        }
+    }
+    while let Some((name, depth)) = queue.pop_front() {
+        if depth >= MAX_MACRO_DEPTH || visited_macros.len() >= MAX_PRELUDE_MACROS {
+            continue;
+        }
+        let Some(mac) = macros.get(&name) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        scan_commands(&mac.body, &mut refs);
+        if let Some(def) = &mac.default_arg {
+            scan_commands(def, &mut refs);
+        }
+        for r in refs {
+            deps.insert(r.clone());
+            if visited_macros.len() < MAX_PRELUDE_MACROS
+                && macros.contains_key(&r)
+                && visited_macros.insert(r.clone())
+            {
+                queue.push_back((r, depth + 1));
+            }
+        }
+    }
+    let mut out: Vec<String> = deps.into_iter().collect();
+    out.sort();
+    out
+}
+
+/// Prepared formula and selective `\def` prelude ready for RaTeX (`WR-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedMath {
+    pub tex: String,
+    /// `(macro_name, arity, def_statement)` pairs in deterministic order.
+    pub prelude_defs: Vec<(String, usize, String)>,
+    /// Names of `default_arg` / `paired` macros pre-expanded into `tex` or `prelude_defs`.
+    pub pre_expanded: Vec<String>,
+    pub prelude: String,
+}
+
+/// Pre-expands default-arg and paired-delimiter macros in `tex`, then builds a selective BFS
+/// transitive `\def` prelude (depth cap 8, max 64 macros), excluding `bad_macros` (`WR-1`).
+pub fn prepare_formula(
+    tex: &str,
+    macros: &BTreeMap<String, Macro>,
+    bad_macros: &HashSet<String>,
+) -> PreparedMath {
+    let mut pre_expanded = Vec::new();
+    let expanded = pre_expand_macros_tracked(tex, macros, bad_macros, &mut pre_expanded);
+    let mut seed = Vec::new();
+    scan_commands(&expanded, &mut seed);
+
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut selected: Vec<(String, usize, String)> = Vec::new();
+
+    for cmd in seed {
+        if seen.len() >= MAX_PRELUDE_MACROS {
+            break;
+        }
+        if !bad_macros.contains(&cmd) && macros.contains_key(&cmd) && seen.insert(cmd.clone()) {
+            queue.push_back((cmd, 0));
+        }
+    }
+
+    while let Some((name, depth)) = queue.pop_front() {
+        let Some(mac) = macros.get(&name) else {
+            continue;
+        };
+        let body = pre_expand_macros_tracked(&mac.body, macros, bad_macros, &mut pre_expanded);
+        if depth < MAX_MACRO_DEPTH {
+            let mut refs = Vec::new();
+            scan_commands(&body, &mut refs);
+            for r in refs {
+                if seen.len() >= MAX_PRELUDE_MACROS {
+                    break;
+                }
+                if !bad_macros.contains(&r) && macros.contains_key(&r) && seen.insert(r.clone()) {
+                    queue.push_back((r, depth + 1));
+                }
+            }
+        }
+        // Only plain macros go into `\def`s (default-arg and paired macros were pre-expanded).
+        if mac.default_arg.is_none() && mac.paired.is_none() {
+            let n = mac.arity.min(9);
+            let params: String = (1..=n).map(|k| format!("#{k}")).collect();
+            let def_str = format!("\\def{name}{params}{{{body}}}");
+            selected.push((name, n, def_str));
+        }
+    }
+
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    pre_expanded.sort();
+    let prelude: String = selected.iter().map(|(_, _, d)| d.as_str()).collect();
+    PreparedMath {
+        tex: expanded,
+        prelude_defs: selected,
+        pre_expanded,
+        prelude,
+    }
+}
+
+/// `\newcommand`, `\renewcommand`, `\providecommand`, `\DeclareMathOperator`, and
+/// `\DeclarePairedDelimiter` from the preamble, as macro bodies.
 #[cfg(test)]
 pub fn collect_macros(preamble: &str) -> BTreeMap<String, String> {
     collect_macro_defs(preamble)
@@ -572,5 +1865,360 @@ mod tests {
         );
         assert_eq!(arity["\\set"].arity, 1);
         assert_eq!(arity["\\pair"].arity, 2);
+    }
+
+    #[test]
+    fn wr1_declare_paired_delimiter_with_escaped_braces_star_and_sizes() {
+        let defs = collect_macro_defs(
+            r"\DeclarePairedDelimiter{\set}{\{}{\}}
+\DeclarePairedDelimiter*\abs{\lvert}{\rvert}
+\newcommand{\myset}[1]{\set*{#1}}",
+        );
+        assert_eq!(defs["\\set"].arity, 1);
+        assert_eq!(
+            defs["\\set"].paired,
+            Some(("\\{".to_owned(), "\\}".to_owned()))
+        );
+        assert_eq!(
+            defs["\\abs"].paired,
+            Some(("\\lvert".to_owned(), "\\rvert".to_owned()))
+        );
+        let bad = HashSet::new();
+        assert_eq!(pre_expand_macros(r"\set{x}", &defs, &bad), r"\{ x \}");
+        assert_eq!(
+            pre_expand_macros(r"\set*{x \in \R}", &defs, &bad),
+            r"\left\{ x \in \R \right\}"
+        );
+        assert_eq!(
+            pre_expand_macros(r"\set[\big]{x}", &defs, &bad),
+            r"\bigl\{ x \bigr\}"
+        );
+        assert_eq!(
+            pre_expand_macros(r"\abs[\Bigg]{f(x)}", &defs, &bad),
+            r"\Biggl\lvert f(x) \Biggr\rvert"
+        );
+        assert_eq!(
+            pre_expand_macros(r"\set*x", &defs, &bad),
+            r"\left\{ x \right\}"
+        );
+        // Plain macro calling `\set*{#1}` has its `\def` body pre-expanded cleanly.
+        let prep = prepare_formula(r"\myset{a}", &defs, &bad);
+        assert!(
+            prep.prelude.contains(r"\def\myset#1{\left\{ #1 \right\}}"),
+            "{}",
+            prep.prelude
+        );
+    }
+
+    #[test]
+    fn wr1_providecommand_default_args_unbraced_single_tokens_and_escaped_hash_arity() {
+        let defs = collect_macro_defs(
+            r"\newcommand{\R}{\mathbb{R}}
+\providecommand{\R}{\mathbf{R}}
+\providecommand{\Z}{\mathbb{Z}}
+\newcommand{\vect}[2][x]{#1_{#2}}
+\newcommand{\hashone}{\#1}
+\newcommand{\card}[1]{\##1}
+\newcommand{\dblhash}{##1}",
+        );
+        // `\providecommand` must not overwrite existing `\R`, but defines new `\Z`.
+        assert_eq!(defs["\\R"].body, r"\mathbb{R}");
+        assert_eq!(defs["\\Z"].body, r"\mathbb{Z}");
+        // Escaped `\#` and doubled `##` must not inflate inferred arity.
+        assert_eq!(defs["\\hashone"].arity, 0);
+        assert_eq!(defs["\\card"].arity, 1);
+        assert_eq!(defs["\\dblhash"].arity, 0);
+        // Optional default argument captured accurately.
+        assert_eq!(defs["\\vect"].arity, 2);
+        assert_eq!(defs["\\vect"].default_arg.as_deref(), Some("x"));
+
+        let bad = HashSet::new();
+        // Unbraced single-token arg: `\vect[y]i` and `\vect\alpha`.
+        assert_eq!(pre_expand_macros(r"\vect[y]i", &defs, &bad), r"y_{i}");
+        assert_eq!(
+            pre_expand_macros(r"\vect\alpha", &defs, &bad),
+            r"x_{\alpha}"
+        );
+        assert_eq!(pre_expand_macros(r"\vect[y]{i+1}", &defs, &bad), r"y_{i+1}");
+        // Safe bail at EOF or before `}` without panicking.
+        assert_eq!(pre_expand_macros(r"\vect", &defs, &bad), r"\vect");
+        assert_eq!(pre_expand_macros(r"{\vect}", &defs, &bad), r"{\vect}");
+        assert_eq!(pre_expand_macros(r"\vect[y]", &defs, &bad), r"\vect[y]");
+    }
+
+    #[test]
+    fn wr1_selective_bfs_prelude_respects_depth_and_count_caps_and_bounds_expansion() {
+        let mut src = String::from("\\newcommand{\\unused}{\\totallybroken}\n");
+        // Chain of 12 macros: \m0 -> \m1 -> ... -> \m11 (depth cap is 8).
+        for k in 0..12 {
+            let letter = (b'a' + k) as char;
+            let next = (b'a' + k + 1) as char;
+            src.push_str(&format!("\\newcommand{{\\m{letter}}}{{\\m{next}}}\n"));
+        }
+        let defs = collect_macro_defs(&src);
+        let prep = prepare_formula(r"\ma", &defs, &HashSet::new());
+        assert!(!prep.prelude.contains("\\unused"));
+        // Depth 0 (\ma) through depth 8 (\mi) = 9 macros; \mj (depth 9) must be excluded.
+        assert!(prep.prelude.contains("\\def\\ma"));
+        assert!(prep.prelude.contains("\\def\\mi"));
+        assert!(!prep.prelude.contains("\\def\\mj"));
+
+        // Max 64 macros cap.
+        let mut many = String::new();
+        let mut formula = String::new();
+        for k in 0..80 {
+            let name = format!(
+                "\\cmd{}{}",
+                (b'a' + (k / 26) as u8) as char,
+                (b'a' + (k % 26) as u8) as char
+            );
+            many.push_str(&format!("\\newcommand{{{name}}}{{{k}}}\n"));
+            formula.push_str(&name);
+            formula.push(' ');
+        }
+        let defs = collect_macro_defs(&many);
+        let prep = prepare_formula(&formula, &defs, &HashSet::new());
+        assert!(prep.prelude_defs.len() <= MAX_PRELUDE_MACROS);
+
+        // Exponential default-arg macro hits 8-round / 16 KB cap without hanging.
+        let bomb = collect_macro_defs(r"\newcommand{\blow}[1][x]{\blow[#1#1#1#1]}");
+        let expanded = pre_expand_macros(r"\blow", &bomb, &HashSet::new());
+        assert!(expanded.len() <= MAX_EXPAND_BYTES);
+    }
+
+    #[test]
+    fn bug035_crlf_context_at_and_math_at_keep_exact_char_offsets() {
+        let text =
+            "Intro line\r\nSecond line\r\n\\begin{equation}\r\nE = mc^2\r\n\\end{equation}\r\n";
+        let d = Doc::new(text);
+        let eq_pos = text.find("mc^2").unwrap();
+        let c = context_at(&d, eq_pos).expect("cursor inside CRLF equation");
+        assert_eq!(c.kind, Kind::Env);
+        assert_eq!(c.env.as_deref(), Some("equation"));
+        assert_eq!(
+            d.slice(c.from, c.content_from),
+            "\\begin{equation}",
+            "CRLF must not shift context offsets"
+        );
+        let span = math_at(&d, eq_pos).expect("math_at in CRLF equation");
+        assert_eq!(span.tex.trim(), "E = mc^2");
+        assert_eq!(
+            d.slice(span.from, span.to),
+            "\\begin{equation}\r\nE = mc^2\r\n\\end{equation}"
+        );
+
+        // Inline math after multiple CRLF lines in the same paragraph.
+        let inline = "First line\r\nSecond line\r\nThird $a + b$ end\r\n";
+        let d2 = Doc::new(inline);
+        let pos = inline.find("a + b").unwrap() + 2;
+        let span2 = math_at(&d2, pos).expect("inline CRLF math");
+        assert_eq!(span2.tex, "a + b");
+        assert_eq!(d2.slice(span2.from, span2.to), "$a + b$");
+    }
+
+    #[test]
+    fn wr2_nested_math_inside_text_and_intertext_and_escape_safe_closing() {
+        // Nested `$b > 0$` inside `\text{...}` must not close outer `$...$`.
+        let src = r"$a + \text{if $b > 0$ then} + c$";
+        let d = Doc::new(src);
+        let at_a = src.find("a +").unwrap() + 1;
+        let at_if = src.find("if ").unwrap() + 2;
+        let at_b = src.find("b > 0").unwrap() + 2;
+        let at_then = src.find("then").unwrap() + 2;
+        let at_c = src.find("+ c").unwrap() + 2;
+
+        let m_a = math_at(&d, at_a).expect("at a");
+        assert_eq!(m_a.tex, r"a + \text{if $b > 0$ then} + c");
+        assert_eq!(context_at(&d, at_if), None);
+        let m_b = math_at(&d, at_b).expect("inside nested $b > 0$");
+        assert_eq!(m_b.tex, "b > 0");
+        assert_eq!(context_at(&d, at_then), None);
+        let m_c = math_at(&d, at_c).expect("at c after \\text");
+        assert_eq!(m_c.tex, r"a + \text{if $b > 0$ then} + c");
+        assert_eq!(m_a.from, m_c.from);
+        assert_eq!(m_a.to, m_c.to);
+
+        // Escape-safe `closing_of`: cursor between `\` and `$` in `$x \$ + y$` must skip `\$`.
+        let (d, p) = at(r"$x \|$ + y$");
+        let c = context_at(&d, p).unwrap();
+        assert_eq!(closing_of(&d, &c, p), Some((9, 10)));
+
+        // Even backslashes `\\$` before closing `$` must still close.
+        let (d, p) = at(r"$x \\|$ rest");
+        let c = context_at(&d, p).unwrap();
+        assert_eq!(closing_of(&d, &c, p), Some((5, 6)));
+
+        // Cursor between the two `\`s of `\\)` must not match `\)` at `\\)`.
+        let (d, p) = at(r"\(x \|\) + y\)");
+        let c = context_at(&d, p).unwrap();
+        assert_eq!(closing_of(&d, &c, p), Some((11, 13)));
+        // Cursor splitting the actual closing `\)` returns that closer `(4, 6)` instead of
+        // jumping past it into unrelated following math.
+        let (d, p) = at(r"\(x \|) + y\)");
+        let c = context_at(&d, p).unwrap();
+        assert_eq!(closing_of(&d, &c, p), Some((4, 6)));
+        assert_eq!(math_at(&d, p).map(|s| s.tex), Some("x ".into()));
+        // Cursor splitting the actual closing `$$` returns that closer `(4, 6)` instead of
+        // matching the opening `$$` of the next display formula.
+        let (d, p) = at("$$x $|$ and $$y$$");
+        let c = context_at(&d, p).unwrap();
+        assert_eq!(closing_of(&d, &c, p), Some((4, 6)));
+        assert_eq!(math_at(&d, p).map(|s| s.tex), Some("x ".into()));
+        // Escaped `\$` immediately before `$` in `$$` must NOT trigger split-`$$` closing.
+        let (d, p) = at(r"$$x \$|$ + y$$");
+        let c = context_at(&d, p).unwrap();
+        assert_eq!(closing_of(&d, &c, p), Some((11, 13)));
+
+        // Nested identical math environments (e.g. block `pmatrix`) must pair outer with outer.
+        let nested_mat =
+            r"\begin{pmatrix} \begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix} & |0 \end{pmatrix}";
+        let (d, p) = at(nested_mat);
+        let m = math_at(&d, p).expect("outer pmatrix after inner pmatrix");
+        assert_eq!(m.from, 0);
+        assert_eq!(m.to, d.len());
+    }
+
+    #[test]
+    fn wr2_strip_math_directives_and_mathtools_environments() {
+        let raw = r"a &= b \label{eq:foo_{1}} \tag*{$\star$} \nonumber \\
+\intertext{where $x_{1} > 0$ holds}
+c &= d \notag \shortintertext{and} \allowdisplaybreaks[1] \qedhere \\label{keep}";
+        let stripped = strip_math_directives(raw);
+        assert!(!stripped.contains("\\label{eq:"));
+        assert!(!stripped.contains("\\tag*"));
+        assert!(!stripped.contains("\\nonumber"));
+        assert!(!stripped.contains("\\notag"));
+        assert!(!stripped.contains("\\intertext"));
+        assert!(!stripped.contains("\\shortintertext"));
+        assert!(!stripped.contains("\\allowdisplaybreaks"));
+        assert!(!stripped.contains("\\qedhere"));
+        assert!(stripped.contains(r"\\label{keep}"), "{stripped}");
+
+        // Top-level and nested mathtools environments.
+        for env in [
+            "dcases",
+            "rcases",
+            "pmatrix*",
+            "bmatrix*",
+            "Bmatrix*",
+            "vmatrix*",
+            "Vmatrix*",
+            "smallmatrix*",
+            "multlined",
+            "dcases*",
+        ] {
+            assert!(MATH_ENVS.contains(&env), "missing {env} in MATH_ENVS");
+        }
+        let d = Doc::new("\\begin{dcases*}\nx^2 & if $x > 0$ \\\\\n0 & otherwise\n\\end{dcases*}");
+        let m = math_at(&d, d.line_start(1) + 1).unwrap();
+        assert!(m.tex.starts_with("\\begin{dcases}"), "{}", m.tex);
+        assert!(m.tex.contains(r"\text{if $x > 0$}"), "{}", m.tex);
+        assert!(m.tex.contains(r"\text{otherwise}"), "{}", m.tex);
+
+        let d = Doc::new("\\begin{smallmatrix*}[r]\n-1 & 2\n\\end{smallmatrix*}");
+        let m = math_at(&d, d.line_start(1) + 1).unwrap();
+        assert_eq!(m.tex, "\\begin{smallmatrix}\n-1 & 2\n\\end{smallmatrix}");
+
+        let d =
+            Doc::new("\\begin{multlined}[t][0.8\\linewidth]\na + b \\\\\n+ c\n\\end{multlined}");
+        let m = math_at(&d, d.line_start(1) + 1).unwrap();
+        assert!(m.tex.starts_with("\\begin{gathered}"), "{}", m.tex);
+        assert!(!m.tex.contains("0.8\\linewidth"), "{}", m.tex);
+    }
+
+    #[test]
+    fn wr2_and_wr3_raw_tex_fallback_and_preview_proximity_and_selection() {
+        // Custom macro `\R` right before closing `$` keeps `raw_tex` intact for single-job render.
+        let d = Doc::new(r"$x \in \R$");
+        let m = math_at(&d, 9).unwrap();
+        assert_eq!(m.render_input(), (r"x \in \R", Some(r"x \in ")));
+
+        // Line break `\\` at cursor is never stripped.
+        let d = Doc::new(r"$a \\$");
+        let m = math_at(&d, 5).unwrap();
+        assert_eq!(m.tex, r"a \\");
+        assert_eq!(m.raw_tex, None);
+
+        // Adjacent delimiter reveal strictly for `preview_math_at`.
+        let d = Doc::new("See $x^2$ and \\(y\\) and \\$5.");
+        assert_eq!(math_at(&d, 4), None);
+        assert_eq!(preview_math_at(&d, 4, 4).map(|s| s.tex), Some("x^2".into()));
+        assert_eq!(preview_math_at(&d, 9, 9).map(|s| s.tex), Some("x^2".into()));
+        assert_eq!(preview_math_at(&d, 14, 14).map(|s| s.tex), Some("y".into()));
+        assert_eq!(preview_math_at(&d, 19, 19).map(|s| s.tex), Some("y".into()));
+        // Escaped `\$` must not reveal.
+        assert_eq!(preview_math_at(&d, 25, 25), None);
+        // Intra-math selection stays active (including reversed & delimiter-inclusive);
+        // cross-formula selection hides preview.
+        assert_eq!(preview_math_at(&d, 5, 8).map(|s| s.tex), Some("x^2".into()));
+        assert_eq!(preview_math_at(&d, 8, 5).map(|s| s.tex), Some("x^2".into()));
+        assert_eq!(preview_math_at(&d, 4, 9).map(|s| s.tex), Some("x^2".into()));
+        assert_eq!(preview_math_at(&d, 6, 16), None);
+        let d_disp = Doc::new("$$x^2$$");
+        assert_eq!(
+            preview_math_at(&d_disp, 0, 7).map(|s| s.tex),
+            Some("x^2".into())
+        );
+
+        // `preamble_of` skips commented `\begin{document}`.
+        let doc = "% \\begin{document}\n\\newcommand{\\R}{\\mathbb{R}}\n\\begin{document}\nHi";
+        let pre = preamble_of(doc).unwrap();
+        assert!(pre.contains("\\newcommand{\\R}"));
+        assert!(!pre.contains("Hi"));
+    }
+
+    #[test]
+    fn review_regressions_paired_spacing_unbraced_params_and_starred_cases_textbf() {
+        let defs = collect_macro_defs(
+            r"\DeclarePairedDelimiter{\abs}{\lvert}{\rvert}
+\DeclarePairedDelimiter{\eval}{.}{\rvert}
+\DeclarePairedDelimiter{\emptyleft}{}{\rvert}
+\newcommand{\vect}[2][x]{\mathbf#1_{#2}}
+\newcommand{\wrap}[1]{\vect[y]#1}",
+        );
+        let bad = HashSet::new();
+        // Trailing control word in paired delimiter followed by letter must insert space.
+        assert_eq!(
+            pre_expand_macros(r"\abs{x}y", &defs, &bad),
+            r"\lvert x \rvert y"
+        );
+        assert_eq!(
+            pre_expand_macros(r"\abs*{x}dx", &defs, &bad),
+            r"\left\lvert x \right\rvert dx"
+        );
+        assert_eq!(
+            pre_expand_macros(r"\abs[\big]{x}dt", &defs, &bad),
+            r"\bigl\lvert x \bigr\rvert dt"
+        );
+        // Empty/null delimiters under `[]` and `*`.
+        assert_eq!(pre_expand_macros(r"\eval[]{x}", &defs, &bad), r" x \rvert");
+        assert_eq!(
+            pre_expand_macros(r"\emptyleft*{x}", &defs, &bad),
+            r"\left. x \right\rvert"
+        );
+        // Control word before `#1` substituted with ASCII letter must insert space.
+        assert_eq!(
+            pre_expand_macros(r"\vect[y]{i}", &defs, &bad),
+            r"\mathbf y_{i}"
+        );
+        // Plain macro calling default-arg macro with unbraced `#1` must keep `#1` intact.
+        let prep = prepare_formula(r"\wrap{k}", &defs, &bad);
+        assert!(
+            prep.prelude.contains(r"\def\wrap#1{\mathbf y_{#1}}"),
+            "{}",
+            prep.prelude
+        );
+        // `dcases*` column 2 starting with `\textbf{if} $x > 0$` must still wrap in `\text{...}`.
+        let d = Doc::new(
+            "\\begin{dcases*}\nx^2 & \\textbf{if} $x > 0$ \\\\\n0 & \\text{if } $x \\le 0$ \\\\\n1 & \\text{already wrapped}\n\\end{dcases*}",
+        );
+        let m = math_at(&d, d.line_start(1) + 1).unwrap();
+        assert!(m.tex.contains(r"\text{\textbf{if} $x > 0$}"), "{}", m.tex);
+        assert!(m.tex.contains(r"\text{\text{if } $x \le 0$}"), "{}", m.tex);
+        assert!(
+            !m.tex.contains(r"\text{\text{already wrapped}}"),
+            "already-wrapped single \\text{{...}} should not double-wrap: {}",
+            m.tex
+        );
     }
 }
