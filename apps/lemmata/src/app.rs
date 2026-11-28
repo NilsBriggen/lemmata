@@ -2491,7 +2491,8 @@ pub(crate) mod tests {
         assert!(h.query_by_label("Raw log").is_some());
         h.get_by_label("Raw log").click();
         wait_for(&mut h, "the raw log", |h| {
-            h.query_by_label_contains("This is").is_some()
+            h.query_by_label("Back to PDF").is_some()
+                && h.query_by_label_contains("This is").is_some()
         });
         h.get_by_label("Back to PDF").click();
         h.run_steps(2);

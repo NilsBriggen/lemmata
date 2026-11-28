@@ -15,6 +15,27 @@ pub struct Release {
 /// Newest first.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "4.3.0",
+        highlights: &[
+            (
+                "Overleaf-parity workflows & publishing",
+                "Zero-friction Overleaf Git sync with OS keyring storage, Zotero collection live-sync, an in-editor Git conflict resolver, Git-aware latexdiff PDF previews, co-author review comments, submission preflight & arXiv 00README.json export, and custom user templates.",
+            ),
+            (
+                "Smarter LaTeX editing, math & tables",
+                "Tab-to-accept autocomplete with project-wide package ranking, LaTeX-aware auto-closing and paired-environment rename, macro-aware live math previews, math-safe spreadsheet paste and column alignment, two-tier user/project dictionaries, and Alt+Enter quick fixes.",
+            ),
+            (
+                "Faster navigation, PDF reading & presenter tools",
+                "Offline Go to Definition (F12) and Find References (Shift+F12), Back/Forward jump history, unified command palette prefix modes and instant project switch, PDF internal link history and right-click review anchoring, plus presenter monitor swap and live recompile sync.",
+            ),
+            (
+                "Rock-solid builds, SyncTeX & large-thesis speed",
+                "Automatic BibTeX/Biber detection, preserved last-good PDF/SyncTeX on failed builds, 2D multi-column & Beamer SyncTeX accuracy, incremental syntax/prose caching for 20k-line files, hardened untrusted-project sandboxing, and over 200 bug fixes.",
+            ),
+        ],
+    },
+    Release {
         version: "4.1.0",
         highlights: &[
             (
