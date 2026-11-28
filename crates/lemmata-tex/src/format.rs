@@ -95,7 +95,8 @@ pub(crate) fn usable_with_tree(
 
 #[cfg(test)]
 pub(crate) fn usable(project: &Project, engine: &Path) -> Option<String> {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     usable_with_tree(project, engine, &tree)
 }
 
@@ -273,7 +274,8 @@ fn preamble(main: &str) -> Option<&str> {
 /// What the format depends on: any change means a new format, checked again. `inputs` are the
 /// files the preamble read (from the format run's .fls); their size and time stand for their content.
 fn key(project: &Project, engine: &Path, preamble: &str, inputs: &[String]) -> String {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     key_with_tree(project, engine, preamble, inputs, &tree)
 }
 
@@ -359,7 +361,8 @@ pub(crate) fn recorded_with_tree(
 
 #[cfg(test)]
 pub(crate) fn recorded(project: &Project, engine: &Path) -> Option<bool> {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     recorded_with_tree(project, engine, &tree)
 }
 
@@ -595,7 +598,7 @@ fn sources(project: &Project) -> Snapshot {
     }
     let mut paths = Vec::new();
     walk(
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
         &project.root,
         &mut paths,
     );

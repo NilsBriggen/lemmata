@@ -4,7 +4,7 @@
 use super::{Notice, NoticeAction, Tone, Workspace};
 use crate::backend::{Backend, Msg};
 use crate::icons;
-use crate::store::Settings;
+use crate::store::{Settings, ZoteroLink};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, Kind, Size};
 use eframe::egui::{
@@ -14,7 +14,7 @@ use eframe::egui::{
 use lemmata_bib::Entry;
 use lemmata_bib::manage::{Duplicate, Library, ManagedEntry};
 use lemmata_bib::search::Hit;
-use lemmata_bib::zotero::Status;
+use lemmata_bib::zotero::{Status, ZoteroCollection};
 use std::collections::{HashMap, HashSet};
 
 // ── bib/manager.ts ─────────────────────────────────────────────────────────────
@@ -152,6 +152,13 @@ pub struct CitePicker {
     online_error: String,
     pub(super) adding_doi: String,
     zotero: Option<Status>,
+    /// Popover listing Better BibTeX collections for linking (`OV-1`).
+    collections_open: bool,
+    collections_loading: bool,
+    collections: Option<Result<Vec<ZoteroCollection>, String>>,
+    collections_query: String,
+    syncing_collection: bool,
+    zotero_msg: Option<(bool, String)>,
     search_id: Option<egui::Id>,
     scroll: bool,
     /// The query and the entries it matched: asked several times a frame.
@@ -170,6 +177,11 @@ enum Cite {
     AddHit(String),
     AddReference,
     Zotero,
+    LoadCollections,
+    LinkCollection(ZoteroCollection, String),
+    RefreshCollection,
+    UnlinkCollection,
+    ToggleAutoSync(bool),
 }
 
 impl CitePicker {
@@ -199,7 +211,12 @@ impl CitePicker {
         }
     }
 
-    fn show(&mut self, ctx: &egui::Context, p: &Palette) -> (bool, Option<Cite>) {
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        linked: Option<&ZoteroLink>,
+    ) -> (bool, Option<Cite>) {
         let mut out = None;
         let r = widgets::modal_placed(
             ctx,
@@ -208,34 +225,23 @@ impl CitePicker {
             Some("Search your bibliography by author, title, year or key."),
             700.0,
             true,
-            |ui| self.body(ui, p, &mut out),
+            |ui| self.body(ui, p, linked, &mut out),
             None,
         );
         (r.closed, out)
     }
 
-    fn body(&mut self, ui: &mut Ui, p: &Palette, out: &mut Option<Cite>) {
+    fn body(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        linked: Option<&ZoteroLink>,
+        out: &mut Option<Cite>,
+    ) {
         ui.spacing_mut().item_spacing.y = 10.0;
-        if let Some(z) = self.zotero.filter(|z| *z != Status::Unavailable) {
-            ui.add_space(-6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let starting = z == Status::Starting;
-                let label = if starting {
-                    "Zotero is starting…"
-                } else {
-                    "Cite from Zotero…"
-                };
-                if Button::new(label)
-                    .with_icon(icons::BOOK_OPEN)
-                    .size(Size::Sm)
-                    .enabled(!starting)
-                    .show(ui, p)
-                    .on_hover_text("Opens Zotero's citation picker")
-                    .clicked()
-                {
-                    *out = Some(Cite::Zotero);
-                }
-            });
+        let zotero_avail = self.zotero.filter(|z| *z != Status::Unavailable);
+        if zotero_avail.is_some() || linked.is_some() {
+            self.zotero_bar(ui, p, zotero_avail, linked, out);
         }
         let results_len = self.results().len().min(SHOWN);
         // The list keys, while the search box has the focus.
@@ -323,6 +329,237 @@ impl CitePicker {
             }
         });
         self.add_form(ui, p, out);
+    }
+
+    fn zotero_bar(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        zotero: Option<Status>,
+        linked: Option<&ZoteroLink>,
+        out: &mut Option<Cite>,
+    ) {
+        let starting = zotero == Some(Status::Starting);
+        ui.add_space(-4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            if let Some(link) = linked {
+                widgets::chip(
+                    ui,
+                    p,
+                    Some(icons::LINK),
+                    &link.label,
+                    widgets::ChipTone::Accent,
+                )
+                .on_hover_text(format!("Linked Zotero collection: {}", link.label));
+                let sync_label = if self.syncing_collection {
+                    "Syncing…"
+                } else {
+                    "Sync now"
+                };
+                if Button::new(sync_label)
+                    .with_icon(icons::REFRESH_CW)
+                    .icon_size(13.0)
+                    .size(Size::Sm)
+                    .enabled(!self.syncing_collection && !starting)
+                    .show(ui, p)
+                    .on_hover_text("Re-export this Zotero collection into zotero.bib")
+                    .clicked()
+                {
+                    *out = Some(Cite::RefreshCollection);
+                }
+                let mut auto = link.auto_sync;
+                if widgets::checkbox(ui, p, &mut auto, "Auto-sync on open").clicked() {
+                    *out = Some(Cite::ToggleAutoSync(auto));
+                }
+                if Button::new("Change…")
+                    .kind(Kind::Ghost)
+                    .size(Size::Sm)
+                    .enabled(!starting)
+                    .on(self.collections_open)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    self.collections_open = !self.collections_open;
+                    if self.collections_open {
+                        *out = Some(Cite::LoadCollections);
+                    }
+                }
+                if Button::new("Unlink")
+                    .kind(Kind::Ghost)
+                    .size(Size::Sm)
+                    .enabled(!self.syncing_collection)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    self.collections_open = false;
+                    *out = Some(Cite::UnlinkCollection);
+                }
+            } else if zotero.is_some()
+                && Button::new("Link Zotero collection…")
+                    .with_icon(icons::LINK)
+                    .icon_size(13.0)
+                    .size(Size::Sm)
+                    .enabled(!starting)
+                    .on(self.collections_open)
+                    .show(ui, p)
+                    .on_hover_text("Link a Zotero collection so zotero.bib stays in sync")
+                    .clicked()
+            {
+                self.collections_open = !self.collections_open;
+                if self.collections_open {
+                    *out = Some(Cite::LoadCollections);
+                }
+            }
+            if zotero.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if starting {
+                        "Zotero is starting…"
+                    } else {
+                        "Cite from Zotero…"
+                    };
+                    if Button::new(label)
+                        .with_icon(icons::BOOK_OPEN)
+                        .size(Size::Sm)
+                        .enabled(!starting)
+                        .show(ui, p)
+                        .on_hover_text("Opens Zotero's citation picker")
+                        .clicked()
+                    {
+                        *out = Some(Cite::Zotero);
+                    }
+                });
+            }
+        });
+        if self.collections_open {
+            egui::Frame::new()
+                .fill(p.surface_2)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(theme::R_MD)
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Link Zotero collection")
+                                .font(FontId::new(12.5, theme::font::sans_600()))
+                                .color(p.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Button::icon(icons::X, "Close collection picker")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .icon_size(13.0)
+                                .show_icon(ui, p)
+                                .clicked()
+                            {
+                                self.collections_open = false;
+                            }
+                            if Button::icon(icons::REFRESH_CW, "Reload collections")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .icon_size(13.0)
+                                .enabled(!self.collections_loading)
+                                .show_icon(ui, p)
+                                .on_hover_text("Reload collections from Zotero")
+                                .clicked()
+                            {
+                                *out = Some(Cite::LoadCollections);
+                            }
+                        });
+                    });
+                    if self.collections_loading {
+                        ui.label(
+                            RichText::new("Loading collections from Zotero…")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                    } else if let Some(Err(err)) = &self.collections {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(err).size(12.0).color(p.error));
+                            if Button::new("Retry")
+                                .size(Size::Sm)
+                                .kind(Kind::Ghost)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                *out = Some(Cite::LoadCollections);
+                            }
+                        });
+                    } else if let Some(Ok(cols)) = &self.collections {
+                        if cols.is_empty() {
+                            ui.label(
+                                RichText::new("No collections found in Zotero.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                        } else {
+                            if cols.len() > 6 {
+                                widgets::search_input(
+                                    ui,
+                                    p,
+                                    &mut self.collections_query,
+                                    "Filter collections…",
+                                );
+                            }
+                            let q = self.collections_query.trim().to_lowercase();
+                            let mut items: Vec<(String, ZoteroCollection)> = cols
+                                .iter()
+                                .map(|c| (c.display_path(cols), c.clone()))
+                                .filter(|(path, _)| {
+                                    q.is_empty() || path.to_lowercase().contains(&q)
+                                })
+                                .collect();
+                            items.sort_by_key(|a| a.0.to_lowercase());
+                            if items.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "No collections match “{}”.",
+                                        self.collections_query
+                                    ))
+                                    .size(12.0)
+                                    .color(p.muted),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("zotero-collections")
+                                    .max_height(160.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        for (label, col) in items {
+                                            let active = linked.is_some_and(|l| {
+                                                l.library_id == col.library_id
+                                                    && l.collection_key == col.key
+                                            });
+                                            if widgets::side_row(
+                                                ui,
+                                                p,
+                                                Some(icons::FOLDER),
+                                                None,
+                                                &label,
+                                                active,
+                                                None,
+                                            )
+                                            .clicked()
+                                            {
+                                                *out = Some(Cite::LinkCollection(col, label));
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                });
+        }
+        if let Some((ok, msg)) = &self.zotero_msg {
+            ui.label(
+                RichText::new(msg)
+                    .size(12.0)
+                    .color(if *ok { p.ok } else { p.error }),
+            );
+        }
     }
 
     fn list(&mut self, ui: &mut Ui, p: &Palette, out: &mut Option<Cite>) {
@@ -744,6 +981,8 @@ pub struct BibManager {
     show: String,
     /// `file:line` of the entry asking "Delete entry / Keep".
     confirming: String,
+    /// Inline confirmation for `"Remove all N uncited…"` (`OV-2`).
+    confirm_uncited: bool,
     renaming: Option<(String, String)>,
     expanded: HashSet<String>,
     /// Each row's height when last drawn: a row out of view takes that space without being built.
@@ -764,6 +1003,15 @@ enum Manage {
     Open(String, usize),
     Remove(usize),
     Rename(usize, String),
+    /// Clickable chip for a missing cited key -> opens citation picker (`OV-2`).
+    FindMissing(String),
+    /// `Keep this & merge` on `"doi"`/`"title"` duplicate groups (`OV-2`).
+    MergeDuplicates {
+        kept: usize,
+        discarded: Vec<usize>,
+    },
+    /// Confirmed bulk removal of all uncited entries (`OV-2`).
+    RemoveAllUncited,
 }
 
 fn entry_id(e: &ManagedEntry) -> String {
@@ -833,26 +1081,86 @@ impl BibManager {
                 many.to_owned()
             }
         };
-        ui.label(
-            RichText::new(format!(
-                "{n} {} in {} {} · {} possible {} · {uncited} not cited",
-                plural(n, "entry", "entries"),
-                lib.files.len(),
-                plural(lib.files.len(), "file", "files"),
-                lib.duplicates.len(),
-                plural(lib.duplicates.len(), "duplicate", "duplicates"),
-            ))
-            .color(p.muted),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{n} {} in {} {} · {} possible {} · {uncited} not cited",
+                    plural(n, "entry", "entries"),
+                    lib.files.len(),
+                    plural(lib.files.len(), "file", "files"),
+                    lib.duplicates.len(),
+                    plural(lib.duplicates.len(), "duplicate", "duplicates"),
+                ))
+                .color(p.muted),
+            );
+            if uncited > 0 {
+                if self.confirm_uncited {
+                    ui.label(
+                        RichText::new(format!(
+                            "Remove all {uncited} uncited {}?",
+                            plural(uncited, "entry", "entries")
+                        ))
+                        .size(12.0)
+                        .color(p.error),
+                    );
+                    if Button::new(&format!("Remove {uncited}"))
+                        .size(Size::Sm)
+                        .kind(Kind::Danger)
+                        .enabled(!self.busy)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        *out = Some(Manage::RemoveAllUncited);
+                    }
+                    if Button::new("Cancel")
+                        .size(Size::Sm)
+                        .kind(Kind::Ghost)
+                        .enabled(!self.busy)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        self.confirm_uncited = false;
+                    }
+                } else if Button::new(&format!("Remove all {uncited} uncited…"))
+                    .size(Size::Sm)
+                    .kind(Kind::Ghost)
+                    .enabled(!self.busy)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    self.confirm_uncited = true;
+                    self.confirming.clear();
+                    self.renaming = None;
+                }
+            }
+        });
         if !lib.missing.is_empty() {
-            widgets::Rich::new()
-                .add(
-                    "Cited but not in any .bib file: ",
-                    FontId::proportional(13.0),
-                    p.error,
-                )
-                .add(&lib.missing.join(", "), FontId::monospace(12.0), p.error)
-                .show(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(
+                    RichText::new("Cited but not in any .bib file:")
+                        .size(13.0)
+                        .color(p.error),
+                );
+                for key in &lib.missing {
+                    if widgets::chip_button(
+                        ui,
+                        p,
+                        Some(icons::SEARCH),
+                        key,
+                        &format!("Find {key}"),
+                        widgets::ChipTone::Error,
+                    )
+                    .on_hover_text(format!(
+                        "Open citation picker and search online for “{key}”"
+                    ))
+                    .clicked()
+                    {
+                        *out = Some(Manage::FindMissing(key.clone()));
+                    }
+                }
+            });
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1086,6 +1394,30 @@ impl BibManager {
                                     let taken: Vec<&str> = lib.entries.iter().map(|x| x.entry.key.as_str()).collect();
                                     self.renaming = Some((id.clone(), free_key(&e.entry.key, &taken)));
                                     self.confirming.clear();
+                                    self.confirm_uncited = false;
+                                }
+                                let mut merge_others: Vec<usize> = Vec::new();
+                                for (kind, others) in ws {
+                                    if *kind == "doi" || *kind == "title" {
+                                        for &j in others {
+                                            if j != i && !merge_others.contains(&j) {
+                                                merge_others.push(j);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !merge_others.is_empty()
+                                    && Button::new("Keep this & merge")
+                                        .size(Size::Sm)
+                                        .enabled(!self.busy)
+                                        .show(ui, p)
+                                        .on_hover_text("Copy missing fields from duplicate entries into this one, rewrite \\cite keys, and remove duplicates")
+                                        .clicked()
+                                {
+                                    *out = Some(Manage::MergeDuplicates {
+                                        kept: i,
+                                        discarded: merge_others,
+                                    });
                                 }
                                 if self.confirming == id {
                                     if Button::new(if e.cited { "Delete cited entry" } else { "Delete entry" }).size(Size::Sm).kind(Kind::Danger).enabled(!self.busy).show(ui, p).clicked() {
@@ -1225,10 +1557,12 @@ impl Workspace {
         ctx: &egui::Context,
         p: &Palette,
         backend: &Backend,
-        settings: &Settings,
-    ) {
+        settings: &mut Settings,
+    ) -> bool {
+        let mut settings_changed = false;
         if let Some(c) = &mut self.cite {
-            let (closed, act) = c.show(ctx, p);
+            let linked = settings.zotero_link(&self.root).cloned();
+            let (closed, act) = c.show(ctx, p, linked.as_ref());
             if closed {
                 self.cite = None;
                 if let Some(ed) = self.active_editor() {
@@ -1243,7 +1577,9 @@ impl Workspace {
                 }
                 Some(Cite::SearchOnline) => self.cite_online(backend),
                 Some(Cite::AddHit(doi)) => {
-                    let Some(c) = &mut self.cite else { return };
+                    let Some(c) = &mut self.cite else {
+                        return settings_changed;
+                    };
                     c.adding_doi = doi.clone();
                     c.online_error.clear();
                     let file = c.add_file.clone();
@@ -1268,7 +1604,9 @@ impl Workspace {
                     });
                 }
                 Some(Cite::AddReference) => {
-                    let Some(c) = &mut self.cite else { return };
+                    let Some(c) = &mut self.cite else {
+                        return settings_changed;
+                    };
                     c.adding = true;
                     c.add_msg = None;
                     let (id, file) = (c.add_id.trim().to_owned(), c.add_file.clone());
@@ -1297,7 +1635,9 @@ impl Workspace {
                     });
                 }
                 Some(Cite::AddBibtex) => {
-                    let Some(c) = &mut self.cite else { return };
+                    let Some(c) = &mut self.cite else {
+                        return settings_changed;
+                    };
                     c.adding = true;
                     c.add_msg = None;
                     let (text, file) = (c.query.trim().to_owned(), c.add_file.clone());
@@ -1333,10 +1673,69 @@ impl Workspace {
                     self.cite = None;
                     self.cite_from_zotero(backend);
                 }
+                Some(Cite::LoadCollections) => {
+                    if let Some(c) = &mut self.cite {
+                        c.collections_loading = true;
+                        c.collections = None;
+                    }
+                    Workspace::job_async(
+                        backend,
+                        |s| async move { s.zotero_collections().await },
+                        |ws, _, res| {
+                            if let Some(c) = &mut ws.cite {
+                                c.collections_loading = false;
+                                c.collections = Some(res);
+                            }
+                        },
+                    );
+                }
+                Some(Cite::LinkCollection(col, label)) => {
+                    let auto_sync = settings
+                        .zotero_link(&self.root)
+                        .is_some_and(|l| l.auto_sync);
+                    let link = ZoteroLink {
+                        library_id: col.library_id,
+                        collection_key: col.key.clone(),
+                        label,
+                        auto_sync,
+                    };
+                    settings.set_zotero_link(&self.root, link);
+                    settings_changed = true;
+                    if let Some(c) = &mut self.cite {
+                        c.collections_open = false;
+                        c.collections_query.clear();
+                    }
+                    self.sync_zotero_collection(backend, col.library_id, col.key, true);
+                }
+                Some(Cite::RefreshCollection) => {
+                    if let Some(link) = settings.zotero_link(&self.root).cloned() {
+                        self.sync_zotero_collection(
+                            backend,
+                            link.library_id,
+                            link.collection_key,
+                            true,
+                        );
+                    }
+                }
+                Some(Cite::UnlinkCollection) => {
+                    if settings.remove_zotero_link(&self.root).is_some() {
+                        settings_changed = true;
+                    }
+                    if let Some(c) = &mut self.cite {
+                        c.zotero_msg = Some((true, "Unlinked Zotero collection.".into()));
+                    }
+                }
+                Some(Cite::ToggleAutoSync(auto_sync)) => {
+                    if let Some(mut link) = settings.zotero_link(&self.root).cloned() {
+                        link.auto_sync = auto_sync;
+                        settings.set_zotero_link(&self.root, link);
+                        settings_changed = true;
+                    }
+                }
             }
         }
         let Some(m) = &mut self.bib_manager else {
-            return;
+            return settings_changed;
         };
         let (closed, act) = m.show(ctx, p);
         let entry = match &act {
@@ -1345,11 +1744,43 @@ impl Workspace {
             }
             _ => None,
         };
+        let merge_args = match &act {
+            Some(Manage::MergeDuplicates { kept, discarded }) => m.lib.as_ref().and_then(|l| {
+                let k = l.entries.get(*kept)?;
+                let disc: Vec<(String, String, usize)> = discarded
+                    .iter()
+                    .filter_map(|&j| l.entries.get(j))
+                    .map(|d| (d.entry.file.clone(), d.entry.key.clone(), d.line))
+                    .collect();
+                (!disc.is_empty()).then_some((
+                    k.entry.file.clone(),
+                    k.entry.key.clone(),
+                    k.line,
+                    disc,
+                ))
+            }),
+            _ => None,
+        };
+        let uncited_args = match &act {
+            Some(Manage::RemoveAllUncited) => m.lib.as_ref().map(|l| {
+                let targets: Vec<(String, String, usize)> = l
+                    .entries
+                    .iter()
+                    .filter(|e| !e.cited)
+                    .map(|e| (e.entry.file.clone(), e.entry.key.clone(), e.line))
+                    .collect();
+                let mut files: Vec<String> = targets.iter().map(|(f, _, _)| f.clone()).collect();
+                files.sort();
+                files.dedup();
+                (targets, files)
+            }),
+            _ => None,
+        };
         if let Some(Manage::Rename(_, value)) = &act
             && !valid_key(value)
         {
             m.error = "A key can't be empty or contain spaces, commas, braces or quotes.".into();
-            return;
+            return settings_changed;
         }
         if closed {
             self.bib_manager = None;
@@ -1373,6 +1804,10 @@ impl Workspace {
                 self.bib_manager = None;
                 self.goto(backend, &file, line);
             }
+            (Some(Manage::FindMissing(key)), _) => {
+                self.bib_manager = None;
+                self.open_cite(backend, Some(key));
+            }
             (Some(Manage::Remove(_)), Some(e)) => {
                 self.bib_change(backend, settings, move |s| {
                     s.bib_remove_entry(e.entry.file, e.entry.key, e.line)
@@ -1383,8 +1818,217 @@ impl Workspace {
                     s.bib_rename_key(e.entry.file, e.entry.key, e.line, value)
                 });
             }
+            (Some(Manage::MergeDuplicates { .. }), _) => {
+                if let Some((kept_file, kept_key, kept_line, discarded)) = merge_args {
+                    if let Some(m) = &mut self.bib_manager {
+                        m.busy = true;
+                        m.error.clear();
+                    }
+                    let snap_label = format!("Before merging duplicates into {kept_key}");
+                    self.after_bib_saved(backend, settings, move |_, b| {
+                        Workspace::job(
+                            b,
+                            move |s| {
+                                let _ = s.history_snapshot(snap_label);
+                                s.bib_merge_duplicates(kept_file, kept_key, kept_line, discarded)
+                            },
+                            |ws, b, r| {
+                                match r {
+                                    Ok(res) => {
+                                        ws.bib_changed(b, &res.changed_files);
+                                        ws.load_history(b);
+                                        if let Some(m) = &mut ws.bib_manager {
+                                            m.confirming.clear();
+                                            m.confirm_uncited = false;
+                                            m.renaming = None;
+                                        }
+                                        let dup_s =
+                                            if res.removed_entries == 1 { "" } else { "s" };
+                                        let cite_s = if res.rewritten_citations == 1 {
+                                            ""
+                                        } else {
+                                            "s"
+                                        };
+                                        ws.notice(
+                                            format!(
+                                                "Merged {} duplicate{dup_s} and updated {} citation{cite_s}.",
+                                                res.removed_entries, res.rewritten_citations
+                                            ),
+                                            Tone::Ok,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if let Some(m) = &mut ws.bib_manager {
+                                            m.error = e;
+                                        }
+                                    }
+                                }
+                                ws.load_library(b);
+                            },
+                        );
+                    });
+                }
+            }
+            (Some(Manage::RemoveAllUncited), _) => {
+                if let Some((targets, files)) = uncited_args
+                    && !targets.is_empty()
+                {
+                    if let Some(m) = &mut self.bib_manager {
+                        m.busy = true;
+                        m.error.clear();
+                    }
+                    let count = targets.len();
+                    let snap_label = format!(
+                        "Before removing {count} uncited {}",
+                        if count == 1 { "entry" } else { "entries" }
+                    );
+                    self.after_bib_saved(backend, settings, move |_, b| {
+                        Workspace::job(
+                            b,
+                            move |s| {
+                                let _ = s.history_snapshot(snap_label);
+                                s.bib_remove_entries(targets).map(|n| (n, files))
+                            },
+                            |ws, b, r| {
+                                match r {
+                                    Ok((removed, files)) => {
+                                        ws.bib_changed(b, &files);
+                                        ws.load_history(b);
+                                        if let Some(m) = &mut ws.bib_manager {
+                                            m.confirming.clear();
+                                            m.confirm_uncited = false;
+                                            m.renaming = None;
+                                        }
+                                        ws.notice(
+                                            format!(
+                                                "Removed {removed} uncited {}.",
+                                                if removed == 1 { "entry" } else { "entries" }
+                                            ),
+                                            Tone::Ok,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if let Some(m) = &mut ws.bib_manager {
+                                            m.error = e;
+                                        }
+                                    }
+                                }
+                                ws.load_library(b);
+                            },
+                        );
+                    });
+                }
+            }
             _ => {}
         }
+        settings_changed
+    }
+
+    /// Triggers a one-time automatic Zotero collection sync on project open when enabled (`OV-1`).
+    pub(super) fn maybe_auto_sync_zotero(&mut self, backend: &Backend, settings: &Settings) {
+        if self.zotero_auto_synced {
+            return;
+        }
+        self.zotero_auto_synced = true;
+        let Some(link) = settings
+            .zotero_link(&self.root)
+            .filter(|l| l.auto_sync)
+            .cloned()
+        else {
+            return;
+        };
+        self.sync_zotero_collection(backend, link.library_id, link.collection_key, false);
+    }
+
+    fn sync_zotero_collection(
+        &mut self,
+        backend: &Backend,
+        library_id: u64,
+        collection_key: String,
+        manual: bool,
+    ) {
+        if let Some(c) = &mut self.cite {
+            c.syncing_collection = true;
+            c.zotero_msg = None;
+        }
+        Workspace::job_async(
+            backend,
+            move |s| async move { s.zotero_sync_collection(library_id, collection_key).await },
+            move |ws, b, r| {
+                if let Some(c) = &mut ws.cite {
+                    c.syncing_collection = false;
+                }
+                match r {
+                    Ok(res) => {
+                        if res.changed {
+                            ws.bib_changed(b, &[lemmata_shell::bib::ZOTERO_BIB.to_owned()]);
+                            ws.build_soon(false, false);
+                        }
+                        if ws.cite.is_some() {
+                            ws.load_cite(b);
+                        }
+                        if ws.bib_manager.is_some() {
+                            ws.load_library(b);
+                        }
+                        let summary = if res.changed {
+                            format!(
+                                "Synced {} {} from Zotero.",
+                                res.entry_count,
+                                if res.entry_count == 1 {
+                                    "entry"
+                                } else {
+                                    "entries"
+                                }
+                            )
+                        } else {
+                            format!(
+                                "Zotero collection is up to date ({} {}).",
+                                res.entry_count,
+                                if res.entry_count == 1 {
+                                    "entry"
+                                } else {
+                                    "entries"
+                                }
+                            )
+                        };
+                        if let Some(c) = &mut ws.cite {
+                            c.zotero_msg = Some((true, summary.clone()));
+                        }
+                        if res.large_warning {
+                            ws.notice(
+                                format!(
+                                    "Zotero collection exported {} entries (> {}). Large .bib files can slow down LaTeX builds.",
+                                    res.entry_count,
+                                    lemmata_shell::bib::ZOTERO_LARGE_THRESHOLD
+                                ),
+                                Tone::Info,
+                            );
+                        }
+                        if !res.linked {
+                            ws.push_notice(
+                                Notice::new(
+                                    "Your document doesn't load zotero.bib yet.",
+                                    Tone::Info,
+                                )
+                                .action(NoticeAction::LinkZotero),
+                            );
+                        } else if manual && !res.large_warning {
+                            ws.notice(summary, if res.changed { Tone::Ok } else { Tone::Info });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(c) = &mut ws.cite {
+                            c.zotero_msg = Some((false, e.clone()));
+                        }
+                        if manual {
+                            ws.notice(e, Tone::Error);
+                        } else {
+                            ws.notice(format!("Zotero auto-sync skipped: {e}"), Tone::Info);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     pub fn open_bib_manager(&mut self, backend: &Backend, settings: &Settings) {
@@ -1398,6 +2042,7 @@ impl Workspace {
             sort: "key".into(),
             show: "all".into(),
             confirming: String::new(),
+            confirm_uncited: false,
             renaming: None,
             expanded: HashSet::new(),
             heights: Default::default(),
@@ -1626,7 +2271,7 @@ mod tests {
                 theme::apply(ctx, &p);
             })
             .build_ui(move |ui| {
-                let _ = picker.show(ui.ctx(), &p);
+                let _ = picker.show(ui.ctx(), &p, None);
             });
         h.run_steps(3);
         let screen = h.ctx.content_rect();
@@ -1737,7 +2382,7 @@ mod tests {
             [900.0, 560.0],
             p,
             move |ui, state| {
-                let _ = state.show(ui.ctx(), &p);
+                let _ = state.show(ui.ctx(), &p, None);
             },
             picker,
         );
@@ -1772,6 +2417,7 @@ mod tests {
             sort: "key".into(),
             show: "all".into(),
             confirming: String::new(),
+            confirm_uncited: false,
             renaming: None,
             expanded: HashSet::new(),
             heights: Default::default(),
@@ -1807,5 +2453,178 @@ mod tests {
         h2.state_mut().set_library(make_lib());
         h2.run_steps(3);
         assert_eq!(h2.state().warnings_builds, 2);
+    }
+
+    #[test]
+    fn ov1_cite_picker_zotero_link_sync_toggle_and_unlink() {
+        use egui_kittest::kittest::Queryable;
+        let p = theme::LIGHT;
+
+        // 1. Unlinked state: clicking "Link Zotero collection…" opens popover & emits LoadCollections,
+        // and clicking a loaded collection emits LinkCollection.
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 560.0],
+            p,
+            move |ui, (picker, last): &mut (CitePicker, Option<Cite>)| {
+                let (_, action) = picker.show(ui.ctx(), &p, None);
+                if action.is_some() {
+                    *last = action;
+                }
+            },
+            (
+                CitePicker {
+                    files: vec!["refs.bib".into()],
+                    zotero: Some(Status::Ready),
+                    ..Default::default()
+                },
+                None,
+            ),
+        );
+        h.run_steps(2);
+        h.get_by_label("Link Zotero collection…").click();
+        h.run_steps(2);
+        assert!(matches!(h.state().1, Some(Cite::LoadCollections)));
+        assert!(h.state().0.collections_open);
+
+        h.state_mut().1 = None;
+        h.state_mut().0.collections_loading = false;
+        h.state_mut().0.collections = Some(Ok(vec![ZoteroCollection {
+            library_id: 1,
+            key: "ABCD1234".into(),
+            name: "Thesis".into(),
+            parent_key: None,
+        }]));
+        h.run_steps(2);
+        h.get_by_label("Thesis").click();
+        h.run_steps(2);
+        assert!(matches!(
+            &h.state().1,
+            Some(Cite::LinkCollection(c, _)) if c.key == "ABCD1234" && c.library_id == 1
+        ));
+
+        // 2. Linked state: Sync now, Auto-sync on open toggle, and Unlink emit expected actions.
+        let link = crate::store::ZoteroLink {
+            library_id: 1,
+            collection_key: "ABCD1234".into(),
+            label: "Thesis".into(),
+            auto_sync: true,
+        };
+        let mut h2 = crate::testing::cpu_harness_state(
+            [900.0, 560.0],
+            p,
+            move |ui, (picker, last): &mut (CitePicker, Option<Cite>)| {
+                let (_, action) = picker.show(ui.ctx(), &p, Some(&link));
+                if action.is_some() {
+                    *last = action;
+                }
+            },
+            (
+                CitePicker {
+                    files: vec!["refs.bib".into()],
+                    zotero: Some(Status::Ready),
+                    ..Default::default()
+                },
+                None,
+            ),
+        );
+        h2.run_steps(2);
+        h2.get_by_label("Sync now").click();
+        h2.run_steps(2);
+        assert!(matches!(h2.state().1, Some(Cite::RefreshCollection)));
+
+        h2.state_mut().1 = None;
+        h2.get_by_label("Auto-sync on open").click();
+        h2.run_steps(2);
+        assert!(matches!(h2.state().1, Some(Cite::ToggleAutoSync(false))));
+
+        h2.state_mut().1 = None;
+        h2.get_by_label("Unlink").click();
+        h2.run_steps(2);
+        assert!(matches!(h2.state().1, Some(Cite::UnlinkCollection)));
+    }
+
+    #[test]
+    fn ov2_bib_manager_missing_chips_merge_duplicates_and_remove_uncited() {
+        use egui_kittest::kittest::Queryable;
+        let p = theme::LIGHT;
+        let mut e0 = e("alpha2025", "Ada", "2025", "Shared Title");
+        e0.doi = "10.1000/test".into();
+        e0.line = 1;
+        let mut e1 = e("alpha2025b", "Ada", "2025", "Shared Title");
+        e1.doi = "10.1000/test".into();
+        e1.line = 6;
+        let lib = Library {
+            files: vec!["refs.bib".into()],
+            entries: vec![e0, e1],
+            duplicates: vec![Duplicate {
+                kind: "doi",
+                value: "10.1000/test".into(),
+                entries: vec![0, 1],
+            }],
+            missing: vec!["missing2026".into()],
+        };
+        let mut mgr = BibManager {
+            lib: None,
+            lib_gen: 0,
+            loading: false,
+            busy: false,
+            error: String::new(),
+            query: String::new(),
+            sort: "key".into(),
+            show: "all".into(),
+            confirming: String::new(),
+            confirm_uncited: false,
+            renaming: None,
+            expanded: HashSet::new(),
+            heights: Default::default(),
+            rows: None,
+            pasted: PastedCountCache::default(),
+            warnings_cache: None,
+            warnings_builds: 0,
+        };
+        mgr.set_library(lib);
+
+        let mut h = crate::testing::cpu_harness_state(
+            [960.0, 640.0],
+            p,
+            move |ui, (state, last): &mut (BibManager, Option<Manage>)| {
+                let (_, action) = state.show(ui.ctx(), &p);
+                if action.is_some() {
+                    *last = action;
+                }
+            },
+            (mgr, None),
+        );
+        h.run_steps(3);
+
+        // 1. Clicking a missing key chip emits FindMissing.
+        h.get_by_label("Find missing2026").click();
+        h.run_steps(2);
+        assert!(matches!(
+            &h.state().1,
+            Some(Manage::FindMissing(k)) if k == "missing2026"
+        ));
+
+        // 2. Clicking "Keep this & merge" on the first DOI duplicate emits MergeDuplicates.
+        h.state_mut().1 = None;
+        h.get_all_by_label("Keep this & merge")
+            .next()
+            .expect("Keep this & merge button")
+            .click();
+        h.run_steps(2);
+        assert!(matches!(
+            &h.state().1,
+            Some(Manage::MergeDuplicates { kept: 0, discarded }) if discarded == &[1]
+        ));
+
+        // 3. Clicking "Remove all 2 uncited…" prompts confirmation, then emits RemoveAllUncited.
+        h.state_mut().1 = None;
+        h.get_by_label("Remove all 2 uncited…").click();
+        h.run_steps(2);
+        assert!(h.state().0.confirm_uncited);
+        assert!(h.state().1.is_none());
+        h.get_by_label("Remove 2").click();
+        h.run_steps(2);
+        assert!(matches!(h.state().1, Some(Manage::RemoveAllUncited)));
     }
 }

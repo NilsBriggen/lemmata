@@ -312,7 +312,11 @@ pub async fn build(
     let started = Instant::now();
     let project_for_hash = project.clone();
     let (tree, files) = tokio::task::spawn_blocking(move || {
-        let tree = lemmata_project::tree(&project_for_hash.root, &project_for_hash.config.outdir);
+        let tree = lemmata_project::tree_with_trust(
+            &project_for_hash.root,
+            &project_for_hash.config.outdir,
+            project_for_hash.trusted,
+        );
         let files = crate::build::files_hash_with_tree(&project_for_hash, &tree);
         (tree, files)
     })

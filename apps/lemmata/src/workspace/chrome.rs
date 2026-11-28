@@ -2110,6 +2110,42 @@ pub fn status_bar(
         {
             ws.open_project_trust_settings();
         }
+        let chapters = ws.main_included_chapters();
+        if !tight
+            && !ws.info.config.include_only.is_empty()
+            && !chapters.is_empty()
+            && c.available_width() >= 84.0
+        {
+            let n = ws.info.config.include_only.len();
+            let m = chapters.len();
+            let live_inc = ws.main_has_live_includeonly();
+            let pill_text = format!("{n}/{m} chapters");
+            let tip = if live_inc {
+                format!(
+                    "Partial build: {n} of {m} chapters selected (warning: main.tex also has \\includeonly{{…}}). Click to change chapters."
+                )
+            } else {
+                format!(
+                    "Partial build: only {n} of {m} chapters are compiled. Click to change or include all chapters."
+                )
+            };
+            let pill = widgets::chip_button(
+                c,
+                p,
+                live_inc.then_some(icons::TRIANGLE_ALERT),
+                &pill_text,
+                &pill_text,
+                ChipTone::Warn,
+            )
+            .on_hover_text(tip);
+            if pill.clicked() {
+                ws.menu = if matches!(ws.menu, Some(Menu::Chapters(_))) {
+                    None
+                } else {
+                    Some(Menu::Chapters(pill.rect))
+                };
+            }
+        }
         if !medium
             && ws.info.config.draft
             && status_link(
@@ -2300,6 +2336,14 @@ pub fn menus(
         }
         Menu::Compile(anchor) => {
             let cfg = ws.info.config.clone();
+            let chapters = ws.main_included_chapters();
+            let live_inc = ws.main_has_live_includeonly();
+            let chapters_label = if cfg.include_only.is_empty() {
+                "Chapters (All)".to_owned()
+            } else {
+                format!("Chapters ({}/{})", cfg.include_only.len(), chapters.len())
+            };
+            let chapters_hint = if live_inc { "! ▸" } else { "▸" };
             let mut items = vec![
                 MenuItem::Heading("Compile"),
                 MenuItem::check("As I type", settings.auto_compile),
@@ -2324,6 +2368,12 @@ pub fn menus(
                 MenuItem::Heading("Mode"),
                 MenuItem::check("Normal", !cfg.draft),
                 MenuItem::check("Fast (draft)", cfg.draft),
+            ]);
+            if !chapters.is_empty() {
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::plain(&chapters_label).hint(chapters_hint));
+            }
+            items.extend([
                 MenuItem::Separator,
                 MenuItem::Heading("When there's an error"),
                 MenuItem::check("Keep going", !cfg.stop_on_error),
@@ -2337,7 +2387,7 @@ pub fn menus(
             match widgets::drop_menu(ctx, p, id, anchor, true, &items) {
                 MenuResult::Open => {}
                 MenuResult::Closed => ws.menu = None,
-                // By label: the positions shift with the engine list and the Stop item.
+                // By label: the positions shift with the engine list, chapters item, and Stop item.
                 MenuResult::Clicked(i) => {
                     if let MenuItem::Item { label, .. } = items[i] {
                         match label {
@@ -2361,6 +2411,9 @@ pub fn menus(
                                 ws.menu = None;
                                 ws.stop_build(backend);
                             }
+                            l if l == chapters_label => {
+                                ws.menu = Some(Menu::Chapters(anchor));
+                            }
                             _ => {
                                 if let Some((e, _)) = ENGINES.iter().find(|(_, l)| *l == label) {
                                     let e = *e;
@@ -2373,6 +2426,9 @@ pub fn menus(
                     }
                 }
             }
+        }
+        Menu::Chapters(anchor) => {
+            chapters_menu(ctx, p, id, ws, settings, backend, anchor);
         }
         Menu::Targets(anchor) => {
             let targets = ws.info.config.targets.clone();
@@ -2712,6 +2768,226 @@ pub fn menus(
     }
 }
 
+/// Popover menu for `OV-8` partial-chapter builds (`\includeonly`), reachable both from the
+/// Recompile dropdown (`Chapters (All)` / `Chapters (N/M)`) and the amber status-bar pill.
+fn chapters_menu(
+    ctx: &egui::Context,
+    p: &Palette,
+    id: egui::Id,
+    ws: &mut Workspace,
+    settings: &Settings,
+    backend: &Backend,
+    anchor: Rect,
+) {
+    let chapters = ws.main_included_chapters();
+    if chapters.is_empty() {
+        ws.menu = None;
+        return;
+    }
+    let live_inc = ws.main_has_live_includeonly();
+    let include_only = ws.info.config.include_only.clone();
+    let all_included = include_only.is_empty();
+    let screen = ctx.content_rect();
+    let width = 268.0_f32.min((screen.width() - 16.0).max(120.0));
+    let max_h = 340.0_f32.min((screen.height() - 24.0).max(120.0));
+    let size_id = id.with("chapters-size");
+    let prev_size: Vec2 = ctx
+        .data(|d| d.get_temp(size_id))
+        .unwrap_or(vec2(width, 200.0_f32.min(max_h)));
+    let menu_h = prev_size.y.min(max_h);
+    let avail_below = screen.bottom() - anchor.bottom() - 12.0;
+    let avail_above = anchor.top() - screen.top() - 12.0;
+    let left_min = screen.left() + 8.0;
+    let left_max = (screen.right() - width - 8.0).max(left_min);
+    let left = (anchor.right() - width).clamp(left_min, left_max);
+    let top_min = screen.top() + 8.0;
+    let top_max = (screen.bottom() - menu_h - 8.0).max(top_min);
+    let top = if menu_h <= avail_below {
+        anchor.bottom() + 6.0
+    } else if menu_h <= avail_above {
+        anchor.top() - menu_h - 6.0
+    } else if avail_below >= avail_above {
+        (anchor.bottom() + 6.0).min(top_max)
+    } else {
+        (anchor.top() - menu_h - 6.0).max(top_min)
+    }
+    .clamp(top_min, top_max);
+
+    let seen_id = id.with("chapters-seen");
+    let frame = ctx.cumulative_frame_nr();
+    let first = ctx
+        .data(|d| d.get_temp::<u64>(seen_id))
+        .is_none_or(|f| frame > f + 1);
+    ctx.data_mut(|d| d.insert_temp(seen_id, frame));
+
+    let mut close = !ws.modal_open()
+        && !ws.app_modal_open
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut select_all = false;
+    let mut toggle_chapter: Option<String> = None;
+
+    let count_badge = if all_included {
+        "All".to_owned()
+    } else {
+        format!("{}/{}", include_only.len(), chapters.len())
+    };
+    let inner_w = (width - 14.0).max(80.0);
+
+    let area = egui::Area::new(egui::Id::unique("chapters-popover"))
+        .order(egui::Order::Foreground)
+        .constrain_to(screen.shrink(4.0))
+        .fixed_pos(pos2(left, top))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(theme::R_LG)
+                .shadow(p.shadow)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    // Header row.
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("CHAPTERS")
+                                .font(FontId::new(11.0, theme::font::sans_600()))
+                                .color(p.faint),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(&count_badge)
+                                    .font(FontId::monospace(11.0))
+                                    .color(if all_included { p.faint } else { p.warn }),
+                            );
+                        });
+                    });
+
+                    // Live `\includeonly{...}` warning when main.tex already sets it manually.
+                    if live_inc {
+                        egui::Frame::new()
+                            .fill(p.warn_soft)
+                            .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.35)))
+                            .corner_radius(theme::R)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 16.0).max(60.0));
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    icons::show(ui, icons::TRIANGLE_ALERT, 14.0, p.warn);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "main.tex contains a live \\includeonly{…} command that may override this selection.",
+                                            )
+                                            .size(11.5)
+                                            .color(p.ink_2),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                    }
+
+                    // "All chapters" row.
+                    if chapter_menu_row(ui, p, inner_w, "All chapters", all_included, true) {
+                        select_all = true;
+                    }
+
+                    // Hairline separator.
+                    let sep_y = ui.cursor().top();
+                    ui.painter().hline(
+                        (ui.max_rect().left() + 2.0)..=(ui.max_rect().left() + inner_w - 2.0),
+                        sep_y,
+                        Stroke::new(1.0, p.border),
+                    );
+                    ui.add_space(2.0);
+
+                    // Chapter rows.
+                    let scroll_h = (max_h - 110.0).clamp(80.0, 220.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("chapters-popover-list")
+                        .max_height(scroll_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let row_w = ui.available_width().max(60.0);
+                            for ch in &chapters {
+                                let checked = include_only.iter().any(|x| x == ch);
+                                if chapter_menu_row(ui, p, row_w, ch, checked, false) {
+                                    toggle_chapter = Some(ch.clone());
+                                }
+                            }
+                        });
+                });
+        });
+    ctx.data_mut(|d| d.insert_temp(size_id, area.response.rect.size()));
+
+    if select_all {
+        ws.clear_include_only(backend, settings);
+    } else if let Some(ch) = toggle_chapter {
+        ws.toggle_include_only_chapter(backend, settings, &ch);
+    }
+
+    if !first
+        && ctx.input(|i| i.pointer.any_pressed())
+        && ctx
+            .pointer_interact_pos()
+            .is_some_and(|pt| !area.response.rect.contains(pt) && !anchor.contains(pt))
+    {
+        close = true;
+    }
+    if close {
+        ctx.data_mut(|d| d.remove::<u64>(seen_id));
+        ws.menu = None;
+    }
+}
+
+fn chapter_menu_row(
+    ui: &mut Ui,
+    p: &Palette,
+    width: f32,
+    label: &str,
+    checked: bool,
+    emphasize: bool,
+) -> bool {
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::MenuItemCheckBox, true, checked, label)
+    });
+    if r.hovered() || r.has_focus() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::R_SM), p.surface_3);
+    }
+    let check_x = rect.left() + 8.0;
+    if checked {
+        icons::paint(
+            ui.painter(),
+            Rect::from_min_size(pos2(check_x, rect.center().y - 6.5), Vec2::splat(13.0)),
+            icons::CHECK,
+            p.accent,
+        );
+    }
+    let text_x = check_x + 20.0;
+    let font = if emphasize {
+        FontId::new(12.5, theme::font::sans_500())
+    } else {
+        FontId::proportional(12.5)
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, p.ink);
+    job.wrap.max_width = (rect.right() - text_x - 8.0).max(20.0);
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter()
+        .galley(pos2(text_x, rect.center().y - g.size().y / 2.0), g, p.ink);
+    widgets::focus_ring(ui, &r, rect, p, theme::R_SM);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 /// A heading command on the cursor's line (changing the one there), or a new one (Editor.svelte heading).
 fn heading(e: &mut view::Editor, name: &str, indent: Indent) {
     let d = &mut e.doc;
@@ -2907,5 +3183,134 @@ mod tests {
         assert_eq!(names.len(), 1_000);
         assert_eq!(names[0], "dir0/section_0.tex");
         assert_eq!(names[500], "dir500/section_0.tex");
+    }
+
+    #[test]
+    fn ov8_chapters_submenu_status_pill_and_live_includeonly_warning() {
+        use egui_kittest::kittest::Queryable;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("thesis");
+        std::fs::create_dir_all(&proj).unwrap();
+        let main_tex = "\
+\\documentclass{book}
+\\includeonly{ch1}
+\\begin{document}
+\\include{ch1}
+\\include{ch2}
+\\include{ch3}
+\\end{document}
+";
+        std::fs::write(proj.join("main.tex"), main_tex).unwrap();
+        for ch in ["ch1.tex", "ch2.tex", "ch3.tex"] {
+            std::fs::write(proj.join(ch), "Chapter body.\n").unwrap();
+        }
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+
+        // Populate main.tex editor live so chapters & live `\includeonly` are immediate.
+        let mut ed = crate::editor::view::Editor::new(main_tex, true);
+        ed.path = "main.tex".into();
+        ws.editors.insert("main.tex".into(), ed);
+        ws.active = Some("main.tex".into());
+        assert_eq!(
+            ws.main_included_chapters(),
+            vec!["ch1".to_owned(), "ch2".to_owned(), "ch3".to_owned()]
+        );
+        assert!(ws.main_has_live_includeonly());
+
+        // 1. Open `Menu::Compile` -> click `"Chapters (All)"` -> transitions to `Menu::Chapters`.
+        let anchor = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(720.0, 12.0),
+            eframe::egui::vec2(30.0, 30.0),
+        );
+        ws.menu = Some(super::Menu::Compile(anchor));
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 560.0],
+            crate::theme::LIGHT,
+            |ui,
+             (ws, backend, settings): &mut (
+                super::Workspace,
+                crate::backend::Backend,
+                crate::store::Settings,
+            )| {
+                let mut action = None;
+                let rect = ui.max_rect();
+                let bar = eframe::egui::Rect::from_min_max(
+                    eframe::egui::pos2(rect.left(), rect.bottom() - 30.0),
+                    rect.max,
+                );
+                super::status_bar(
+                    &mut ui.new_child(eframe::egui::UiBuilder::new().max_rect(bar)),
+                    &crate::theme::LIGHT,
+                    ws,
+                    settings,
+                    backend,
+                );
+                super::menus(
+                    ui.ctx(),
+                    &crate::theme::LIGHT,
+                    ws,
+                    settings,
+                    backend,
+                    &mut action,
+                );
+            },
+            (ws, backend, settings),
+        );
+        h.run_steps(3);
+        h.get_by_label("Chapters (All)").click();
+        h.run_steps(3);
+        assert!(matches!(h.state().0.menu, Some(super::Menu::Chapters(_))));
+        crate::testing::assert_ui_geometry(&h, "OV-8 chapters submenu with live includeonly");
+
+        // 2. Toggle `ch1` inside the Chapters popover -> `include_only == ["ch1"]`, triggers build.
+        h.get_by_label("ch1").click();
+        h.run_steps(3);
+        assert_eq!(h.state().0.info.config.include_only, vec!["ch1".to_owned()]);
+        assert!(h.state().0.build.after_config);
+
+        // 3. Close popover and verify amber `1/3 chapters` status-bar pill appears and re-opens
+        // `Menu::Chapters` on click!
+        h.state_mut().0.menu = None;
+        h.run_steps(2);
+        h.get_by_label("1/3 chapters").click();
+        h.run_steps(3);
+        assert!(matches!(h.state().0.menu, Some(super::Menu::Chapters(_))));
+
+        // 4. Selecting all remaining chapters normalizes back to empty (`All chapters`).
+        h.get_by_label("ch2").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().0.info.config.include_only,
+            vec!["ch1".to_owned(), "ch2".to_owned()]
+        );
+        h.get_by_label("ch3").click();
+        h.run_steps(2);
+        assert!(
+            h.state().0.info.config.include_only.is_empty(),
+            "selecting all chapters must normalize to empty (All chapters)"
+        );
+
+        // 5. Re-select `ch2` then click `"All chapters"` to clear.
+        h.get_by_label("ch2").click();
+        h.run_steps(2);
+        assert_eq!(h.state().0.info.config.include_only, vec!["ch2".to_owned()]);
+        h.get_by_label("All chapters").click();
+        h.run_steps(2);
+        assert!(h.state().0.info.config.include_only.is_empty());
     }
 }

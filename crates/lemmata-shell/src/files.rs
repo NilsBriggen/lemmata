@@ -38,7 +38,7 @@ pub(crate) fn text_files(project: &lemmata_project::Project) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
         &mut out,
     );
     out
@@ -1240,7 +1240,7 @@ fn all_files(project: &lemmata_project::Project) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
         &mut out,
     );
     out

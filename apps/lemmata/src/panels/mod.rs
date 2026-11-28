@@ -1,4 +1,5 @@
-//! Workspace sidebar panels: hunk review and review comments.
+//! Workspace sidebar panels: conflict resolution, hunk review, and review comments.
 
+pub mod conflicts;
 pub mod hunks;
 pub mod review;

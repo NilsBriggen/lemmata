@@ -1,15 +1,34 @@
-//! A PDF of the changes since a snapshot: the snapshot's whole tree is
-//! unpacked into `.lemmata/build/latexdiff/old`, `latexdiff --flatten` marks
-//! the differences from there to the current files, and latexmk compiles that.
+//! A PDF of the changes since a snapshot or Git revision: the old tree is
+//! unpacked, `latexdiff` marks the differences from there to the current files,
+//! and latexmk compiles that.
 
-use crate::{Error, History, Result, check, no_window};
+use crate::{Error, History, Result, no_window};
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Below the project folder; the old tree, `diff.tex`, `diff.pdf` and logs go here.
 pub const LATEXDIFF_DIR: &str = ".lemmata/build/latexdiff";
+
+/// Per-file extraction cap when streaming blobs out of a snapshot (`BUG-138` part 2).
+const MAX_EXTRACT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Total extraction cap across all files in a snapshot (`BUG-138` part 2).
+const MAX_EXTRACT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Controls which `latexdiff` flags are used when generating `diff.tex` (`OV-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffMode {
+    /// Default mode: `--allow-spaces --flatten`.
+    #[default]
+    Default,
+    /// Safer math & citation markup (`--math-markup=0 --disable-citation-markup`) for complex
+    /// equations or citation styles that break default markup.
+    SafeMath,
+    /// Main-file-only diff omitting `--flatten` (for `\subfile` or complex `\input` setups).
+    NoFlatten,
+}
 
 pub struct Tools<'a> {
     pub latexdiff: &'a Path,
@@ -35,42 +54,191 @@ pub fn find_latexdiff(bin_dir: Option<&Path>) -> Option<PathBuf> {
 
 pub const MISSING_LATEXDIFF: &str = "latexdiff isn't installed. It ships with TeX Live: install it with `tlmgr install latexdiff`, or the distribution's package (Debian/Ubuntu: texlive-extra-utils, Fedora: texlive-latexdiff, Arch: texlive-binextra). With MiKTeX, install the latexdiff package; it also needs Perl.";
 
+fn reset_dir(dest: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = dest.symlink_metadata() {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            std::fs::remove_file(dest)?;
+        } else {
+            std::fs::remove_dir_all(dest)?;
+        }
+    }
+    std::fs::create_dir_all(dest)
+}
+
 impl History {
-    /// Writes every file the project had in snapshot `id` below `dest`
-    /// (emptied first). Returns how many files.
+    /// Writes every regular file the project had in snapshot `id` below `dest`
+    /// (emptied first) using a single `git cat-file --batch` stream with per-file
+    /// (`16 MiB`) and total (`128 MiB`) byte caps (`BUG-138` part 2). Returns how many files.
     pub fn extract_tree(&self, id: &str, dest: &Path) -> Result<usize> {
+        self.extract_tree_with_limits(id, dest, MAX_EXTRACT_FILE_BYTES, MAX_EXTRACT_TOTAL_BYTES)
+    }
+
+    fn extract_tree_with_limits(
+        &self,
+        id: &str,
+        dest: &Path,
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+    ) -> Result<usize> {
         let id = crate::valid_rev(id)?;
-        let _ = std::fs::remove_dir_all(dest);
-        std::fs::create_dir_all(dest)?;
-        let prefix = self.run(&["rev-parse", "--show-prefix"])?;
-        let prefix = prefix.trim();
         let listed = self.run(&["ls-tree", "-r", "-z", id, "--", "."])?;
-        let mut count = 0;
+        let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
         for entry in listed.split('\0').filter(|s| !s.is_empty()) {
             let Some((meta, path)) = entry.split_once('\t') else {
                 continue;
             };
-            // Skip `160000` gitlinks (submodules / nested git repositories) that `git show` cannot read.
-            if meta.starts_with("160000 ") {
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(obj_type), Some(oid)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            // Skip `120000` symlinks, `160000` gitlinks (submodules / nested repos), and non-blobs.
+            if mode == "120000" || mode == "160000" || obj_type != "blob" {
+                continue;
+            }
+            if !(40..=64).contains(&oid.len()) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
             // `ls-tree` only lists names inside the folder; checked again where the file goes.
             let Some(rel) = lemmata_env::fs::inside_rel(path) else {
                 continue;
             };
-            let out = check(
-                self.cmd()
-                    .args(["show", &format!("{id}:{prefix}{path}")])
-                    .output()?,
-            )?;
-            let to = dest.join(rel);
-            if let Some(dir) = to.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(to, out.stdout)?;
-            count += 1;
+            entries.push((oid.to_string(), path.to_string(), rel));
         }
-        Ok(count)
+
+        reset_dir(dest)?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let mut cmd = self.cmd();
+        cmd.args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        lemmata_env::proc::isolate(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
+
+        let oids: Vec<String> = entries.iter().map(|(oid, _, _)| oid.clone()).collect();
+        let stdin = child.stdin.take().unwrap();
+        let writer_handle = std::thread::spawn(move || {
+            let mut w = BufWriter::new(stdin);
+            for oid in oids {
+                if w.write_all(oid.as_bytes()).is_err() || w.write_all(b"\n").is_err() {
+                    break;
+                }
+            }
+            let _ = w.flush();
+        });
+
+        let stderr = child.stderr.take().unwrap();
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let stdout = child.stdout.take().unwrap();
+        let stream_result: Result<usize> = (|| {
+            let mut reader = BufReader::new(stdout);
+            let mut header = String::new();
+            let mut total_bytes: u64 = 0;
+            let mut count = 0usize;
+            let mut chunk = [0u8; 32 * 1024];
+
+            for (oid, raw_path, rel) in &entries {
+                header.clear();
+                let n = reader.read_line(&mut header)?;
+                if n == 0 {
+                    return Err(Error::Git(format!(
+                        "cat-file --batch ended unexpectedly while reading {raw_path}"
+                    )));
+                }
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                let mut fields = trimmed.split(' ');
+                let (Some(resp_oid), Some(resp_type), Some(size_str), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                else {
+                    return Err(Error::Git(format!(
+                        "cat-file --batch could not read {raw_path}: {trimmed}"
+                    )));
+                };
+                if resp_oid != oid || resp_type != "blob" {
+                    return Err(Error::Git(format!(
+                        "unexpected object for {raw_path}: {trimmed}"
+                    )));
+                }
+                let size: u64 = size_str.parse().map_err(|_| {
+                    Error::Git(format!("invalid blob size for {raw_path}: {size_str}"))
+                })?;
+                if size > max_file_bytes {
+                    return Err(Error::Git(format!(
+                        "file {raw_path} exceeds the {max_file_bytes}-byte extraction limit ({size} bytes)"
+                    )));
+                }
+                let Some(next_total) = total_bytes
+                    .checked_add(size)
+                    .filter(|&t| t <= max_total_bytes)
+                else {
+                    return Err(Error::Git(format!(
+                        "snapshot tree exceeds the {max_total_bytes}-byte total extraction limit"
+                    )));
+                };
+                total_bytes = next_total;
+
+                let to = dest.join(rel);
+                if let Some(dir) = to.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let mut out = BufWriter::new(std::fs::File::create(&to)?);
+                let mut remaining = size;
+                while remaining > 0 {
+                    let want = (remaining as usize).min(chunk.len());
+                    let got = reader.read(&mut chunk[..want])?;
+                    if got == 0 {
+                        return Err(Error::Git(format!(
+                            "cat-file --batch truncated blob for {raw_path}"
+                        )));
+                    }
+                    out.write_all(&chunk[..got])?;
+                    remaining -= got as u64;
+                }
+                out.flush()?;
+
+                let mut sep = [0u8; 1];
+                reader.read_exact(&mut sep)?;
+                if sep[0] != b'\n' {
+                    return Err(Error::Git(
+                        "malformed cat-file --batch output (missing record separator)".into(),
+                    ));
+                }
+                count += 1;
+            }
+            Ok(count)
+        })();
+
+        match stream_result {
+            Ok(count) => {
+                let _ = writer_handle.join();
+                let status = child.wait()?;
+                guard.disarm();
+                let stderr_text = stderr_handle.join().unwrap_or_default();
+                if !status.success() {
+                    let _ = std::fs::remove_dir_all(dest);
+                    return Err(Error::Git(stderr_text.trim().to_string()));
+                }
+                Ok(count)
+            }
+            Err(err) => {
+                guard.kill_child(&mut child, Duration::from_millis(200));
+                let _ = writer_handle.join();
+                let _ = stderr_handle.join();
+                let _ = std::fs::remove_dir_all(dest);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -205,6 +373,42 @@ fn explain_latexdiff_failure(stderr: &str) -> String {
 /// files, starting from the main file `main` (relative to `root`), and
 /// compiles the result. Returns the PDF's path. Unpacked files are removed afterwards.
 pub fn latexdiff_pdf(root: &Path, main: &Path, tools: &Tools) -> Result<PathBuf> {
+    latexdiff_pdf_with_mode(root, main, DiffMode::Default, tools)
+}
+
+/// Like [`latexdiff_pdf`], using `mode` to select `latexdiff` flags (e.g., [`DiffMode::SafeMath`]
+/// or [`DiffMode::NoFlatten`]). Unpacked files are removed afterwards.
+pub fn latexdiff_pdf_with_mode(
+    root: &Path,
+    main: &Path,
+    mode: DiffMode,
+    tools: &Tools,
+) -> Result<PathBuf> {
+    let work = PathBuf::from(LATEXDIFF_DIR);
+    let old_dir = work.join("old");
+    let result = latexdiff_from_tree(root, &old_dir, main, &work, mode, tools);
+    for side in ["old", "new", "staged-old"] {
+        let _ = std::fs::remove_dir_all(root.join(&work).join(side));
+    }
+    result
+}
+
+/// Marks the changes between an already-extracted tree at `old_dir` (e.g. from
+/// `lemmata_git::extract_tree` or `History::extract_tree`) and the current files under `root`,
+/// starting from `main` (relative to `root`), writing `diff.tex`, `diff.pdf`, and logs into
+/// `out_dir`.
+///
+/// Temporary staging directories inside `out_dir` are cleaned up afterwards; `old_dir` itself is
+/// preserved so callers can retry with [`DiffMode::SafeMath`] or [`DiffMode::NoFlatten`] without
+/// re-extracting.
+pub fn latexdiff_from_tree(
+    root: &Path,
+    old_dir: &Path,
+    main: &Path,
+    out_dir: &Path,
+    mode: DiffMode,
+    tools: &Tools,
+) -> Result<PathBuf> {
     let main_rel = main
         .to_str()
         .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
@@ -216,9 +420,17 @@ pub fn latexdiff_pdf(root: &Path, main: &Path, tools: &Tools) -> Result<PathBuf>
             ))
         })?;
     let main = main_rel.as_path();
-    let work = PathBuf::from(LATEXDIFF_DIR);
-    let old_main = work.join("old").join(main);
-    if !root.join(&old_main).is_file() {
+    let abs_old = if old_dir.is_absolute() {
+        old_dir.to_path_buf()
+    } else {
+        root.join(old_dir)
+    };
+    let abs_out = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        root.join(out_dir)
+    };
+    if !abs_old.join(main).is_file() {
         return Err(Error::Tool(format!(
             "{} didn't exist yet in that snapshot, so there is nothing to compare it with.",
             main.display()
@@ -230,9 +442,17 @@ pub fn latexdiff_pdf(root: &Path, main: &Path, tools: &Tools) -> Result<PathBuf>
             main.display()
         )));
     }
-    let result = diff_and_compile(root, main, &work, &old_main, tools);
-    for side in ["old", "new"] {
-        let _ = std::fs::remove_dir_all(root.join(&work).join(side));
+    std::fs::create_dir_all(&abs_out)?;
+    let work_arg = if out_dir.is_relative() {
+        out_dir.to_path_buf()
+    } else if let Ok(rel) = abs_out.strip_prefix(root) {
+        rel.to_path_buf()
+    } else {
+        abs_out.clone()
+    };
+    let result = diff_and_compile(root, &abs_old, main, &work_arg, &abs_out, mode, tools);
+    for side in ["new", "staged-old"] {
+        let _ = std::fs::remove_dir_all(abs_out.join(side));
     }
     result
 }
@@ -242,17 +462,46 @@ const STAGED_MAIN: &str = "lemmata-main.tex";
 
 /// latexdiff looks for `\input` files next to the main file, TeX next to the project folder (where
 /// latexmk runs). With the main file in a subfolder the two differ, so each side's .tex files get a
-/// folder of their own with the main file at its top. Returns the staged old and new main files.
-fn stage(root: &Path, main: &Path, work: &Path) -> Result<(PathBuf, PathBuf)> {
-    let (old, new) = (work.join("old"), work.join("new"));
-    copy_tex_files(root, &root.join(&new))?;
-    for side in [&old, &new] {
-        lemmata_env::fs::copy(
-            root.join(side).join(main),
-            root.join(side).join(STAGED_MAIN),
-        )?;
+/// folder of their own with the main file at its top. Returns the staged old and new main files
+/// (relative to `root` when `work_arg` is relative).
+fn stage_trees(
+    root: &Path,
+    abs_old: &Path,
+    main: &Path,
+    work_arg: &Path,
+    abs_out: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let staged_old = abs_out.join("staged-old");
+    let staged_new = abs_out.join("new");
+    let _ = std::fs::remove_dir_all(&staged_old);
+    let _ = std::fs::remove_dir_all(&staged_new);
+    copy_tex_files(abs_old, &staged_old)?;
+    copy_tex_files(root, &staged_new)?;
+    lemmata_env::fs::copy(abs_old.join(main), staged_old.join(STAGED_MAIN))?;
+    lemmata_env::fs::copy(root.join(main), staged_new.join(STAGED_MAIN))?;
+    Ok((
+        work_arg.join("staged-old").join(STAGED_MAIN),
+        work_arg.join("new").join(STAGED_MAIN),
+    ))
+}
+
+/// Builds the CLI flags passed to `latexdiff` before the old and new input paths.
+fn latexdiff_args(mode: DiffMode, encoding: &str) -> Vec<String> {
+    let mut args = vec!["--allow-spaces".to_string()];
+    match mode {
+        DiffMode::Default => {
+            args.push("--flatten".to_string());
+        }
+        DiffMode::SafeMath => {
+            args.push("--flatten".to_string());
+            args.push("--math-markup=0".to_string());
+            args.push("--disable-citation-markup".to_string());
+        }
+        DiffMode::NoFlatten => {}
     }
-    Ok((old.join(STAGED_MAIN), new.join(STAGED_MAIN)))
+    args.push(format!("--encoding={encoding}"));
+    args.push("--".to_string());
+    args
 }
 
 /// Copies the .tex files below `from` to `to`, keeping the folder structure. Folders starting
@@ -311,12 +560,13 @@ fn diff_encoding(old: &Path, new: &Path) -> &'static str {
 
 fn diff_and_compile(
     root: &Path,
+    abs_old: &Path,
     main: &Path,
-    work: &Path,
-    old_main: &Path,
+    work_arg: &Path,
+    abs_out: &Path,
+    mode: DiffMode,
     tools: &Tools,
 ) -> Result<PathBuf> {
-    let abs = root.join(work);
     let path_env = |c: &mut Command| {
         let mut dirs = tools.path_dirs.clone();
         dirs.extend(
@@ -328,26 +578,40 @@ fn diff_and_compile(
             c.env("PATH", p);
         }
     };
-    let (tex, pdf) = (abs.join("diff.tex"), abs.join("diff.pdf"));
+    let (tex, pdf) = (abs_out.join("diff.tex"), abs_out.join("diff.pdf"));
     let _ = std::fs::remove_file(&pdf);
     let started = Instant::now();
 
     // Relative to the project folder: it is also where latexmk runs, so the
     // figures and bibliographies the document names are found as in a normal build.
     let in_subfolder = main.parent().is_some_and(|p| !p.as_os_str().is_empty());
-    let (old_main, new_main) = if in_subfolder {
-        stage(root, main, work)?
+    let (old_main, new_main) = if in_subfolder && mode != DiffMode::NoFlatten {
+        stage_trees(root, abs_old, main, work_arg, abs_out)?
     } else {
-        (old_main.to_path_buf(), main.to_path_buf())
+        let old_arg = match abs_old.strip_prefix(root) {
+            Ok(rel) => rel.join(main),
+            Err(_) => abs_old.join(main),
+        };
+        (old_arg, main.to_path_buf())
     };
-    let encoding = diff_encoding(&root.join(&old_main), &root.join(&new_main));
+    let abs_old_main = if old_main.is_absolute() {
+        old_main.clone()
+    } else {
+        root.join(&old_main)
+    };
+    let abs_new_main = if new_main.is_absolute() {
+        new_main.clone()
+    } else {
+        root.join(&new_main)
+    };
+    let encoding = diff_encoding(&abs_old_main, &abs_new_main);
     let mut diff = Command::new(tools.latexdiff);
     diff.current_dir(root)
-        .args(["--flatten", &format!("--encoding={encoding}"), "--"])
-        .arg(old_main)
-        .arg(new_main);
+        .args(latexdiff_args(mode, encoding))
+        .arg(&old_main)
+        .arg(&new_main);
     path_env(&mut diff);
-    let log = abs.join("latexdiff.log");
+    let log = abs_out.join("latexdiff.log");
     if !run(diff, &tex, &log, tools.timeout)? {
         return Err(Error::Tool(explain_latexdiff_failure(&read(&log))));
     }
@@ -363,17 +627,17 @@ fn diff_and_compile(
             // The project's latexmkrc is a Perl program; the diff never needs it.
             "-norc",
         ])
-        .arg(format!("-outdir={}", work.display()))
+        .arg(format!("-outdir={}", work_arg.display()))
         .args(&tools.extra_args)
-        .arg(work.join("diff.tex"));
+        .arg(work_arg.join("diff.tex"));
     path_env(&mut mk);
     let left = tools.timeout.saturating_sub(started.elapsed());
-    let out = abs.join("latexmk.out");
+    let out = abs_out.join("latexmk.out");
     // -f keeps going past errors, so a failing run can still leave a PDF.
-    run(mk, &out, &abs.join("latexmk.err"), left)?;
+    run(mk, &out, &abs_out.join("latexmk.err"), left)?;
     if !pdf.is_file() {
         return Err(Error::Tool(explain_tex_failure(
-            &read(&abs.join("diff.log")),
+            &read(&abs_out.join("diff.log")),
             &read(&out),
             tools.installer,
         )));
@@ -515,20 +779,218 @@ mod tests {
             ("paper/fig.png", "x"),
             (".git/hidden.tex", "x"),
             (".lemmata/build/latexdiff/old/paper/main.tex", "old main"),
+            (".lemmata/build/latexdiff/old/paper/sec.tex", "old sec"),
         ] {
             fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
             fs::write(root.join(path), text).unwrap();
         }
         let work = Path::new(LATEXDIFF_DIR);
-        let (old, new) = stage(root, Path::new("paper/main.tex"), work).unwrap();
-        assert_eq!(fs::read_to_string(root.join(old)).unwrap(), "old main");
+        let abs_work = root.join(work);
+        let abs_old = abs_work.join("old");
+        let (old, new) =
+            stage_trees(root, &abs_old, Path::new("paper/main.tex"), work, &abs_work).unwrap();
+        assert_eq!(fs::read_to_string(root.join(&old)).unwrap(), "old main");
         assert_eq!(fs::read_to_string(root.join(&new)).unwrap(), "new main");
-        let tree = root.join(LATEXDIFF_DIR).join("new");
+        let staged_old = abs_work.join("staged-old");
+        assert_eq!(
+            fs::read_to_string(staged_old.join("paper/sec.tex")).unwrap(),
+            "old sec"
+        );
+        // `old` itself is not mutated by staging.
+        assert!(!abs_old.join(STAGED_MAIN).exists());
+        let tree = abs_work.join("new");
         assert_eq!(
             fs::read_to_string(tree.join("paper/sec.tex")).unwrap(),
             "new sec"
         );
         assert!(!tree.join("paper/fig.png").exists() && !tree.join(".git").exists());
+    }
+
+    #[test]
+    fn extract_tree_skips_symlinks_and_enforces_byte_caps() {
+        let (d, h) = project();
+        let root = d.path();
+        fs::write(root.join("big.tex"), "a".repeat(200)).unwrap();
+        fs::write(root.join("other.tex"), "b".repeat(120)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", root.join("link.tex")).unwrap();
+
+        let snap = h.snapshot("with-sizes").unwrap().unwrap();
+
+        // Normal extraction writes regular files and skips symlinks.
+        let ok_dest = root.join(LATEXDIFF_DIR).join("ok-old");
+        let count = h.extract_tree(&snap, &ok_dest).unwrap();
+        assert_eq!(count, 4);
+        assert!(!ok_dest.join("link.tex").exists());
+        assert_eq!(
+            fs::read_to_string(ok_dest.join("big.tex")).unwrap().len(),
+            200
+        );
+
+        // Per-file cap exceeded cleans up `dest` and errors.
+        let file_cap_dest = root.join(LATEXDIFF_DIR).join("file-cap");
+        let err = h
+            .extract_tree_with_limits(&snap, &file_cap_dest, 150, 10_000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("extraction limit"), "{err}");
+        assert!(!file_cap_dest.exists());
+
+        // Total cap exceeded cleans up `dest` and errors.
+        let total_cap_dest = root.join(LATEXDIFF_DIR).join("total-cap");
+        let err = h
+            .extract_tree_with_limits(&snap, &total_cap_dest, 500, 260)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("total extraction limit"), "{err}");
+        assert!(!total_cap_dest.exists());
+    }
+
+    #[test]
+    fn latexdiff_args_include_allow_spaces_and_respect_diff_mode() {
+        let def = latexdiff_args(DiffMode::Default, "utf8");
+        assert!(def.contains(&"--allow-spaces".to_string()), "{def:?}");
+        assert!(def.contains(&"--flatten".to_string()), "{def:?}");
+        assert!(!def.contains(&"--math-markup=0".to_string()), "{def:?}");
+        assert_eq!(def.last().map(String::as_str), Some("--"));
+
+        let safe = latexdiff_args(DiffMode::SafeMath, "utf8");
+        assert!(safe.contains(&"--allow-spaces".to_string()), "{safe:?}");
+        assert!(safe.contains(&"--flatten".to_string()), "{safe:?}");
+        assert!(safe.contains(&"--math-markup=0".to_string()), "{safe:?}");
+        assert!(
+            safe.contains(&"--disable-citation-markup".to_string()),
+            "{safe:?}"
+        );
+
+        let no_flat = latexdiff_args(DiffMode::NoFlatten, "latin1");
+        assert!(
+            no_flat.contains(&"--allow-spaces".to_string()),
+            "{no_flat:?}"
+        );
+        assert!(!no_flat.contains(&"--flatten".to_string()), "{no_flat:?}");
+        assert!(
+            no_flat.contains(&"--encoding=latin1".to_string()),
+            "{no_flat:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latexdiff_from_tree_passes_mode_flags_and_preserves_old_dir_for_retries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::write(root.join("main.tex"), "new text\n").unwrap();
+
+        let old_dir = root.join(".lemmata/build/custom-diff/old");
+        let out_dir = root.join(".lemmata/build/custom-diff");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("main.tex"), "old text\n").unwrap();
+
+        let argv_log = root.join("latexdiff-argv.txt");
+        let fake_latexdiff = root.join("fake-latexdiff.sh");
+        fs::write(
+            &fake_latexdiff,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%% diff tex\\n'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_latexdiff, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_latexmk = root.join("fake-latexmk.sh");
+        fs::write(
+            &fake_latexmk,
+            "#!/bin/sh\noutdir='.'\nfor a in \"$@\"; do\n  case \"$a\" in\n    -outdir=*) outdir=\"${a#-outdir=}\" ;;\n  esac\ndone\nprintf '%%PDF-1.4\\n' > \"$outdir/diff.pdf\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_latexmk, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = Tools {
+            latexdiff: &fake_latexdiff,
+            latexmk: &fake_latexmk,
+            engine_flag: "-pdf",
+            installer: None,
+            extra_args: Vec::new(),
+            path_dirs: Vec::new(),
+            timeout: Duration::from_secs(10),
+        };
+
+        // 1. Default mode via `latexdiff_from_tree`: passes `--allow-spaces` + `--flatten`, preserves `old_dir`.
+        let pdf = latexdiff_from_tree(
+            root,
+            &old_dir,
+            Path::new("main.tex"),
+            &out_dir,
+            DiffMode::Default,
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(pdf, out_dir.join("diff.pdf"));
+        assert!(pdf.is_file());
+        assert!(
+            old_dir.join("main.tex").is_file(),
+            "old_dir must stay for retries"
+        );
+        let args: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(args.contains(&"--allow-spaces".to_string()), "{args:?}");
+        assert!(args.contains(&"--flatten".to_string()), "{args:?}");
+
+        // 2. Retry directly with `DiffMode::SafeMath` reusing the same `old_dir`.
+        latexdiff_from_tree(
+            root,
+            &old_dir,
+            Path::new("main.tex"),
+            &out_dir,
+            DiffMode::SafeMath,
+            &tools,
+        )
+        .unwrap();
+        let args: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(args.contains(&"--allow-spaces".to_string()), "{args:?}");
+        assert!(args.contains(&"--math-markup=0".to_string()), "{args:?}");
+        assert!(
+            args.contains(&"--disable-citation-markup".to_string()),
+            "{args:?}"
+        );
+
+        // 3. Retry directly with `DiffMode::NoFlatten` omitting `--flatten`.
+        latexdiff_from_tree(
+            root,
+            &old_dir,
+            Path::new("main.tex"),
+            &out_dir,
+            DiffMode::NoFlatten,
+            &tools,
+        )
+        .unwrap();
+        let args: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(args.contains(&"--allow-spaces".to_string()), "{args:?}");
+        assert!(!args.contains(&"--flatten".to_string()), "{args:?}");
+
+        // 4. `latexdiff_pdf_with_mode` still cleans up `LATEXDIFF_DIR/old` afterwards.
+        let std_old = root.join(LATEXDIFF_DIR).join("old");
+        fs::create_dir_all(&std_old).unwrap();
+        fs::write(std_old.join("main.tex"), "old text\n").unwrap();
+        let pdf2 = latexdiff_pdf_with_mode(root, Path::new("main.tex"), DiffMode::SafeMath, &tools)
+            .unwrap();
+        assert_eq!(pdf2, root.join(LATEXDIFF_DIR).join("diff.pdf"));
+        assert!(!std_old.exists());
     }
 
     #[test]

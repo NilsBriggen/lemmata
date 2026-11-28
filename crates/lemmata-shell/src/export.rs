@@ -3,7 +3,7 @@
 
 use crate::{CmdResult, Shell, project};
 use lemmata_project::export;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Shell {
     pub fn export_pdf(&self, dest: String) -> CmdResult<()> {
@@ -34,5 +34,105 @@ impl Shell {
             strip,
             flatten.unwrap_or(false),
         )
+    }
+
+    /// Runs local arXiv submission readiness checks on the open project (`OV-6`).
+    pub fn preflight_arxiv(&self) -> CmdResult<export::PreflightReport> {
+        Ok(export::preflight_arxiv(&project(self)?))
+    }
+
+    /// Builds an arXiv submission zip with explicit [`export::ArxivOptions`] (including optional
+    /// `00README.json` emission, comment stripping, and flattening, `OV-6`).
+    pub fn export_arxiv_with(&self, dest: PathBuf, opts: export::ArxivOptions) -> CmdResult<usize> {
+        export::zip_arxiv_with(&project(self)?, &dest, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn test_shell(dir: &Path) -> Shell {
+        Shell::new(
+            crate::Dirs {
+                resources: dir.into(),
+                data: dir.into(),
+                cache: dir.into(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        )
+    }
+
+    #[test]
+    fn preflight_arxiv_and_export_arxiv_with_readme() {
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        let build = root.join(".lemmata/build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n% TODO: polish abstract\n\\begin{document}\nHello.\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lemmata.toml"), "engine = \"xelatex\"\n").unwrap();
+        std::fs::write(
+            build.join("main.fls"),
+            format!(
+                "PWD {}\nINPUT ./main.tex\n",
+                root.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        std::fs::write(build.join("main.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), true)
+            .unwrap();
+
+        let report = shell.preflight_arxiv().unwrap();
+        assert!(!report.has_errors(), "{:?}", report.checks);
+        assert!(
+            report.has_warnings(),
+            "expected TODO warning: {:?}",
+            report.checks
+        );
+        assert!(
+            report.files.iter().any(|(name, _)| name == "main.tex"),
+            "{:?}",
+            report.files
+        );
+
+        let dest = data.path().join("arxiv.zip");
+        let count = shell
+            .export_arxiv_with(
+                dest.clone(),
+                export::ArxivOptions {
+                    include_readme: true,
+                    strip_comments: true,
+                    flatten: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let mut readme = String::new();
+        zip.by_name("00README.json")
+            .unwrap()
+            .read_to_string(&mut readme)
+            .unwrap();
+        assert!(readme.contains("\"spec_version\": 1"), "{readme}");
+        assert!(readme.contains("\"compiler\": \"xelatex\""), "{readme}");
+
+        let mut tex = String::new();
+        zip.by_name("main.tex")
+            .unwrap()
+            .read_to_string(&mut tex)
+            .unwrap();
+        assert!(!tex.contains("TODO"), "comments should be stripped: {tex}");
     }
 }

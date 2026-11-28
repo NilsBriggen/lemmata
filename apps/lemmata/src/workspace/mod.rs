@@ -25,6 +25,7 @@ pub mod viewer;
 use crate::backend::{Backend, Msg};
 use crate::editor::commands::Indent;
 use crate::editor::view::{self, Editor};
+use crate::icons;
 use crate::store::{Dirs, Settings};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, Kind};
@@ -94,14 +95,26 @@ pub enum NoticeAction {
     AddPackage(String),
     /// Downloads a spell-check dictionary.
     Download(String),
-    /// Export for arXiv although the build failed (flattened or not).
-    ArxivAnyway(bool),
+    /// Export for arXiv although the build failed (`OV-6`).
+    ArxivAnyway {
+        flatten: bool,
+        include_readme: bool,
+    },
     BuildExport(crate::backend::Save),
     ExportOlder(crate::backend::Save),
     /// Export the PDF of the latest build although it has errors.
     ExportAnyway(crate::backend::Save),
     /// Build normally again after a draft export.
     DraftOff,
+    /// Clear `include_only` chapter filtering and rebuild all chapters (`OV-8`).
+    IncludeAllChapters,
+    /// Retry a failed `latexdiff` build with safer flags (`OV-3`).
+    RetryDiff {
+        git_rev: Option<String>,
+        snapshot_id: Option<String>,
+        label: String,
+        mode: lemmata_history::DiffMode,
+    },
     /// Loads zotero.bib in the main file.
     LinkZotero,
     /// Puts back the pasted text a table was made from: the file, where, the table, the text.
@@ -117,11 +130,17 @@ impl NoticeAction {
         match self {
             NoticeAction::AddPackage(_) => "Add it",
             NoticeAction::Download(_) => "Download",
-            NoticeAction::ArxivAnyway(_) => "Export anyway",
+            NoticeAction::ArxivAnyway { .. } => "Export anyway",
             NoticeAction::BuildExport(_) => "Build and export",
             NoticeAction::ExportOlder(_) => "Export older PDF",
             NoticeAction::ExportAnyway(_) => "Export anyway",
             NoticeAction::DraftOff => "Switch to Normal",
+            NoticeAction::IncludeAllChapters => "Include all chapters",
+            NoticeAction::RetryDiff { mode, .. } => match mode {
+                lemmata_history::DiffMode::SafeMath => "Retry (safe math)",
+                lemmata_history::DiffMode::NoFlatten => "Retry (non-flattened)",
+                lemmata_history::DiffMode::Default => "Retry diff",
+            },
             NoticeAction::LinkZotero => "Add it",
             NoticeAction::PasteAsText(..) => "Paste as text instead",
             NoticeAction::UndoFiles => "Undo",
@@ -142,6 +161,7 @@ pub struct NoticeEntry {
 pub enum Menu {
     Main(Rect),
     Compile(Rect),
+    Chapters(Rect),
     Targets(Rect),
     Notices(Rect),
     Sort(Rect),
@@ -168,6 +188,14 @@ pub(super) struct ConfigWrite {
     pub(super) on_done: Option<ConfigDone>,
 }
 
+/// Per-version cache of `\include` chapters and live `\includeonly` detection for an open `main.tex` (`OV-8`).
+struct LiveMainScan {
+    path: String,
+    version: u64,
+    chapters: Vec<String>,
+    has_includeonly: bool,
+}
+
 pub struct Workspace {
     pub info: ProjectInfo,
     pub root: String,
@@ -179,6 +207,10 @@ pub struct Workspace {
     pub editors: HashMap<String, Editor>,
     /// Images and PDFs open in tabs.
     pub viewers: HashMap<String, viewer::Viewer>,
+    /// Pending `latexdiff` banners to attach when `Msg::Viewed` loads/reloads a diff PDF (`OV-3`).
+    pending_diff_banners: HashMap<String, viewer::DiffBanner>,
+    /// Most recently focused `.tex` editor tab, targeted by `"Insert in editor"` from `Viewer::Image` (`OV-7`).
+    last_tex_editor: Option<String>,
     pub buffers: Buffers,
     /// Writes under way, so a file is never written twice at once.
     in_flight: HashSet<String>,
@@ -204,9 +236,14 @@ pub struct Workspace {
     /// Precomputed O(N) outline subtree totals and fold keys (`BUG-162`).
     pub outline_meta: chrome::OutlineMeta,
     pub total_words: u32,
-    /// Cached `\include` chapters from `info.main` so Project Settings avoids UI-thread disk I/O
-    /// when `main.tex` is closed (`BUG-163`).
+    /// Cached `\include` chapters from `info.main` so Project Settings and the Chapters menu avoid
+    /// UI-thread disk I/O when `main.tex` is closed (`BUG-163`, `OV-8`).
     cached_main_chapters: Option<Vec<String>>,
+    /// Cached detection of an uncommented `\includeonly{...}` in `info.main` when closed (`OV-8`).
+    cached_main_has_includeonly: bool,
+    /// Per-version cache of `(main_path, doc_version, included_chapters, has_live_includeonly)`
+    /// for an open `main.tex` buffer (`OV-8`).
+    live_main_scan: std::cell::RefCell<Option<LiveMainScan>>,
     pub collapsed: HashSet<String>,
     /// The file tree's rows as last drawn, until the tree, its order or the open folders change.
     pub tree_rows: Option<tree::Rows>,
@@ -285,6 +322,11 @@ pub struct Workspace {
     pub figure: Option<insert::FigureDialog>,
     pub rename: Option<rename::RenameSymbol>,
     pub project_settings: Option<project_settings::ProjectSettings>,
+    /// Unified `Export for arXiv…` submission preflight modal (`OV-6`).
+    pub arxiv_preflight: Option<ArxivPreflight>,
+    arxiv_preflight_seq: u64,
+    /// Set once the project's linked Zotero collection has auto-synced on open (`OV-1`).
+    pub(super) zotero_auto_synced: bool,
     /// Set once an async project-settings save finishes, so the unified Settings window closes.
     pub project_settings_saved: bool,
     /// True while an app-level modal (Settings, Snippets, SaveTemplate, Report, Quit) is open.
@@ -409,6 +451,8 @@ impl Workspace {
             closed: Vec::new(),
             editors: HashMap::new(),
             viewers: HashMap::new(),
+            pending_diff_banners: HashMap::new(),
+            last_tex_editor: None,
             buffers: Buffers::default(),
             in_flight: HashSet::new(),
             closing_after_save: HashSet::new(),
@@ -423,6 +467,8 @@ impl Workspace {
             outline_meta: chrome::OutlineMeta::default(),
             total_words: 0,
             cached_main_chapters: None,
+            cached_main_has_includeonly: false,
+            live_main_scan: std::cell::RefCell::new(None),
             collapsed: HashSet::new(),
             tree_rows: None,
             tree_cursor: None,
@@ -476,6 +522,9 @@ impl Workspace {
             figure: None,
             rename: None,
             project_settings: None,
+            arxiv_preflight: None,
+            arxiv_preflight_seq: 0,
+            zotero_auto_synced: false,
             project_settings_saved: false,
             app_modal_open: false,
             palette: None,
@@ -551,21 +600,23 @@ impl Workspace {
                 lemmata_env::fs::read_text(main_path).ok().map(|text| {
                     let detected = crate::writing::spell::detect_language(&text);
                     let chapters = lemmata_project::included_chapters(&text);
+                    let has_includeonly = has_live_includeonly(&text);
                     let preamble = crate::writing::math::preamble_of(&text)
                         .unwrap_or(&text)
                         .to_owned();
-                    (detected, chapters, preamble)
+                    (detected, chapters, has_includeonly, preamble)
                 })
             },
             move |ws, _, info| {
                 if ws.info.main != main_rel {
                     return;
                 }
-                if let Some((detected, chapters, preamble)) = info {
+                if let Some((detected, chapters, has_includeonly, preamble)) = info {
                     if detected != "en" || ws.detected == "en" {
                         ws.detected = detected;
                     }
                     ws.cached_main_chapters = Some(chapters);
+                    ws.cached_main_has_includeonly = has_includeonly;
                     if ws.disk_main_preamble.is_none() {
                         ws.disk_main_preamble = Some(preamble);
                     }
@@ -610,12 +661,36 @@ impl Workspace {
                 if p.to_lowercase().ends_with(".pdf") {
                     Ok(crate::backend::Viewed::Pdf(bytes))
                 } else {
+                    let size_bytes = bytes.len();
                     viewer::decode_sized(&p, &bytes)
-                        .map(|(image, size)| crate::backend::Viewed::Image(image, size))
+                        .map(|(image, size)| crate::backend::Viewed::Image(image, size, size_bytes))
                 }
             });
             Msg::Viewed(p, r)
         });
+    }
+
+    /// Opens or focuses a generated `latexdiff` PDF tab, remembers its `DiffBanner`, and reloads
+    /// its bytes so an already-open diff tab refreshes in place while preserving its banner (`OV-3`).
+    pub(super) fn open_diff_viewer(
+        &mut self,
+        backend: &Backend,
+        pdf_rel: &str,
+        banner: viewer::DiffBanner,
+    ) {
+        self.pending_diff_banners
+            .insert(pdf_rel.to_owned(), banner.clone());
+        if let Some(v) = self.viewers.get_mut(pdf_rel) {
+            v.set_diff_banner(Some(banner));
+        } else {
+            self.viewers
+                .insert(pdf_rel.to_owned(), viewer::Viewer::Loading);
+        }
+        if !self.tabs.iter().any(|t| t == pdf_rel) {
+            self.tabs.push(pdf_rel.to_owned());
+        }
+        self.active = Some(pdf_rel.to_owned());
+        self.read_viewer(backend, pdf_rel);
     }
 
     /// Runs `work` off the UI thread, then `then` with its result on the open project.
@@ -756,9 +831,21 @@ impl Workspace {
                 if self.config_writing || !self.config_queued.is_empty() || self.config_waiting {
                     info.config = self.info.config.clone();
                 }
+                let main_changed = self.info.main != info.main;
                 self.info = info;
                 self.tree_rows = None;
+                if main_changed {
+                    self.live_main_scan.borrow_mut().take();
+                    self.cached_main_chapters = None;
+                    self.cached_main_has_includeonly = false;
+                    if !self.editors.contains_key(&self.info.main) {
+                        self.refresh_main_chapters_async(backend);
+                    }
+                }
                 self.refresh_lookups(backend, false);
+                if self.arxiv_preflight.is_some() {
+                    self.refresh_arxiv_preflight(backend);
+                }
                 if std::mem::take(&mut self.build.after_config) {
                     self.build_soon(false, false);
                 }
@@ -883,6 +970,7 @@ impl Workspace {
                     .to_owned(),
             );
             self.cached_main_chapters = Some(lemmata_project::included_chapters(text));
+            self.cached_main_has_includeonly = has_live_includeonly(text);
         } else if tree::is_tex(path) && text.len() <= 256 * 1024 {
             let snap = crate::writing::math::preamble_of(text).unwrap_or(text);
             if path.ends_with(".sty")
@@ -1139,6 +1227,9 @@ impl Workspace {
 
     /// Shows a file: its tab if it's open, otherwise it's read first.
     pub fn open_file(&mut self, backend: &Backend, path: &str) {
+        if path.to_ascii_lowercase().ends_with(".tex") {
+            self.last_tex_editor = Some(path.into());
+        }
         if self.editors.contains_key(path) || self.viewers.contains_key(path) {
             if !self.tabs.iter().any(|t| t == path) {
                 self.tabs.push(path.into());
@@ -1269,6 +1360,7 @@ impl Workspace {
         self.buffers.forget(path);
         self.editors.remove(path);
         self.viewers.remove(path);
+        self.pending_diff_banners.remove(path);
         if self.active.as_deref() == Some(path) {
             self.active = None;
             // The neighbour that took its place, not the last tab.
@@ -1436,24 +1528,56 @@ impl Workspace {
             }
             Msg::Viewed(path, result) => {
                 if self.viewers.contains_key(&path) {
-                    let v = match result {
+                    match result {
                         Ok(crate::backend::Viewed::Pdf(bytes)) => {
-                            let mut view = crate::pdf::view::PdfView::new(
-                                backend.ctx(),
-                                egui::Id::unique(("viewer", &path)),
-                            );
-                            view.load(bytes);
-                            viewer::Viewer::Pdf(Box::new(view))
+                            let pending_banner = self.pending_diff_banners.remove(&path);
+                            if let Some(v @ viewer::Viewer::Pdf { .. }) =
+                                self.viewers.get_mut(&path)
+                            {
+                                v.reload_pdf_bytes(bytes);
+                                if let Some(b) = pending_banner {
+                                    v.set_diff_banner(Some(b));
+                                }
+                            } else {
+                                let mut view = crate::pdf::view::PdfView::new(
+                                    backend.ctx(),
+                                    egui::Id::unique(("viewer", &path)),
+                                );
+                                view.load(bytes);
+                                self.viewers.insert(
+                                    path,
+                                    viewer::Viewer::Pdf {
+                                        view: Box::new(view),
+                                        banner: pending_banner,
+                                    },
+                                );
+                            }
                         }
-                        Ok(crate::backend::Viewed::Image(img, size)) => viewer::Viewer::Image {
-                            size,
-                            image: Some(img),
-                            tex: None,
-                            actual: false,
-                        },
-                        Err(e) => viewer::Viewer::Error(e),
-                    };
-                    self.viewers.insert(path, v);
+                        Ok(crate::backend::Viewed::Image(img, size, size_bytes)) => {
+                            let actual = matches!(
+                                self.viewers.get(&path),
+                                Some(viewer::Viewer::Image { actual: true, .. })
+                            );
+                            let uses = self.image_uses(&path);
+                            self.viewers.insert(
+                                path.clone(),
+                                viewer::Viewer::Image {
+                                    size,
+                                    size_bytes,
+                                    uses,
+                                    uses_open: false,
+                                    image: Some(img),
+                                    tex: None,
+                                    actual,
+                                },
+                            );
+                            self.refresh_image_uses_async(backend, &path);
+                        }
+                        Err(e) => {
+                            self.pending_diff_banners.remove(&path);
+                            self.viewers.insert(path, viewer::Viewer::Error(e));
+                        }
+                    }
                 }
             }
             Msg::FileRead(path, Err(e)) => {
@@ -1505,6 +1629,9 @@ impl Workspace {
                             // Reading the whole project after every pause in typing would be
                             // most of the work: once, a moment after the last save.
                             self.analysis_due = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                        if path.ends_with(".tex") {
+                            self.refresh_open_image_viewers_uses(backend);
                         }
                         self.record_disk_tex_snapshot(&path, &written);
                         if path == self.info.main {
@@ -1672,6 +1799,7 @@ impl Workspace {
             self.buffers.forget(p);
             self.editors.remove(p);
             self.viewers.remove(p);
+            self.pending_diff_banners.remove(p);
         }
         self.pinned.retain(|t| !gone(t));
         let was_active = self.active.clone();
@@ -1732,6 +1860,7 @@ impl Workspace {
             || self.rename.is_some()
             || self.files.dialog.is_some()
             || self.project_settings.is_some()
+            || self.arxiv_preflight.is_some()
             || self.palette.is_some()
             || self.presentation.is_some()
             || self.post_present_export.is_some()
@@ -1847,6 +1976,7 @@ impl Workspace {
         }
         self.indent = Indent::from_setting(&settings.indent);
         self.apply_language(backend, settings);
+        self.maybe_auto_sync_zotero(backend, settings);
         if self
             .project_settings
             .as_ref()
@@ -2162,10 +2292,14 @@ impl Workspace {
 
         self.dialogs(&ctx, p, backend, settings);
         self.search_dialog(&ctx, p, backend, settings);
-        self.bib_dialogs(&ctx, p, backend, settings);
+        if self.bib_dialogs(&ctx, p, backend, settings) {
+            action = Some(Action::Settings);
+        }
         self.insert_dialogs(&ctx, p, backend);
         self.rename_dialog(&ctx, p, backend, settings);
         self.file_dialogs(&ctx, p, backend, settings);
+        self.show_git_overlays(&ctx, p, backend);
+        self.arxiv_preflight_dialog(&ctx, p, backend, settings);
         self.sheets(&ctx, p, settings, &mut action);
         if let Some(show) = &mut self.presentation {
             let keep = show.show(&ctx, p);
@@ -2414,6 +2548,9 @@ impl Workspace {
             .and_then(|a| self.editors.contains_key(&a).then_some(a))
         {
             Some(path) => {
+                if path.to_ascii_lowercase().ends_with(".tex") {
+                    self.last_tex_editor = Some(path.clone());
+                }
                 let style = editor_style(ui.ctx(), settings, self.focus_mode);
                 if self.editors[&path].problems_gen != self.build.diag_gen {
                     let list = self.problems_of(&path);
@@ -2430,7 +2567,9 @@ impl Workspace {
                     ed.comments = ranges;
                     ed.comments_key = key;
                 }
+                let conflict_operation = self.git_operation();
                 let ed = self.editors.get_mut(&path).unwrap();
+                ed.conflict_operation = conflict_operation;
                 if self.build.problem_focus.as_deref() == Some(path.as_str()) {
                     ed.refocus = true;
                     self.build.problem_focus = None;
@@ -2648,14 +2787,17 @@ impl Workspace {
                 .is_some_and(|a| self.viewers.contains_key(a)) =>
             {
                 let path = self.active.clone().unwrap();
-                let v = self.viewers.get_mut(&path).unwrap();
-                if let Some(url) = viewer::show(
-                    &mut ui.new_child(egui::UiBuilder::new().max_rect(body)),
-                    p,
-                    &path,
-                    v,
-                ) {
-                    self.spawn(backend, move |shell| Msg::Done(shell.open_url(url)));
+                let viewer_action = {
+                    let v = self.viewers.get_mut(&path).unwrap();
+                    viewer::show_actions(
+                        &mut ui.new_child(egui::UiBuilder::new().max_rect(body)),
+                        p,
+                        &path,
+                        v,
+                    )
+                };
+                if let Some(act) = viewer_action {
+                    self.handle_viewer_action(backend, settings, act);
                 }
             }
             None if self.active.is_none() => {
@@ -3108,6 +3250,1098 @@ impl Workspace {
         let a = self.active.clone()?;
         self.editors.get_mut(&a)
     }
+
+    // ── OV-7: Image viewer usages & actions ───────────────────────────────────
+
+    /// Finds `\includegraphics` / `\includesvg` references to `path` across currently open `.tex`
+    /// editors (instantaneous, zero UI-thread disk I/O). Closed `.tex` files are scanned off-thread
+    /// by [`Self::refresh_image_uses_async`].
+    pub(crate) fn image_uses(&self, path: &str) -> Vec<viewer::ImageUse> {
+        let mut uses = Vec::new();
+        let mut open_tex: Vec<&String> = self
+            .editors
+            .keys()
+            .filter(|k| k.to_ascii_lowercase().ends_with(".tex"))
+            .collect();
+        open_tex.sort();
+        for file in open_tex {
+            let text = self.editors[file].doc.text();
+            uses.extend(scan_image_uses_in_text(
+                path,
+                file,
+                &text,
+                &self.lookups.graphicspaths,
+                &self.lookups.files,
+            ));
+        }
+        uses.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
+        uses.dedup();
+        uses
+    }
+
+    /// Scans all project `.tex` files off-thread (preferring unsaved open editor buffers) and
+    /// updates `Viewer::Image`'s `"Used in N places"` list without blocking the UI thread (`OV-7`).
+    fn refresh_image_uses_async(&self, backend: &Backend, image_path: &str) {
+        let target = image_path.to_owned();
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
+        let graphicspaths = self.lookups.graphicspaths.clone();
+        let project_files = self.lookups.files.clone();
+        let open_tex: HashMap<String, String> = self
+            .editors
+            .iter()
+            .filter(|(k, _)| k.to_ascii_lowercase().ends_with(".tex"))
+            .map(|(k, ed)| (k.clone(), ed.doc.text()))
+            .collect();
+        let mut tex_files: Vec<String> = project_files
+            .iter()
+            .filter(|f| f.to_ascii_lowercase().ends_with(".tex"))
+            .cloned()
+            .collect();
+        for k in open_tex.keys() {
+            if !tex_files.contains(k) {
+                tex_files.push(k.clone());
+            }
+        }
+        tex_files.sort();
+        Self::job(
+            backend,
+            move |_| {
+                let mut uses = Vec::new();
+                for file in &tex_files {
+                    let text = if let Some(open) = open_tex.get(file) {
+                        open.clone()
+                    } else {
+                        let Ok(disk) = lemmata_env::fs::read_project_text(
+                            &root,
+                            trusted,
+                            std::path::Path::new(file),
+                            lemmata_env::fs::TEXT_LIMIT,
+                        ) else {
+                            continue;
+                        };
+                        disk
+                    };
+                    uses.extend(scan_image_uses_in_text(
+                        &target,
+                        file,
+                        &text,
+                        &graphicspaths,
+                        &project_files,
+                    ));
+                }
+                uses.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
+                uses.dedup();
+                (target, uses)
+            },
+            move |ws, _, (path, uses)| {
+                if let Some(v) = ws.viewers.get_mut(&path) {
+                    v.set_image_uses(uses);
+                }
+            },
+        );
+    }
+
+    fn refresh_open_image_viewers_uses(&self, backend: &Backend) {
+        let image_tabs: Vec<String> = self
+            .viewers
+            .iter()
+            .filter(|(_, v)| matches!(v, viewer::Viewer::Image { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for path in image_tabs {
+            self.refresh_image_uses_async(backend, &path);
+        }
+    }
+
+    /// Last active `.tex` editor tab (falling back to open `info.main` or the latest open `.tex`
+    /// tab) for `"Insert in editor"` from an image viewer (`OV-7`).
+    fn target_tex_editor(&self) -> Option<String> {
+        if let Some(p) = &self.last_tex_editor
+            && self.editors.contains_key(p)
+            && p.to_ascii_lowercase().ends_with(".tex")
+        {
+            return Some(p.clone());
+        }
+        if self.editors.contains_key(&self.info.main)
+            && self.info.main.to_ascii_lowercase().ends_with(".tex")
+        {
+            return Some(self.info.main.clone());
+        }
+        self.tabs
+            .iter()
+            .rev()
+            .find(|t| self.editors.contains_key(*t) && t.to_ascii_lowercase().ends_with(".tex"))
+            .cloned()
+    }
+
+    /// Dispatches actions returned by [`viewer::show_actions`] (`OV-3`, `OV-7`).
+    pub(crate) fn handle_viewer_action(
+        &mut self,
+        backend: &Backend,
+        settings: &Settings,
+        action: viewer::Action,
+    ) {
+        match action {
+            viewer::Action::OpenUrl(url) => {
+                self.spawn(backend, move |shell| Msg::Done(shell.open_url(url)));
+            }
+            viewer::Action::OpenDiffTex(tex_rel) => {
+                self.open_file(backend, &tex_rel);
+            }
+            viewer::Action::JumpToUse { file, line } => {
+                self.goto(backend, &file, line);
+            }
+            viewer::Action::InsertInEditor { path: _, snippet } => {
+                let Some(target) = self.target_tex_editor() else {
+                    self.notice("Open a .tex file first to insert this figure.", Tone::Info);
+                    return;
+                };
+                let indent = self.indent;
+                if let Some(ed) = self.editors.get_mut(&target) {
+                    let before = ed.doc.version;
+                    ed.insert_literal_block(&snippet, indent);
+                    if ed.doc.version != before {
+                        ed.mark_reported();
+                        self.buffers
+                            .edit(&target, Instant::now(), Self::autosave_ms(settings));
+                    }
+                }
+                if !self.tabs.iter().any(|t| t == &target) {
+                    self.tabs.push(target.clone());
+                }
+                self.active = Some(target.clone());
+                self.last_tex_editor = Some(target);
+                self.needs_package(backend, "graphicx".into());
+            }
+        }
+    }
+
+    // ── OV-8: Chapters, live `\includeonly`, and build targets ───────────────
+
+    /// `\include` chapters declared in `info.main` without blocking UI-thread disk I/O (`OV-8`).
+    pub(crate) fn main_included_chapters(&self) -> Vec<String> {
+        if let Some(ed) = self.editors.get(&self.info.main) {
+            self.ensure_live_main_scan(ed);
+            return self
+                .live_main_scan
+                .borrow()
+                .as_ref()
+                .map(|scan| scan.chapters.clone())
+                .unwrap_or_default();
+        }
+        self.cached_main_chapters.clone().unwrap_or_default()
+    }
+
+    /// True if `info.main` contains an uncommented `\includeonly{...}` command (`OV-8`).
+    pub(crate) fn main_has_live_includeonly(&self) -> bool {
+        if let Some(ed) = self.editors.get(&self.info.main) {
+            self.ensure_live_main_scan(ed);
+            return self
+                .live_main_scan
+                .borrow()
+                .as_ref()
+                .is_some_and(|scan| scan.has_includeonly);
+        }
+        self.cached_main_has_includeonly
+    }
+
+    fn ensure_live_main_scan(&self, ed: &Editor) {
+        let needs = self
+            .live_main_scan
+            .borrow()
+            .as_ref()
+            .is_none_or(|scan| scan.path != self.info.main || scan.version != ed.doc.version);
+        if needs {
+            let text = ed.doc.text();
+            let chapters = lemmata_project::included_chapters(&text);
+            let has_includeonly = has_live_includeonly(&text);
+            *self.live_main_scan.borrow_mut() = Some(LiveMainScan {
+                path: self.info.main.clone(),
+                version: ed.doc.version,
+                chapters,
+                has_includeonly,
+            });
+        }
+    }
+
+    fn refresh_main_chapters_async(&self, backend: &Backend) {
+        let main_rel = self.info.main.clone();
+        let main_path = self.info.root.join(&main_rel);
+        Self::job(
+            backend,
+            move |_| {
+                lemmata_env::fs::read_text(main_path).ok().map(|text| {
+                    (
+                        lemmata_project::included_chapters(&text),
+                        has_live_includeonly(&text),
+                    )
+                })
+            },
+            move |ws, _, info| {
+                if ws.info.main != main_rel {
+                    return;
+                }
+                if let Some((chapters, has_inc)) = info {
+                    ws.cached_main_chapters = Some(chapters);
+                    ws.cached_main_has_includeonly = has_inc;
+                }
+            },
+        );
+    }
+
+    /// Clears `config.include_only` (back to `"All chapters"`), writes `lemmata.toml`, and
+    /// triggers a recompile (`OV-8`, shared with `OV-6`).
+    pub(crate) fn clear_include_only(&mut self, backend: &Backend, settings: &Settings) {
+        self.set_config(backend, settings, |c| c.include_only.clear());
+    }
+
+    /// Toggles `chapter` inside `config.include_only` (preserving chapter order and normalizing
+    /// selecting-all back to empty `"All chapters"`), writes `lemmata.toml`, and recompiles (`OV-8`).
+    pub(crate) fn toggle_include_only_chapter(
+        &mut self,
+        backend: &Backend,
+        settings: &Settings,
+        chapter: &str,
+    ) {
+        let all_chapters = self.main_included_chapters();
+        let target = chapter.to_owned();
+        self.set_config(backend, settings, move |c| {
+            if c.include_only.iter().any(|x| x == &target) {
+                c.include_only.retain(|x| x != &target);
+            } else {
+                c.include_only.push(target);
+            }
+            if all_chapters.len() > 1
+                && all_chapters
+                    .iter()
+                    .all(|ch| c.include_only.iter().any(|x| x == ch))
+            {
+                c.include_only.clear();
+            }
+        });
+    }
+
+    /// Whether `path` can be added via `"Add as build target"` in the file-tree context menu (`OV-8`).
+    pub(crate) fn can_add_build_target(&self, path: &str) -> bool {
+        path.to_ascii_lowercase().ends_with(".tex")
+            && path != self.info.main
+            && !self.info.config.targets.iter().any(|t| t.main == path)
+    }
+
+    /// Appends `path` as a named `Target` in `config.targets`, persists via serialized
+    /// `write_config`, and confirms with a notice (`OV-8`).
+    pub(crate) fn add_build_target(&mut self, backend: &Backend, path: &str) -> bool {
+        if !self.can_add_build_target(path) {
+            return false;
+        }
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(path);
+        let mut name = stem.to_owned();
+        let mut suffix = 2usize;
+        while self
+            .info
+            .config
+            .targets
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&name))
+        {
+            name = format!("{stem} {suffix}");
+            suffix += 1;
+        }
+        let target_main = path.to_owned();
+        let target_name = name.clone();
+        self.update_config(backend, move |c| {
+            c.targets.push(lemmata_project::Target {
+                name: target_name,
+                main: target_main,
+                engine: None,
+            });
+        });
+        self.notice(
+            format!("Added \"{name}\" ({path}) as a build target."),
+            Tone::Ok,
+        );
+        true
+    }
+
+    // ── OV-6: Unified `Export for arXiv…` preflight modal ────────────────────
+
+    /// Opens the unified `Export for arXiv…` preflight modal and runs `shell.preflight_arxiv()`
+    /// off the UI thread (`OV-6`).
+    pub fn open_arxiv_export(&mut self, backend: &Backend, flatten: bool) {
+        self.arxiv_preflight_seq += 1;
+        let seq = self.arxiv_preflight_seq;
+        let include_readme = lemmata_project::export::should_include_readme_from_tree(
+            self.info.config.engine,
+            &self.info.tree,
+        );
+        self.arxiv_preflight = Some(ArxivPreflight {
+            report: None,
+            flatten,
+            include_readme,
+            include_readme_touched: false,
+            files_open: false,
+            seq,
+        });
+        self.spawn_arxiv_preflight_job(backend, seq);
+    }
+
+    fn refresh_arxiv_preflight(&mut self, backend: &Backend) {
+        self.arxiv_preflight_seq += 1;
+        let seq = self.arxiv_preflight_seq;
+        if let Some(p) = &mut self.arxiv_preflight {
+            p.report = None;
+            p.seq = seq;
+            self.spawn_arxiv_preflight_job(backend, seq);
+        }
+    }
+
+    fn spawn_arxiv_preflight_job(&self, backend: &Backend, seq: u64) {
+        Self::job(
+            backend,
+            |shell| shell.preflight_arxiv(),
+            move |ws, _, res| {
+                if let Some(p) = &mut ws.arxiv_preflight
+                    && p.seq == seq
+                {
+                    if let Ok(ref rep) = res
+                        && !p.include_readme_touched
+                    {
+                        p.include_readme = rep.recommend_readme;
+                    }
+                    p.report = Some(res);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn arxiv_preflight_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        backend: &Backend,
+        settings: &Settings,
+    ) {
+        let Some(mut state) = self.arxiv_preflight.take() else {
+            return;
+        };
+        let draft_active = self.info.config.draft;
+        let include_only = self.info.config.include_only.clone();
+        let chapters = self.main_included_chapters();
+        let live_includeonly = self.main_has_live_includeonly();
+        let live_open_comments = self.comments.threads.iter().filter(|t| !t.resolved).count();
+        let build_errors = self.build.errors();
+        let build_failed = self.build.failed();
+        let building = self.build.building;
+        let build_succeeded = self
+            .build
+            .outcome
+            .as_ref()
+            .is_some_and(|o| o.status == lemmata_tex::Status::Success);
+        let has_pdf = self.pane.has_pdf();
+        let has_unsaved = !self.buffers.unsaved().is_empty();
+        let pdf_current = self.pdf_current;
+
+        let mut do_export = false;
+        let mut cancel = false;
+        let mut turn_off_draft = false;
+        let mut include_all = false;
+
+        let r = widgets::modal_with(
+            ctx,
+            p,
+            "Export for arXiv",
+            Some(
+                "Review submission checks and packaging options before creating the .zip archive.",
+            ),
+            560.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // 1. Live build health summary strip.
+                let (bh_icon, bh_color, bh_bg, bh_title, bh_detail) = if building {
+                    (
+                        icons::REFRESH_CW,
+                        p.accent,
+                        p.accent_soft,
+                        "Build in progress",
+                        "Wait for compilation to finish or export to queue after the build."
+                            .to_owned(),
+                    )
+                } else if build_errors > 0 || build_failed {
+                    (
+                        icons::CIRCLE_X,
+                        p.error,
+                        p.error_soft,
+                        "Build has errors",
+                        if build_errors > 0 {
+                            format!(
+                                "The last build reported {build_errors} error{}. Fix errors before uploading to arXiv.",
+                                if build_errors == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "The last build did not produce a clean PDF.".to_owned()
+                        },
+                    )
+                } else if build_succeeded {
+                    if has_unsaved || !pdf_current {
+                        (
+                            icons::TRIANGLE_ALERT,
+                            p.warn,
+                            p.warn_soft,
+                            "Build succeeded (edits pending)",
+                            "Unsaved or unbuilt edits will be saved and recompiled before creating the zip."
+                                .to_owned(),
+                        )
+                    } else {
+                        (
+                            icons::CIRCLE_CHECK,
+                            p.ok,
+                            p.ok_soft,
+                            "Build healthy",
+                            "Current PDF built cleanly without errors.".to_owned(),
+                        )
+                    }
+                } else if has_pdf {
+                    (
+                        icons::CIRCLE_CHECK,
+                        p.ok,
+                        p.ok_soft,
+                        "Compiled PDF present",
+                        "Exporting will verify the build is up to date before zipping.".to_owned(),
+                    )
+                } else {
+                    (
+                        icons::INFO,
+                        p.muted,
+                        p.surface_2,
+                        "Not built in this session",
+                        "Exporting will compile the project first so Lemmata can collect used files."
+                            .to_owned(),
+                    )
+                };
+                egui::Frame::new()
+                    .fill(bh_bg)
+                    .stroke(Stroke::new(1.0, bh_color.gamma_multiply(0.3)))
+                    .corner_radius(theme::R_MD)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().max(80.0));
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            icons::show(ui, bh_icon, 16.0, bh_color);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    egui::RichText::new(bh_title)
+                                        .font(FontId::new(13.0, theme::font::sans_600()))
+                                        .color(p.ink),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&bh_detail).size(12.0).color(p.ink_2),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    });
+
+                // 2. Submission checks (live guards + preflight report) in a bounded scroll area
+                // so the collapsible file list and packaging options stay visible on laptop heights.
+                let report_has_draft = matches!(
+                    &state.report,
+                    Some(Ok(rep))
+                        if rep.checks.iter().any(|c| c.label == "Draft mode enabled")
+                );
+                let report_has_include_only = matches!(
+                    &state.report,
+                    Some(Ok(rep))
+                        if rep.checks.iter().any(|c| c.label.contains("include_only"))
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("arxiv-preflight-checks")
+                    .max_height(if state.files_open { 160.0 } else { 220.0 })
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().max(80.0));
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if draft_active && !report_has_draft {
+                            preflight_action_row(
+                                ui,
+                                p,
+                                icons::CIRCLE_X,
+                                p.error,
+                                "Draft mode enabled",
+                                "Fast (draft) mode omits figures from the build. Turn draft off before exporting.",
+                                Some(("Turn off draft", &mut turn_off_draft)),
+                            );
+                        }
+                        if !include_only.is_empty() && !report_has_include_only {
+                            let detail = if !chapters.is_empty() {
+                                format!(
+                                    "Only {} of {} chapters are selected ({}); omitted chapters may be missing from the submission.",
+                                    include_only.len(),
+                                    chapters.len(),
+                                    include_only.join(", ")
+                                )
+                            } else {
+                                format!(
+                                    "Only {} chapter(s) are selected via include_only ({}); omitted chapters may be missing from the submission.",
+                                    include_only.len(),
+                                    include_only.join(", ")
+                                )
+                            };
+                            preflight_action_row(
+                                ui,
+                                p,
+                                icons::TRIANGLE_ALERT,
+                                p.warn,
+                                "Partial build (include_only active)",
+                                &detail,
+                                Some(("Include all chapters", &mut include_all)),
+                            );
+                        }
+
+                        match &state.report {
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("Running submission checks…")
+                                        .size(12.5)
+                                        .color(p.muted),
+                                );
+                            }
+                            Some(Err(err)) => {
+                                egui::Frame::new()
+                                    .fill(p.error_soft)
+                                    .stroke(Stroke::new(1.0, p.error.gamma_multiply(0.35)))
+                                    .corner_radius(theme::R_MD)
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "Could not run preflight checks: {err}"
+                                                ))
+                                                .size(12.5)
+                                                .color(p.error),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                            Some(Ok(rep)) => {
+                                for check in &rep.checks {
+                                    // Skip stale disk checks that the user already cleared in memory.
+                                    if check.label == "Draft mode enabled" && !draft_active {
+                                        continue;
+                                    }
+                                    if check.label.contains("include_only")
+                                        && include_only.is_empty()
+                                    {
+                                        continue;
+                                    }
+                                    let (icon, color) = match check.severity {
+                                        lemmata_project::export::PreflightSeverity::Ok => {
+                                            (icons::CIRCLE_CHECK, p.ok)
+                                        }
+                                        lemmata_project::export::PreflightSeverity::Warning => {
+                                            (icons::TRIANGLE_ALERT, p.warn)
+                                        }
+                                        lemmata_project::export::PreflightSeverity::Error => {
+                                            (icons::CIRCLE_X, p.error)
+                                        }
+                                    };
+                                    if check.label == "Draft mode enabled" && draft_active {
+                                        preflight_action_row(
+                                            ui,
+                                            p,
+                                            icon,
+                                            color,
+                                            &check.label,
+                                            &check.detail,
+                                            Some(("Turn off draft", &mut turn_off_draft)),
+                                        );
+                                    } else if check.label.contains("include_only")
+                                        && !include_only.is_empty()
+                                    {
+                                        preflight_action_row(
+                                            ui,
+                                            p,
+                                            icon,
+                                            color,
+                                            &check.label,
+                                            &check.detail,
+                                            Some(("Include all chapters", &mut include_all)),
+                                        );
+                                    } else {
+                                        preflight_action_row(
+                                            ui,
+                                            p,
+                                            icon,
+                                            color,
+                                            &check.label,
+                                            &check.detail,
+                                            None,
+                                        );
+                                    }
+                                }
+                                if live_open_comments > 0
+                                    && !rep
+                                        .checks
+                                        .iter()
+                                        .any(|c| c.label == "Open review comments")
+                                {
+                                    let detail = format!(
+                                        "{live_open_comments} unresolved review comment thread(s) remain."
+                                    );
+                                    preflight_action_row(
+                                        ui,
+                                        p,
+                                        icons::TRIANGLE_ALERT,
+                                        p.warn,
+                                        "Open review comments",
+                                        &detail,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+
+                        if live_includeonly {
+                            preflight_action_row(
+                                ui,
+                                p,
+                                icons::TRIANGLE_ALERT,
+                                p.warn,
+                                "Live \\includeonly{…} in main file",
+                                "Your main .tex file contains an uncommented \\includeonly{…} command, which may exclude chapters on arXiv.",
+                                None,
+                            );
+                        }
+                    });
+
+                // 3. Collapsible included-files preview (with byte sizes).
+                if let Some(Ok(rep)) = &state.report {
+                    let n_files = rep.files.len();
+                    let arrow = if state.files_open { "▾" } else { "▸" };
+                    let summary = format!(
+                        "{arrow} Included files ({n_files} file{} · {})",
+                        if n_files == 1 { "" } else { "s" },
+                        tree::format_size(rep.total_bytes)
+                    );
+                    if Button::new(&summary)
+                        .kind(Kind::Ghost)
+                        .size(widgets::Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        state.files_open = !state.files_open;
+                    }
+                    if state.files_open {
+                        egui::Frame::new()
+                            .fill(p.surface_2)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(theme::R)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().max(80.0));
+                                if rep.files.is_empty() && !state.include_readme {
+                                    ui.label(
+                                        egui::RichText::new("No files collected yet.")
+                                            .size(12.0)
+                                            .color(p.muted),
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("arxiv-preflight-files")
+                                        .max_height(90.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                            for (name, bytes) in &rep.files {
+                                                let big = *bytes
+                                                    > lemmata_project::export::ARXIV_MAX_FILE_BYTES;
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(name)
+                                                                .font(FontId::monospace(11.5))
+                                                                .color(p.ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    tree::format_size(*bytes),
+                                                                )
+                                                                .font(FontId::monospace(11.5))
+                                                                .color(if big {
+                                                                    p.warn
+                                                                } else {
+                                                                    p.muted
+                                                                }),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                            if state.include_readme {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("00README.json")
+                                                            .font(FontId::monospace(11.5))
+                                                            .color(p.accent_text),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new("generated")
+                                                                    .font(FontId::monospace(11.0))
+                                                                    .color(p.muted),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        });
+                                }
+                            });
+                    }
+                }
+
+                // 4. Packaging options.
+                let sep_y = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), sep_y, Stroke::new(1.0, p.border));
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    widgets::checkbox(
+                        ui,
+                        p,
+                        &mut state.flatten,
+                        "Flatten sources into one .tex",
+                    );
+                    let prev_readme = state.include_readme;
+                    widgets::checkbox(
+                        ui,
+                        p,
+                        &mut state.include_readme,
+                        "Include 00README.json (arXiv v2)",
+                    );
+                    if state.include_readme != prev_readme {
+                        state.include_readme_touched = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Comments are stripped from .tex files and the compiled .bbl is included. 00README.json declares the top-level file and compiler for arXiv.",
+                            )
+                            .size(12.0)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                });
+            },
+            Some(&mut |ui: &mut Ui| {
+                let exp_btn = Button::new("Export…")
+                    .kind(Kind::Primary)
+                    .with_icon(crate::icons::DOWNLOAD)
+                    .enabled(!draft_active)
+                    .show(ui, p);
+                let exp_btn = if draft_active {
+                    exp_btn.on_disabled_hover_text(
+                        "Turn off Fast (draft) mode before exporting for arXiv",
+                    )
+                } else {
+                    exp_btn
+                };
+                if exp_btn.clicked() {
+                    do_export = true;
+                }
+                if Button::new("Cancel").show(ui, p).clicked() {
+                    cancel = true;
+                }
+            }),
+        );
+
+        if turn_off_draft {
+            self.set_config(backend, settings, |c| c.draft = false);
+            self.arxiv_preflight = Some(state);
+        } else if include_all {
+            self.clear_include_only(backend, settings);
+            self.arxiv_preflight = Some(state);
+        } else if do_export {
+            self.export(
+                backend,
+                settings,
+                crate::backend::Save::Arxiv {
+                    flatten: state.flatten,
+                    include_readme: state.include_readme,
+                },
+            );
+        } else if !r.closed && !cancel {
+            self.arxiv_preflight = Some(state);
+        }
+    }
+}
+
+/// State of the unified `Export for arXiv…` preflight modal (`OV-6`).
+pub struct ArxivPreflight {
+    pub report: Option<Result<lemmata_project::export::PreflightReport, String>>,
+    pub flatten: bool,
+    pub include_readme: bool,
+    include_readme_touched: bool,
+    pub files_open: bool,
+    seq: u64,
+}
+
+fn preflight_action_row(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: crate::icons::Icon,
+    color: egui::Color32,
+    label: &str,
+    detail: &str,
+    action: Option<(&str, &mut bool)>,
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        crate::icons::show(ui, icon, 14.5, color);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width().max(80.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(FontId::new(12.5, theme::font::sans_500()))
+                        .color(p.ink),
+                );
+                if let Some((btn_label, flag)) = action {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if Button::new(btn_label)
+                            .size(widgets::Size::Sm)
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            *flag = true;
+                        }
+                    });
+                }
+            });
+            ui.add(egui::Label::new(egui::RichText::new(detail).size(12.0).color(p.muted)).wrap());
+        });
+    });
+}
+
+/// Returns `true` if `tex` contains an uncommented, non-verbatim `\includeonly{...}` command (`OV-8`).
+pub(crate) fn has_live_includeonly(tex: &str) -> bool {
+    let mut scanner = lemmata_project::CodeScanner::default();
+    let needle = "\\includeonly";
+    for raw in tex.lines() {
+        let masked = scanner.mask_line(raw);
+        let code = masked.as_ref();
+        let bytes = code.as_bytes();
+        let mut at = 0;
+        while let Some(rel) = code[at..].find(needle) {
+            let pos = at + rel;
+            let preceding = bytes[..pos]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            let after = pos + needle.len();
+            let next_alpha = code[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic());
+            if preceding % 2 == 0 && !next_alpha && code[after..].trim_start().starts_with('{') {
+                return true;
+            }
+            at = after;
+        }
+    }
+    false
+}
+
+/// Skips zero or more optional `[...]` arguments at the start of `s` (balancing nested `[]`/`{}`).
+fn skip_optional_brackets(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            return trimmed;
+        };
+        let mut b_depth = 1usize;
+        let mut c_depth = 0usize;
+        let mut found = None;
+        let mut chars = rest.char_indices();
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    chars.next();
+                }
+                '{' => c_depth += 1,
+                '}' => c_depth = c_depth.saturating_sub(1),
+                '[' if c_depth == 0 => b_depth += 1,
+                ']' if c_depth == 0 => {
+                    b_depth -= 1;
+                    if b_depth == 0 {
+                        found = Some(&rest[i + 1..]);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match found {
+            Some(next) => s = next,
+            None => return "",
+        }
+    }
+}
+
+fn norm_rel_path(path: &str) -> Option<String> {
+    let replaced = path.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn strip_image_ext(path: &str) -> &str {
+    match path.rsplit_once('.') {
+        Some((stem, ext))
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "svg"
+                    | "pdf"
+                    | "eps"
+                    | "tif"
+                    | "tiff"
+                    | "bmp"
+            ) =>
+        {
+            stem
+        }
+        _ => path,
+    }
+}
+
+/// Scans `text` (belonging to `file`) for `\includegraphics` / `\includesvg` references matching
+/// `image_path` (normalized slashes, with or without extension, honoring `\graphicspath`, `OV-7`).
+pub(crate) fn scan_image_uses_in_text(
+    image_path: &str,
+    file: &str,
+    text: &str,
+    graphicspaths: &[String],
+    project_files: &[String],
+) -> Vec<viewer::ImageUse> {
+    const GRAPHIC_EXTS: &[&str] = &[
+        "", ".png", ".jpg", ".jpeg", ".svg", ".pdf", ".gif", ".webp", ".eps", ".tif", ".tiff",
+        ".bmp",
+    ];
+    let Some(target_norm) = norm_rel_path(image_path) else {
+        return Vec::new();
+    };
+    let target_stem = strip_image_ext(&target_norm);
+    let file_parent = file
+        .replace('\\', "/")
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_owned())
+        .unwrap_or_default();
+
+    let mut uses = Vec::new();
+    let mut scanner = lemmata_project::CodeScanner::default();
+    for (idx, raw) in text.lines().enumerate() {
+        let masked = scanner.mask_line(raw);
+        let code = masked.as_ref();
+        let bytes = code.as_bytes();
+        let mut matched_line = false;
+        let mut at = 0;
+        while let Some(rel) = code[at..].find('\\') {
+            let pos = at + rel;
+            let preceding = bytes[..pos]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if preceding % 2 == 1 {
+                at = pos + 1;
+                continue;
+            }
+            let rest = &code[pos + 1..];
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            let name = &rest[..name_len];
+            at = pos + 1 + name_len;
+            if !matches!(name, "includegraphics" | "includesvg") {
+                continue;
+            }
+            let after = rest[name_len..].trim_start_matches('*');
+            let after_opt = skip_optional_brackets(after);
+            let Some((arg, _)) = extract_braced_group(after_opt, 0) else {
+                continue;
+            };
+            let arg = arg.trim();
+            if arg.is_empty() {
+                continue;
+            }
+            let direct_match = norm_rel_path(arg)
+                .is_some_and(|arg_norm| arg_norm == target_norm || arg_norm == target_stem)
+                || (!file_parent.is_empty()
+                    && norm_rel_path(&format!("{file_parent}/{arg}"))
+                        .is_some_and(|joined| joined == target_norm || joined == target_stem))
+                || graphicspaths.iter().any(|gp| {
+                    norm_rel_path(&format!("{gp}/{arg}"))
+                        .is_some_and(|joined| joined == target_norm || joined == target_stem)
+                });
+            let resolved_match = crate::editor::hover::resolve_file(
+                arg,
+                Some(file),
+                graphicspaths,
+                project_files,
+                GRAPHIC_EXTS,
+            )
+            .and_then(|resolved| norm_rel_path(&resolved))
+            .is_some_and(|resolved| resolved == target_norm);
+            if direct_match || resolved_match {
+                matched_line = true;
+                break;
+            }
+        }
+        if matched_line {
+            uses.push(viewer::ImageUse {
+                file: file.to_owned(),
+                line: idx + 1,
+            });
+        }
+    }
+    uses
 }
 
 fn contains_macro_def_keyword(s: &str) -> bool {
@@ -3824,6 +5058,439 @@ mod tests {
             .as_deref(),
             Some("extra/diag.png")
         );
+    }
+
+    #[test]
+    fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(proj.join(".lemmata/build/latexdiff")).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".lemmata/build/latexdiff/diff.tex"),
+            "\\documentclass{article}\n\\begin{document}\nDiff\n\\end{document}\n",
+        )
+        .unwrap();
+        let pdf1 = b"%PDF-1.4\n%v1\n%%EOF\n".to_vec();
+        let pdf2 = b"%PDF-1.4\n%v2\n%%EOF\n".to_vec();
+        let pdf3 = b"%PDF-1.4\n%v3\n%%EOF\n".to_vec();
+        std::fs::write(proj.join(".lemmata/build/latexdiff/diff.pdf"), &pdf1).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+
+        let diff_rel = ".lemmata/build/latexdiff/diff.pdf";
+        let banner1 = super::viewer::DiffBanner {
+            label: "Changes since v1.0".into(),
+            diff_tex: ".lemmata/build/latexdiff/diff.tex".into(),
+        };
+        ws.open_diff_viewer(&backend, diff_rel, banner1.clone());
+        assert_eq!(ws.active.as_deref(), Some(diff_rel));
+        assert!(ws.tabs.iter().any(|t| t == diff_rel));
+        assert!(matches!(
+            ws.viewers.get(diff_rel),
+            Some(super::viewer::Viewer::Loading)
+        ));
+
+        // Initial PDF bytes arrive: constructs Viewer::Pdf with banner1 attached.
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::Viewed(
+                diff_rel.into(),
+                Ok(crate::backend::Viewed::Pdf(pdf1.clone())),
+            ),
+        );
+        let first_view_ptr = match ws.viewers.get(diff_rel) {
+            Some(super::viewer::Viewer::Pdf { view, banner }) => {
+                assert_eq!(banner.as_ref(), Some(&banner1));
+                assert!(ws.pending_diff_banners.is_empty());
+                std::ptr::from_ref(view.as_ref())
+            }
+            _ => panic!("expected Viewer::Pdf with banner1"),
+        };
+
+        // Subsequent rebuild/external reload (`Msg::Viewed`) without a new banner reloads bytes
+        // in place (`reload_pdf_bytes` on the same `PdfView`) while preserving `banner1`!
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::Viewed(
+                diff_rel.into(),
+                Ok(crate::backend::Viewed::Pdf(pdf2.clone())),
+            ),
+        );
+        match ws.viewers.get(diff_rel) {
+            Some(super::viewer::Viewer::Pdf { view, banner }) => {
+                assert_eq!(
+                    banner.as_ref(),
+                    Some(&banner1),
+                    "OV-3: reload_pdf_bytes must preserve DiffBanner"
+                );
+                assert_eq!(
+                    std::ptr::from_ref(view.as_ref()),
+                    first_view_ptr,
+                    "OV-3: reload must update Viewer::Pdf in place rather than recreating it"
+                );
+            }
+            _ => panic!("expected Viewer::Pdf after reload"),
+        }
+
+        // Re-running `open_diff_viewer` against a new revision updates the banner in place
+        // without flashing `Loading`, and the arriving PDF bytes reload in place.
+        let banner2 = super::viewer::DiffBanner {
+            label: "Changes since v2.0".into(),
+            diff_tex: ".lemmata/build/latexdiff/diff.tex".into(),
+        };
+        ws.open_diff_viewer(&backend, diff_rel, banner2.clone());
+        match ws.viewers.get(diff_rel) {
+            Some(super::viewer::Viewer::Pdf { view, banner }) => {
+                assert_eq!(banner.as_ref(), Some(&banner2));
+                assert_eq!(std::ptr::from_ref(view.as_ref()), first_view_ptr);
+            }
+            _ => panic!("expected existing Viewer::Pdf to stay open with updated banner2"),
+        }
+        ws.on_msg(
+            &backend,
+            &settings,
+            crate::backend::Msg::Viewed(
+                diff_rel.into(),
+                Ok(crate::backend::Viewed::Pdf(pdf3.clone())),
+            ),
+        );
+        match ws.viewers.get(diff_rel) {
+            Some(super::viewer::Viewer::Pdf { view, banner }) => {
+                assert_eq!(banner.as_ref(), Some(&banner2));
+                assert_eq!(std::ptr::from_ref(view.as_ref()), first_view_ptr);
+                assert!(ws.pending_diff_banners.is_empty());
+            }
+            _ => panic!("expected Viewer::Pdf with banner2"),
+        }
+
+        // `OpenDiffTex` viewer action opens and activates `diff.tex`.
+        ws.handle_viewer_action(
+            &backend,
+            &settings,
+            super::viewer::Action::OpenDiffTex(banner2.diff_tex.clone()),
+        );
+        assert_eq!(
+            ws.active.as_deref(),
+            Some(".lemmata/build/latexdiff/diff.tex")
+        );
+    }
+
+    #[test]
+    fn ov7_image_viewer_size_uses_jump_and_insert_in_editor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(proj.join("figures")).unwrap();
+        std::fs::create_dir_all(proj.join("chapters")).unwrap();
+        let main_tex = "\
+\\documentclass{article}
+\\usepackage{graphicx}
+\\graphicspath{{figures/}}
+\\begin{document}
+% \\includegraphics{figures/plot.png}
+\\includegraphics[width=0.5\\linewidth]{figures/plot}
+\\end{document}
+";
+        let sec_tex = "See figure:\\\\\n\\includegraphics{plot.png}\n";
+        std::fs::write(proj.join("main.tex"), main_tex).unwrap();
+        std::fs::write(proj.join("chapters/sec.tex"), sec_tex).unwrap();
+
+        let mut raw_png = Vec::new();
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut raw_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(proj.join("figures/plot.png"), &raw_png).unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = crate::store::Settings::default();
+
+        // Open `main.tex` as an editor so it is the last active `.tex` buffer.
+        let mut ed = super::Editor::new(main_tex, true);
+        ed.path = "main.tex".into();
+        ed.goto_line(6);
+        ws.buffers.loaded("main.tex", main_tex);
+        ws.editors.insert("main.tex".into(), ed);
+        ws.tabs = vec!["main.tex".into()];
+        ws.active = Some("main.tex".into());
+        ws.last_tex_editor = Some("main.tex".into());
+
+        // Open `figures/plot.png` and let `read_viewer` + `refresh_image_uses_async` finish.
+        ws.open_file(&backend, "figures/plot.png");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            if let Some(super::viewer::Viewer::Image {
+                size,
+                size_bytes,
+                uses,
+                ..
+            }) = ws.viewers.get("figures/plot.png")
+                && uses.len() >= 2
+            {
+                assert_eq!(*size, [4, 3]);
+                assert_eq!(*size_bytes, raw_png.len());
+                assert!(uses.contains(&super::viewer::ImageUse {
+                    file: "main.tex".into(),
+                    line: 6,
+                }));
+                assert!(uses.contains(&super::viewer::ImageUse {
+                    file: "chapters/sec.tex".into(),
+                    line: 2,
+                }));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out loading image viewer size/uses"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // `JumpToUse` queues line and opens the target `.tex` file.
+        ws.handle_viewer_action(
+            &backend,
+            &settings,
+            super::viewer::Action::JumpToUse {
+                file: "chapters/sec.tex".into(),
+                line: 2,
+            },
+        );
+        assert_eq!(ws.active.as_deref(), Some("chapters/sec.tex"));
+        assert_eq!(ws.pending_line.get("chapters/sec.tex").copied(), Some(2));
+
+        // Switch back to the image viewer and test `InsertInEditor`.
+        ws.last_tex_editor = Some("main.tex".into());
+        ws.active = Some("figures/plot.png".into());
+        assert!(!ws.buffers.is_dirty("main.tex"));
+        let snippet = super::viewer::includegraphics_snippet("figures/plot.png");
+        ws.handle_viewer_action(
+            &backend,
+            &settings,
+            super::viewer::Action::InsertInEditor {
+                path: "figures/plot.png".into(),
+                snippet: snippet.clone(),
+            },
+        );
+        assert_eq!(ws.active.as_deref(), Some("main.tex"));
+        assert!(ws.buffers.is_dirty("main.tex"));
+        assert!(
+            ws.editors["main.tex"].doc.text().contains(&snippet),
+            "expected snippet inserted into main.tex"
+        );
+
+        // When no `.tex` editor tab is open, `InsertInEditor` notifies cleanly.
+        ws.editors.clear();
+        ws.last_tex_editor = None;
+        ws.notices.clear();
+        ws.handle_viewer_action(
+            &backend,
+            &settings,
+            super::viewer::Action::InsertInEditor {
+                path: "figures/plot.png".into(),
+                snippet,
+            },
+        );
+        assert!(
+            ws.notices
+                .iter()
+                .any(|n| n.text.contains("Open a .tex file")),
+            "expected info notice when no .tex tab is open"
+        );
+    }
+
+    #[test]
+    fn ov6_arxiv_preflight_modal_renders_checks_options_and_triggers_export() {
+        use egui_kittest::kittest::Queryable;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(proj.join(".lemmata/build")).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\setmainfont{Helvetica}\n% TODO: check appendix\n\\begin{document}\n\\include{ch1}\n\\include{ch2}\nSee \\ref{missing}.\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("ch1.tex"), "Ch 1\n").unwrap();
+        std::fs::write(proj.join("ch2.tex"), "Ch 2\n").unwrap();
+        std::fs::write(
+            proj.join("lemmata.toml"),
+            "engine = \"xelatex\"\ndraft = true\ninclude_only = [\"ch1\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".lemmata/build/main.fls"),
+            format!(
+                "PWD {}\nINPUT ./main.tex\nINPUT ./ch1.tex\n",
+                proj.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        std::fs::write(proj.join(".lemmata/build/main.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = eframe::egui::Context::default();
+        let backend = crate::backend::Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let mut settings = crate::store::Settings::default();
+
+        // Command palette routes both `export-arxiv` and `export-arxiv-flat` to the unified modal.
+        ws.run_command(&ctx, "export-arxiv-flat", &backend, &mut settings);
+        assert!(ws.modal_open());
+        assert!(ws.arxiv_preflight.as_ref().unwrap().flatten);
+        assert!(
+            ws.arxiv_preflight.as_ref().unwrap().include_readme,
+            "OV-6: include_readme defaults to true"
+        );
+
+        ws.run_command(&ctx, "export-arxiv", &backend, &mut settings);
+        assert!(!ws.arxiv_preflight.as_ref().unwrap().flatten);
+        assert!(ws.arxiv_preflight.as_ref().unwrap().include_readme);
+
+        // Wait for the off-thread `shell.preflight_arxiv()` job to deliver its report.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws
+            .arxiv_preflight
+            .as_ref()
+            .is_some_and(|p| p.report.is_none())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for preflight_arxiv"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let rep = ws
+            .arxiv_preflight
+            .as_ref()
+            .unwrap()
+            .report
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(rep.checks.iter().any(|c| c.label == "Draft mode enabled"));
+        assert!(rep.checks.iter().any(|c| c.label.contains("include_only")));
+        assert!(
+            rep.checks
+                .iter()
+                .any(|c| c.label == "Unresolved references")
+        );
+        assert!(rep.checks.iter().any(|c| c.label == "Remaining TODOs"));
+        assert!(
+            rep.checks
+                .iter()
+                .any(|c| c.label == "System fonts in XeLaTeX/LuaLaTeX")
+        );
+
+        // Render modal interactively: expand file preview, clear draft & include_only, toggle
+        // flatten, and click `Export…`.
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 700.0],
+            crate::theme::LIGHT,
+            |ui,
+             (ws, backend, settings): &mut (
+                super::Workspace,
+                crate::backend::Backend,
+                crate::store::Settings,
+            )| {
+                ws.arxiv_preflight_dialog(ui.ctx(), &crate::theme::LIGHT, backend, settings);
+            },
+            (ws, backend, settings),
+        );
+        h.run_steps(3);
+        crate::testing::assert_ui_geometry(&h, "arxiv preflight modal open");
+
+        // Expand collapsible included-files preview.
+        h.get_by_label_contains("Included files").click();
+        h.run_steps(2);
+        assert!(h.state().0.arxiv_preflight.as_ref().unwrap().files_open);
+        crate::testing::assert_ui_geometry(&h, "arxiv preflight modal files expanded");
+
+        // Click "Include all chapters" & "Turn off draft".
+        h.get_by_label("Include all chapters").click();
+        h.run_steps(2);
+        assert!(h.state().0.info.config.include_only.is_empty());
+
+        h.get_by_label("Turn off draft").click();
+        h.run_steps(2);
+        assert!(!h.state().0.info.config.draft);
+
+        // Toggle flatten checkbox on, keep 00README.json checked, then click "Export…".
+        h.get_by_label("Flatten sources into one .tex").click();
+        h.run_steps(2);
+        assert!(h.state().0.arxiv_preflight.as_ref().unwrap().flatten);
+
+        h.get_by_label("Export…").click();
+        h.run_steps(2);
+        assert!(
+            h.state().0.arxiv_preflight.is_none(),
+            "Export… closes modal"
+        );
+        assert!(
+            !h.state().0.after_writes.is_empty(),
+            "Export… queues Save::Arxiv build/export flow"
+        );
+    }
+
+    #[test]
+    fn ov8_live_includeonly_detector_ignores_comments_and_verbatim() {
+        assert!(!super::has_live_includeonly(
+            "\\documentclass{book}\n% \\includeonly{ch1}\n\\\\includeonly{ch1}\n\\includeonlyfoo{ch1}\n\\begin{verbatim}\n\\includeonly{ch1}\n\\end{verbatim}\n\\verb|\\includeonly{ch1}|\n\\begin{document}\n\\include{ch1}\n\\end{document}\n"
+        ));
+        assert!(super::has_live_includeonly(
+            "\\documentclass{book}\n\\includeonly{ch1,ch2}\n\\begin{document}\n\\include{ch1}\n\\end{document}\n"
+        ));
+        assert!(super::has_live_includeonly(
+            "\\documentclass{book}\n\\includeonly {ch1}\n\\begin{document}\n\\end{document}\n"
+        ));
     }
 }
 

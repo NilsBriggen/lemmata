@@ -1,9 +1,13 @@
-//! Creating projects: from a bundled template, or from an Overleaf zip.
+//! Creating projects: from a bundled/online/user template (delegating pure template discovery and
+//! bounded copying to `lemmata_project::templates`), or from an Overleaf zip (`OV-9`).
 
-use serde::{Deserialize, Serialize};
+use lemmata_project::templates::{self as tpl, TemplateInfo, TemplateSource};
+use serde::Serialize;
 use std::fs;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
+
+pub(crate) use lemmata_project::templates::TemplateMeta;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Template {
@@ -15,36 +19,16 @@ pub struct Template {
     /// Gallery section; user templates are always "My templates".
     pub category: String,
     pub tags: Vec<String>,
-    /// Page 1 as a `data:image/png;base64,` URL, when the template ships a preview.png.
+    /// Page 1 as a `data:image/png;base64,` URL (bundled/online `preview.png` or user `.lemmata-preview.png`).
     pub preview: Option<String>,
 }
 
-pub const USER_CATEGORY: &str = "My templates";
+pub const USER_CATEGORY: &str = tpl::USER_CATEGORY;
 
 /// Ids of user templates start with this, so they can't clash with bundled ones.
-pub const USER_PREFIX: &str = "user:";
+pub const USER_PREFIX: &str = tpl::USER_PREFIX;
 /// Ids of templates from the template collection (see online_templates.rs).
-pub const ONLINE_PREFIX: &str = "online:";
-
-/// Where a template comes from: shipped with the app, the template collection, or saved by the user.
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    Bundled,
-    Online,
-    User,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct TemplateMeta {
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub order: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-}
+pub const ONLINE_PREFIX: &str = tpl::ONLINE_PREFIX;
 
 /// Checks that `path` may be moved to the trash as a whole project: a folder
 /// with a .tex file or lemmata.toml directly inside, and not the home folder
@@ -79,10 +63,13 @@ pub fn deletable_project(path: &Path, home: Option<&Path>) -> Result<PathBuf, St
 }
 
 /// Metadata file inside each template folder; not copied into projects.
-const META: &str = "template.toml";
-/// Gallery thumbnail of a bundled template; not copied into projects either.
-const PREVIEW: &str = "preview.png";
-pub const EXAMPLE: &str = "example";
+const META: &str = tpl::META_FILE;
+/// Gallery thumbnail of a bundled/online template; not copied into projects either.
+#[cfg(test)]
+const PREVIEW: &str = tpl::PREVIEW_FILE;
+/// Cached page-1 thumbnail inside a user template folder; never collides with project `preview.png`.
+pub const USER_PREVIEW: &str = tpl::USER_PREVIEW_FILE;
+pub const EXAMPLE: &str = tpl::EXAMPLE_ID;
 
 /// Copies the example document into `dir` (the app's own data folder), or
 /// leaves an existing copy alone so the user's experiments survive.
@@ -96,57 +83,29 @@ pub fn ensure_example(templates: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-/// Bundled templates in their own order, then the collection's (kept in `online`), then the user's.
-pub fn list_all(bundled: &Path, online: &Path, user: &Path) -> Vec<Template> {
-    let mut all = list_templates(bundled, Source::Bundled);
-    all.extend(list_templates(online, Source::Online));
-    all.extend(list_templates(user, Source::User));
-    all
+fn template_from_info(info: TemplateInfo) -> Template {
+    let preview = info
+        .preview
+        .as_deref()
+        .and_then(|p| lemmata_env::fs::read(p).ok())
+        .map(|png| format!("data:image/png;base64,{}", base64(&png)));
+    Template {
+        id: info.id,
+        name: info.name,
+        description: info.description,
+        user: info.source == TemplateSource::User,
+        category: info.category,
+        tags: info.tags,
+        preview,
+    }
 }
 
-fn list_templates(dir: &Path, source: Source) -> Vec<Template> {
-    let user = source == Source::User;
-    let mut found: Vec<(u32, Template)> = fs::read_dir(dir)
+/// Bundled templates in their own order, then the collection's (kept in `online`), then the user's.
+pub fn list_all(bundled: &Path, online: &Path, user: &Path) -> Vec<Template> {
+    tpl::discover_all(Some(bundled), Some(online), Some(user))
         .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        // The example document is offered on its own, not as a template.
-        .filter(|e| e.file_name() != EXAMPLE)
-        .filter_map(|e| {
-            let text = lemmata_env::fs::read_to_string(e.path().join(META)).ok()?;
-            let meta: TemplateMeta = toml::from_str(&text).ok()?;
-            let folder = e.file_name().to_string_lossy().into_owned();
-            let id = match source {
-                Source::User => format!("{USER_PREFIX}{folder}"),
-                Source::Online => format!("{ONLINE_PREFIX}{folder}"),
-                Source::Bundled => folder,
-            };
-            let category = match (user, meta.category) {
-                (false, Some(c)) if !c.trim().is_empty() => c,
-                (false, _) => "Other".to_string(),
-                (true, _) => USER_CATEGORY.to_string(),
-            };
-            // Only bundled and collection templates come with a thumbnail: a user's own project may have a preview.png of its own.
-            let preview = (!user)
-                .then(|| lemmata_env::fs::read(e.path().join(PREVIEW)).ok())
-                .flatten()
-                .map(|png| format!("data:image/png;base64,{}", base64(&png)));
-            Some((
-                meta.order,
-                Template {
-                    id,
-                    name: meta.name,
-                    description: meta.description,
-                    user,
-                    category,
-                    tags: meta.tags,
-                    preview,
-                },
-            ))
-        })
-        .collect();
-    found.sort_by_key(|(order, t)| (*order, t.name.clone()));
-    found.into_iter().map(|(_, t)| t).collect()
+        .map(template_from_info)
+        .collect()
 }
 
 /// Standard base64; the thumbnails are the only thing that needs it.
@@ -194,14 +153,19 @@ fn fresh_target(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// The folder a template id names: the user's (`user:`), the collection's (`online:`) or bundled.
-fn template_dir(bundled: &Path, online: &Path, user: &Path, id: &str) -> Result<PathBuf, String> {
+/// The folder and source a template id names: the user's (`user:`), the collection's (`online:`) or bundled.
+fn template_dir_and_source(
+    bundled: &Path,
+    online: &Path,
+    user: &Path,
+    id: &str,
+) -> Result<(PathBuf, TemplateSource), String> {
     Ok(if let Some(folder) = id.strip_prefix(USER_PREFIX) {
-        user.join(check_name(folder)?)
+        (user.join(check_name(folder)?), TemplateSource::User)
     } else if let Some(folder) = id.strip_prefix(ONLINE_PREFIX) {
-        online.join(check_name(folder)?)
+        (online.join(check_name(folder)?), TemplateSource::Online)
     } else {
-        bundled.join(check_name(id)?)
+        (bundled.join(check_name(id)?), TemplateSource::Bundled)
     })
 }
 
@@ -225,39 +189,25 @@ fn create_from_template_with(
     name: &str,
     before_copy: impl FnOnce(&Path),
 ) -> Result<PathBuf, String> {
-    let source = template_dir(bundled, online, user, id)?;
-    if !source.join(META).is_file() {
+    let (source_dir, source_kind) = template_dir_and_source(bundled, online, user, id)?;
+    if !source_dir.join(META).is_file() {
         return Err(format!("There is no template called {id}."));
     }
-    let source = lemmata_project::canonical(&source).map_err(|e| e.to_string())?;
-    let parent = lemmata_project::canonical(parent).map_err(|e| e.to_string())?;
-    let target = fresh_target(&parent, name)?;
-    if target.starts_with(&source) {
-        return Err("The new project must not be inside its template.".into());
-    }
+    let parent_canon = lemmata_project::canonical(parent).map_err(|e| e.to_string())?;
+    let target = fresh_target(&parent_canon, name)?;
     before_copy(&target);
-    let staging = target.with_file_name(format!(".{}.lemmata-new-{}", name, std::process::id()));
-    if staging.exists() {
-        return Err("Could not create the project: the staging directory already exists.".into());
-    }
-    fs::create_dir(&staging).map_err(|e| format!("Could not create the project: {e}"))?;
-    let result = (|| {
-        crate::files::copy_dir(&source, &staging)
-            .map_err(|e| format!("Could not create the project: {e}"))?;
-        let _ = fs::remove_file(staging.join(META));
-        if !id.starts_with(USER_PREFIX) {
-            let _ = fs::remove_file(staging.join(PREVIEW));
-        }
-        if target.exists() {
-            return Err("Could not create the project: the destination already exists.".into());
-        }
-        fs::rename(&staging, &target).map_err(|e| format!("Could not create the project: {e}"))?;
-        Ok(target.clone())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    result
+    let info = TemplateInfo {
+        id: id.to_string(),
+        name: String::new(),
+        description: String::new(),
+        category: String::new(),
+        tags: Vec::new(),
+        order: 0,
+        source: source_kind,
+        preview: None,
+        dir: source_dir,
+    };
+    tpl::create_from_template_info(&info, &target)
 }
 
 /// Sets a new project's engine to Tectonic, keeping the rest of its lemmata.toml.
@@ -298,6 +248,20 @@ pub fn save_as_template(
     name: &str,
     description: &str,
 ) -> Result<String, String> {
+    save_as_template_with_preview(user, project_root, outdir, trusted, name, description, None)
+}
+
+/// Saves a copy of a project as a user template, optionally writing rendered page-1 PNG bytes to
+/// `.lemmata-preview.png` (`OV-9`). Returns the new template's id.
+pub fn save_as_template_with_preview(
+    user: &Path,
+    project_root: &Path,
+    outdir: &str,
+    trusted: bool,
+    name: &str,
+    description: &str,
+    preview_png: Option<&[u8]>,
+) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Give the template a name.".into());
@@ -309,49 +273,73 @@ pub fn save_as_template(
         folder = format!("{}-{n}", slug(name));
     }
     let dest = user.join(&folder);
+    let outdir_rel: Option<PathBuf> = (!outdir.is_empty()).then(|| {
+        Path::new(outdir)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect()
+    });
     let result = (|| -> io::Result<()> {
-        fn walk(
-            entries: &[lemmata_project::Entry],
+        #[allow(clippy::too_many_arguments)]
+        fn walk_dir(
+            dir: &Path,
             root: &Path,
-            dest: &Path,
+            dest_root: &Path,
+            outdir_rel: Option<&Path>,
             trusted: bool,
             depth: usize,
             visited: &mut std::collections::HashSet<PathBuf>,
         ) -> io::Result<()> {
-            if depth > crate::files::MAX_COPY_DEPTH {
+            if depth > tpl::MAX_COPY_DEPTH {
                 return Err(io::Error::other("directory nesting exceeds maximum depth"));
             }
-            for e in entries {
-                let src = root.join(&e.path);
-                let target = dest.join(&e.path);
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                let name_str = file_name.to_string_lossy();
+                if name_str.starts_with('.') || name_str == "node_modules" {
+                    continue;
+                }
+                let src = entry.path();
+                let rel = src.strip_prefix(root).unwrap_or(&src);
+                if let Some(out) = outdir_rel
+                    && !out.as_os_str().is_empty()
+                    && rel == out
+                {
+                    continue;
+                }
                 if !lemmata_env::fs::may_read(root, trusted, &src) {
                     continue;
                 }
-                let linked = src
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink());
-                if e.is_dir && linked {
-                    let real = fs::canonicalize(&src).ok();
-                    if let Some(ref r) = real
-                        && !visited.insert(r.clone())
-                    {
-                        continue;
+                let target = dest_root.join(rel);
+                let ft = entry.file_type()?;
+                if ft.is_symlink() {
+                    if src.is_dir() {
+                        let real = fs::canonicalize(&src).ok();
+                        if let Some(ref r) = real
+                            && !visited.insert(r.clone())
+                        {
+                            continue;
+                        }
+                        let res = tpl::copy_dir_bounded(
+                            &src,
+                            &target,
+                            Some(root),
+                            trusted,
+                            depth + 1,
+                            visited,
+                        );
+                        if let Some(r) = real {
+                            visited.remove(&r);
+                        }
+                        res?;
+                    } else if src.is_file() {
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        lemmata_env::fs::copy(&src, &target)?;
                     }
-                    // The tree doesn't go into a linked folder; copy its files with cycle,
-                    // containment, and depth guards.
-                    let res = crate::files::copy_dir_bounded(
-                        &src,
-                        &target,
-                        Some(root),
-                        trusted,
-                        depth + 1,
-                        visited,
-                    );
-                    if let Some(r) = real {
-                        visited.remove(&r);
-                    }
-                    res?;
-                } else if e.is_dir {
+                } else if ft.is_dir() {
                     let real = fs::canonicalize(&src).ok();
                     if let Some(ref r) = real
                         && !visited.insert(r.clone())
@@ -359,7 +347,15 @@ pub fn save_as_template(
                         continue;
                     }
                     fs::create_dir_all(&target)?;
-                    let res = walk(&e.children, root, dest, trusted, depth + 1, visited);
+                    let res = walk_dir(
+                        &src,
+                        root,
+                        dest_root,
+                        outdir_rel,
+                        trusted,
+                        depth + 1,
+                        visited,
+                    );
                     if let Some(r) = real {
                         visited.remove(&r);
                     }
@@ -378,10 +374,11 @@ pub fn save_as_template(
             visited.insert(real);
         }
         fs::create_dir_all(&dest)?;
-        walk(
-            &lemmata_project::tree(project_root, outdir),
+        walk_dir(
+            project_root,
             project_root,
             &dest,
+            outdir_rel.as_deref(),
             trusted,
             0,
             &mut visited,
@@ -396,7 +393,11 @@ pub fn save_as_template(
         fs::write(
             dest.join(META),
             toml::to_string_pretty(&meta).map_err(io::Error::other)?,
-        )
+        )?;
+        if let Some(png) = preview_png.filter(|b| !b.is_empty()) {
+            lemmata_env::fs::write_atomic(&dest.join(USER_PREVIEW), png)?;
+        }
+        Ok(())
     })();
     if let Err(e) = result {
         let _ = fs::remove_dir_all(&dest);
@@ -681,7 +682,7 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name() != EXAMPLE && e.path().is_dir())
             .count();
-        let listed = list_templates(&dir, Source::Bundled);
+        let listed = tpl::list_dir(&dir, TemplateSource::Bundled);
         assert!(
             folders > 0 && listed.len() == folders,
             "{} of {folders} listed",
@@ -831,17 +832,92 @@ mod tests {
         let bundled = d.path().join("templates");
         let source = bundled.join("article");
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join(META), "name = \"Article\"\n").unwrap();
+        fs::write(
+            source.join(META),
+            "name = \"Article\"\ndescription = \"x\"\n",
+        )
+        .unwrap();
         fs::write(source.join("main.tex"), "\\documentclass{article}").unwrap();
-        let broken = source.join("broken.tex");
-        std::os::unix::fs::symlink(d.path().join("missing.tex"), &broken).unwrap();
+        // Exceeding MAX_COPY_DEPTH fails and rolls back the partial staging directory cleanly.
+        let mut deep = source.join("too-deep");
+        for i in 0..=tpl::MAX_COPY_DEPTH + 1 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.tex"), "x").unwrap();
         assert!(
             create_from_template(&bundled, &none, &user, "article", d.path(), "paper").is_err()
         );
         assert!(!d.path().join("paper").exists());
-        fs::remove_file(&broken).unwrap();
+        fs::remove_dir_all(source.join("too-deep")).unwrap();
         let p = create_from_template(&bundled, &none, &user, "article", d.path(), "paper").unwrap();
         assert!(p.join("main.tex").is_file());
+    }
+
+    #[test]
+    fn user_template_saves_lemmata_preview_and_excludes_it_on_create() {
+        let d = tempfile::tempdir().unwrap();
+        let none = d.path().join("none");
+        let user = d.path().join("user");
+        let proj = d.path().join("paper");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        // A project's own `preview.png` must survive copying without colliding with `.lemmata-preview.png`.
+        fs::write(proj.join("preview.png"), b"project-fig").unwrap();
+
+        let id = save_as_template_with_preview(
+            &user,
+            &proj,
+            ".lemmata/build",
+            false,
+            "Previewed",
+            "With thumb",
+            Some(b"ab"),
+        )
+        .unwrap();
+        assert!(user.join("previewed").join(USER_PREVIEW).is_file());
+
+        let listed = list_all(&none, &none, &user);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].preview.as_deref(),
+            Some("data:image/png;base64,YWI=")
+        );
+
+        let made = create_from_template(&none, &none, &user, &id, d.path(), "Fresh").unwrap();
+        assert!(made.join("main.tex").is_file());
+        assert_eq!(fs::read(made.join("preview.png")).unwrap(), b"project-fig");
+        assert!(!made.join(USER_PREVIEW).exists());
+        assert!(!made.join(META).exists());
+
+        // `Shell::save_as_template` automatically picks up a project's cached thumbnail.
+        let data = tempfile::tempdir().unwrap();
+        let shell = crate::Shell::new(
+            crate::Dirs {
+                resources: data.path().into(),
+                data: data.path().into(),
+                cache: data.path().into(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+        shell
+            .save_thumbnail(&proj.to_string_lossy(), b"ab")
+            .unwrap();
+        let saved_id = shell
+            .save_as_template(
+                proj.to_string_lossy().into_owned(),
+                "Cached Thumb".into(),
+                "Desc".into(),
+            )
+            .unwrap();
+        assert_eq!(saved_id, "user:cached-thumb");
+        let shell_templates = shell.list_templates().unwrap();
+        let found = shell_templates
+            .iter()
+            .find(|t| t.id == saved_id)
+            .expect("saved user template");
+        assert_eq!(found.preview.as_deref(), Some("data:image/png;base64,YWI="));
     }
 
     #[test]

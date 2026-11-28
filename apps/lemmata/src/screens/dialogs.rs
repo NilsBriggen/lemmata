@@ -195,6 +195,7 @@ impl NewProject {
     /// After deleting a template: leave an emptied category and fall back to another choice.
     pub fn removed(&mut self, id: &str) {
         self.templates.retain(|t| t.id != id);
+        self.previews.remove(id);
         if let Some(c) = &self.shown
             && self.in_cat(c).is_empty()
         {
@@ -915,6 +916,14 @@ pub struct Clone {
     /// True once the user has edited the folder name (so clearing it does not snap back).
     pub name_edited: bool,
     pub parent: String,
+    /// Whether an Overleaf Git token is already saved in the keychain or session (`OV-5`).
+    pub has_overleaf_token: bool,
+    /// Password-masked Overleaf Git token entered in the dialog (`OV-5`).
+    pub overleaf_token: String,
+    /// User asked to enter a different Overleaf token even though one is already saved.
+    pub edit_overleaf_token: bool,
+    /// Background probe result for `shell.overleaf_has_token()` so opening Clone never blocks UI.
+    token_probe: Option<std::sync::Arc<std::sync::Mutex<Option<bool>>>>,
     pub busy: bool,
     pub error: Option<String>,
     focused: bool,
@@ -927,9 +936,80 @@ pub fn repo_name(url: &str) -> String {
     u.rsplit(['/', ':', '\\']).next().unwrap_or("").into()
 }
 
-/// git.overleaf.com URLs need a token; the dialog says how to get one.
+/// Whether `url` targets Overleaf (a valid Overleaf project / Git bridge URL, or an Overleaf
+/// host with malformed ID or embedded credentials that needs guidance).
 pub fn is_overleaf(url: &str) -> bool {
-    url.to_lowercase().contains("git.overleaf.com")
+    if lemmata_shell::overleaf::is_overleaf_remote(url) {
+        return true;
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rest = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, after)| after);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "overleaf.com" | "www.overleaf.com" | "git.overleaf.com"
+    )
+}
+
+/// Styled password-masked single-line input matching `widgets::text_input`.
+fn password_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> egui::Response {
+    let font = FontId::monospace(12.5);
+    let fill_slot = ui.painter().add(egui::Shape::Noop);
+    let out = egui::TextEdit::singleline(text)
+        .password(true)
+        .hint_text(egui::RichText::new(hint).font(font.clone()).color(p.faint))
+        .font(font)
+        .text_color(p.ink)
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 0)))
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(Vec2::new(0.0, 32.0))
+        .desired_width(ui.available_width())
+        .show(ui);
+    let response = out.response.response;
+    ui.ctx()
+        .accesskit_node_builder(response.id, |n| n.set_label("Overleaf Git token"));
+    let rect = response.rect;
+    let focused = response.has_focus();
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if focused {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(theme::R + 2),
+            Stroke::new(3.0, Palette::mix(p.accent, 22.0)),
+            StrokeKind::Outside,
+        );
+    }
+    let border = if focused {
+        p.accent
+    } else if hovered {
+        p.faint
+    } else {
+        p.border_strong
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(theme::R),
+        Color32::TRANSPARENT,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    painter.set(
+        fill_slot,
+        egui::Shape::rect_filled(rect, CornerRadius::same(theme::R), p.surface),
+    );
+    response
 }
 
 impl Clone {
@@ -939,26 +1019,88 @@ impl Clone {
             typed_name: String::new(),
             name_edited: false,
             parent,
+            has_overleaf_token: false,
+            overleaf_token: String::new(),
+            edit_overleaf_token: false,
+            token_probe: None,
             busy: false,
             error: None,
             focused: false,
         }
     }
+
+    /// Attaches a non-blocking background probe cell that populates `has_overleaf_token`.
+    pub fn with_token_probe(
+        mut self,
+        probe: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+    ) -> Self {
+        self.token_probe = Some(probe);
+        self
+    }
+
     pub fn name(&self) -> String {
         if !self.name_edited && self.typed_name.is_empty() {
-            repo_name(&self.url)
+            if let Some(norm) = self.overleaf_target() {
+                repo_name(&norm)
+            } else {
+                repo_name(&self.url)
+            }
         } else {
             self.typed_name.clone()
         }
     }
+
+    /// Returns the normalized `https://git.overleaf.com/<24-hex>` target when the URL is Overleaf.
+    pub fn overleaf_target(&self) -> Option<String> {
+        lemmata_shell::overleaf::normalize_overleaf_url(&self.url).ok()
+    }
+
+    /// Returns a newly typed Overleaf token to persist before cloning, if any.
+    pub fn submitted_token(&self) -> Option<String> {
+        if !is_overleaf(&self.url) {
+            return None;
+        }
+        let tok = self.overleaf_token.trim();
+        (!tok.is_empty()).then(|| tok.to_owned())
+    }
+
+    /// Whether the Clone form has all required inputs to submit.
+    pub fn can_submit(&self) -> bool {
+        if self.busy
+            || self.url.trim().is_empty()
+            || self.parent.is_empty()
+            || self.name().trim().is_empty()
+        {
+            return false;
+        }
+        if is_overleaf(&self.url) {
+            if lemmata_shell::overleaf::normalize_overleaf_url(&self.url).is_err() {
+                return false;
+            }
+            if !self.has_overleaf_token && self.overleaf_token.trim().is_empty() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action> {
+    let probed = st
+        .token_probe
+        .as_ref()
+        .and_then(|probe| probe.lock().ok().and_then(|mut g| g.take()));
+    if let Some(has) = probed {
+        st.has_overleaf_token = has;
+        st.token_probe = None;
+    }
     let mut action = None;
     let mut body_action = None;
     let busy = st.busy;
-    let can =
-        !busy && !st.url.trim().is_empty() && !st.parent.is_empty() && !st.name().trim().is_empty();
+    let can_cell = std::cell::Cell::new(st.can_submit());
+    let overleaf_url = is_overleaf(&st.url);
+    let overleaf_norm =
+        overleaf_url.then(|| lemmata_shell::overleaf::normalize_overleaf_url(&st.url));
     let r = widgets::modal_with(
         ctx,
         p,
@@ -982,7 +1124,10 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                     r.request_focus();
                     st.focused = true;
                 }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can {
+                if r.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && st.can_submit()
+                {
                     body_action = Some(Action::Submit);
                 }
                 ui.add_space(4.0 - 5.0);
@@ -1006,24 +1151,96 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                     .wrap(ui.available_width())
                     .show(ui);
             });
-            if is_overleaf(&st.url) {
+            if let Some(norm_res) = &overleaf_norm {
                 egui::Frame::new()
                     .fill(p.surface_2)
                     .stroke(Stroke::new(1.0, p.border))
                     .corner_radius(theme::R)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        let f = FontId::proportional(12.0);
-                        let m = FontId::monospace(12.0);
-                        widgets::Rich::new()
-                            .add("Overleaf's git access needs a token: create one under Overleaf account settings → Git integration. Enter the URL as ", f.clone(), p.ink)
-                            .add("https://git:TOKEN@git.overleaf.com/ID", m.clone(), p.ink)
-                            .add(", or sign in once with ", f.clone(), p.ink)
-                            .add("git clone", m, p.ink)
-                            .add(" in a terminal so your credential manager remembers it. A token in the URL is kept in the project's git settings.", f, p.ink)
-                            .line_height(12.0 * 1.45)
-                            .wrap(ui.available_width())
-                            .show(ui);
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        match norm_res {
+                            Ok(target) => {
+                                let f = FontId::proportional(12.0);
+                                let m = FontId::monospace(12.0);
+                                widgets::Rich::new()
+                                    .add("Overleaf Git target: ", f.clone(), p.muted)
+                                    .add(target, m, p.ink)
+                                    .line_height(12.0 * 1.45)
+                                    .wrap(ui.available_width())
+                                    .show(ui);
+                                if st.has_overleaf_token && !st.edit_overleaf_token {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                        widgets::chip(
+                                            ui,
+                                            p,
+                                            Some(icons::CHECK),
+                                            "Overleaf token saved",
+                                            widgets::ChipTone::Ok,
+                                        );
+                                        if Button::new("Change token")
+                                            .kind(Kind::Ghost)
+                                            .size(widgets::Size::Sm)
+                                            .enabled(!busy)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            st.edit_overleaf_token = true;
+                                        }
+                                    });
+                                } else {
+                                    widgets::paragraph(
+                                        ui,
+                                        "Create a Git authentication token under Overleaf Account Settings → Git Integration. Lemmata stores it securely and passes it to Git without embedding it in the remote URL.",
+                                        f,
+                                        p.muted,
+                                        1.45,
+                                        ui.available_width(),
+                                    );
+                                    widgets::field(ui, p, "Overleaf Git token", |ui| {
+                                        let tr = ui
+                                            .add_enabled_ui(!busy, |ui| {
+                                                password_input(
+                                                    ui,
+                                                    p,
+                                                    &mut st.overleaf_token,
+                                                    "Paste your Overleaf Git token",
+                                                )
+                                            })
+                                            .inner;
+                                        if tr.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            && st.can_submit()
+                                        {
+                                            body_action = Some(Action::Submit);
+                                        }
+                                    });
+                                    if st.has_overleaf_token
+                                        && Button::new("Use saved token")
+                                            .kind(Kind::Ghost)
+                                            .size(widgets::Size::Sm)
+                                            .enabled(!busy)
+                                            .show(ui, p)
+                                            .clicked()
+                                    {
+                                        st.overleaf_token.clear();
+                                        st.edit_overleaf_token = false;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                widgets::paragraph(
+                                    ui,
+                                    &err.to_string(),
+                                    FontId::proportional(12.0),
+                                    p.error,
+                                    1.45,
+                                    ui.available_width(),
+                                );
+                            }
+                        }
                     });
             }
             location(ui, p, "Location", &mut st.parent, !busy, &mut body_action);
@@ -1036,7 +1253,10 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                     st.name_edited = true;
                     st.typed_name = name;
                 }
-                if nr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can {
+                if nr.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && st.can_submit()
+                {
                     body_action = Some(Action::Submit);
                 }
             });
@@ -1047,11 +1267,12 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                 );
             }
             error_line(ui, p, &st.error);
+            can_cell.set(st.can_submit());
         },
         Some(&mut |ui: &mut Ui| {
             if Button::new(if busy { "Cloning…" } else { "Clone" })
                 .kind(Kind::Primary)
-                .enabled(can)
+                .enabled(can_cell.get())
                 .show(ui, p)
                 .clicked()
             {
@@ -1594,6 +1815,116 @@ mod tests {
         assert_eq!(repo_name("https://git.overleaf.com/abc123"), "abc123");
         assert_eq!(repo_name(""), "");
         assert!(is_overleaf("https://git:TOKEN@git.overleaf.com/ID"));
+        assert!(is_overleaf(
+            "https://www.overleaf.com/project/64f0c1a2b3c4d5e6f7a8b9c0"
+        ));
+        assert!(!is_overleaf("https://github.com/you/thesis.git"));
+        assert!(!is_overleaf(
+            "https://overleaf.com.evil.com/project/64f0c1a2b3c4d5e6f7a8b9c0"
+        ));
+    }
+
+    #[test]
+    fn clone_dialog_normalizes_overleaf_urls_and_handles_token_state() {
+        use egui_kittest::kittest::Queryable;
+        let id = "64f0c1a2b3c4d5e6f7a8b9c0";
+        let mut st = Clone::new(
+            "/tmp/papers".into(),
+            format!("https://www.overleaf.com/project/{id}?tab=files"),
+        );
+        assert_eq!(
+            st.overleaf_target().as_deref(),
+            Some("https://git.overleaf.com/64f0c1a2b3c4d5e6f7a8b9c0")
+        );
+        assert_eq!(st.name(), id);
+        // Without a saved token or typed token, submit is disabled.
+        assert!(!st.can_submit());
+        st.overleaf_token = "olp_secret_123".into();
+        assert!(st.can_submit());
+        assert_eq!(st.submitted_token().as_deref(), Some("olp_secret_123"));
+
+        // With a saved token, submit is enabled without typing a new one.
+        st.overleaf_token.clear();
+        st.has_overleaf_token = true;
+        assert!(st.can_submit());
+        assert_eq!(st.submitted_token(), None);
+
+        // Embedded credentials in an Overleaf URL are rejected.
+        let bad = Clone::new(
+            "/tmp/papers".into(),
+            format!("https://git:secret@git.overleaf.com/{id}"),
+        );
+        assert!(is_overleaf(&bad.url));
+        assert!(bad.overleaf_target().is_none());
+        assert!(!bad.can_submit());
+
+        // Render with Overleaf URL and no saved token: shows password-masked token field and
+        // normalized target, never the old insecure `https://git:TOKEN@...` hint.
+        let p = theme::LIGHT;
+        let render_st = Clone::new(
+            "/tmp/papers".into(),
+            format!("https://www.overleaf.com/project/{id}"),
+        );
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 620.0],
+            p,
+            move |ui, state| {
+                let _ = clone(ui.ctx(), &p, state);
+            },
+            render_st,
+        );
+        h.run_steps(3);
+        assert!(h.query_by_label("Overleaf Git token").is_some());
+        assert!(
+            h.query_by_label("https://git:TOKEN@git.overleaf.com/ID")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn user_template_preview_data_url_loads_texture() {
+        use base64::Engine;
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([0x22, 0x66, 0xaa, 0xff]));
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let user_tpl = Template {
+            id: "user:lab-sheet".into(),
+            name: "Lab sheet".into(),
+            description: "Custom user template".into(),
+            user: true,
+            category: String::new(),
+            tags: vec![],
+            preview: Some(data_url),
+        };
+        let mut np = NewProject::new("/tmp/papers".into(), String::new());
+        np.set_templates(vec![user_tpl.clone()], true);
+        np.online_loading = false;
+
+        let p = theme::LIGHT;
+        let mut h = crate::testing::cpu_harness_state(
+            [960.0, 680.0],
+            p,
+            move |ui, state| {
+                let _ = new_project(ui.ctx(), &p, state);
+            },
+            np,
+        );
+        h.run_steps(3);
+        let tex = h
+            .state()
+            .previews
+            .get(&user_tpl.id)
+            .and_then(|o| o.as_ref())
+            .expect("user template PNG data URL must decode into a texture");
+        assert_eq!(tex.size(), [4, 3]);
     }
 
     #[test]

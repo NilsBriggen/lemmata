@@ -1255,6 +1255,9 @@ impl Workspace {
             if !t.is_dir && t.path != self.info.main && t.name.to_lowercase().ends_with(".tex") {
                 items.push((MenuItem::new(icons::FLAG, "Set as main file"), 9));
             }
+            if !t.is_dir && self.can_add_build_target(&t.path) {
+                items.push((MenuItem::new(icons::PLUS, "Add as build target"), 18));
+            }
             items.push((MenuItem::new(icons::COPY, "Copy path"), 10));
             items.push((
                 MenuItem::new(icons::FOLDER_SEARCH, "Show in file manager"),
@@ -1332,6 +1335,11 @@ impl Workspace {
             15 => self.show_unused(backend),
             16 => self.undo_files(backend, settings),
             17 => self.show_deleted(backend),
+            18 => {
+                if let Some(t) = target {
+                    self.add_build_target(backend, &t.path);
+                }
+            }
             _ => {}
         }
     }
@@ -2040,6 +2048,94 @@ mod tests {
                 "chapters/a.tex".to_owned(),
                 "chx/stay.tex".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn ov8_add_as_build_target_tree_context_menu_appends_and_deduplicates() {
+        use egui_kittest::kittest::Queryable;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nPaper\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("slides.tex"),
+            "\\documentclass{beamer}\n\\begin{document}\nSlides\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("notes.txt"), "plain notes\n").unwrap();
+
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = Settings::default();
+
+        assert!(!ws.can_add_build_target("main.tex"));
+        assert!(!ws.can_add_build_target("notes.txt"));
+        assert!(ws.can_add_build_target("slides.tex"));
+
+        let at = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::Vec2::ZERO);
+        ws.menu = Some(Menu::Tree(Some("slides.tex".into()), at));
+        let mut h = crate::testing::cpu_harness_state(
+            [600.0, 500.0],
+            crate::theme::LIGHT,
+            |ui, (ws, backend, settings): &mut (Workspace, Backend, Settings)| {
+                if let Some(Menu::Tree(entry, at)) = ws.menu.clone() {
+                    ws.tree_menu(ui.ctx(), &crate::theme::LIGHT, backend, settings, entry, at);
+                }
+            },
+            (ws, backend, settings),
+        );
+        h.run_steps(3);
+        h.get_by_label("Add as build target").click();
+        h.run_steps(2);
+
+        let (ws, backend, settings) = h.state_mut();
+        assert_eq!(ws.info.config.targets.len(), 1);
+        assert_eq!(ws.info.config.targets[0].name, "slides");
+        assert_eq!(ws.info.config.targets[0].main, "slides.tex");
+        assert!(
+            ws.notices
+                .iter()
+                .any(|n| n.tone == Tone::Ok && n.text.contains("slides.tex")),
+            "expected confirmation notice"
+        );
+        assert!(
+            !ws.can_add_build_target("slides.tex"),
+            "already-registered target must not be offered again"
+        );
+
+        // Drain the serialized `write_config` job and confirm persistence to `lemmata.toml`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.config_writing {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out writing lemmata.toml"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(backend, settings, msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let toml = std::fs::read_to_string(proj.join("lemmata.toml")).unwrap();
+        assert!(
+            toml.contains("slides.tex"),
+            "expected target in lemmata.toml: {toml}"
         );
     }
 }

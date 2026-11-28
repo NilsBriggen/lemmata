@@ -1,21 +1,35 @@
 //! Review comments (comments/model.ts and ReviewPanel.svelte): threads anchored to a quoted piece
-//! of text in a file, kept in `.lemmata/comments.json`, and the panel that lists them.
+//! of text in a file, stored per-thread under `.lemmata/comments/<thread-id>.json` (with
+//! transparent legacy `.lemmata/comments.json` migration, `OV-10`), and the panel that lists them.
 
+use crate::icons;
 use crate::theme::{self, Palette};
-use crate::widgets::{self, Button, Kind, Size};
+use crate::widgets::{self, Button, Kind, MenuItem, MenuResult, Size};
 use eframe::egui::{
     self, CornerRadius, FontId, Margin, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::path::Path;
 
-pub const COMMENTS_FILE: &str = ".lemmata/comments.json";
+/// Per-thread comment directory for merge-safe Git collaboration (`OV-10`).
+#[allow(dead_code)]
+pub const COMMENTS_DIR: &str = ".lemmata/comments";
+/// Legacy single-file comments path before per-thread migration (`OV-10`).
+#[allow(dead_code)]
+pub const LEGACY_FILE: &str = ".lemmata/comments.json";
+/// Backup path legacy `.lemmata/comments.json` is renamed to after a clean migration (`OV-10`).
+#[allow(dead_code)]
+pub const MIGRATED_FILE: &str = ".lemmata/comments.json.migrated";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
     pub body: String,
     #[serde(default)]
     pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,47 +43,66 @@ pub struct Thread {
     pub body: String,
     pub created: f64,
     pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub replies: Vec<Reply>,
 }
 
-/// Threads from the file, and whether damaged ones (or damaged replies) were skipped (writing
-/// back would lose them). None when the file isn't valid JSON or lacks a `"threads"` array.
-pub fn parse(json: &str) -> Option<(Vec<Thread>, bool)> {
-    let data = serde_json::from_str::<Value>(json).ok()?;
-    let list = match &data {
-        Value::Array(a) => a,
-        Value::Object(map) => map.get("threads")?.as_array()?,
-        _ => return None,
+/// Validates a comment thread ID against the strict allowlist `^[A-Za-z0-9_-]{1,64}$` so thread
+/// IDs can never traverse directories or smuggle path separators when mapped to
+/// `.lemmata/comments/<id>.json` (`OV-10`).
+#[allow(dead_code)]
+pub fn valid_thread_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_author(v: &Value) -> Option<String> {
+    v.get("author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_one_thread(t: &Value) -> Option<(Thread, bool)> {
+    let (Some(id), Some(file), Some(body)) = (
+        t.get("id").and_then(Value::as_str),
+        t.get("file").and_then(Value::as_str),
+        t.get("body").and_then(Value::as_str),
+    ) else {
+        return None;
     };
     let mut skipped = false;
-    let mut threads = Vec::with_capacity(list.len());
-    for t in list {
-        let (Some(id), Some(file), Some(body)) = (
-            t.get("id").and_then(Value::as_str),
-            t.get("file").and_then(Value::as_str),
-            t.get("body").and_then(Value::as_str),
-        ) else {
-            skipped = true;
-            continue;
-        };
-        let replies = match t.get("replies") {
-            None => Vec::new(),
-            Some(Value::Array(raw)) => {
-                let parsed: Vec<Reply> = raw
-                    .iter()
-                    .filter_map(|r| serde_json::from_value(r.clone()).ok())
-                    .collect();
-                if parsed.len() < raw.len() {
-                    skipped = true;
-                }
-                parsed
-            }
-            Some(_) => {
+    let replies = match t.get("replies") {
+        None => Vec::new(),
+        Some(Value::Array(raw)) => {
+            let parsed: Vec<Reply> = raw
+                .iter()
+                .filter_map(|r| {
+                    let mut reply: Reply = serde_json::from_value(r.clone()).ok()?;
+                    reply.author = reply
+                        .author
+                        .map(|a| a.trim().to_owned())
+                        .filter(|a| !a.is_empty());
+                    Some(reply)
+                })
+                .collect();
+            if parsed.len() < raw.len() {
                 skipped = true;
-                Vec::new()
             }
-        };
-        threads.push(Thread {
+            parsed
+        }
+        Some(_) => {
+            skipped = true;
+            Vec::new()
+        }
+    };
+    Some((
+        Thread {
             id: id.to_owned(),
             file: file.to_owned(),
             body: body.to_owned(),
@@ -85,16 +118,323 @@ pub fn parse(json: &str) -> Option<(Vec<Thread>, bool)> {
                 .to_owned(),
             created: t.get("created").and_then(Value::as_f64).unwrap_or(0.0),
             resolved: t.get("resolved").and_then(Value::as_bool) == Some(true),
+            author: parse_author(t),
             replies,
-        });
+        },
+        skipped,
+    ))
+}
+
+/// Threads from the file, and whether damaged ones (or damaged replies) were skipped (writing
+/// back would lose them). None when the file isn't valid JSON or lacks a `"threads"` array.
+pub fn parse(json: &str) -> Option<(Vec<Thread>, bool)> {
+    let data = serde_json::from_str::<Value>(json).ok()?;
+    let list = match &data {
+        Value::Array(a) => a,
+        Value::Object(map) => map.get("threads")?.as_array()?,
+        _ => return None,
+    };
+    let mut skipped = false;
+    let mut threads = Vec::with_capacity(list.len());
+    for t in list {
+        let Some((thread, reply_skipped)) = parse_one_thread(t) else {
+            skipped = true;
+            continue;
+        };
+        if reply_skipped {
+            skipped = true;
+        }
+        threads.push(thread);
     }
     Some((threads, skipped))
 }
 
+#[cfg(test)]
 pub fn serialize(threads: &[Thread]) -> String {
     serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "threads": threads }))
         .unwrap_or_default()
         + "\n"
+}
+
+/// Loads all per-thread `.json` files in `.lemmata/comments/` (validating `valid_thread_id(stem)`
+/// and `may_read`) and merges any unseen threads from legacy `.lemmata/comments.json` (`OV-10`).
+///
+/// Returns `(threads, broken_warning, needs_migration)`. `needs_migration` is `true` only when a
+/// readable legacy `.lemmata/comments.json` exists and parsed with zero skipped/invalid entries.
+#[allow(dead_code)]
+pub fn load_project_threads(root: &Path, trusted: bool) -> (Vec<Thread>, Option<String>, bool) {
+    let mut threads = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut broken: Option<String> = None;
+    let mut note_broken = |msg: String| {
+        if broken.is_none() {
+            broken = Some(msg);
+        }
+    };
+
+    let dir = root.join(COMMENTS_DIR);
+    if dir.symlink_metadata().is_ok() {
+        if !lemmata_env::fs::may_read(root, trusted, &dir) {
+            note_broken("links outside the project".to_owned());
+        } else if std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            match std::fs::read_dir(&dir) {
+                Ok(rd) => {
+                    let mut names: Vec<String> = rd
+                        .filter_map(|entry| {
+                            let entry = entry.ok()?;
+                            let name = entry.file_name().to_str()?.to_owned();
+                            name.ends_with(".json").then_some(name)
+                        })
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        let Some(stem) = name.strip_suffix(".json") else {
+                            continue;
+                        };
+                        if !valid_thread_id(stem) {
+                            note_broken("has comment files with invalid names".to_owned());
+                            continue;
+                        }
+                        let full = dir.join(&name);
+                        if !lemmata_env::fs::may_read(root, trusted, &full) {
+                            note_broken("has comment files linking outside the project".to_owned());
+                            continue;
+                        }
+                        let raw = match lemmata_env::fs::read_to_string(&full) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                note_broken("has comment files Lemmata can't read".to_owned());
+                                continue;
+                            }
+                        };
+                        let parsed = serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| parse_one_thread(&v));
+                        match parsed {
+                            Some((t, reply_skipped)) if t.id == stem => {
+                                if reply_skipped {
+                                    note_broken("has entries Lemmata can't read".to_owned());
+                                }
+                                if seen_ids.insert(t.id.clone()) {
+                                    threads.push(t);
+                                }
+                            }
+                            _ => {
+                                note_broken("has comment files Lemmata can't read".to_owned());
+                            }
+                        }
+                    }
+                }
+                Err(e) => note_broken(e.to_string()),
+            }
+        }
+    }
+
+    let mut needs_migration = false;
+    let legacy = root.join(LEGACY_FILE);
+    if legacy.symlink_metadata().is_ok() {
+        if !lemmata_env::fs::may_read(root, trusted, &legacy) {
+            note_broken("links outside the project".to_owned());
+        } else {
+            match lemmata_env::fs::read_to_string(&legacy) {
+                Ok(raw) => match parse(&raw) {
+                    Some((legacy_threads, mut skipped)) => {
+                        for t in legacy_threads {
+                            if !valid_thread_id(&t.id) {
+                                skipped = true;
+                                continue;
+                            }
+                            if seen_ids.insert(t.id.clone()) {
+                                threads.push(t);
+                            }
+                        }
+                        if skipped {
+                            note_broken("has entries Lemmata can't read".to_owned());
+                        } else {
+                            needs_migration = true;
+                        }
+                    }
+                    None => note_broken("isn't valid JSON".to_owned()),
+                },
+                Err(e) => note_broken(e.to_string()),
+            }
+        }
+    }
+
+    (threads, broken, needs_migration)
+}
+
+/// Persists a single comment thread to `.lemmata/comments/<id>.json` atomically after checking
+/// [`valid_thread_id`] and [`lemmata_env::fs::may_write`] (`OV-10`).
+#[allow(dead_code)]
+pub fn save_thread(root: &Path, trusted: bool, thread: &Thread) -> Result<(), String> {
+    if !valid_thread_id(&thread.id) {
+        return Err(format!("Invalid comment thread ID: {:?}", thread.id));
+    }
+    let dir = root.join(COMMENTS_DIR);
+    let path = dir.join(format!("{}.json", thread.id));
+    lemmata_env::fs::may_write(root, trusted, &dir).map_err(|e| e.to_string())?;
+    lemmata_env::fs::may_write(root, trusted, &path).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    lemmata_env::fs::may_write(root, trusted, &path).map_err(|e| e.to_string())?;
+    let mut bytes = serde_json::to_vec_pretty(thread).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    lemmata_env::fs::write_atomic(&path, &bytes)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Deletes `.lemmata/comments/<id>.json` after checking [`valid_thread_id`] and
+/// [`lemmata_env::fs::may_write`] (`OV-10`). Missing files succeed cleanly.
+#[allow(dead_code)]
+pub fn delete_thread_file(root: &Path, trusted: bool, id: &str) -> Result<(), String> {
+    if !valid_thread_id(id) {
+        return Err(format!("Invalid comment thread ID: {id:?}"));
+    }
+    let path = root.join(COMMENTS_DIR).join(format!("{id}.json"));
+    lemmata_env::fs::may_write(root, trusted, &path).map_err(|e| e.to_string())?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Migrates `threads` into `.lemmata/comments/<id>.json` and renames legacy `.lemmata/comments.json`
+/// to `.lemmata/comments.json.migrated` **only** when `!skipped` (`OV-10`).
+///
+/// Returns `Ok(true)` if the legacy file was renamed, or `Ok(false)` if `skipped` was true (or the
+/// legacy file was already absent).
+#[allow(dead_code)]
+pub fn migrate_legacy(
+    root: &Path,
+    trusted: bool,
+    threads: &[Thread],
+    skipped: bool,
+) -> Result<bool, String> {
+    for t in threads {
+        save_thread(root, trusted, t)?;
+    }
+    if skipped {
+        return Ok(false);
+    }
+    let legacy = root.join(LEGACY_FILE);
+    if legacy.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    let migrated = root.join(MIGRATED_FILE);
+    lemmata_env::fs::may_write(root, trusted, &legacy).map_err(|e| e.to_string())?;
+    lemmata_env::fs::may_write(root, trusted, &migrated).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if migrated.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&migrated);
+    }
+    std::fs::rename(&legacy, &migrated).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Formats all open (unresolved) comment threads as Markdown grouped by `file:line`, including
+/// quoted passages, author names, and replies (`OV-10`: "Copy open comments as Markdown").
+#[allow(dead_code)]
+pub fn format_open_markdown(threads: &[Thread]) -> String {
+    let mut open: Vec<&Thread> = threads.iter().filter(|t| !t.resolved).collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    open.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then(a.line.cmp(&b.line))
+            .then_with(|| a.created.total_cmp(&b.created))
+    });
+    let mut out = String::new();
+    let mut current_file: Option<&str> = None;
+    for t in open {
+        if current_file != Some(t.file.as_str()) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("## ");
+            out.push_str(&t.file);
+            out.push_str("\n\n");
+            current_file = Some(t.file.as_str());
+        }
+        out.push_str(&format!("- **Line {}**", t.line));
+        if let Some(author) = t.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!(" ({author})"));
+        }
+        out.push('\n');
+        let quote = t.quote.trim();
+        if !quote.is_empty() {
+            for line in quote.lines() {
+                out.push_str("  > ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        for line in t.body.lines() {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        for r in &t.replies {
+            out.push_str("  - ");
+            if let Some(author) = r.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(&format!("**{author}:** "));
+            }
+            let mut lines = r.body.lines();
+            if let Some(first) = lines.next() {
+                out.push_str(first);
+                out.push('\n');
+                for cont in lines {
+                    out.push_str("    ");
+                    out.push_str(cont);
+                    out.push('\n');
+                }
+            } else {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Appends a reply directly to the matching thread in `threads` (`BUG-168` in-place helper so
+/// multiple actions in one frame never overwrite each other).
+pub fn append_reply(
+    threads: &mut [Thread],
+    id: &str,
+    body: String,
+    created: f64,
+    author: Option<String>,
+) -> bool {
+    if let Some(t) = threads.iter_mut().find(|t| t.id == id) {
+        t.replies.push(Reply {
+            body,
+            created,
+            author,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+/// Updates the `resolved` state of the matching thread in place (`BUG-168` helper).
+pub fn set_resolved(threads: &mut [Thread], id: &str, resolved: bool) -> bool {
+    if let Some(t) = threads.iter_mut().find(|t| t.id == id) {
+        t.resolved = resolved;
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes the matching thread in place (`BUG-168` helper).
+pub fn remove_thread(threads: &mut Vec<Thread>, id: &str) -> bool {
+    let before = threads.len();
+    threads.retain(|t| t.id != id);
+    threads.len() != before
 }
 
 pub fn new_id(now_ms: f64) -> String {
@@ -165,11 +505,16 @@ pub enum Action {
     Reply(String, String),
     Resolve(String, bool),
     Delete(String),
+    /// Copy all open comments formatted as Markdown (`OV-10`).
+    CopyOpenMarkdown,
+    /// Unignore `.lemmata/comments/` in `.gitignore` (`OV-10`).
+    ShareInGit,
 }
 
 #[derive(Default)]
 pub struct Review {
     show_resolved: bool,
+    menu_open: bool,
     text: String,
     draft_focused: bool,
     replies: std::collections::HashMap<String, String>,
@@ -181,6 +526,17 @@ fn excerpt(q: &str) -> String {
         q.chars().take(160).collect::<String>() + "…"
     } else {
         q.to_owned()
+    }
+}
+
+fn format_meta(author: Option<&str>, created: f64) -> String {
+    let author = author.map(str::trim).filter(|s| !s.is_empty());
+    let when = (created > 0.0).then(|| crate::when::medium_ms(created));
+    match (author, when) {
+        (Some(a), Some(w)) => format!("{a} · {w}"),
+        (Some(a), None) => a.to_owned(),
+        (None, Some(w)) => w,
+        (None, None) => String::new(),
     }
 }
 
@@ -234,6 +590,42 @@ impl Review {
                 ))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
+        hright.spacing_mut().item_spacing.x = 4.0;
+        let was_menu_open = self.menu_open;
+        let more_resp = Button::icon(icons::ELLIPSIS, "Comment actions")
+            .size(Size::Sm)
+            .on(self.menu_open)
+            .show_icon(&mut hright, p)
+            .on_hover_text("More comment actions");
+        if more_resp.clicked() {
+            self.menu_open = !was_menu_open;
+        }
+        if self.menu_open {
+            let items = [
+                MenuItem::new(icons::COPY, "Copy open comments as Markdown")
+                    .enabled(open_count > 0),
+                MenuItem::new(icons::GIT_BRANCH, "Share comments in Git"),
+            ];
+            match widgets::drop_menu(
+                ui.ctx(),
+                p,
+                egui::Id::unique("review-more-menu"),
+                more_resp.rect,
+                true,
+                &items,
+            ) {
+                MenuResult::Clicked(0) => {
+                    self.menu_open = false;
+                    out.push(Action::CopyOpenMarkdown);
+                }
+                MenuResult::Clicked(1) => {
+                    self.menu_open = false;
+                    out.push(Action::ShareInGit);
+                }
+                MenuResult::Closed => self.menu_open = false,
+                _ => {}
+            }
+        }
         // Compact pill switch: "Open N" | "Resolved".
         let open_lbl = format!("Open {open_count}");
         let res_lbl = "Resolved";
@@ -470,18 +862,20 @@ impl Review {
                                                 .font(FontId::monospace(11.0))
                                                 .color(p.faint),
                                             );
-                                            if t.created > 0.0 {
+                                            let meta = format_meta(t.author.as_deref(), t.created);
+                                            if !meta.is_empty() {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                crate::when::medium_ms(t.created),
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(meta)
+                                                                    .size(11.0)
+                                                                    .color(p.faint),
                                                             )
-                                                            .size(11.0)
-                                                            .color(p.faint),
+                                                            .truncate(),
                                                         );
                                                     },
                                                 );
@@ -525,13 +919,13 @@ impl Review {
                                                 )
                                                 .wrap(),
                                             );
-                                            if r.created > 0.0 {
+                                            let reply_meta =
+                                                format_meta(r.author.as_deref(), r.created);
+                                            if !reply_meta.is_empty() {
                                                 ui.label(
-                                                    egui::RichText::new(crate::when::medium_ms(
-                                                        r.created,
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(p.faint),
+                                                    egui::RichText::new(reply_meta)
+                                                        .size(11.0)
+                                                        .color(p.faint),
                                                 );
                                             }
                                         });
@@ -646,6 +1040,7 @@ mod tests {
             body: body.into(),
             created,
             resolved: false,
+            author: None,
             replies: vec![],
         }
     }
@@ -654,9 +1049,11 @@ mod tests {
     #[test]
     fn round_trips_and_ignores_damaged_entries() {
         let mut t = thread("a", "main.tex", 1, "Check this", 1.0);
+        t.author = Some("Alice".into());
         t.replies.push(Reply {
             body: "ok".into(),
             created: 2.0,
+            author: Some("Bob".into()),
         });
         assert_eq!(
             parse(&serialize(std::slice::from_ref(&t))),
@@ -666,15 +1063,16 @@ mod tests {
             parse(r#"{"threads":[{"id":1},{"id":"b","file":"x.tex","body":"b","line":-3}]}"#),
             Some((vec![thread("b", "x.tex", 1, "b", 0.0)], true))
         );
-        // A reply without a time still reads.
+        // A reply without a time or author still reads.
         let (t, skipped) =
             parse(r#"[{"id":"a","file":"x.tex","body":"b","replies":[{"body":"r"}]}]"#).unwrap();
-        assert!(!skipped && t[0].replies[0].created == 0.0);
+        assert!(!skipped && t[0].replies[0].created == 0.0 && t[0].replies[0].author.is_none());
         assert!(
             parse("not json").is_none(),
             "a broken file is told apart from an empty one"
         );
         assert!(new_id(1.7e12).contains('-'));
+        assert!(valid_thread_id(&new_id(1.7e12)));
     }
 
     #[test]
@@ -725,6 +1123,7 @@ mod tests {
             vec![Reply {
                 body: "good".into(),
                 created: 1.0,
+                author: None,
             }]
         );
 
@@ -736,5 +1135,232 @@ mod tests {
         assert!(skipped, "non-array replies must set skipped = true");
         assert_eq!(threads.len(), 1);
         assert!(threads[0].replies.is_empty());
+    }
+
+    #[test]
+    fn valid_thread_id_rejects_traversal_and_accepts_allowlist() {
+        assert!(valid_thread_id("abc-123_XYZ"));
+        assert!(valid_thread_id("a"));
+        assert!(valid_thread_id(&"x".repeat(64)));
+
+        assert!(!valid_thread_id(""));
+        assert!(!valid_thread_id(&"x".repeat(65)));
+        assert!(!valid_thread_id(".."));
+        assert!(!valid_thread_id("../evil"));
+        assert!(!valid_thread_id("a/b"));
+        assert!(!valid_thread_id("a\\b"));
+        assert!(!valid_thread_id(".hidden"));
+        assert!(!valid_thread_id("id.json"));
+        assert!(!valid_thread_id("with space"));
+        assert!(!valid_thread_id("id\0null"));
+        assert!(!valid_thread_id("über"));
+    }
+
+    #[test]
+    fn save_load_and_delete_per_thread_files_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let mut t1 = thread("t-1", "main.tex", 10, "Verify bound", 100.0);
+        t1.quote = "x < 1".into();
+        t1.author = Some("Ada".into());
+        save_thread(root, false, &t1).unwrap();
+
+        let file = root.join(COMMENTS_DIR).join("t-1.json");
+        assert!(file.is_file());
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("\"author\": \"Ada\""));
+
+        let (loaded, broken, needs_migration) = load_project_threads(root, false);
+        assert_eq!(loaded, vec![t1]);
+        assert!(broken.is_none());
+        assert!(!needs_migration);
+
+        // Invalid thread IDs are rejected before touching disk.
+        let bad = thread("../escape", "main.tex", 1, "nope", 0.0);
+        assert!(save_thread(root, false, &bad).is_err());
+        assert!(delete_thread_file(root, false, "../escape").is_err());
+        assert!(!root.join("escape.json").exists());
+
+        // Deleting removes the file cleanly and is idempotent.
+        delete_thread_file(root, false, "t-1").unwrap();
+        assert!(!file.exists());
+        delete_thread_file(root, false, "t-1").unwrap();
+    }
+
+    #[test]
+    fn migrate_legacy_renames_only_when_skipped_is_false() {
+        // Case 1: Clean legacy file (`skipped == false`) -> writes per-thread files AND renames.
+        let tmp_clean = tempfile::tempdir().unwrap();
+        let root_clean = tmp_clean.path();
+        std::fs::create_dir_all(root_clean.join(".lemmata")).unwrap();
+        let t1 = thread("leg-1", "main.tex", 3, "Legacy note", 50.0);
+        std::fs::write(
+            root_clean.join(LEGACY_FILE),
+            serialize(std::slice::from_ref(&t1)),
+        )
+        .unwrap();
+
+        let (loaded, broken, needs_migration) = load_project_threads(root_clean, false);
+        assert_eq!(loaded, vec![t1.clone()]);
+        assert!(broken.is_none());
+        assert!(needs_migration);
+
+        let renamed = migrate_legacy(root_clean, false, &loaded, false).unwrap();
+        assert!(renamed);
+        assert!(!root_clean.join(LEGACY_FILE).exists());
+        assert!(root_clean.join(MIGRATED_FILE).is_file());
+        assert!(root_clean.join(COMMENTS_DIR).join("leg-1.json").is_file());
+
+        // Subsequent load sees per-thread file and no longer needs migration.
+        let (reloaded, broken2, needs_mig2) = load_project_threads(root_clean, false);
+        assert_eq!(reloaded, vec![t1.clone()]);
+        assert!(broken2.is_none());
+        assert!(!needs_mig2);
+
+        // Case 2: Damaged legacy file (`skipped == true`) -> writes valid per-thread files but
+        // MUST NOT rename `.lemmata/comments.json` so damaged entries are preserved.
+        let tmp_dmg = tempfile::tempdir().unwrap();
+        let root_dmg = tmp_dmg.path();
+        std::fs::create_dir_all(root_dmg.join(".lemmata")).unwrap();
+        std::fs::write(
+            root_dmg.join(LEGACY_FILE),
+            r#"{"threads":[{"id":999},{"id":"ok-1","file":"main.tex","body":"keep me","line":2}]}"#,
+        )
+        .unwrap();
+
+        let (loaded_dmg, broken_dmg, needs_mig_dmg) = load_project_threads(root_dmg, false);
+        assert_eq!(loaded_dmg.len(), 1);
+        assert_eq!(loaded_dmg[0].id, "ok-1");
+        assert!(broken_dmg.is_some());
+        assert!(!needs_mig_dmg);
+
+        let renamed_dmg = migrate_legacy(root_dmg, false, &loaded_dmg, true).unwrap();
+        assert!(!renamed_dmg);
+        assert!(
+            root_dmg.join(LEGACY_FILE).is_file(),
+            "damaged legacy file must not be renamed"
+        );
+        assert!(!root_dmg.join(MIGRATED_FILE).exists());
+        assert!(root_dmg.join(COMMENTS_DIR).join("ok-1.json").is_file());
+    }
+
+    #[test]
+    fn load_merges_legacy_only_for_unseen_ids_and_formats_open_markdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".lemmata")).unwrap();
+
+        // Newer version of t-1 in per-thread dir; t-2 only in legacy file.
+        let mut t1_new = thread("t-1", "b.tex", 8, "Updated body", 20.0);
+        t1_new.author = Some("Alice".into());
+        t1_new.quote = "theorem text".into();
+        t1_new.replies.push(Reply {
+            body: "Done".into(),
+            created: 30.0,
+            author: Some("Bob".into()),
+        });
+        save_thread(root, false, &t1_new).unwrap();
+
+        let t1_old = thread("t-1", "b.tex", 8, "Stale legacy body", 10.0);
+        let mut t2 = thread("t-2", "a.tex", 2, "Fix typo", 15.0);
+        t2.quote = "teh".into();
+        let mut t3_resolved = thread("t-3", "a.tex", 5, "Already fixed", 16.0);
+        t3_resolved.resolved = true;
+        std::fs::write(
+            root.join(LEGACY_FILE),
+            serialize(&[t1_old, t2.clone(), t3_resolved.clone()]),
+        )
+        .unwrap();
+
+        let (loaded, broken, needs_migration) = load_project_threads(root, false);
+        assert!(broken.is_none());
+        assert!(needs_migration);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded.iter().find(|t| t.id == "t-1").unwrap().body,
+            "Updated body"
+        );
+
+        let md = format_open_markdown(&loaded);
+        assert!(md.contains("## a.tex\n\n- **Line 2**\n  > teh\n  Fix typo\n"));
+        assert!(
+            md.contains("## b.tex\n\n- **Line 8** (Alice)\n  > theorem text\n  Updated body\n  - **Bob:** Done\n")
+        );
+        assert!(!md.contains("Already fixed"));
+        assert_eq!(format_open_markdown(&[t3_resolved]), "");
+    }
+
+    #[test]
+    fn in_place_mutation_helpers_preserve_multiple_actions_in_one_frame() {
+        let mut threads = vec![
+            thread("t1", "main.tex", 1, "first", 1.0),
+            thread("t2", "main.tex", 2, "second", 2.0),
+        ];
+        assert!(append_reply(
+            &mut threads,
+            "t1",
+            "ack".into(),
+            3.0,
+            Some("Ada".into())
+        ));
+        assert!(set_resolved(&mut threads, "t1", true));
+        assert!(remove_thread(&mut threads, "t2"));
+        assert_eq!(threads.len(), 1);
+        assert!(threads[0].resolved);
+        assert_eq!(threads[0].replies.len(), 1);
+        assert_eq!(threads[0].replies[0].author.as_deref(), Some("Ada"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_symlinks_are_rejected_for_comment_read_and_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join(".lemmata")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(COMMENTS_DIR)).unwrap();
+
+        let t = thread("t1", "main.tex", 1, "hi", 1.0);
+        assert!(save_thread(&root, false, &t).is_err());
+        assert!(delete_thread_file(&root, false, "t1").is_err());
+        let (loaded, broken, _) = load_project_threads(&root, false);
+        assert!(loaded.is_empty());
+        assert!(broken.is_some());
+    }
+
+    #[test]
+    fn review_panel_menu_emits_copy_markdown_and_share_in_git_actions() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = crate::testing::cpu_harness_state(
+            [320.0, 560.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut (Review, Vec<String>)| {
+                let mut t = thread("t1", "main.tex", 5, "Check equation", 10.0);
+                t.author = Some("Alice".into());
+                let actions = state.0.show(ui, &crate::theme::LIGHT, &[t], None, None);
+                for a in actions {
+                    match a {
+                        Action::CopyOpenMarkdown => state.1.push("copy".into()),
+                        Action::ShareInGit => state.1.push("share".into()),
+                        _ => {}
+                    }
+                }
+            },
+            (Review::default(), Vec::new()),
+        );
+        h.run_steps(2);
+        h.get_by_label("Comment actions").click();
+        h.run_steps(2);
+        h.get_by_label("Copy open comments as Markdown").click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, vec!["copy"]);
+
+        h.get_by_label("Comment actions").click();
+        h.run_steps(2);
+        h.get_by_label("Share comments in Git").click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, vec!["copy", "share"]);
     }
 }

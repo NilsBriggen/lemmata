@@ -309,6 +309,20 @@ impl PdfView {
             });
     }
 
+    /// Drops cached page/thumbnail textures and text layers so a reloaded PDF (such as an
+    /// already-open `diff.pdf` tab) never displays stale pages (`OV-3`).
+    #[allow(dead_code)]
+    pub fn clear_textures(&mut self) {
+        self.tex.clear();
+        self.thumbs.clear();
+        self.asked.clear();
+        self.deco.clear();
+        self.search_text.clear();
+        self.decorating.clear();
+        self.selection = None;
+        self.copy_waiting = false;
+    }
+
     /// The PDF on show, for presenting: None until it has loaded.
     pub fn shown_bytes(&self) -> Option<Arc<Vec<u8>>> {
         (self.shown == self.sent && !self.pages.is_empty())

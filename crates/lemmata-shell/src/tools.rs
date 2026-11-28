@@ -135,7 +135,7 @@ pub fn scan_project(root: &Path, outdir: &str, trusted: bool) -> Vec<Todo> {
     scan_entries(
         root,
         trusted,
-        &lemmata_project::tree(root, outdir),
+        &lemmata_project::tree_with_trust(root, outdir, trusted),
         &mut out,
     );
     out.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));

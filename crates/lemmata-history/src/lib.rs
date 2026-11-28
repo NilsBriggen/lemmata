@@ -7,7 +7,10 @@
 //! staging area and stash are never touched. Snapshots respect .gitignore.
 
 mod latexdiff;
-pub use latexdiff::{LATEXDIFF_DIR, MISSING_LATEXDIFF, Tools, find_latexdiff, latexdiff_pdf};
+pub use latexdiff::{
+    DiffMode, LATEXDIFF_DIR, MISSING_LATEXDIFF, Tools, find_latexdiff, latexdiff_from_tree,
+    latexdiff_pdf, latexdiff_pdf_with_mode,
+};
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};

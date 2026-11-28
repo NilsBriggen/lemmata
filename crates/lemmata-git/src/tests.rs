@@ -157,7 +157,7 @@ fn init_makes_an_initial_commit() {
     assert_eq!(log(d.path()).unwrap()[0].subject, "Initial commit");
     assert_eq!(
         std::fs::read_to_string(d.path().join(".gitignore")).unwrap(),
-        ".lemmata/\n"
+        ".lemmata/*\n!.lemmata/comments/\n"
     );
 }
 

@@ -916,7 +916,11 @@ pub async fn build_with(
     // What the build reads, once (off the async worker threads): for "nothing changed" and for the stamp it leaves.
     let project_for_hash = project.clone();
     let (tree, files) = tokio::task::spawn_blocking(move || {
-        let tree = lemmata_project::tree(&project_for_hash.root, &project_for_hash.config.outdir);
+        let tree = lemmata_project::tree_with_trust(
+            &project_for_hash.root,
+            &project_for_hash.config.outdir,
+            project_for_hash.trusted,
+        );
         let files = files_hash_with_tree(&project_for_hash, &tree);
         (tree, files)
     })
@@ -1535,7 +1539,8 @@ pub(crate) fn merge_blg(
     diagnostics: &mut Vec<Diagnostic>,
     started_at: SystemTime,
 ) {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     merge_blg_with_tree(project, diagnostics, started_at, &tree);
 }
 
@@ -1926,7 +1931,7 @@ const FILES_STAMP: &str = ".lemmata-files";
 pub(crate) fn files_hash(project: &Project) -> String {
     files_hash_with_tree(
         project,
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
     )
 }
 
@@ -2162,7 +2167,7 @@ fn warm_ok_with_tree(project: &Project, tree: &[lemmata_project::Entry]) -> bool
 pub fn up_to_date(project: &Project) -> bool {
     up_to_date_with_tree(
         project,
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
     )
 }
 
@@ -2244,7 +2249,7 @@ fn changed_since(project: &Project, stamp: &Path) -> bool {
     changed_since_with_tree(
         project,
         stamp,
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
     )
 }
 
@@ -2278,7 +2283,8 @@ fn changed_since_with_tree(
 /// `files` is `files_hash` from when the build began.
 #[cfg(test)]
 pub(crate) fn mark_ok(project: &Project, started_at: SystemTime, files: &str) {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     mark_ok_with_tree(project, started_at, files, &tree, false);
 }
 
@@ -3007,7 +3013,8 @@ fn bib_files_with_tree(entries: &[lemmata_project::Entry]) -> Vec<&lemmata_proje
 
 #[cfg(test)]
 fn bib_fingerprint(project: &Project, biber: bool) -> Option<String> {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     bib_fingerprint_with_tree(project, biber, &tree)
 }
 
@@ -3018,7 +3025,8 @@ async fn run_bibliography(
     limit: Duration,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<Bib, Error> {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     run_bibliography_with_tree(project, opts, limit, cancel, &tree).await
 }
 
@@ -3290,7 +3298,8 @@ pub fn clean(project: &Project) -> std::io::Result<usize> {
 
 #[cfg(test)]
 pub(crate) fn prepare_outdir(project: &Project) {
-    let tree = lemmata_project::tree(&project.root, &project.config.outdir);
+    let tree =
+        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     prepare_outdir_with_tree(project, &tree);
 }
 

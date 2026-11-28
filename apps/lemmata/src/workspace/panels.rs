@@ -5,12 +5,14 @@
 use super::{Tone, Workspace, chrome, tree};
 use crate::backend::Backend;
 use crate::icons;
+use crate::panels::conflicts;
 use crate::panels::review;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, ChipTone, Kind, Size};
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Margin, Rect, Sense, Stroke, Ui, pos2, vec2,
+    self, Color32, CornerRadius, FontId, Margin, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePanel {
@@ -100,6 +102,20 @@ pub(crate) fn side_head(
     Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max)
 }
 
+enum CommentOp {
+    Save(review::Thread),
+    Delete(String),
+}
+
+impl CommentOp {
+    fn id(&self) -> &str {
+        match self {
+            Self::Save(t) => &t.id,
+            Self::Delete(id) => id,
+        }
+    }
+}
+
 /// The comments of the project and what the review panel is doing.
 #[derive(Default)]
 pub struct Comments {
@@ -110,18 +126,47 @@ pub struct Comments {
     pub ui: review::Review,
     /// Bumped when threads or the active one change, so editors mark them again.
     pub generation: u64,
-    /// comments.json exists but couldn't be read: saving would replace every comment in it.
+    /// Unreadable comment file or legacy entry warning; existing damaged files are left untouched.
     pub broken: Option<String>,
-    /// A save is under way; `again` asks for one more with the newest threads when it ends, so
-    /// an older save can never land last.
+    /// Optional author name (seeded off-thread from `git config user.name`, `OV-10`).
+    pub author: Option<String>,
+    /// Serialized per-thread disk write/delete queue so earlier writes never overtake newer ones.
     saving: bool,
-    again: bool,
+    pending_ops: VecDeque<CommentOp>,
 }
 
 #[derive(Default)]
 pub struct Todos {
     pub list: Option<Result<Vec<lemmata_shell::tools::Todo>, String>>,
     pub busy: bool,
+}
+
+/// Cached on-disk conflict marker summary for a conflicted file that is not open in an editor (`OV-4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictFileInfo {
+    pub blocks: usize,
+    pub unbalanced: bool,
+    /// 1-based line number of the first conflict block, if any.
+    pub first_line: Option<usize>,
+}
+
+/// Guided recovery state returned by `Shell::overleaf_sync` (`OV-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverleafPrompt {
+    WrongBranch {
+        branch: Option<String>,
+    },
+    DirtyTree {
+        staged: usize,
+        unstaged: usize,
+        untracked: usize,
+        commit_message: String,
+    },
+    Conflicts {
+        conflicted: Vec<String>,
+        operation: Option<String>,
+        stash_pending: bool,
+    },
 }
 
 #[derive(Default)]
@@ -143,6 +188,18 @@ pub struct Git {
     pub stash_msg: Option<String>,
     /// Inline diff viewer for a changed file: `(path, staged, diff_text)`.
     pub diff_view: Option<(String, bool, String)>,
+    /// Expanded wrapped diff modal (`OV-4`): `(path, staged, diff_text)`.
+    pub expanded_diff: Option<(String, bool, String)>,
+    /// `origin` remote URL, checked for Overleaf (`OV-5`).
+    pub origin_url: Option<String>,
+    /// Overleaf token availability and storage backend (`OV-5`).
+    pub overleaf_token_status: Option<lemmata_shell::overleaf::TokenStatus>,
+    /// Inline password-masked Overleaf token input when editing/adding a token (`OV-5`).
+    pub overleaf_token_input: Option<String>,
+    /// Guided Overleaf sync prompt (`WrongBranch`, `DirtyTree`, `Conflicts`, `OV-5`).
+    pub overleaf_prompt: Option<OverleafPrompt>,
+    /// Cached conflict block counts for conflicted files not currently open in an editor (`OV-4`).
+    pub conflict_info: HashMap<String, ConflictFileInfo>,
     /// Files with changes git hasn't committed, for the tree and the toolbar's count.
     pub status: Vec<(String, String)>,
     pub status_pending: bool,
@@ -157,13 +214,76 @@ impl Git {
         self.commits.clear();
         self.stashes.clear();
         self.diff_view = None;
+        self.expanded_diff = None;
         self.add_remote = None;
         self.confirm_delete_branch = None;
         self.stash_msg = None;
+        self.origin_url = None;
+        self.overleaf_token_status = None;
+        self.overleaf_token_input = None;
+        self.overleaf_prompt = None;
+        self.conflict_info.clear();
         self.status.clear();
         self.status_pending = false;
         self.status_dirty = false;
     }
+}
+
+/// Reads `git config user.name` without inspecting an untrusted repository's `.git/config`.
+fn resolve_git_user_name(root: &std::path::Path, trusted: bool) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    lemmata_env::host(&mut cmd);
+    cmd.arg("--no-pager");
+    if trusted {
+        cmd.arg("-C")
+            .arg(root)
+            .args(["config", "--get", "user.name"]);
+    } else {
+        cmd.args(["config", "--global", "--get", "user.name"]);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Single-line password-masked input styled like `widgets::text_input` for Overleaf tokens (`OV-5`).
+fn password_input(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &mut String,
+    hint: &str,
+    enabled: bool,
+) -> egui::Response {
+    let mut r = ui.add_enabled(
+        enabled,
+        egui::TextEdit::singleline(text)
+            .password(true)
+            .hint_text(egui::RichText::new(hint).color(p.faint))
+            .font(FontId::monospace(12.0))
+            .text_color(p.ink)
+            .margin(egui::Margin::symmetric(8, 5))
+            .desired_width(ui.available_width()),
+    );
+    ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(hint));
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            r.rect.expand(1.5),
+            CornerRadius::same(theme::R + 2),
+            Stroke::new(2.0, Palette::mix(p.accent, 22.0)),
+            StrokeKind::Outside,
+        );
+    }
+    r = r.on_hover_text(hint);
+    r
 }
 
 impl Workspace {
@@ -249,65 +369,105 @@ impl Workspace {
 
     pub fn load_comments(&mut self, backend: &Backend) {
         let gen_then = self.comments.generation;
-        let comments_path = self.info.root.join(review::COMMENTS_FILE);
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
         Self::job(
             backend,
-            move |shell| {
-                let r = shell.read_text(review::COMMENTS_FILE.into());
-                let exists = r.is_ok() || comments_path.exists();
-                (r, exists)
+            move |_shell| {
+                let (threads, mut broken, needs_migration) =
+                    review::load_project_threads(&root, trusted);
+                if needs_migration
+                    && broken.is_none()
+                    && let Err(e) = review::migrate_legacy(&root, trusted, &threads, false)
+                {
+                    broken = Some(format!("could not be migrated: {e}"));
+                }
+                let author = resolve_git_user_name(&root, trusted);
+                (threads, broken, author)
             },
-            move |ws, _, (r, exists)| {
+            move |ws, _, (threads, broken, author)| {
+                if ws.comments.author.is_none() {
+                    ws.comments.author = author;
+                }
                 // A save or another load came first: this read is older than what is held.
                 if ws.comments.generation != gen_then {
                     return;
                 }
-                let (threads, broken) = match r.map(|t| review::parse(&t)) {
-                    Ok(Some((t, false))) => (t, None),
-                    Ok(Some((t, true))) => (t, Some("has entries Lemmata can't read".to_owned())),
-                    Ok(None) => (Vec::new(), Some("isn't valid JSON".to_owned())),
-                    Err(e) if exists => (Vec::new(), Some(e)),
-                    Err(_) => (Vec::new(), None),
-                };
                 ws.comments.threads = threads;
-                ws.comments.broken = broken;
+                ws.comments.broken = broken.clone();
                 ws.comments.generation += 1;
+                if let Some(why) = broken {
+                    ws.notice(
+                        format!(
+                            "Some review comments could not be read ({why}). Existing files were left untouched."
+                        ),
+                        Tone::Error,
+                    );
+                }
             },
         );
     }
 
-    pub(super) fn save_comments(&mut self, backend: &Backend, threads: Vec<review::Thread>) {
-        self.comments.threads = threads;
-        self.comments.generation += 1;
-        // Shown, but not written over a file that couldn't be read.
-        if let Some(why) = &self.comments.broken {
-            let text = format!(
-                "{} {why}, so comments aren't saved: that would replace the ones in it. Fix or remove the file, then reopen the project.",
-                review::COMMENTS_FILE
-            );
-            self.notice(text, Tone::Error);
-            return;
-        }
+    fn enqueue_comment_op(&mut self, backend: &Backend, op: CommentOp) {
+        let id = op.id().to_owned();
+        self.comments.pending_ops.retain(|prev| prev.id() != id);
+        self.comments.pending_ops.push_back(op);
+        self.drain_comment_ops(backend);
+    }
+
+    fn drain_comment_ops(&mut self, backend: &Backend) {
         if self.comments.saving {
-            self.comments.again = true;
             return;
         }
+        let Some(op) = self.comments.pending_ops.pop_front() else {
+            return;
+        };
         self.comments.saving = true;
-        let text = review::serialize(&self.comments.threads);
         let root = self.info.root.clone();
+        let trusted = self.trusted;
         Self::job(
             backend,
-            move |shell| shell.write_text(&root, review::COMMENTS_FILE.into(), text, None),
+            move |_shell| match op {
+                CommentOp::Save(thread) => review::save_thread(&root, trusted, &thread),
+                CommentOp::Delete(id) => review::delete_thread_file(&root, trusted, &id),
+            },
             |ws, b, r| {
                 ws.comments.saving = false;
                 if let Err(e) = r {
                     ws.notice(format!("Comments could not be saved: {e}"), Tone::Error);
                 }
-                if std::mem::take(&mut ws.comments.again) {
-                    ws.save_comments(b, ws.comments.threads.clone());
-                }
+                ws.drain_comment_ops(b);
             },
         );
+    }
+
+    /// Replaces `comments.threads` and persists only added, modified, or removed per-thread
+    /// files under `.lemmata/comments/<id>.json` (`OV-10`).
+    pub(super) fn save_comments(&mut self, backend: &Backend, threads: Vec<review::Thread>) {
+        let old: HashMap<String, review::Thread> = self
+            .comments
+            .threads
+            .iter()
+            .cloned()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        let new_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
+        let mut ops = Vec::new();
+        for id in old.keys() {
+            if !new_ids.contains(id) {
+                ops.push(CommentOp::Delete(id.clone()));
+            }
+        }
+        for t in &threads {
+            if old.get(&t.id) != Some(t) {
+                ops.push(CommentOp::Save(t.clone()));
+            }
+        }
+        self.comments.threads = threads;
+        self.comments.generation += 1;
+        for op in ops {
+            self.enqueue_comment_op(backend, op);
+        }
     }
 
     /// Starts a comment on the selection (or the cursor's line).
@@ -389,45 +549,30 @@ impl Workspace {
 
     /// After a save: keep the anchors' lines current, so they're found again after big edits.
     pub fn move_comments(&mut self, backend: &Backend, path: &str, text: &str) {
-        let mut moved = false;
-        let next: Vec<review::Thread> = self
-            .comments
-            .threads
-            .iter()
-            .map(|t| {
-                let mut t = t.clone();
-                if t.file == path
-                    && let Some((_, _, line)) = review::locate(text, t.line, &t.quote)
-                    && line != t.line
-                {
-                    t.line = line;
-                    moved = true;
-                }
-                t
-            })
-            .collect();
-        if moved {
-            self.save_comments(backend, next);
+        let mut changed = Vec::new();
+        for t in &mut self.comments.threads {
+            if t.file == path
+                && let Some((_, _, line)) = review::locate(text, t.line, &t.quote)
+                && line != t.line
+            {
+                t.line = line;
+                changed.push(t.clone());
+            }
+        }
+        if !changed.is_empty() {
+            self.comments.generation += 1;
+            for t in changed {
+                self.enqueue_comment_op(backend, CommentOp::Save(t));
+            }
         }
     }
 
-    fn review_panel(
+    fn apply_review_actions(
         &mut self,
-        ui: &mut Ui,
-        p: &Palette,
+        ctx: &egui::Context,
         backend: &Backend,
-        _settings: &mut crate::store::Settings,
+        actions: Vec<review::Action>,
     ) {
-        let draft = self.comments.draft.clone();
-        let threads = self.comments.threads.clone();
-        let active = self.comments.active.clone();
-        let actions = self.comments.ui.show(
-            ui,
-            p,
-            &threads,
-            active.as_deref(),
-            draft.as_ref().map(|(f, l, q)| (f.as_str(), *l, q.as_str())),
-        );
         let now = crate::when::now_ms();
         for a in actions {
             match a {
@@ -441,51 +586,112 @@ impl Workspace {
                             body,
                             created: now,
                             resolved: false,
+                            author: self.comments.author.clone(),
                             replies: Vec::new(),
                         };
                         self.comments.active = Some(t.id.clone());
-                        let mut next = self.comments.threads.clone();
-                        next.push(t);
-                        self.save_comments(backend, next);
+                        self.comments.threads.push(t.clone());
+                        self.comments.generation += 1;
+                        self.enqueue_comment_op(backend, CommentOp::Save(t));
                     }
                 }
                 review::Action::CancelDraft => self.comments.draft = None,
                 review::Action::Select(t) => self.show_thread(backend, &t),
                 review::Action::Reply(id, body) => {
-                    let next = threads
-                        .iter()
-                        .map(|t| {
-                            let mut t = t.clone();
-                            if t.id == id {
-                                t.replies.push(review::Reply {
-                                    body: body.clone(),
-                                    created: now,
-                                });
-                            }
-                            t
-                        })
-                        .collect();
-                    self.save_comments(backend, next);
+                    let author = self.comments.author.clone();
+                    if review::append_reply(&mut self.comments.threads, &id, body, now, author) {
+                        self.comments.generation += 1;
+                        if let Some(updated) =
+                            self.comments.threads.iter().find(|t| t.id == id).cloned()
+                        {
+                            self.enqueue_comment_op(backend, CommentOp::Save(updated));
+                        }
+                    }
                 }
                 review::Action::Resolve(id, resolved) => {
-                    let next = threads
-                        .iter()
-                        .map(|t| {
-                            let mut t = t.clone();
-                            if t.id == id {
-                                t.resolved = resolved;
-                            }
-                            t
-                        })
-                        .collect();
-                    self.save_comments(backend, next);
+                    if review::set_resolved(&mut self.comments.threads, &id, resolved) {
+                        self.comments.generation += 1;
+                        if let Some(updated) =
+                            self.comments.threads.iter().find(|t| t.id == id).cloned()
+                        {
+                            self.enqueue_comment_op(backend, CommentOp::Save(updated));
+                        }
+                    }
                 }
-                review::Action::Delete(id) => self.save_comments(
-                    backend,
-                    threads.iter().filter(|t| t.id != id).cloned().collect(),
-                ),
+                review::Action::Delete(id) => {
+                    if review::remove_thread(&mut self.comments.threads, &id) {
+                        if self.comments.active.as_deref() == Some(id.as_str()) {
+                            self.comments.active = None;
+                        }
+                        self.comments.generation += 1;
+                        self.enqueue_comment_op(backend, CommentOp::Delete(id));
+                    }
+                }
+                review::Action::CopyOpenMarkdown => {
+                    let md = review::format_open_markdown(&self.comments.threads);
+                    if !md.is_empty() {
+                        ctx.copy_text(md);
+                        self.notice("Copied open comments as Markdown.", Tone::Info);
+                    }
+                }
+                review::Action::ShareInGit => {
+                    if !self.trusted {
+                        self.push_notice(
+                            super::Notice::new(
+                                "Trust this project in Project settings to share comments in Git.",
+                                Tone::Error,
+                            )
+                            .action(super::NoticeAction::ProjectSettings),
+                        );
+                    } else {
+                        Self::job_async(
+                            backend,
+                            |shell| async move { shell.git_share_comments().await },
+                            |ws, b, r| match r {
+                                Ok(true) => {
+                                    ws.notice(
+                                        "Comments are now shared in Git (.lemmata/comments/ unignored in .gitignore).",
+                                        Tone::Ok,
+                                    );
+                                    ws.refresh_git_status(b);
+                                }
+                                Ok(false) => {
+                                    ws.notice(
+                                        "Comments in .lemmata/comments/ are already shared in Git.",
+                                        Tone::Info,
+                                    );
+                                }
+                                Err(e) => {
+                                    ws.notice(
+                                        format!("Could not share comments in Git: {e}"),
+                                        Tone::Error,
+                                    );
+                                }
+                            },
+                        );
+                    }
+                }
             }
         }
+    }
+
+    fn review_panel(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        backend: &Backend,
+        _settings: &mut crate::store::Settings,
+    ) {
+        let draft = self.comments.draft.clone();
+        let active = self.comments.active.clone();
+        let actions = self.comments.ui.show(
+            ui,
+            p,
+            &self.comments.threads,
+            active.as_deref(),
+            draft.as_ref().map(|(f, l, q)| (f.as_str(), *l, q.as_str())),
+        );
+        self.apply_review_actions(ui.ctx(), backend, actions);
     }
 
     // ── TODOs ─────────────────────────────────────────────────────────────
@@ -714,6 +920,114 @@ impl Workspace {
         }
     }
 
+    /// Returns Git's active merge/rebase/cherry-pick operation for inline conflict labels (`OV-4`).
+    pub(super) fn git_operation(&self) -> Option<String> {
+        match &self.git.overview {
+            Some(lemmata_git::Overview::Repo(repo)) => repo.operation.clone(),
+            _ => None,
+        }
+    }
+
+    /// Renders Git panel modal overlays such as the expanded wrapped diff viewer (`OV-4`).
+    pub(super) fn show_git_overlays(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        _backend: &Backend,
+    ) {
+        let Some((dpath, dstaged, dtext)) = self.git.expanded_diff.clone() else {
+            return;
+        };
+        let mut close = false;
+        let subtitle = if dstaged {
+            "Staged changes"
+        } else {
+            "Unstaged changes"
+        };
+        let width = (ctx.content_rect().width() - 64.0).clamp(520.0, 920.0);
+        let max_h = (ctx.content_rect().height() - 180.0).clamp(240.0, 620.0);
+        let mut footer = |ui: &mut Ui| {
+            if Button::new("Close")
+                .kind(Kind::Primary)
+                .size(Size::Sm)
+                .show(ui, p)
+                .clicked()
+            {
+                close = true;
+            }
+        };
+        let r = widgets::modal_with(
+            ctx,
+            p,
+            &format!("Diff — {dpath}"),
+            Some(subtitle),
+            width,
+            |ui| {
+                egui::Frame::new()
+                    .fill(p.code_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(theme::R_SM)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("git-expanded-diff")
+                            .max_height(max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if dtext.trim().is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No text differences.")
+                                            .size(12.5)
+                                            .color(p.muted),
+                                    );
+                                } else {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    for line in dtext.lines().take(2000) {
+                                        let (col, bg) = if line.starts_with('+')
+                                            && !line.starts_with("+++")
+                                        {
+                                            (p.ok, Some(p.ok_soft))
+                                        } else if line.starts_with('-') && !line.starts_with("---")
+                                        {
+                                            (p.error, Some(p.error_soft))
+                                        } else if line.starts_with("@@") {
+                                            (p.accent, Some(p.accent_soft))
+                                        } else {
+                                            (p.ink, None)
+                                        };
+                                        let frame = if let Some(fill) = bg {
+                                            egui::Frame::new()
+                                                .fill(fill)
+                                                .corner_radius(CornerRadius::same(2))
+                                                .inner_margin(Margin::symmetric(4, 1))
+                                        } else {
+                                            egui::Frame::NONE.inner_margin(Margin::symmetric(4, 1))
+                                        };
+                                        frame.show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line)
+                                                        .font(FontId::monospace(12.0))
+                                                        .color(col),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                    });
+            },
+            Some(&mut footer),
+        );
+        if r.closed || close {
+            self.git.expanded_diff = None;
+        }
+    }
+
     pub fn load_git(&mut self, backend: &Backend) {
         // A restricted project never runs git in the workspace repository.
         if !self.trusted {
@@ -725,12 +1039,62 @@ impl Workspace {
             |shell| async move {
                 let o = shell.git_overview().await;
                 let more = match &o {
-                    Ok(lemmata_git::Overview::Repo(_)) => Some((
-                        shell.git_branches().await.unwrap_or_default(),
-                        shell.git_remote_branches().await.unwrap_or_default(),
-                        shell.git_log().await.unwrap_or_default(),
-                        shell.git_stash_list().await.unwrap_or_default(),
-                    )),
+                    Ok(lemmata_git::Overview::Repo(repo)) => {
+                        let branches = shell.git_branches().await.unwrap_or_default();
+                        let remote_branches = shell.git_remote_branches().await.unwrap_or_default();
+                        let commits = shell.git_log().await.unwrap_or_default();
+                        let stashes = shell.git_stash_list().await.unwrap_or_default();
+                        let origin_url = shell.git_remote_url("origin".into()).await.ok().flatten();
+                        let token_status = if origin_url
+                            .as_deref()
+                            .is_some_and(lemmata_shell::overleaf::is_overleaf_remote)
+                        {
+                            let sh = shell.clone();
+                            tokio::task::spawn_blocking(move || sh.overleaf_has_token())
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        let conflict_paths: Vec<String> =
+                            repo.conflicted.iter().map(|c| c.path.clone()).collect();
+                        let conflict_info = if conflict_paths.is_empty() {
+                            HashMap::new()
+                        } else {
+                            let sh = shell.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let mut map = HashMap::with_capacity(conflict_paths.len());
+                                for path in conflict_paths {
+                                    if let Ok(text) = sh.read_text(path.clone()) {
+                                        let scan = conflicts::scan(&text);
+                                        map.insert(
+                                            path,
+                                            ConflictFileInfo {
+                                                blocks: scan.blocks.len(),
+                                                unbalanced: scan.unbalanced,
+                                                first_line: scan
+                                                    .blocks
+                                                    .first()
+                                                    .map(|b| b.start_line + 1),
+                                            },
+                                        );
+                                    }
+                                }
+                                map
+                            })
+                            .await
+                            .unwrap_or_default()
+                        };
+                        Some((
+                            branches,
+                            remote_branches,
+                            commits,
+                            stashes,
+                            origin_url,
+                            token_status,
+                            conflict_info,
+                        ))
+                    }
                     _ => None,
                 };
                 (o, more)
@@ -741,17 +1105,144 @@ impl Workspace {
                     return;
                 }
                 match o {
-                    Ok(o) => ws.git.overview = Some(o),
+                    Ok(o) => {
+                        if let lemmata_git::Overview::Repo(repo) = &o {
+                            if matches!(
+                                ws.git.overleaf_prompt,
+                                Some(OverleafPrompt::Conflicts { .. })
+                            ) && repo.conflicted.is_empty()
+                                && repo.operation.is_none()
+                            {
+                                ws.git.overleaf_prompt = None;
+                            }
+                            if matches!(
+                                ws.git.overleaf_prompt,
+                                Some(OverleafPrompt::WrongBranch { .. })
+                            ) && repo.branch.as_deref() == Some("master")
+                            {
+                                ws.git.overleaf_prompt = None;
+                            }
+                        }
+                        ws.git.overview = Some(o);
+                    }
                     Err(e) => ws.git.error = Some(e),
                 }
-                if let Some((b, rb, c, st)) = more {
+                if let Some((b, rb, c, st, origin_url, token_status, conflict_info)) = more {
                     ws.git.branches = b;
                     ws.git.remote_branches = rb;
                     ws.git.commits = c;
                     ws.git.stashes = st;
+                    ws.git.origin_url = origin_url;
+                    ws.git.overleaf_token_status = token_status;
+                    ws.git.conflict_info = conflict_info;
                 }
             },
         );
+    }
+
+    fn apply_overleaf_sync_outcome(
+        &mut self,
+        backend: &Backend,
+        outcome: lemmata_shell::overleaf::SyncOutcome,
+    ) {
+        use lemmata_shell::overleaf::SyncOutcome;
+        match outcome {
+            SyncOutcome::Synced {
+                message,
+                restored_stash,
+            } => {
+                self.git.overleaf_prompt = None;
+                let note = if restored_stash {
+                    format!("{message} Local changes restored.")
+                } else {
+                    message
+                };
+                self.git.info = Some(note.clone());
+                self.notice(note, Tone::Ok);
+                self.after_git_change(backend);
+                self.load_git(backend);
+                self.refresh_git_status(backend);
+            }
+            SyncOutcome::UpToDate => {
+                self.git.overleaf_prompt = None;
+                let note = "Already up to date with Overleaf.".to_owned();
+                self.git.info = Some(note.clone());
+                self.notice(note, Tone::Info);
+                self.load_git(backend);
+                self.refresh_git_status(backend);
+            }
+            SyncOutcome::WrongBranch { branch } => {
+                self.git.overleaf_prompt = Some(OverleafPrompt::WrongBranch { branch });
+                self.load_git(backend);
+            }
+            SyncOutcome::DirtyTree {
+                staged,
+                unstaged,
+                untracked,
+            } => {
+                self.git.overleaf_prompt = Some(OverleafPrompt::DirtyTree {
+                    staged,
+                    unstaged,
+                    untracked,
+                    commit_message: String::new(),
+                });
+                self.load_git(backend);
+            }
+            SyncOutcome::Conflicts {
+                conflicted,
+                operation,
+                stash_pending,
+            } => {
+                let notice = if operation.is_some() {
+                    "Overleaf sync paused with conflicts. Resolve them below or abort sync."
+                } else {
+                    "Overleaf sync paused with conflicts while restoring stashed changes. Resolve them below."
+                };
+                self.git.overleaf_prompt = Some(OverleafPrompt::Conflicts {
+                    conflicted,
+                    operation,
+                    stash_pending,
+                });
+                self.notice(notice, Tone::Error);
+                self.after_git_change(backend);
+                self.load_git(backend);
+                self.refresh_git_status(backend);
+            }
+        }
+    }
+
+    fn run_overleaf_sync(
+        &mut self,
+        backend: &Backend,
+        settings: &crate::store::Settings,
+        strategy: lemmata_shell::overleaf::SyncStrategy,
+    ) {
+        if !self.trusted || self.git.busy.is_some() {
+            return;
+        }
+        self.git.error = None;
+        self.git.info = None;
+        self.git.busy = Some("Syncing with Overleaf…");
+        self.after_saving(backend, settings, move |ws, b| {
+            if !ws.trusted {
+                ws.git.busy = None;
+                return;
+            }
+            Self::job_async(
+                b,
+                move |shell| async move { shell.overleaf_sync(strategy).await },
+                |ws, b, r| {
+                    ws.git.busy = None;
+                    match r {
+                        Ok(outcome) => ws.apply_overleaf_sync_outcome(b, outcome),
+                        Err(e) => {
+                            ws.git.error = Some(e);
+                            ws.load_git(b);
+                        }
+                    }
+                },
+            );
+        });
     }
 
     /// Runs one git action: shows what it's doing, reports the outcome, reloads.
@@ -971,6 +1462,28 @@ impl Workspace {
         repo: &lemmata_git::Status,
     ) {
         let busy = self.git.busy.is_some();
+        let is_overleaf = self
+            .git
+            .origin_url
+            .as_deref()
+            .is_some_and(lemmata_shell::overleaf::is_overleaf_remote);
+        // Compute live conflict counts for open editors (lazy on doc.version) and fall back to
+        // cached on-disk scans populated by `load_git` (`OV-4`).
+        let mut conflicted_meta: HashMap<String, ConflictFileInfo> = HashMap::new();
+        for c in &repo.conflicted {
+            if let Some(ed) = self.editors.get_mut(&c.path) {
+                conflicted_meta.insert(
+                    c.path.clone(),
+                    ConflictFileInfo {
+                        blocks: ed.conflict_count(),
+                        unbalanced: ed.has_unbalanced_conflicts(),
+                        first_line: ed.first_conflict_line(),
+                    },
+                );
+            } else if let Some(info) = self.git.conflict_info.get(&c.path) {
+                conflicted_meta.insert(c.path.clone(), info.clone());
+            }
+        }
         let section = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
             egui::Frame::NONE
                 .inner_margin(Margin {
@@ -994,14 +1507,31 @@ impl Workspace {
         };
         let dirty =
             !repo.staged.is_empty() || !repo.unstaged.is_empty() || !repo.conflicted.is_empty();
+        let mut overleaf_sync_req: Option<lemmata_shell::overleaf::SyncStrategy> = None;
+        let mut overleaf_abort_req = false;
+        let mut overleaf_switch_master = false;
+        let mut overleaf_save_token: Option<String> = None;
+        let mut overleaf_clear_token = false;
+        let mut open_conflict: Option<(String, usize)> = None;
+        let mut stage_conflict: Option<String> = None;
+        let mut expand_diff: Option<(String, bool, String)> = None;
+        let mut diff_commit: Option<(String, String)> = None;
         egui::ScrollArea::vertical()
             .id_salt("git")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // In-progress merge / rebase / cherry-pick banner with Abort button.
-                if let Some(op) = repo.operation.as_deref() {
+                // In-progress merge / rebase / cherry-pick banner with Abort button (deferred to
+                // the Overleaf sync banner when Overleaf holds a pending stash).
+                let overleaf_conflict_active = is_overleaf
+                    && matches!(
+                        self.git.overleaf_prompt,
+                        Some(OverleafPrompt::Conflicts { .. })
+                    );
+                if let Some(op) = repo.operation.as_deref()
+                    && !overleaf_conflict_active
+                {
                     let mut abort = false;
                     section(ui, &mut |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -1027,6 +1557,324 @@ impl Workspace {
                             s.git_abort().await.map(Some)
                         });
                     }
+                }
+                // Overleaf Git bridge controls: token status, inline token editor & guided sync (`OV-5`).
+                if is_overleaf {
+                    let token_status = self.git.overleaf_token_status.clone();
+                    let has_token = token_status.as_ref().is_some_and(|s| s.has_token);
+                    let mut token_input = self.git.overleaf_token_input.clone();
+                    let mut prompt = self.git.overleaf_prompt.clone();
+                    section(ui, &mut |ui| {
+                        ui.spacing_mut().item_spacing.y = 7.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("OVERLEAF")
+                                    .font(FontId::new(11.0, theme::font::sans_600()))
+                                    .color(p.muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (label, tone) = match &token_status {
+                                        Some(st) if st.has_token => match st.storage {
+                                            Some(lemmata_shell::overleaf::TokenStorage::Keyring) => {
+                                                ("Keyring", ChipTone::Ok)
+                                            }
+                                            Some(
+                                                lemmata_shell::overleaf::TokenStorage::SessionMemory,
+                                            ) => ("Session only", ChipTone::Warn),
+                                            None => ("Saved", ChipTone::Ok),
+                                        },
+                                        Some(_) => ("Not set", ChipTone::Error),
+                                        None => ("Checking…", ChipTone::Neutral),
+                                    };
+                                    widgets::chip(ui, p, None, label, tone);
+                                },
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            let sync_btn = Button::new("Sync with Overleaf")
+                                .with_icon(icons::REFRESH_CW)
+                                .icon_size(13.0)
+                                .kind(Kind::Primary)
+                                .size(Size::Sm)
+                                .enabled(!busy && has_token)
+                                .show(ui, p);
+                            let sync_btn = if !has_token {
+                                sync_btn.on_disabled_hover_text(
+                                    "Add your Overleaf Git authentication token first.",
+                                )
+                            } else {
+                                sync_btn
+                            };
+                            if sync_btn.clicked() {
+                                overleaf_sync_req =
+                                    Some(lemmata_shell::overleaf::SyncStrategy::Auto);
+                            }
+                            if token_input.is_none() {
+                                let tok_label = if has_token {
+                                    "Update token"
+                                } else {
+                                    "Set token"
+                                };
+                                if Button::new(tok_label)
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .enabled(!busy)
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    token_input = Some(String::new());
+                                }
+                                if has_token
+                                    && Button::new("Clear")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .enabled(!busy)
+                                        .show(ui, p)
+                                        .clicked()
+                                {
+                                    overleaf_clear_token = true;
+                                }
+                            }
+                        });
+                        if let Some(mut tok) = token_input.take() {
+                            let mut save_tok = false;
+                            let mut cancel_tok = false;
+                            let r = password_input(
+                                ui,
+                                p,
+                                &mut tok,
+                                "Overleaf Git authentication token",
+                                !busy,
+                            );
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                save_tok = true;
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel_tok = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if Button::new("Save token")
+                                    .kind(Kind::Primary)
+                                    .size(Size::Sm)
+                                    .enabled(!busy && !tok.trim().is_empty())
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    save_tok = true;
+                                }
+                                if Button::new("Cancel")
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    cancel_tok = true;
+                                }
+                            });
+                            if save_tok && !tok.trim().is_empty() {
+                                overleaf_save_token = Some(tok);
+                            } else if !cancel_tok {
+                                token_input = Some(tok);
+                            }
+                        }
+                        if let Some(active_prompt) = prompt.take() {
+                            let mut keep_prompt = Some(active_prompt);
+                            match keep_prompt.as_mut() {
+                                Some(OverleafPrompt::WrongBranch { branch }) => {
+                                    let current =
+                                        branch.as_deref().unwrap_or("detached HEAD");
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "Overleaf only syncs the master branch (currently on {current})."
+                                            ))
+                                            .size(12.0)
+                                            .color(p.warn),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                        if Button::new("Switch to master")
+                                            .kind(Kind::Primary)
+                                            .size(Size::Sm)
+                                            .enabled(!busy)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            overleaf_switch_master = true;
+                                        }
+                                        if Button::new("Dismiss")
+                                            .kind(Kind::Ghost)
+                                            .size(Size::Sm)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            keep_prompt = None;
+                                        }
+                                    });
+                                }
+                                Some(OverleafPrompt::DirtyTree {
+                                    staged,
+                                    unstaged,
+                                    untracked,
+                                    commit_message,
+                                }) => {
+                                    let mut parts = Vec::new();
+                                    if *staged > 0 {
+                                        parts.push(format!("{staged} staged"));
+                                    }
+                                    if *unstaged > 0 {
+                                        parts.push(format!("{unstaged} modified"));
+                                    }
+                                    if *untracked > 0 {
+                                        parts.push(format!("{untracked} untracked"));
+                                    }
+                                    let detail = if parts.is_empty() {
+                                        "Uncommitted changes".to_owned()
+                                    } else {
+                                        parts.join(", ")
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{detail}. Commit or stash before syncing with Overleaf."
+                                            ))
+                                            .size(12.0)
+                                            .color(p.warn),
+                                        )
+                                        .wrap(),
+                                    );
+                                    let mut submit_commit = false;
+                                    let r = widgets::text_input(
+                                        ui,
+                                        p,
+                                        commit_message,
+                                        "Commit message for sync",
+                                        false,
+                                    );
+                                    ui.ctx().accesskit_node_builder(r.id, |n| {
+                                        n.set_label("Commit message for Overleaf sync")
+                                    });
+                                    if r.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        && !commit_message.trim().is_empty()
+                                    {
+                                        submit_commit = true;
+                                    }
+                                    let mut cancel_dirty = false;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                        if Button::new("Commit & sync")
+                                            .kind(Kind::Primary)
+                                            .size(Size::Sm)
+                                            .enabled(!busy && !commit_message.trim().is_empty())
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            submit_commit = true;
+                                        }
+                                        if Button::new("Stash, sync & restore")
+                                            .size(Size::Sm)
+                                            .enabled(!busy)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            overleaf_sync_req = Some(
+                                                lemmata_shell::overleaf::SyncStrategy::StashAndSync,
+                                            );
+                                        }
+                                        if Button::new("Cancel")
+                                            .kind(Kind::Ghost)
+                                            .size(Size::Sm)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            cancel_dirty = true;
+                                        }
+                                    });
+                                    if submit_commit {
+                                        let msg = commit_message.trim().to_owned();
+                                        overleaf_sync_req = Some(
+                                            lemmata_shell::overleaf::SyncStrategy::CommitAndSync(
+                                                msg,
+                                            ),
+                                        );
+                                    } else if cancel_dirty {
+                                        keep_prompt = None;
+                                    }
+                                }
+                                Some(OverleafPrompt::Conflicts {
+                                    conflicted,
+                                    operation,
+                                    stash_pending,
+                                }) => {
+                                    let msg = if let Some(op_name) = operation.as_deref() {
+                                        let mut msg = format!(
+                                            "Overleaf {op_name} paused with conflicts. Resolve the conflict markers and stage each file, or abort sync."
+                                        );
+                                        if *stash_pending {
+                                            msg.push_str(
+                                                " Aborting will restore your stashed local changes.",
+                                            );
+                                        }
+                                        msg
+                                    } else {
+                                        "Restoring your stashed local changes paused with conflicts. Resolve the conflict markers and stage each file."
+                                            .to_owned()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(msg).size(12.0).color(p.error),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !conflicted.is_empty() && repo.conflicted.is_empty() {
+                                        for path in conflicted.iter() {
+                                            let line = conflicted_meta
+                                                .get(path)
+                                                .and_then(|m| m.first_line)
+                                                .unwrap_or(1);
+                                            if widgets::chip_button(
+                                                ui,
+                                                p,
+                                                None,
+                                                path,
+                                                &format!("Open conflicted file {path}"),
+                                                ChipTone::Error,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_conflict = Some((path.clone(), line));
+                                            }
+                                        }
+                                    }
+                                    if operation.is_some() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                            if Button::new("Abort sync")
+                                                .kind(Kind::Danger)
+                                                .size(Size::Sm)
+                                                .enabled(!busy)
+                                                .show(ui, p)
+                                                .clicked()
+                                            {
+                                                overleaf_abort_req = true;
+                                            }
+                                        });
+                                    }
+                                }
+                                None => {}
+                            }
+                            prompt = keep_prompt;
+                        }
+                    });
+                    self.git.overleaf_token_input = token_input;
+                    self.git.overleaf_prompt = prompt;
                 }
                 // Branch selector, new branch button, upstream status & add remote.
                 let mut switch = None;
@@ -1406,16 +2254,72 @@ impl Workspace {
                             .color(p.muted),
                         );
                         for c in &repo.conflicted {
+                            let meta = conflicted_meta.get(&c.path);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
                                     egui::RichText::new("U")
-                                        .font(FontId::monospace(12.0))
+                                        .font(FontId::new(12.0, theme::font::mono_500()))
                                         .color(p.error),
                                 );
-                                ui.label(
-                                    egui::RichText::new(&c.path)
-                                        .font(FontId::monospace(12.0))
-                                        .color(p.ink),
+                                let lbl = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&c.path)
+                                                .font(FontId::monospace(12.0))
+                                                .color(p.ink),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Open file and jump to first conflict")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if lbl.clicked() {
+                                    let line = meta.and_then(|m| m.first_line).unwrap_or(1);
+                                    open_conflict = Some((c.path.clone(), line));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| match meta {
+                                        Some(info) if info.unbalanced => {
+                                            widgets::chip(
+                                                ui,
+                                                p,
+                                                None,
+                                                "Unbalanced",
+                                                ChipTone::Error,
+                                            )
+                                            .on_hover_text(
+                                                "Unbalanced conflict markers — resolve manually in the editor",
+                                            );
+                                        }
+                                        Some(info) if info.blocks == 0 => {
+                                            if Button::new("Stage")
+                                                .kind(Kind::Primary)
+                                                .size(Size::Sm)
+                                                .enabled(!busy)
+                                                .show(ui, p)
+                                                .clicked()
+                                            {
+                                                stage_conflict = Some(c.path.clone());
+                                            }
+                                        }
+                                        Some(info) => {
+                                            let badge = format!(
+                                                "{} conflict{}",
+                                                info.blocks,
+                                                if info.blocks == 1 { "" } else { "s" }
+                                            );
+                                            widgets::chip(ui, p, None, &badge, ChipTone::Warn);
+                                        }
+                                        None => {
+                                            ui.label(
+                                                egui::RichText::new("…")
+                                                    .size(11.0)
+                                                    .color(p.faint),
+                                            );
+                                        }
+                                    },
                                 );
                             });
                         }
@@ -1509,6 +2413,7 @@ impl Workspace {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     if Button::icon(icons::X, "Close diff")
                                         .kind(Kind::Ghost)
                                         .size(Size::Sm)
@@ -1517,6 +2422,17 @@ impl Workspace {
                                         .clicked()
                                     {
                                         close_diff = true;
+                                    }
+                                    if Button::new("Expand")
+                                        .with_icon(icons::EXTERNAL_LINK)
+                                        .icon_size(12.0)
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .on_hover_text("Open larger wrapped diff view")
+                                        .clicked()
+                                    {
+                                        expand_diff = Some((dpath.clone(), dstaged, dtext.clone()));
                                     }
                                 },
                             );
@@ -1934,6 +2850,21 @@ impl Workspace {
                                     },
                                 );
                                 ui.label(job);
+                                ui.add_space(2.0);
+                                if Button::new("Diff PDF from here")
+                                    .with_icon(icons::FILE_TEXT)
+                                    .icon_size(12.0)
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .enabled(self.history.busy.is_none())
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    diff_commit = Some((
+                                        c.hash.clone(),
+                                        format!("{} — {}", c.hash, c.subject),
+                                    ));
+                                }
                                 ui.add_space(5.0);
                                 let y = ui.cursor().top();
                                 ui.painter().hline(
@@ -1945,6 +2876,90 @@ impl Workspace {
                         });
                     });
             });
+        if let Some(tok) = overleaf_save_token {
+            Self::job(
+                backend,
+                move |shell| shell.overleaf_set_token(tok),
+                |ws, _, r| match r {
+                    Ok(storage) => {
+                        ws.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
+                            has_token: true,
+                            storage: Some(storage),
+                        });
+                        let msg = match storage {
+                            lemmata_shell::overleaf::TokenStorage::Keyring => {
+                                "Overleaf token saved to keychain."
+                            }
+                            lemmata_shell::overleaf::TokenStorage::SessionMemory => {
+                                "Overleaf token saved for this session only (no OS keychain available)."
+                            }
+                        };
+                        ws.notice(msg, Tone::Ok);
+                    }
+                    Err(e) => ws.git.error = Some(e),
+                },
+            );
+        }
+        if overleaf_clear_token {
+            Self::job(
+                backend,
+                |shell| shell.overleaf_clear_token(),
+                |ws, _, r| match r {
+                    Ok(()) => {
+                        ws.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
+                            has_token: false,
+                            storage: None,
+                        });
+                        ws.notice("Overleaf token cleared.", Tone::Info);
+                    }
+                    Err(e) => ws.git.error = Some(e),
+                },
+            );
+        }
+        if overleaf_switch_master {
+            self.git.overleaf_prompt = None;
+            self.git_act(
+                backend,
+                settings,
+                "Switching to master…",
+                true,
+                |shell| async move {
+                    shell
+                        .git_switch("master".into())
+                        .await
+                        .map(|_| Some("Switched to master.".into()))
+                },
+            );
+        }
+        if overleaf_abort_req {
+            self.git.overleaf_prompt = None;
+            self.git_act(backend, settings, "Aborting sync…", true, |s| async move {
+                s.overleaf_abort_sync().await.map(Some)
+            });
+        }
+        if let Some(strategy) = overleaf_sync_req {
+            self.run_overleaf_sync(backend, settings, strategy);
+        }
+        if let Some((path, line)) = open_conflict {
+            self.goto(backend, &path, line);
+        }
+        if let Some(path) = stage_conflict {
+            self.git_act(backend, settings, "Staging…", false, move |s| async move {
+                s.git_stage(vec![path]).await.map(|_| None)
+            });
+        }
+        if let Some(diff) = expand_diff {
+            self.git.expanded_diff = Some(diff);
+        }
+        if let Some((rev, label)) = diff_commit {
+            self.run_latexdiff_git(
+                backend,
+                settings,
+                rev,
+                label,
+                lemmata_history::DiffMode::Default,
+            );
+        }
     }
 }
 
@@ -2096,6 +3111,7 @@ mod tests {
                 body: "open active".into(),
                 created: 1.0,
                 resolved: false,
+                author: None,
                 replies: vec![],
             },
             review::Thread {
@@ -2106,6 +3122,7 @@ mod tests {
                 body: "open inactive".into(),
                 created: 2.0,
                 resolved: false,
+                author: None,
                 replies: vec![],
             },
             review::Thread {
@@ -2116,6 +3133,7 @@ mod tests {
                 body: "resolved".into(),
                 created: 3.0,
                 resolved: true,
+                author: None,
                 replies: vec![],
             },
         ];
@@ -2139,5 +3157,321 @@ mod tests {
             ),
             ("t2", 6, 10, false)
         );
+    }
+
+    #[test]
+    fn ov10_bug168_per_thread_comments_migration_and_multi_action_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(proj.join(".lemmata")).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nAlpha beta\n\\end{document}\n",
+        )
+        .unwrap();
+        // Legacy `.lemmata/comments.json` with one valid thread -> migrates cleanly to `.migrated`.
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "threads": [{
+                "id": "t1",
+                "file": "main.tex",
+                "line": 3,
+                "quote": "Alpha",
+                "body": "Check wording",
+                "created": 100.0,
+                "resolved": false,
+                "replies": []
+            }]
+        });
+        std::fs::write(
+            proj.join(review::LEGACY_FILE),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        let settings = Settings::default();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.comments.threads.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out loading legacy comments"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(proj.join(review::COMMENTS_DIR).join("t1.json").exists());
+        assert!(!proj.join(review::LEGACY_FILE).exists());
+        assert!(proj.join(review::MIGRATED_FILE).exists());
+
+        // BUG-168: two mutations on the same thread in one frame (Reply + Resolve) must both stick.
+        ws.comments.author = Some("Ada".into());
+        ws.apply_review_actions(
+            &ctx,
+            &backend,
+            vec![
+                review::Action::Reply("t1".into(), "Fixed".into()),
+                review::Action::Resolve("t1".into(), true),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.comments.saving || !ws.comments.pending_ops.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out saving per-thread update"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ws.comments.threads.len(), 1);
+        assert!(ws.comments.threads[0].resolved);
+        assert_eq!(ws.comments.threads[0].replies.len(), 1);
+        assert_eq!(ws.comments.threads[0].replies[0].body, "Fixed");
+        assert_eq!(
+            ws.comments.threads[0].replies[0].author.as_deref(),
+            Some("Ada")
+        );
+        let disk_raw =
+            std::fs::read_to_string(proj.join(review::COMMENTS_DIR).join("t1.json")).unwrap();
+        let disk_thread: review::Thread = serde_json::from_str(&disk_raw).unwrap();
+        assert!(disk_thread.resolved);
+        assert_eq!(disk_thread.replies.len(), 1);
+
+        // Deleting removes `.lemmata/comments/t1.json`.
+        ws.apply_review_actions(&ctx, &backend, vec![review::Action::Delete("t1".into())]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.comments.saving || !ws.comments.pending_ops.is_empty() {
+            assert!(Instant::now() < deadline, "timed out deleting thread file");
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ws.comments.threads.is_empty());
+        assert!(!proj.join(review::COMMENTS_DIR).join("t1.json").exists());
+
+        // Damaged legacy file (`skipped == true`) must NOT be renamed to `.migrated`.
+        let proj2 = tmp.path().join("damaged");
+        std::fs::create_dir_all(proj2.join(".lemmata")).unwrap();
+        std::fs::write(
+            proj2.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let damaged_legacy = serde_json::json!({
+            "version": 1,
+            "threads": [
+                {"id": "ok1", "file": "main.tex", "line": 1, "quote": "", "body": "ok", "created": 1.0, "resolved": false, "replies": []},
+                {"missing_id": true}
+            ]
+        });
+        std::fs::write(
+            proj2.join(review::LEGACY_FILE),
+            serde_json::to_string_pretty(&damaged_legacy).unwrap(),
+        )
+        .unwrap();
+        let project2 = backend.next_project();
+        let analysis2 = backend
+            .shell
+            .open_project(project2, proj2.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws2 = Workspace::open(analysis2, &dirs, &backend, true, project2, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws2.comments.generation == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out loading damaged legacy comments"
+            );
+            while let Ok(msg) = backend.rx.try_recv() {
+                ws2.on_msg(&backend, &settings, msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ws2.comments.broken.is_some());
+        assert!(
+            proj2.join(review::LEGACY_FILE).exists(),
+            "damaged legacy comments.json must never be renamed/removed"
+        );
+        assert!(!proj2.join(review::MIGRATED_FILE).exists());
+    }
+
+    #[test]
+    fn ov4_ov5_git_panel_conflicts_expanded_diff_and_overleaf_prompts() {
+        use egui_kittest::kittest::Queryable;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        let status = lemmata_git::Status {
+            branch: Some("master".into()),
+            upstream: Some("origin/master".into()),
+            ahead: 0,
+            behind: 0,
+            has_commits: true,
+            operation: Some("rebase".into()),
+            staged: vec![],
+            unstaged: vec![],
+            untracked: vec![],
+            conflicted: vec![
+                lemmata_git::FileChange {
+                    path: "main.tex".into(),
+                    status: "U".into(),
+                    from: None,
+                },
+                lemmata_git::FileChange {
+                    path: "clean.tex".into(),
+                    status: "U".into(),
+                    from: None,
+                },
+            ],
+        };
+        ws.git.overview = Some(lemmata_git::Overview::Repo(Box::new(status)));
+        ws.git.branches = vec!["master".into()];
+        ws.git.origin_url = Some("https://git.overleaf.com/5f9a1b2c3d4e5f6a7b8c9d0e".into());
+        ws.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
+            has_token: true,
+            storage: Some(lemmata_shell::overleaf::TokenStorage::Keyring),
+        });
+        ws.git.diff_view = Some((
+            "main.tex".into(),
+            false,
+            "@@ -1,2 +1,2 @@\n-old\n+new\n".into(),
+        ));
+        ws.git.commits = vec![lemmata_git::Commit {
+            hash: "abc1234".into(),
+            subject: "First draft".into(),
+            author: "Ada".into(),
+            date: "today".into(),
+        }];
+        ws.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n", true),
+        );
+        ws.editors.insert(
+            "clean.tex".into(),
+            crate::editor::view::Editor::new("resolved text\n", true),
+        );
+        assert_eq!(ws.git_operation().as_deref(), Some("rebase"));
+
+        let p = theme::LIGHT;
+        let mut h = crate::testing::cpu_harness_state(
+            [360.0, 900.0],
+            p,
+            move |ui, (ws, backend, settings): &mut (Workspace, Backend, Settings)| {
+                ws.git_panel(ui, &p, backend, settings);
+                ws.show_git_overlays(ui.ctx(), &p, backend);
+            },
+            (ws, backend, Settings::default()),
+        );
+        h.run_steps(3);
+
+        // Overleaf card, conflict counts, Stage button for 0-conflict file, Expand diff, and commit diff.
+        assert!(h.query_by_label("Sync with Overleaf").is_some());
+        assert!(h.query_by_label("Stage").is_some());
+        assert!(h.query_by_label("Expand").is_some());
+        assert!(h.query_by_label("Diff PDF from here").is_some());
+
+        // Clicking Expand opens the wrapped diff modal rendered by show_git_overlays.
+        h.get_by_label("Expand").click();
+        h.run_steps(3);
+        assert!(h.state().0.git.expanded_diff.is_some());
+        h.get_all_by_label("Close")
+            .next()
+            .expect("Close button on expanded diff modal")
+            .click();
+        h.run_steps(2);
+        assert!(h.state().0.git.expanded_diff.is_none());
+
+        // Guided Overleaf sync outcomes render their recovery actions cleanly.
+        {
+            let (ws, backend, _) = h.state_mut();
+            ws.apply_overleaf_sync_outcome(
+                backend,
+                lemmata_shell::overleaf::SyncOutcome::WrongBranch {
+                    branch: Some("feature".into()),
+                },
+            );
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Switch to master").is_some());
+
+        {
+            let (ws, backend, _) = h.state_mut();
+            ws.apply_overleaf_sync_outcome(
+                backend,
+                lemmata_shell::overleaf::SyncOutcome::DirtyTree {
+                    staged: 1,
+                    unstaged: 2,
+                    untracked: 0,
+                },
+            );
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Commit & sync").is_some());
+        assert!(h.query_by_label("Stash, sync & restore").is_some());
+
+        {
+            let (ws, backend, _) = h.state_mut();
+            ws.apply_overleaf_sync_outcome(
+                backend,
+                lemmata_shell::overleaf::SyncOutcome::Conflicts {
+                    conflicted: vec!["main.tex".into()],
+                    operation: Some("rebase".into()),
+                    stash_pending: true,
+                },
+            );
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Abort sync").is_some());
+
+        // Stash-pop conflicts have `operation: None`, so `Abort sync` must be hidden.
+        {
+            let (ws, backend, _) = h.state_mut();
+            ws.apply_overleaf_sync_outcome(
+                backend,
+                lemmata_shell::overleaf::SyncOutcome::Conflicts {
+                    conflicted: vec!["main.tex".into()],
+                    operation: None,
+                    stash_pending: true,
+                },
+            );
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Abort sync").is_none());
     }
 }

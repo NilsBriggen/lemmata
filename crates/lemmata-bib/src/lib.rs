@@ -45,7 +45,7 @@ static BIB_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
 pub fn bib_files(project: &lemmata_project::Project) -> Vec<String> {
     bib_files_with_tree(
         project,
-        &lemmata_project::tree(&project.root, &project.config.outdir),
+        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
     )
 }
 
@@ -141,9 +141,10 @@ pub fn cited_keys(project: &lemmata_project::Project) -> Vec<String> {
             }
         }
     };
-    for rel in project_tex_files(&lemmata_project::tree(
+    for rel in project_tex_files(&lemmata_project::tree_with_trust(
         &project.root,
         &project.config.outdir,
+        project.trusted,
     )) {
         let Ok(text) = lemmata_env::fs::read_project_text(
             &project.root,

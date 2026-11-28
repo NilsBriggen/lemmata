@@ -294,6 +294,13 @@ fn pick_forward_sync_boxes(
 /// An export waiting for the build with this number.
 type Pending<T> = Option<(u64, T)>;
 
+/// Options for a pending arXiv export waiting on a build (`OV-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArxivRequest {
+    flatten: bool,
+    include_readme: bool,
+}
+
 pub struct BuildState {
     pub building: bool,
     /// Bumped by every build and Stop; a result for an older one is dropped.
@@ -323,8 +330,8 @@ pub struct BuildState {
     last_thumbnail: Option<Instant>,
     /// Build once the project's settings come back from lemmata.toml.
     pub after_config: bool,
-    /// An arXiv export waits for this build (and whether it flattens).
-    arxiv: Option<(u64, bool)>,
+    /// An arXiv export waits for this build (flatten and `00README.json` flags, `OV-6`).
+    arxiv: Option<(u64, ArxivRequest)>,
     pub(crate) export_check: Option<Save>,
     pub(crate) export: Option<(u64, Save)>,
     /// Closed files' text for the excerpts under errors, read off-thread once per build
@@ -378,7 +385,7 @@ impl Default for BuildState {
 impl BuildState {
     /// The exports waiting for build `seq`. When a newer build is running or queued in its place,
     /// they wait for that one; after an explicit Stop they are dropped.
-    fn take_waiting(&mut self, seq: u64) -> (Pending<bool>, Pending<Save>) {
+    fn take_waiting(&mut self, seq: u64) -> (Pending<ArxivRequest>, Pending<Save>) {
         let arxiv = self.arxiv.filter(|(s, _)| *s == seq);
         let export = self.export.filter(|(s, _)| *s == seq);
         let newer = if seq != self.seq {
@@ -1035,7 +1042,11 @@ impl Workspace {
     }
 
     pub fn export(&mut self, backend: &Backend, settings: &Settings, what: Save) {
-        if let Save::Arxiv { flatten } = what {
+        if let Save::Arxiv {
+            flatten,
+            include_readme,
+        } = what
+        {
             if !self.tex_ready {
                 self.notice(
                     "TeX isn't installed, so the document can't be built for arXiv export.",
@@ -1049,7 +1060,13 @@ impl Workspace {
             // arXiv compiles the upload itself; a document that fails here fails there too.
             self.after_saving(backend, settings, move |ws, _| {
                 ws.build_soon(false, false);
-                ws.build.arxiv = Some((ws.build.seq + 1, flatten));
+                ws.build.arxiv = Some((
+                    ws.build.seq + 1,
+                    ArxivRequest {
+                        flatten,
+                        include_readme,
+                    },
+                ));
             });
             return;
         }
@@ -1322,14 +1339,27 @@ impl Workspace {
                                 result: shell.read_pdf(),
                             });
                         }
-                        if let Some((_, flatten)) = arxiv {
+                        if let Some((_, req)) = arxiv {
                             if ok {
-                                backend.save(self.project, Save::Arxiv { flatten }, format!("{}-arxiv.zip", self.info.name));
+                                backend.save(
+                                    self.project,
+                                    Save::Arxiv {
+                                        flatten: req.flatten,
+                                        include_readme: req.include_readme,
+                                    },
+                                    format!("{}-arxiv.zip", self.info.name),
+                                );
                             } else {
-                                self.push_notice(Notice::new(
-                                    "The document doesn't build without errors, so arXiv would likely reject it. Fix the errors in Logs first.",
-                                    Tone::Info,
-                                ).action(NoticeAction::ArxivAnyway(flatten)));
+                                self.push_notice(
+                                    Notice::new(
+                                        "The document doesn't build without errors, so arXiv would likely reject it. Fix the errors in Logs first.",
+                                        Tone::Info,
+                                    )
+                                    .action(NoticeAction::ArxivAnyway {
+                                        flatten: req.flatten,
+                                        include_readme: req.include_readme,
+                                    }),
+                                );
                             }
                         }
                         if let Some((_, what)) = export {
@@ -1474,7 +1504,17 @@ impl Workspace {
                         Save::Pdf => shell.export_pdf(dest).map(|_| 1),
                         Save::AnnotatedPdf { .. } => unreachable!(),
                         Save::Zip => shell.export_zip(dest, true),
-                        Save::Arxiv { flatten } => shell.export_arxiv(dest, true, Some(flatten)),
+                        Save::Arxiv {
+                            flatten,
+                            include_readme,
+                        } => shell.export_arxiv_with(
+                            std::path::PathBuf::from(dest),
+                            lemmata_project::export::ArxivOptions {
+                                strip_comments: true,
+                                flatten,
+                                include_readme,
+                            },
+                        ),
                     };
                     Msg::Exported(what, name.clone(), r)
                 });
@@ -1484,6 +1524,23 @@ impl Workspace {
                     Notice::new(format!("Saved {name}, but it was built in Fast (draft) mode, so figures are empty boxes."), Tone::Info)
                         .action(NoticeAction::DraftOff),
                 ),
+                Save::Pdf if !self.info.config.include_only.is_empty() => {
+                    let count = self.info.config.include_only.len();
+                    let chapters = self.main_included_chapters();
+                    let text = if !chapters.is_empty() {
+                        format!(
+                            "Saved {name}, but only {count} of {} chapters were included (\\includeonly).",
+                            chapters.len()
+                        )
+                    } else {
+                        format!(
+                            "Saved {name}, but partial chapter filtering (\\includeonly) is active."
+                        )
+                    };
+                    self.push_notice(
+                        Notice::new(text, Tone::Info).action(NoticeAction::IncludeAllChapters),
+                    );
+                }
                 Save::Pdf => self.notice(format!("Saved {name}."), Tone::Info),
                 Save::AnnotatedPdf { include_notes } => {
                     if let Some(pres) = &mut self.presentation {
@@ -1498,8 +1555,22 @@ impl Workspace {
                     self.notice(format!("Saved {kind} to {name}."), Tone::Ok);
                 }
                 Save::Zip => self.notice(format!("Saved {n} files, with the latest PDF, to {name}."), Tone::Ok),
-                Save::Arxiv { flatten: true } => self.notice(format!("Exported {n} files with the sources merged into one .tex file and comments removed."), Tone::Info),
-                Save::Arxiv { flatten: false } => self.notice(format!("Exported {n} files with comments removed, including the compiled bibliography."), Tone::Info),
+                Save::Arxiv {
+                    flatten: true,
+                    include_readme: true,
+                } => self.notice(format!("Exported {n} files with the sources merged into one .tex file, comments removed, and 00README.json included."), Tone::Info),
+                Save::Arxiv {
+                    flatten: true,
+                    include_readme: false,
+                } => self.notice(format!("Exported {n} files with the sources merged into one .tex file and comments removed."), Tone::Info),
+                Save::Arxiv {
+                    flatten: false,
+                    include_readme: true,
+                } => self.notice(format!("Exported {n} files with comments removed, including the compiled bibliography and 00README.json."), Tone::Info),
+                Save::Arxiv {
+                    flatten: false,
+                    include_readme: false,
+                } => self.notice(format!("Exported {n} files with comments removed, including the compiled bibliography."), Tone::Info),
             },
             Msg::Exported(Save::AnnotatedPdf { .. }, _, Err(e)) => {
                 if let Some(pres) = &mut self.presentation {
@@ -1529,11 +1600,24 @@ impl Workspace {
     /// Runs a toast's button.
     pub fn notice_action(&mut self, backend: &Backend, settings: &Settings, a: NoticeAction) {
         match a {
-            NoticeAction::ArxivAnyway(flatten) => backend.save(
+            NoticeAction::ArxivAnyway {
+                flatten,
+                include_readme,
+            } => backend.save(
                 self.project,
-                Save::Arxiv { flatten },
+                Save::Arxiv {
+                    flatten,
+                    include_readme,
+                },
                 format!("{}-arxiv.zip", self.info.name),
             ),
+            NoticeAction::IncludeAllChapters => self.clear_include_only(backend, settings),
+            NoticeAction::RetryDiff {
+                git_rev,
+                snapshot_id,
+                label,
+                mode,
+            } => self.retry_latexdiff(backend, settings, git_rev, snapshot_id, label, mode),
             NoticeAction::BuildExport(what) => {
                 if !self.tex_ready {
                     self.build.export = None;
@@ -1733,19 +1817,23 @@ mod tests {
 
     #[test]
     fn an_export_waits_for_the_build_that_replaced_its_build() {
+        let req = ArxivRequest {
+            flatten: true,
+            include_readme: true,
+        };
         let mut b = BuildState {
             seq: 5,
             building: true,
             export: Some((4, Save::Pdf)),
-            arxiv: Some((4, true)),
+            arxiv: Some((4, req)),
             ..Default::default()
         };
         // Build 4 ended after build 5 started: its exports move over, and nothing is reported yet.
         assert_eq!(b.take_waiting(4), (None, None));
-        assert_eq!((b.export, b.arxiv), (Some((5, Save::Pdf)), Some((5, true))));
+        assert_eq!((b.export, b.arxiv), (Some((5, Save::Pdf)), Some((5, req))));
         // Build 5 itself finishing hands them out.
         b.building = false;
-        assert_eq!(b.take_waiting(5), (Some((5, true)), Some((5, Save::Pdf))));
+        assert_eq!(b.take_waiting(5), (Some((5, req)), Some((5, Save::Pdf))));
         assert!(b.export.is_none() && b.arxiv.is_none());
         // After a Stop nothing is waiting for a later build.
         let mut b = BuildState {
@@ -2224,7 +2312,11 @@ mod tests {
         ws.build.building = true;
         ws.build.cancelled_seq = None;
         ws.build.export = Some((2, Save::Pdf));
-        ws.build.arxiv = Some((2, true));
+        let req = ArxivRequest {
+            flatten: true,
+            include_readme: true,
+        };
+        ws.build.arxiv = Some((2, req));
         ws.auto_writes.insert("main.tex".into());
         let before_save = Instant::now();
         ws.after_save(&backend, &settings, "main.tex");
@@ -2268,7 +2360,7 @@ mod tests {
         );
         assert_eq!(
             ws.build.arxiv,
-            Some((3, true)),
+            Some((3, req)),
             "BD-3: pending arxiv export must retarget to replacement build seq 3"
         );
         ws.build.export = None;

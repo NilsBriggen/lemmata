@@ -9,6 +9,7 @@ pub mod export;
 pub mod extras;
 pub mod prose;
 pub mod symbols;
+pub mod templates;
 
 pub const CONFIG_FILE: &str = "lemmata.toml";
 
@@ -1267,10 +1268,30 @@ pub struct Entry {
     pub children: Vec<Entry>,
 }
 
+/// Maximum directory nesting depth walked by [`tree`] (`BUG-145`).
+pub const MAX_TREE_DEPTH: usize = 32;
+
 /// The project's files for the sidebar, folders first, hidden files and the
 /// build folder left out.
 pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
-    fn walk(dir: &Path, root: &Path, outdir: &str) -> Vec<Entry> {
+    tree_with_trust(root, outdir, false)
+}
+
+/// Like [`tree`], but when `trusted` is `true`, resolves target size and modification time for
+/// symlinks pointing outside `root` (still never descending into symlinked directories).
+pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
+    let root_canon = canonical(root).ok();
+    fn walk(
+        dir: &Path,
+        root: &Path,
+        root_canon: Option<&Path>,
+        outdir: &str,
+        trusted: bool,
+        depth: usize,
+    ) -> Vec<Entry> {
+        if depth >= MAX_TREE_DEPTH {
+            return Vec::new();
+        }
         let Ok(read) = fs::read_dir(dir) else {
             return Vec::new();
         };
@@ -1284,13 +1305,32 @@ pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
             })
             .map(|e| {
                 let path = e.path();
-                let meta = e.metadata().ok();
                 // file_type() doesn't follow links. A linked folder is shown as
                 // a folder but never entered: a link to "." or to ~ would loop
                 // or walk the whole disk on every build.
                 let ft = e.file_type().ok();
                 let real_dir = ft.is_some_and(|t| t.is_dir());
-                let is_dir = real_dir || ft.is_some_and(|t| t.is_symlink()) && path.is_dir();
+                let is_symlink = ft.is_some_and(|t| t.is_symlink());
+                // BUG-145: DirEntry::metadata() uses lstat on Unix, reporting the symlink path
+                // string length instead of the target's size/mtime. Follow fs::metadata only when
+                // trusted or when the canonical target stays inside `root`.
+                let meta = if is_symlink {
+                    let allowed = if trusted {
+                        true
+                    } else {
+                        canonical(&path)
+                            .ok()
+                            .is_some_and(|t| root_canon.is_some_and(|r| t.starts_with(r)))
+                    };
+                    if allowed {
+                        fs::metadata(&path).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    e.metadata().ok()
+                };
+                let is_dir = real_dir || (is_symlink && meta.as_ref().is_some_and(|m| m.is_dir()));
                 let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
                 // Only Windows separates with `\`; elsewhere it is part of a name, and
                 // `a\..\..\x` must not become a path that climbs out of the project.
@@ -1303,14 +1343,17 @@ pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
                     name: e.file_name().to_string_lossy().into_owned(),
                     path: rel,
                     is_dir,
-                    size: meta.as_ref().filter(|_| !is_dir).map_or(0, |m| m.len()),
+                    size: meta
+                        .as_ref()
+                        .filter(|m| !is_dir && m.is_file())
+                        .map_or(0, |m| m.len()),
                     modified: meta
                         .as_ref()
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_secs()),
                     children: if real_dir {
-                        walk(&path, root, outdir)
+                        walk(&path, root, root_canon, outdir, trusted, depth + 1)
                     } else {
                         Vec::new()
                     },
@@ -1320,7 +1363,7 @@ pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
         entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
         entries
     }
-    walk(root, root, outdir)
+    walk(root, root, root_canon.as_deref(), outdir, trusted, 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -3324,5 +3367,65 @@ mod tests {
             !pkgs.iter().any(|x| x == "secretpkg"),
             "untrusted symlink must not be followed: {pkgs:?}"
         );
+    }
+
+    #[test]
+    fn tree_enforces_depth_cap_of_32() {
+        // BUG-145: deeply nested directories stop at MAX_TREE_DEPTH (32) rather than overflowing.
+        let d = tempfile::tempdir().unwrap();
+        let mut cur = d.path().to_path_buf();
+        for i in 0..40 {
+            cur = cur.join(format!("d{i:02}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(cur.join("leaf.tex"), "deep\n").unwrap();
+
+        fn max_depth(entries: &[Entry]) -> usize {
+            entries
+                .iter()
+                .map(|e| 1 + max_depth(&e.children))
+                .max()
+                .unwrap_or(0)
+        }
+
+        let entries = tree(d.path(), ".lemmata/build");
+        assert_eq!(max_depth(&entries), MAX_TREE_DEPTH);
+        assert_eq!(MAX_TREE_DEPTH, 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_reports_symlink_target_size_safely() {
+        // BUG-145: in-project file symlinks report their target's size/mtime (not lstat string len),
+        // while external symlinks never leak external metadata when untrusted.
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let payload = "x".repeat(250);
+        write(d.path(), "shared/local.bib", &payload);
+        write(outside.path(), "external.bib", &payload);
+        std::os::unix::fs::symlink(
+            d.path().join("shared/local.bib"),
+            d.path().join("local_link.bib"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("external.bib"),
+            d.path().join("ext_link.bib"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("missing.tex", d.path().join("broken.tex")).unwrap();
+
+        fn find<'a>(list: &'a [Entry], name: &str) -> &'a Entry {
+            list.iter().find(|e| e.name == name).unwrap()
+        }
+        let untrusted = tree(d.path(), ".lemmata/build");
+        assert_eq!(find(&untrusted, "local_link.bib").size, 250);
+        assert!(find(&untrusted, "local_link.bib").modified > 1_600_000_000);
+        assert_eq!(find(&untrusted, "ext_link.bib").size, 0);
+        assert_eq!(find(&untrusted, "broken.tex").size, 0);
+
+        let trusted = tree_with_trust(d.path(), ".lemmata/build", true);
+        assert_eq!(find(&trusted, "ext_link.bib").size, 250);
+        assert_eq!(find(&trusted, "broken.tex").size, 0);
     }
 }

@@ -15,6 +15,7 @@ pub mod history;
 pub mod lsp;
 pub mod online_templates;
 pub mod open_with;
+pub mod overleaf;
 pub mod projects;
 pub mod spell;
 pub mod tectonic;
@@ -128,6 +129,14 @@ pub struct Shell {
     /// Project jobs share a read guard; opening another project takes the write guard.
     operation: tokio::sync::RwLock<()>,
     generation: std::sync::atomic::AtomicU64,
+    /// Unified mutex shared across `git.rs`, `history.rs`, and `overleaf.rs` so concurrent Git
+    /// and History operations never race on `.git/index.lock` (`BUG-129`).
+    pub(crate) git_lock: Arc<Mutex<()>>,
+    /// Overleaf Git token store (OS keychain with session-memory fallback, `OV-5`).
+    pub(crate) overleaf_tokens: Arc<overleaf::TokenStore>,
+    /// Tracks whether `overleaf_sync(StashAndSync)` pushed a stash that paused on rebase
+    /// conflicts, so `overleaf_abort_sync` can restore it.
+    pub(crate) overleaf_stashed: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Shell {
@@ -157,6 +166,9 @@ impl Shell {
             open_request: open_with::OpenRequest::from_command_line(),
             operation: Default::default(),
             generation: Default::default(),
+            git_lock: Arc::new(Mutex::new(())),
+            overleaf_tokens: Arc::new(overleaf::TokenStore::new_os()),
+            overleaf_stashed: Arc::new(Mutex::new(None)),
         };
         tectonic::init(&shell);
         shell
@@ -309,12 +321,15 @@ pub struct ProjectAnalysis {
     pub loaded_packages: Vec<String>,
 }
 
-fn rel_string(p: &Path) -> String {
+pub(crate) fn rel_string(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
 fn project_info(p: &Project) -> ProjectInfo {
-    project_info_with_tree(p, lemmata_project::tree(&p.root, &p.config.outdir))
+    project_info_with_tree(
+        p,
+        lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted),
+    )
 }
 
 fn project_info_with_tree(p: &Project, tree: Vec<Entry>) -> ProjectInfo {
@@ -445,7 +460,7 @@ impl Shell {
     pub fn analyze_project(&self) -> CmdResult<ProjectAnalysis> {
         let _ = self.sync_magic_engine();
         let p = project(self)?;
-        let tree = lemmata_project::tree(&p.root, &p.config.outdir);
+        let tree = lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted);
         Ok(analysis_of_cached(self, &p, tree))
     }
 
@@ -472,6 +487,11 @@ impl Shell {
         lemmata_synctex::forget_all();
         let (mut project, tree) = Project::open_with_tree(&path).map_err(err)?;
         project.trusted = trusted;
+        let tree = if trusted {
+            lemmata_project::tree_with_trust(&project.root, &project.config.outdir, true)
+        } else {
+            tree
+        };
         let analysis = analysis_of(&project, tree);
         if self.current_project() != generation {
             return Err("A newer project open superseded this one.".into());
@@ -1039,12 +1059,25 @@ impl Shell {
         online_templates::refresh(&online_templates_dir(self)?).await
     }
 
-    /// Saves a project (the open one, or one from the library) as a template for new projects.
+    /// Saves a project (the open one, or one from the library) as a template for new projects,
+    /// reusing its cached page-1 thumbnail as `.lemmata-preview.png` when available (`OV-9`).
     pub fn save_as_template(
         &self,
         path: String,
         name: String,
         description: String,
+    ) -> CmdResult<String> {
+        self.save_as_template_with_preview(path, name, description, None)
+    }
+
+    /// Like [`Shell::save_as_template`], optionally writing explicit PNG preview bytes to
+    /// `.lemmata-preview.png` (or falling back to the project's cached thumbnail PNG if `None`).
+    pub fn save_as_template_with_preview(
+        &self,
+        path: String,
+        name: String,
+        description: String,
+        preview_png: Option<Vec<u8>>,
     ) -> CmdResult<String> {
         let p = Project::open(&path).map_err(err)?;
         let trusted = self
@@ -1052,13 +1085,18 @@ impl Shell {
             .lock_safe()
             .as_ref()
             .is_some_and(|open| open.trusted && open.root == p.root);
-        projects::save_as_template(
+        let preview = match preview_png {
+            Some(bytes) if !bytes.is_empty() => Some(bytes),
+            _ => existing_thumbnail_bytes(self, &p.root),
+        };
+        projects::save_as_template_with_preview(
             &user_templates_dir(self)?,
             &p.root,
             &p.config.outdir,
             trusted,
             &name,
             &description,
+            preview.as_deref(),
         )
     }
 
@@ -1194,7 +1232,7 @@ impl Shell {
     }
 }
 
-fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
+fn thumbnail_file_for(state: &Shell, root: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     // The library asks with the path as it was opened, the project saves with its canonical root:
     // on Windows a short name (RUNNER~1) or another case would otherwise miss the thumbnail.
@@ -1202,9 +1240,24 @@ fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
         .map_or_else(|_| root.to_owned(), |p| p.to_string_lossy().into_owned());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut h);
-    let dir = state.dirs.cache.join("thumbnails");
-    std::fs::create_dir_all(&dir).map_err(err)?;
-    Ok(dir.join(format!("{:016x}.png", h.finish())))
+    state
+        .dirs
+        .cache
+        .join("thumbnails")
+        .join(format!("{:016x}.png", h.finish()))
+}
+
+fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
+    let path = thumbnail_file_for(state, root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    Ok(path)
+}
+
+fn existing_thumbnail_bytes(state: &Shell, root: &Path) -> Option<Vec<u8>> {
+    let path = thumbnail_file_for(state, &root.to_string_lossy());
+    lemmata_env::fs::read(path).ok().filter(|b| !b.is_empty())
 }
 
 impl Shell {

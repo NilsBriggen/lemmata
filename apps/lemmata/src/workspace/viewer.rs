@@ -1,22 +1,134 @@
 //! FileViewer.svelte: images and PDFs of the project open read-only in a tab.
 
+use crate::icons;
 use crate::pdf::view::PdfView;
 use crate::theme::Palette;
+use crate::widgets::{self, Button, Kind, MenuItem, MenuResult, Size};
 use eframe::egui::{
     self, Color32, ColorImage, FontId, Rect, Sense, Shadow, Stroke, TextureHandle, Ui, pos2, vec2,
 };
 
+/// Calm top banner shown above a generated `latexdiff` PDF tab (`OV-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffBanner {
+    pub label: String,
+    pub diff_tex: String,
+}
+
+/// One `.tex` reference (`\includegraphics`) pointing at an image opened in `Viewer::Image` (`OV-7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageUse {
+    pub file: String,
+    pub line: usize,
+}
+
+/// Actions emitted by `viewer::show_actions` for `Workspace` to handle (`OV-3`, `OV-7`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    OpenUrl(String),
+    /// Open the generated `diff.tex` source from a `DiffBanner` (`OV-3`).
+    OpenDiffTex(String),
+    /// Jump to an `\includegraphics` occurrence from the `"Used in N places"` popover (`OV-7`).
+    JumpToUse {
+        file: String,
+        line: usize,
+    },
+    /// Insert a normalized `\includegraphics` snippet into the last active `.tex` buffer (`OV-7`).
+    InsertInEditor {
+        path: String,
+        snippet: String,
+    },
+}
+
 pub enum Viewer {
     Loading,
     Error(String),
-    Pdf(Box<PdfView>),
+    Pdf {
+        view: Box<PdfView>,
+        banner: Option<DiffBanner>,
+    },
     Image {
         image: Option<ColorImage>,
+        /// Full-resolution GPU texture owned exclusively by this viewer tab, kept strictly
+        /// separate from `writing::images`'s 32 MiB thumbnail LRU (`OV-7`).
         tex: Option<TextureHandle>,
         size: [usize; 2],
+        /// Original file byte length captured from the already-read bytes (zero extra `stat()`, `OV-7`).
+        size_bytes: usize,
+        /// Project `.tex` occurrences referencing this image (`OV-7`).
+        uses: Vec<ImageUse>,
+        /// Whether the `"Used in N places"` popover is currently open.
+        uses_open: bool,
         /// Shown at 100 % instead of fitted; a click switches.
         actual: bool,
     },
+}
+
+#[allow(dead_code)]
+impl Viewer {
+    /// Replaces the PDF bytes of an already-open PDF tab, clearing stale rasterized textures so
+    /// rebuilding `diff.pdf` updates the tab cleanly while preserving any `DiffBanner` (`OV-3`).
+    pub fn reload_pdf_bytes(&mut self, bytes: Vec<u8>) {
+        if let Viewer::Pdf { view, .. } = self {
+            view.clear_textures();
+            view.load(bytes);
+        }
+    }
+
+    /// Attaches or clears a `DiffBanner` on an open PDF viewer tab (`OV-3`).
+    pub fn set_diff_banner(&mut self, next: Option<DiffBanner>) {
+        if let Viewer::Pdf { banner, .. } = self {
+            *banner = next;
+        }
+    }
+
+    /// Updates the `\includegraphics` usage list displayed in `Viewer::Image`'s toolbar (`OV-7`).
+    pub fn set_image_uses(&mut self, next: Vec<ImageUse>) {
+        if let Viewer::Image {
+            uses, uses_open, ..
+        } = self
+        {
+            *uses = next;
+            if uses.is_empty() {
+                *uses_open = false;
+            }
+        }
+    }
+
+    pub fn pdf_view(&self) -> Option<&PdfView> {
+        match self {
+            Viewer::Pdf { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn pdf_view_mut(&mut self) -> Option<&mut PdfView> {
+        match self {
+            Viewer::Pdf { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+}
+
+/// Formats an already-read image file size for the `Viewer::Image` toolbar (`OV-7`).
+pub fn format_file_size(bytes: usize) -> String {
+    super::tree::format_size(bytes as u64)
+}
+
+/// Builds the normalized forward-slash `\includegraphics` snippet for `"Insert in editor"` (`OV-7`).
+pub fn includegraphics_snippet(path: &str) -> String {
+    let safe = crate::writing::table::sanitize_figure_path(path);
+    format!("\\includegraphics[width=0.8\\linewidth]{{{safe}}}")
+}
+
+/// Toolbar label for the image reference counter (`OV-7`).
+pub fn used_in_label(count: usize) -> String {
+    match count {
+        0 => "Unused".to_owned(),
+        1 => "Used in 1 place".to_owned(),
+        n => format!("Used in {n} places"),
+    }
 }
 
 /// Longest side a texture may have (wgpu's default limit): egui refuses bigger ones.
@@ -118,9 +230,10 @@ fn decode_svg(path: &str, bytes: &[u8]) -> Result<ColorImage, String> {
     Ok(ColorImage::from_rgba_premultiplied([w, h], pixmap.data()))
 }
 
-/// Shows the file; a link clicked in a PDF comes back as the address to open.
-pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<String> {
-    let mut url = None;
+/// Shows the file and returns any viewer action (PDF URL, `DiffBanner` `"Open diff .tex"`,
+/// image `"Used in N places"` jump, or `"Insert in editor"`, `OV-3` / `OV-7`).
+pub fn show_actions(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Action> {
+    let mut action = None;
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0, p.pdf_ground);
     let msg = |ui: &mut Ui, text: &str| {
@@ -135,16 +248,70 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Stri
     match v {
         Viewer::Loading => msg(ui, "Loading…"),
         Viewer::Error(e) => msg(ui, e),
-        Viewer::Pdf(view) => {
+        Viewer::Pdf { view, banner } => {
+            let pdf_area = if let Some(b) = banner.as_ref() {
+                let bar_h = 36.0_f32.min(area.height().max(0.0));
+                let bar = Rect::from_min_size(area.min, vec2(area.width().max(0.0), bar_h));
+                ui.painter().rect_filled(bar, 0, p.surface);
+                ui.painter().hline(
+                    bar.x_range(),
+                    bar.bottom() - 0.5,
+                    Stroke::new(1.0, p.border),
+                );
+                if bar.width() >= 28.0 && bar.height() >= 20.0 {
+                    let inner = bar.shrink2(vec2(12.0_f32.min(bar.width() * 0.25), 0.0));
+                    let mut tb = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    );
+                    tb.set_clip_rect(inner);
+                    tb.spacing_mut().item_spacing.x = 8.0;
+                    if !b.diff_tex.is_empty() && inner.width() >= 110.0 {
+                        let btn_label = if inner.width() >= 220.0 {
+                            "Open diff .tex"
+                        } else {
+                            "Diff .tex"
+                        };
+                        if Button::new(btn_label)
+                            .size(Size::Sm)
+                            .with_icon(icons::FILE_TEXT)
+                            .show(&mut tb, p)
+                            .clicked()
+                        {
+                            action = Some(Action::OpenDiffTex(b.diff_tex.clone()));
+                        }
+                    }
+                    tb.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        icons::show(ui, icons::GIT_BRANCH, 14.0, p.accent);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&b.label)
+                                    .font(FontId::new(12.5, crate::theme::font::sans_500()))
+                                    .color(p.ink),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+                Rect::from_min_max(pos2(area.left(), bar.bottom()), area.max)
+            } else {
+                area
+            };
             // A PDF of the project: no SyncTeX.
-            if let Some(super::super::pdf::view::Event::OpenUrl(u)) = view.show(ui, p) {
-                url = Some(u);
+            let mut pdf_ui = ui.new_child(egui::UiBuilder::new().max_rect(pdf_area));
+            if let Some(super::super::pdf::view::Event::OpenUrl(u)) = view.show(&mut pdf_ui, p) {
+                action = Some(Action::OpenUrl(u));
             }
         }
         Viewer::Image {
             image,
             tex,
             size,
+            size_bytes,
+            uses,
+            uses_open,
             actual,
         } => {
             let tex = tex.get_or_insert_with(|| {
@@ -164,6 +331,7 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Stri
                 Stroke::new(1.0, p.border),
             );
             let name = path.rsplit('/').next().unwrap_or(path);
+            let size_text = (*size_bytes > 0).then(|| format_file_size(*size_bytes));
             if bar.width() >= 28.0 && bar.height() >= 20.0 {
                 let inner = bar.shrink2(vec2(12.0_f32.min(bar.width() * 0.25), 0.0));
                 let mut tb = ui.new_child(
@@ -173,33 +341,96 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Stri
                 );
                 tb.set_clip_rect(inner);
                 tb.spacing_mut().item_spacing.x = 6.0;
-                if crate::widgets::Button::new("100%")
-                    .size(crate::widgets::Size::Sm)
-                    .kind(if *actual {
-                        crate::widgets::Kind::Primary
-                    } else {
-                        crate::widgets::Kind::Ghost
-                    })
+                if Button::new("100%")
+                    .size(Size::Sm)
+                    .kind(if *actual { Kind::Primary } else { Kind::Ghost })
                     .show(&mut tb, p)
                     .clicked()
                 {
                     *actual = true;
                 }
-                if crate::widgets::Button::new("Fit")
-                    .size(crate::widgets::Size::Sm)
-                    .kind(if !*actual {
-                        crate::widgets::Kind::Primary
-                    } else {
-                        crate::widgets::Kind::Ghost
-                    })
+                if Button::new("Fit")
+                    .size(Size::Sm)
+                    .kind(if !*actual { Kind::Primary } else { Kind::Ghost })
                     .show(&mut tb, p)
                     .clicked()
                 {
                     *actual = false;
                 }
+                if bar.width() >= 340.0 {
+                    let insert_lbl = if bar.width() >= 440.0 {
+                        "Insert in editor"
+                    } else {
+                        "Insert"
+                    };
+                    if Button::new(insert_lbl)
+                        .size(Size::Sm)
+                        .with_icon(icons::PLUS)
+                        .show(&mut tb, p)
+                        .on_hover_text("Insert \\includegraphics into the active .tex file")
+                        .clicked()
+                    {
+                        action = Some(Action::InsertInEditor {
+                            path: path.to_owned(),
+                            snippet: includegraphics_snippet(path),
+                        });
+                    }
+                }
+                if bar.width() >= 480.0 {
+                    let was_open = *uses_open;
+                    let lbl = used_in_label(uses.len());
+                    let resp = Button::new(&lbl)
+                        .size(Size::Sm)
+                        .kind(Kind::Ghost)
+                        .enabled(!uses.is_empty())
+                        .on(*uses_open && !uses.is_empty())
+                        .show(&mut tb, p);
+                    let resp = if uses.is_empty() {
+                        resp.on_disabled_hover_text(
+                            "Not referenced by \\includegraphics in this project",
+                        )
+                    } else {
+                        resp.on_hover_text("Show where this image is included")
+                    };
+                    if resp.clicked() && !uses.is_empty() {
+                        *uses_open = !was_open;
+                    }
+                    if *uses_open && !uses.is_empty() {
+                        let labels: Vec<String> = uses
+                            .iter()
+                            .map(|u| format!("{}:{}", u.file, u.line))
+                            .collect();
+                        let items: Vec<MenuItem<'_>> = labels
+                            .iter()
+                            .map(|l| MenuItem::new(icons::FILE_TEXT, l))
+                            .collect();
+                        match widgets::drop_menu(
+                            ui.ctx(),
+                            p,
+                            egui::Id::unique(("image-uses-menu", path)),
+                            resp.rect,
+                            true,
+                            &items,
+                        ) {
+                            MenuResult::Clicked(idx) => {
+                                *uses_open = false;
+                                if let Some(u) = uses.get(idx) {
+                                    action = Some(Action::JumpToUse {
+                                        file: u.file.clone(),
+                                        line: u.line,
+                                    });
+                                }
+                            }
+                            MenuResult::Closed => *uses_open = false,
+                            MenuResult::Open => {}
+                        }
+                    }
+                } else {
+                    *uses_open = false;
+                }
                 tb.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    crate::icons::show(ui, crate::icons::IMAGE, 14.5, p.muted);
+                    icons::show(ui, icons::IMAGE, 14.5, p.muted);
                     if ui.available_width() > 140.0 {
                         ui.add(
                             egui::Label::new(
@@ -209,9 +440,13 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Stri
                             )
                             .truncate(),
                         );
+                        let meta = match &size_text {
+                            Some(sz) => format!("{} × {} px · {sz}", size[0], size[1]),
+                            None => format!("{} × {} px", size[0], size[1]),
+                        };
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!("{} × {} px", size[0], size[1]))
+                                egui::RichText::new(meta)
                                     .font(FontId::monospace(11.5))
                                     .color(p.muted),
                             )
@@ -307,12 +542,20 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Stri
             }
             // Quiet status pill at bottom-left, truncated to fit inside `canvas`.
             if canvas.width() >= 64.0 && canvas.height() >= 36.0 {
-                let text = format!(
-                    "{name} · {} × {} px · click to {}",
-                    size[0],
-                    size[1],
-                    if *actual { "fit" } else { "view at 100%" }
-                );
+                let text = match &size_text {
+                    Some(sz) => format!(
+                        "{name} · {} × {} px · {sz} · click to {}",
+                        size[0],
+                        size[1],
+                        if *actual { "fit" } else { "view at 100%" }
+                    ),
+                    None => format!(
+                        "{name} · {} × {} px · click to {}",
+                        size[0],
+                        size[1],
+                        if *actual { "fit" } else { "view at 100%" }
+                    ),
+                };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
                     FontId::proportional(12.0),
@@ -346,7 +589,7 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Option<Stri
             }
         }
     }
-    url
+    action
 }
 
 /// The 16 px checkerboard behind transparent images, adapted for light and dark themes.
@@ -498,11 +741,23 @@ mod tests {
                         Viewer::Image {
                             image: None,
                             tex: Some(tex),
-                            size: [0, 0],
+                            size: [1920, 1080],
+                            size_bytes: 1_468_006,
+                            uses: vec![
+                                ImageUse {
+                                    file: "main.tex".into(),
+                                    line: 42,
+                                },
+                                ImageUse {
+                                    file: "appendix.tex".into(),
+                                    line: 12,
+                                },
+                            ],
+                            uses_open: false,
                             actual: false,
                         }
                     });
-                    show(
+                    show_actions(
                         ui,
                         &crate::theme::LIGHT,
                         "figures/very_long_diagram_filename_for_overlap_check.png",
@@ -513,6 +768,156 @@ mod tests {
             );
             h.run_steps(2);
             crate::testing::assert_ui_geometry(&h, &format!("image viewer size={size:?}"));
+        }
+    }
+
+    #[test]
+    fn pdf_diff_banner_renders_cleanly_and_emits_open_diff_tex_action() {
+        use egui_kittest::kittest::Queryable;
+        for &size in crate::testing::VIEWPORT_MATRIX {
+            let mut h = crate::testing::cpu_harness_state(
+                size,
+                crate::theme::LIGHT,
+                |ui, v: &mut Option<Viewer>| {
+                    let viewer = v.get_or_insert_with(|| Viewer::Pdf {
+                        view: Box::new(PdfView::new(ui.ctx(), egui::Id::unique("diff-test-pdf"))),
+                        banner: Some(DiffBanner {
+                            label: "Changes since v1.0 (3f91a2c)".into(),
+                            diff_tex: ".lemmata/diff/diff.tex".into(),
+                        }),
+                    });
+                    show_actions(ui, &crate::theme::LIGHT, ".lemmata/diff/diff.pdf", viewer);
+                },
+                None,
+            );
+            h.run_steps(2);
+            crate::testing::assert_ui_geometry(&h, &format!("diff banner size={size:?}"));
+        }
+
+        // Clicking "Open diff .tex" emits Action::OpenDiffTex with the exact diff_tex path.
+        let mut h = crate::testing::cpu_harness_state(
+            [800.0, 500.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut (Option<Viewer>, Option<Action>)| {
+                let viewer = state.0.get_or_insert_with(|| Viewer::Pdf {
+                    view: Box::new(PdfView::new(ui.ctx(), egui::Id::unique("diff-click-pdf"))),
+                    banner: Some(DiffBanner {
+                        label: "Changes since v1.0".into(),
+                        diff_tex: ".lemmata/diff/diff.tex".into(),
+                    }),
+                });
+                if let Some(a) =
+                    show_actions(ui, &crate::theme::LIGHT, ".lemmata/diff/diff.pdf", viewer)
+                {
+                    state.1 = Some(a);
+                }
+            },
+            (None, None),
+        );
+        h.run_steps(2);
+        h.get_by_label("Open diff .tex").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().1,
+            Some(Action::OpenDiffTex(".lemmata/diff/diff.tex".into()))
+        );
+    }
+
+    #[test]
+    fn image_toolbar_emits_insert_and_used_in_jump_actions() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = crate::testing::cpu_harness_state(
+            [900.0, 560.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut (Option<Viewer>, Vec<Action>)| {
+                let viewer = state.0.get_or_insert_with(|| {
+                    let img = egui::ColorImage::filled([8, 8], Color32::RED);
+                    let tex =
+                        ui.ctx()
+                            .load_texture("test-img-act", img, egui::TextureOptions::LINEAR);
+                    Viewer::Image {
+                        image: None,
+                        tex: Some(tex),
+                        size: [640, 480],
+                        size_bytes: 12_288,
+                        uses: vec![
+                            ImageUse {
+                                file: "main.tex".into(),
+                                line: 27,
+                            },
+                            ImageUse {
+                                file: "sec/results.tex".into(),
+                                line: 9,
+                            },
+                        ],
+                        uses_open: false,
+                        actual: false,
+                    }
+                });
+                if let Some(a) = show_actions(ui, &crate::theme::LIGHT, r"figures\plot.png", viewer)
+                {
+                    state.1.push(a);
+                }
+            },
+            (None, Vec::new()),
+        );
+        h.run_steps(2);
+        h.get_by_label("Insert in editor").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().1.last(),
+            Some(&Action::InsertInEditor {
+                path: r"figures\plot.png".into(),
+                snippet: r"\includegraphics[width=0.8\linewidth]{figures/plot.png}".into(),
+            })
+        );
+
+        // Open "Used in 2 places" popover and click the second reference.
+        h.get_by_label("Used in 2 places").click();
+        h.run_steps(2);
+        h.get_by_label("sec/results.tex:9").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().1.last(),
+            Some(&Action::JumpToUse {
+                file: "sec/results.tex".into(),
+                line: 9,
+            })
+        );
+    }
+
+    #[test]
+    fn file_size_formatting_usage_labels_and_includegraphics_snippet() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KB");
+        assert_eq!(format_file_size(1_468_006), "1.4 MB");
+
+        assert_eq!(used_in_label(0), "Unused");
+        assert_eq!(used_in_label(1), "Used in 1 place");
+        assert_eq!(used_in_label(3), "Used in 3 places");
+
+        assert_eq!(
+            includegraphics_snippet(r".\figures\plot_100%.png"),
+            r"\includegraphics[width=0.8\linewidth]{figures/plot_100\%.png}"
+        );
+    }
+
+    #[test]
+    fn reload_pdf_bytes_preserves_diff_banner() {
+        let ctx = egui::Context::default();
+        let banner = DiffBanner {
+            label: "Changes since HEAD~1".into(),
+            diff_tex: ".lemmata/diff/diff.tex".into(),
+        };
+        let mut viewer = Viewer::Pdf {
+            view: Box::new(PdfView::new(&ctx, egui::Id::unique("reload-diff-test"))),
+            banner: Some(banner.clone()),
+        };
+        viewer.reload_pdf_bytes(b"%PDF-1.4\n%%EOF\n".to_vec());
+        match &viewer {
+            Viewer::Pdf { banner: got, .. } => assert_eq!(got.as_ref(), Some(&banner)),
+            _ => panic!("expected Viewer::Pdf"),
         }
     }
 }

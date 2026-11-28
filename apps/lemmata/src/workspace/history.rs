@@ -62,9 +62,34 @@ enum UnopenedOp {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistorySource {
+    #[default]
+    Snapshots,
+    Git,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffFailure {
+    pub message: String,
+    pub git_rev: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub label: String,
+}
+
 pub struct History {
     pub status: Option<HistoryStatus>,
     pub snapshots: Vec<Snapshot>,
+    /// Active source in the History review card (`Snapshots | Git`, `OV-3`).
+    pub source: HistorySource,
+    /// Recent Git commits loaded when `HistorySource::Git` is selected (`OV-3`).
+    pub git_commits: Vec<lemmata_git::Commit>,
+    pub git_loading: bool,
+    pub git_error: Option<String>,
+    /// Selected Git revision in the History review card (`OV-3`).
+    pub git_rev: String,
+    /// Last `latexdiff` error, offering 1-click safe-math and non-flattened retries (`OV-3`).
+    pub diff_error: Option<DiffFailure>,
     pub error: Option<String>,
     pub on: bool,
     /// True once `ensure_history` has finished initializing or probing the store.
@@ -109,6 +134,12 @@ impl Default for History {
         Self {
             status: None,
             snapshots: Vec::new(),
+            source: HistorySource::Snapshots,
+            git_commits: Vec::new(),
+            git_loading: false,
+            git_error: None,
+            git_rev: String::new(),
+            diff_error: None,
             error: None,
             on: true,
             ready: false,
@@ -534,6 +565,91 @@ impl Workspace {
                     );
                 });
         }
+        if let Some(fail) = self.history.diff_error.clone() {
+            let mut retry: Option<lemmata_history::DiffMode> = None;
+            let mut dismiss = false;
+            let busy_now = self.history.busy.is_some();
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.error.gamma_multiply(0.45)))
+                        .corner_radius(theme::R_MD)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Diff PDF failed")
+                                        .font(FontId::new(12.0, theme::font::sans_600()))
+                                        .color(p.error),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if Button::icon(icons::X, "Dismiss diff error")
+                                            .kind(Kind::Ghost)
+                                            .size(Size::Sm)
+                                            .icon_size(12.0)
+                                            .show_icon(ui, p)
+                                            .clicked()
+                                        {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&fail.message)
+                                        .size(11.5)
+                                        .color(p.error),
+                                )
+                                .wrap(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if Button::new("Retry (safe math)")
+                                    .size(Size::Sm)
+                                    .enabled(!busy_now)
+                                    .show(ui, p)
+                                    .on_hover_text(
+                                        "Runs latexdiff with --math-markup=0 --disable-citation-markup",
+                                    )
+                                    .clicked()
+                                {
+                                    retry = Some(lemmata_history::DiffMode::SafeMath);
+                                }
+                                if Button::new("Retry (non-flattened)")
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .enabled(!busy_now)
+                                    .show(ui, p)
+                                    .on_hover_text(
+                                        "Runs latexdiff on the main file without --flatten",
+                                    )
+                                    .clicked()
+                                {
+                                    retry = Some(lemmata_history::DiffMode::NoFlatten);
+                                }
+                            });
+                        });
+                });
+            if dismiss {
+                self.history.diff_error = None;
+            } else if let Some(mode) = retry {
+                self.retry_latexdiff(
+                    backend,
+                    settings,
+                    fail.git_rev,
+                    fail.snapshot_id,
+                    fail.label,
+                    mode,
+                );
+            }
+        }
         let intro = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(10, 8))
@@ -607,16 +723,7 @@ impl Workspace {
             }
             Some(HistoryStatus::NoGit { message }) => intro(ui, &mut |ui| muted(ui, &message)),
             Some(HistoryStatus::On) => {
-                if self.history.snapshots.is_empty() {
-                    intro(ui, &mut |ui| {
-                        muted(
-                            ui,
-                            "No snapshots yet. The first one is taken after your next save.",
-                        )
-                    });
-                } else if self.history_list(ui, p, backend, settings) {
-                    settings_changed = true;
-                }
+                settings_changed |= self.history_list(ui, p, backend, settings);
             }
         }
         settings_changed
@@ -650,8 +757,12 @@ impl Workspace {
             .find(|s| s.label.starts_with(REVIEWED))
             .cloned();
         let base = self.base_snapshot();
-        // Review card on quiet ground.
+        // Review card on quiet ground with Snapshots | Git mode toggle (`OV-3`).
         let mut act: Option<&str> = None;
+        let mut switched_to_git = false;
+        let mut reload_git = false;
+        let mut diff_git_now: Option<(String, String)> = None;
+        let mut diff_snap_now: Option<(String, String)> = None;
         egui::Frame::NONE
             .inner_margin(Margin {
                 left: 10,
@@ -669,101 +780,246 @@ impl Workspace {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.label(
-                            egui::RichText::new("Review changes since")
-                                .size(11.5)
-                                .color(p.muted),
-                        );
-                        let first = match &last_reviewed {
-                            Some(s) => {
-                                format!("my last review · {}", crate::when::medium_secs(s.time))
-                            }
-                            None => "Choose a snapshot…".into(),
+                        let sel_idx = match self.history.source {
+                            HistorySource::Snapshots => 0,
+                            HistorySource::Git => 1,
                         };
-                        let mut opts: Vec<(String, String)> = vec![(String::new(), first)];
-                        opts.extend(self.history.snapshots.iter().map(|s| {
-                            (
-                                s.id.clone(),
-                                format!("{} · {}", s.label, crate::when::medium_secs(s.time)),
-                            )
-                        }));
-                        let o: Vec<(&str, &str)> =
-                            opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-                        let sw = ui.available_width();
-                        ui.allocate_ui(vec2(sw, 28.0), |ui| {
-                            widgets::select(
-                                ui,
-                                p,
-                                "Review changes since",
-                                &mut self.history.since,
-                                &o,
-                            )
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            if Button::new(if busy == Some("review") {
-                                "Looking…"
+                        if let Some(clicked) = widgets::segmented(
+                            ui,
+                            p,
+                            &[
+                                (Some(icons::HISTORY), "Snapshots"),
+                                (Some(icons::GIT_BRANCH), "Git"),
+                            ],
+                            sel_idx,
+                            false,
+                        ) {
+                            let next = if clicked == 1 {
+                                HistorySource::Git
                             } else {
-                                "Review changes"
-                            })
-                            .size(Size::Sm)
-                            .enabled(base.is_some() && busy.is_none())
-                            .show(ui, p)
-                            .clicked()
-                            {
-                                act = Some("review");
+                                HistorySource::Snapshots
+                            };
+                            if self.history.source != next {
+                                self.history.source = next;
+                                if next == HistorySource::Git {
+                                    switched_to_git = true;
+                                }
                             }
-                            if Button::new(if busy == Some("pdf") {
-                                "Making PDF…"
-                            } else {
-                                "PDF of the changes"
-                            })
-                            .with_icon(icons::FILE_TEXT)
-                            .icon_size(13.0)
-                            .kind(Kind::Ghost)
-                            .size(Size::Sm)
-                            .enabled(base.is_some() && busy.is_none() && self.trusted)
-                            .show(ui, p)
-                            .on_hover_text(if !self.trusted {
-                                "Needs latexmk, which restricted projects don't run. Trust the project in its settings to use it."
-                            } else if base.is_none() {
-                                "Choose a snapshot first."
-                            } else {
-                                "Compiles the old and the new version with latexdiff into one PDF with the changes marked."
-                            })
-                            .clicked()
-                            {
-                                act = Some("pdf");
-                            }
-                            if let Some((id, path)) = self.history.pdf.clone()
-                                && base.as_ref().is_some_and(|b| b.id == id)
-                                && Button::new("Open PDF of the changes")
-                                    .kind(Kind::Primary)
-                                    .size(Size::Sm)
-                                    .show(ui, p)
-                                    .clicked()
-                            {
-                                self.spawn(backend, move |shell| {
-                                    Msg::Done(shell.open_project_file(path))
-                                });
-                            }
-                            if Button::new("Mark as reviewed")
-                                .with_icon(icons::CHECK)
+                        }
+                        if self.history.source == HistorySource::Snapshots {
+                            ui.label(
+                                egui::RichText::new("Review changes since")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            );
+                            let first = match &last_reviewed {
+                                Some(s) => {
+                                    format!(
+                                        "my last review · {}",
+                                        crate::when::medium_secs(s.time)
+                                    )
+                                }
+                                None => "Choose a snapshot…".into(),
+                            };
+                            let mut opts: Vec<(String, String)> = vec![(String::new(), first)];
+                            opts.extend(self.history.snapshots.iter().map(|s| {
+                                (
+                                    s.id.clone(),
+                                    format!("{} · {}", s.label, crate::when::medium_secs(s.time)),
+                                )
+                            }));
+                            let o: Vec<(&str, &str)> =
+                                opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                            let sw = ui.available_width();
+                            ui.allocate_ui(vec2(sw, 28.0), |ui| {
+                                widgets::select(
+                                    ui,
+                                    p,
+                                    "Review changes since",
+                                    &mut self.history.since,
+                                    &o,
+                                )
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if Button::new(if busy == Some("review") {
+                                    "Looking…"
+                                } else {
+                                    "Review changes"
+                                })
+                                .size(Size::Sm)
+                                .enabled(base.is_some() && busy.is_none())
+                                .show(ui, p)
+                                .clicked()
+                                {
+                                    act = Some("review");
+                                }
+                                if Button::new(if busy == Some("pdf") {
+                                    "Making PDF…"
+                                } else {
+                                    "Diff PDF from here"
+                                })
+                                .with_icon(icons::FILE_TEXT)
                                 .icon_size(13.0)
                                 .kind(Kind::Ghost)
                                 .size(Size::Sm)
-                                .enabled(busy.is_none() && !self.history.snapshots.is_empty())
+                                .enabled(base.is_some() && busy.is_none() && self.trusted)
                                 .show(ui, p)
-                                .on_hover_text(
-                                    "Takes a snapshot called Reviewed, where the next review starts.",
+                                .on_hover_text(if !self.trusted {
+                                    "Needs latexmk, which restricted projects don't run. Trust the project in its settings to use it."
+                                } else if base.is_none() {
+                                    "Choose a snapshot first."
+                                } else {
+                                    "Compiles the old and the new version with latexdiff into one PDF with the changes marked."
+                                })
+                                .clicked()
+                                {
+                                    act = Some("pdf");
+                                }
+                                if Button::new("Mark as reviewed")
+                                    .with_icon(icons::CHECK)
+                                    .icon_size(13.0)
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .enabled(busy.is_none() && !self.history.snapshots.is_empty())
+                                    .show(ui, p)
+                                    .on_hover_text(
+                                        "Takes a snapshot called Reviewed, where the next review starts.",
+                                    )
+                                    .clicked()
+                                {
+                                    act = Some("mark");
+                                }
+                            });
+                        } else if !self.trusted {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "Git history is off for restricted projects. Trust this project in Project settings to diff against Git commits.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.muted),
                                 )
+                                .wrap(),
+                            );
+                        } else if self.history.git_loading {
+                            ui.label(
+                                egui::RichText::new("Loading Git commits…")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                        } else if let Some(err) = self.history.git_error.clone() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).size(12.0).color(p.error),
+                                )
+                                .wrap(),
+                            );
+                            if Button::new("Retry")
+                                .size(Size::Sm)
+                                .kind(Kind::Ghost)
+                                .show(ui, p)
                                 .clicked()
                             {
-                                act = Some("mark");
+                                reload_git = true;
                             }
-                        });
+                        } else if self.history.git_commits.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("No Git commits in this project yet.")
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                                if Button::new("Refresh")
+                                    .size(Size::Sm)
+                                    .kind(Kind::Ghost)
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    reload_git = true;
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Diff against Git commit")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            );
+                            let opts: Vec<(String, String)> = self
+                                .history
+                                .git_commits
+                                .iter()
+                                .map(|c| (c.hash.clone(), format!("{} · {}", c.hash, c.subject)))
+                                .collect();
+                            let o: Vec<(&str, &str)> =
+                                opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                            let sw = ui.available_width();
+                            ui.allocate_ui(vec2(sw, 28.0), |ui| {
+                                widgets::select(
+                                    ui,
+                                    p,
+                                    "Diff against Git commit",
+                                    &mut self.history.git_rev,
+                                    &o,
+                                )
+                            });
+                            let selected_commit = self
+                                .history
+                                .git_commits
+                                .iter()
+                                .find(|c| c.hash == self.history.git_rev)
+                                .cloned();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if Button::new(if busy == Some("pdf") {
+                                    "Making PDF…"
+                                } else {
+                                    "Diff PDF from here"
+                                })
+                                .with_icon(icons::FILE_TEXT)
+                                .icon_size(13.0)
+                                .kind(Kind::Primary)
+                                .size(Size::Sm)
+                                .enabled(selected_commit.is_some() && busy.is_none() && self.trusted)
+                                .show(ui, p)
+                                .on_hover_text(
+                                    "Compiles a latexdiff PDF comparing this Git commit against your current files.",
+                                )
+                                .clicked()
+                                    && let Some(c) = selected_commit
+                                {
+                                    diff_git_now = Some((
+                                        c.hash.clone(),
+                                        format!("{} ({})", c.hash, c.subject),
+                                    ));
+                                }
+                                if Button::icon(icons::REFRESH_CW, "Refresh Git commits")
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .icon_size(13.0)
+                                    .enabled(busy.is_none())
+                                    .show_icon(ui, p)
+                                    .on_hover_text("Reload Git commits")
+                                    .clicked()
+                                {
+                                    reload_git = true;
+                                }
+                            });
+                        }
                     });
             });
+        if switched_to_git || reload_git {
+            self.load_history_git(backend);
+        }
+        if let Some((rev, label)) = diff_git_now {
+            self.run_latexdiff_git(
+                backend,
+                settings,
+                rev,
+                label,
+                lemmata_history::DiffMode::Default,
+            );
+        }
         match act {
             Some("review") => {
                 if settings.layout == "editor" {
@@ -772,9 +1028,131 @@ impl Workspace {
                 }
                 self.start_review(backend, settings);
             }
-            Some("pdf") => self.make_pdf(backend, settings),
+            Some("pdf") => {
+                if let Some(b) = base {
+                    let label = format!("{} · {}", b.label, crate::when::medium_secs(b.time));
+                    self.run_latexdiff_snapshot(
+                        backend,
+                        settings,
+                        b.id,
+                        label,
+                        lemmata_history::DiffMode::Default,
+                    );
+                }
+            }
             Some("mark") => self.mark_reviewed(backend, settings),
             _ => {}
+        }
+
+        if self.history.source == HistorySource::Git {
+            let commits = self.history.git_commits.clone();
+            let mut commit_diff: Option<(String, String)> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("history-git")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 2,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for c in &commits {
+                                let selected = self.history.git_rev == c.hash;
+                                egui::Frame::new()
+                                    .fill(if selected { p.rail_active } else { p.surface })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            p.accent.gamma_multiply(0.5)
+                                        } else {
+                                            p.card_hairline
+                                        },
+                                    ))
+                                    .corner_radius(theme::R_MD)
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&c.subject)
+                                                    .font(FontId::new(
+                                                        12.5,
+                                                        theme::font::sans_500(),
+                                                    ))
+                                                    .color(p.ink),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&c.subject);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {} · {}",
+                                                c.hash, c.author, c.date
+                                            ))
+                                            .font(FontId::monospace(11.0))
+                                            .color(p.muted),
+                                        );
+                                        if Button::new("Diff PDF from here")
+                                            .with_icon(icons::FILE_TEXT)
+                                            .icon_size(12.0)
+                                            .kind(Kind::Ghost)
+                                            .size(Size::Sm)
+                                            .enabled(busy.is_none() && self.trusted)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            self.history.git_rev = c.hash.clone();
+                                            commit_diff = Some((
+                                                c.hash.clone(),
+                                                format!("{} ({})", c.hash, c.subject),
+                                            ));
+                                        }
+                                    });
+                            }
+                        });
+                });
+            if let Some((rev, label)) = commit_diff {
+                self.run_latexdiff_git(
+                    backend,
+                    settings,
+                    rev,
+                    label,
+                    lemmata_history::DiffMode::Default,
+                );
+            }
+            return settings_changed;
+        }
+
+        if self.history.snapshots.is_empty() {
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.card_hairline))
+                        .corner_radius(theme::R_MD)
+                        .inner_margin(Margin::symmetric(12, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "No snapshots yet. The first one is taken after your next save.",
+                                    )
+                                    .size(12.5)
+                                    .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+            return settings_changed;
         }
 
         let snapshots = self.history.snapshots.clone();
@@ -978,6 +1356,24 @@ impl Workspace {
                                         {
                                             self.history.confirm_all = Some(s.id.clone());
                                         }
+                                        if Button::new("Diff PDF from here")
+                                            .with_icon(icons::FILE_TEXT)
+                                            .icon_size(13.0)
+                                            .kind(Kind::Ghost)
+                                            .size(Size::Sm)
+                                            .enabled(busy.is_none() && self.trusted)
+                                            .show(ui, p)
+                                            .clicked()
+                                        {
+                                            diff_snap_now = Some((
+                                                s.id.clone(),
+                                                format!(
+                                                    "{} · {}",
+                                                    s.label,
+                                                    crate::when::medium_secs(s.time)
+                                                ),
+                                            ));
+                                        }
                                     });
                                     ui.label(
                                         egui::RichText::new("Compare with")
@@ -1097,6 +1493,15 @@ impl Workspace {
                         }
                     });
             });
+        if let Some((id, label)) = diff_snap_now {
+            self.run_latexdiff_snapshot(
+                backend,
+                settings,
+                id,
+                label,
+                lemmata_history::DiffMode::Default,
+            );
+        }
         if let Some((id, path)) = show_diff {
             if settings.layout == "editor" {
                 settings.layout = "split".into();
@@ -1393,28 +1798,215 @@ impl Workspace {
             );
         });
     }
-    fn make_pdf(&mut self, backend: &Backend, settings: &crate::store::Settings) {
-        let Some(base) = self.base_snapshot() else {
+    fn load_history_git(&mut self, backend: &Backend) {
+        if !self.trusted {
+            self.history.git_commits.clear();
+            self.history.git_loading = false;
+            self.history.git_error = None;
             return;
-        };
+        }
+        self.history.git_loading = true;
+        self.history.git_error = None;
+        Self::job_async(
+            backend,
+            |s| async move { s.git_log().await },
+            |ws, _, r| {
+                ws.history.git_loading = false;
+                match r {
+                    Ok(commits) => {
+                        if ws.history.git_rev.is_empty()
+                            || !commits.iter().any(|c| c.hash == ws.history.git_rev)
+                        {
+                            ws.history.git_rev =
+                                commits.first().map(|c| c.hash.clone()).unwrap_or_default();
+                        }
+                        ws.history.git_commits = commits;
+                    }
+                    Err(e) => {
+                        ws.history.git_commits.clear();
+                        ws.history.git_error = Some(e);
+                    }
+                }
+            },
+        );
+    }
+
+    fn run_latexdiff_snapshot(
+        &mut self,
+        backend: &Backend,
+        settings: &crate::store::Settings,
+        id: String,
+        label: String,
+        mode: lemmata_history::DiffMode,
+    ) {
+        self.after_saving(backend, settings, move |ws, b| {
+            ws.run_latexdiff_snapshot_now(b, id, label, mode);
+        });
+    }
+
+    fn run_latexdiff_snapshot_now(
+        &mut self,
+        backend: &Backend,
+        id: String,
+        label: String,
+        mode: lemmata_history::DiffMode,
+    ) {
         self.history.error = None;
+        self.history.diff_error = None;
         self.history.busy = Some("pdf");
-        let id = base.id.clone();
-        self.after_saving(backend, settings, move |_, b| {
+        let id_job = id.clone();
+        Self::job(
+            backend,
+            move |sh| sh.latexdiff_snapshot(id_job, mode),
+            move |ws, b, r| {
+                ws.history.busy = None;
+                match r {
+                    Ok(res) => {
+                        ws.history.diff_error = None;
+                        ws.history.pdf = Some((id, res.pdf_rel.clone()));
+                        ws.open_diff_viewer(
+                            b,
+                            &res.pdf_rel,
+                            super::viewer::DiffBanner {
+                                label,
+                                diff_tex: res.tex_rel,
+                            },
+                        );
+                        if !res.lfs_warnings.is_empty() {
+                            ws.notice(
+                                format!(
+                                    "Git LFS pointer files were skipped in the diff ({}): {}",
+                                    res.lfs_warnings.len(),
+                                    res.lfs_warnings.join(", ")
+                                ),
+                                Tone::Info,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        ws.history.diff_error = Some(DiffFailure {
+                            message: e.clone(),
+                            git_rev: None,
+                            snapshot_id: Some(id.clone()),
+                            label: label.clone(),
+                        });
+                        if ws.side_panel != super::panels::SidePanel::History {
+                            ws.push_notice(
+                                super::Notice::new(format!("Diff PDF failed: {e}"), Tone::Error)
+                                    .action(super::NoticeAction::RetryDiff {
+                                        git_rev: None,
+                                        snapshot_id: Some(id.clone()),
+                                        label: label.clone(),
+                                        mode: lemmata_history::DiffMode::SafeMath,
+                                    })
+                                    .also(super::NoticeAction::RetryDiff {
+                                        git_rev: None,
+                                        snapshot_id: Some(id),
+                                        label,
+                                        mode: lemmata_history::DiffMode::NoFlatten,
+                                    }),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Runs `latexdiff` against Git revision `rev` and opens the resulting diff PDF tab (`OV-3`).
+    pub(super) fn run_latexdiff_git(
+        &mut self,
+        backend: &Backend,
+        settings: &crate::store::Settings,
+        rev: String,
+        label: String,
+        mode: lemmata_history::DiffMode,
+    ) {
+        let from_git_panel = self.side_panel == super::panels::SidePanel::Git;
+        self.history.error = None;
+        self.history.diff_error = None;
+        self.history.busy = Some("pdf");
+        self.after_saving(backend, settings, move |_ws, b| {
+            let rev_job = rev.clone();
             Self::job(
                 b,
-                move |sh| sh.history_latexdiff(id.clone()).map(|p| (id, p)),
-                |ws, _, r| {
+                move |sh| sh.latexdiff_git(rev_job, mode),
+                move |ws, b, r| {
                     ws.history.busy = None;
                     match r {
-                        Ok((id, p)) => {
-                            ws.history.pdf = Some((id, p.to_string_lossy().into_owned()))
+                        Ok(res) => {
+                            ws.history.diff_error = None;
+                            ws.open_diff_viewer(
+                                b,
+                                &res.pdf_rel,
+                                super::viewer::DiffBanner {
+                                    label,
+                                    diff_tex: res.tex_rel,
+                                },
+                            );
+                            if !res.lfs_warnings.is_empty() {
+                                ws.notice(
+                                    format!(
+                                        "Git LFS pointer files were skipped in the diff ({}): {}",
+                                        res.lfs_warnings.len(),
+                                        res.lfs_warnings.join(", ")
+                                    ),
+                                    Tone::Info,
+                                );
+                            }
                         }
-                        Err(e) => ws.history.error = Some(e),
+                        Err(e) => {
+                            ws.history.diff_error = Some(DiffFailure {
+                                message: e.clone(),
+                                git_rev: Some(rev.clone()),
+                                snapshot_id: None,
+                                label: label.clone(),
+                            });
+                            if from_git_panel || ws.side_panel != super::panels::SidePanel::History
+                            {
+                                ws.push_notice(
+                                    super::Notice::new(
+                                        format!("Diff PDF failed: {e}"),
+                                        Tone::Error,
+                                    )
+                                    .action(super::NoticeAction::RetryDiff {
+                                        git_rev: Some(rev.clone()),
+                                        snapshot_id: None,
+                                        label: label.clone(),
+                                        mode: lemmata_history::DiffMode::SafeMath,
+                                    })
+                                    .also(
+                                        super::NoticeAction::RetryDiff {
+                                            git_rev: Some(rev),
+                                            snapshot_id: None,
+                                            label,
+                                            mode: lemmata_history::DiffMode::NoFlatten,
+                                        },
+                                    ),
+                                );
+                            }
+                        }
                     }
                 },
             );
         });
+    }
+
+    /// Retries a failed `latexdiff` run using a fallback `DiffMode` (`SafeMath` / `NoFlatten`, `OV-3`).
+    pub(super) fn retry_latexdiff(
+        &mut self,
+        backend: &Backend,
+        settings: &crate::store::Settings,
+        git_rev: Option<String>,
+        snapshot_id: Option<String>,
+        label: String,
+        mode: lemmata_history::DiffMode,
+    ) {
+        if let Some(rev) = git_rev {
+            self.run_latexdiff_git(backend, settings, rev, label, mode);
+        } else if let Some(id) = snapshot_id {
+            self.run_latexdiff_snapshot(backend, settings, id, label, mode);
+        }
     }
 
     fn mark_reviewed(&mut self, backend: &Backend, settings: &crate::store::Settings) {
@@ -2245,5 +2837,85 @@ mod tests {
         assert_eq!(ws.editors["chap.tex"].doc.text(), "restored");
         assert!(ws.editors.get_mut("chap.tex").unwrap().doc.undo());
         assert_eq!(ws.editors["chap.tex"].doc.text(), "original");
+    }
+
+    #[test]
+    fn ov3_history_source_toggle_and_diff_error_retry_controls() {
+        use egui_kittest::kittest::Queryable;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx, &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.history.ready = true;
+        ws.history.on = true;
+        ws.history.status = Some(HistoryStatus::On);
+        ws.history.snapshots = vec![Snapshot {
+            id: "snap1".into(),
+            label: "Initial draft".into(),
+            time: 1_700_000_000,
+            changes: vec![],
+        }];
+        ws.history.git_commits = vec![lemmata_git::Commit {
+            hash: "deadbee".into(),
+            subject: "Add intro".into(),
+            author: "Ada".into(),
+            date: "1 day ago".into(),
+        }];
+        ws.history.diff_error = Some(DiffFailure {
+            message: "latexdiff failed on complex math".into(),
+            git_rev: Some("deadbee".into()),
+            snapshot_id: None,
+            label: "deadbee — Add intro".into(),
+        });
+
+        let p = theme::LIGHT;
+        let mut h =
+            crate::testing::cpu_harness_state(
+                [340.0, 680.0],
+                p,
+                move |ui,
+                      (ws, backend, settings): &mut (
+                    Workspace,
+                    Backend,
+                    crate::store::Settings,
+                )| {
+                    ws.history_panel(ui, &p, backend, settings);
+                },
+                (ws, backend, crate::store::Settings::default()),
+            );
+        h.run_steps(3);
+
+        // Diff error card exposes both 1-click fallback retry buttons.
+        assert!(h.query_by_label("Retry (safe math)").is_some());
+        assert!(h.query_by_label("Retry (non-flattened)").is_some());
+        assert!(h.query_by_label("Diff PDF from here").is_some());
+
+        // Switching the segmented toggle to Git shows Git commits and switches `history.source`.
+        h.get_by_label("Git").click();
+        h.run_steps(3);
+        assert_eq!(h.state().0.history.source, HistorySource::Git);
+        assert!(h.query_by_label("Diff PDF from here").is_some());
+
+        // Clicking "Retry (safe math)" kicks off the fallback latexdiff run (clears diff_error & sets busy).
+        h.get_by_label("Retry (safe math)").click();
+        h.run_steps(2);
+        assert!(h.state().0.history.diff_error.is_none());
     }
 }

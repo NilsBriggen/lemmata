@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +18,14 @@ const LOCAL: Duration = Duration::from_secs(120);
 /// A first push of a thesis with big figures on a slow uplink needs minutes.
 const NETWORK: Duration = Duration::from_secs(600);
 const CLONE: Duration = Duration::from_secs(600);
+/// Per-file extraction limit when streaming blobs out of a Git tree (`OV-3`, `BUG-138`).
+const MAX_EXTRACT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Total extraction limit across all files in a Git tree (`OV-3`, `BUG-138`).
+const MAX_EXTRACT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// First line of a Git LFS pointer file.
+const LFS_POINTER_HEADER: &str = "version https://git-lfs.github.com/spec/v1";
+/// Git LFS pointer files are small key-value text stubs well under 1 KiB.
+const LFS_POINTER_MAX_BYTES: u64 = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -87,6 +95,34 @@ pub struct Commit {
     pub author: String,
     /// "3 days ago".
     pub date: String,
+}
+
+/// Result of extracting a Git tree into a destination folder (`extract_tree`).
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ExtractedTree {
+    /// Number of regular files written to `dest`.
+    pub files: usize,
+    /// Repository-relative paths whose extracted blobs are Git LFS pointer stubs.
+    pub lfs_pointers: Vec<String>,
+}
+
+/// Caller-supplied environment variables for non-interactive Git authentication
+/// (for example `GIT_ASKPASS`, `LEMMATA_ASKPASS_MODE`, and IPC endpoint/nonce vars).
+///
+/// `GIT_TERMINAL_PROMPT=0` is always enforced by `lemmata-git` and cannot be overridden.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitAuthEnv {
+    pub envs: Vec<(String, String)>,
+}
+
+impl GitAuthEnv {
+    pub fn new(envs: Vec<(String, String)>) -> Self {
+        Self { envs }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.envs.is_empty()
+    }
 }
 
 /// Turns `git status --porcelain=v2 --branch -z` output into a [`Status`].
@@ -208,13 +244,37 @@ fn exec<S: AsRef<OsStr>>(
     args: &[S],
     timeout: Duration,
 ) -> Result<Out> {
+    exec_with_env(git, dir, args, timeout, None)
+}
+
+/// Runs git with optional caller-supplied auth environment variables, never prompting on a
+/// terminal, killed after `timeout`.
+fn exec_with_env<S: AsRef<OsStr>>(
+    git: &Path,
+    dir: Option<&Path>,
+    args: &[S],
+    timeout: Duration,
+    auth: Option<&GitAuthEnv>,
+) -> Result<Out> {
+    exec_with_opts(git, dir, args, timeout, auth, true)
+}
+
+/// Runs git with configurable `GIT_LITERAL_PATHSPECS` handling (disabled for `git stash push
+/// --include-untracked`, which breaks under Git 2.56 when `GIT_LITERAL_PATHSPECS=1` is set).
+fn exec_with_opts<S: AsRef<OsStr>>(
+    git: &Path,
+    dir: Option<&Path>,
+    args: &[S],
+    timeout: Duration,
+    auth: Option<&GitAuthEnv>,
+    literal_pathspecs: bool,
+) -> Result<Out> {
     let mut c = Command::new(git);
     if let Some(d) = dir {
         c.arg("-C").arg(d);
     }
     c.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LITERAL_PATHSPECS", "1")
         // English messages, so the error handling below can recognise them. LC_ALL, because a
         // user's own LC_ALL would win over LC_MESSAGES.
         .env("LC_ALL", "C")
@@ -246,6 +306,26 @@ fn exec<S: AsRef<OsStr>>(
         }
     }
     no_window(&mut c);
+    if literal_pathspecs {
+        c.env("GIT_LITERAL_PATHSPECS", "1");
+    } else {
+        c.env_remove("GIT_LITERAL_PATHSPECS");
+    }
+    // Apply caller auth env vars after `no_window` (`lemmata_env::host`) so askpass vars are
+    // never stripped, while always re-asserting `GIT_TERMINAL_PROMPT=0`.
+    if let Some(auth) = auth {
+        for (k, v) in &auth.envs {
+            if k.is_empty()
+                || k.contains(['=', '\0'])
+                || v.contains('\0')
+                || k.eq_ignore_ascii_case("GIT_TERMINAL_PROMPT")
+            {
+                continue;
+            }
+            c.env(k, v);
+        }
+    }
+    c.env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = c.spawn()?;
@@ -537,7 +617,17 @@ impl Repo {
 
     /// Runs a user-initiated git command with the repository's own config (as in a terminal).
     fn run_user(&self, args: &[&str], timeout: Duration) -> Result<Out> {
-        exec(&self.git, Some(&self.top), args, timeout)
+        self.run_user_with_env(args, timeout, None)
+    }
+
+    /// Runs a user-initiated git command with optional auth environment variables.
+    fn run_user_with_env(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        auth: Option<&GitAuthEnv>,
+    ) -> Result<Out> {
+        exec_with_env(&self.git, Some(&self.top), args, timeout, auth)
     }
 
     /// Guarded stdout on success; git's trimmed message otherwise.
@@ -636,6 +726,109 @@ pub fn overview(root: &Path) -> Overview {
     }
 }
 
+fn is_lemmata_dir_ignore(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        ".lemmata" | ".lemmata/" | "/.lemmata" | "/.lemmata/"
+    )
+}
+
+fn is_lemmata_star_ignore(trimmed: &str) -> bool {
+    matches!(trimmed, ".lemmata/*" | "/.lemmata/*")
+}
+
+fn is_comments_unignore(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "!.lemmata/comments/"
+            | "!.lemmata/comments"
+            | "!/.lemmata/comments/"
+            | "!/.lemmata/comments"
+    )
+}
+
+/// Rewrites any `.lemmata/` ignore rule into `.lemmata/*` and ensures `!.lemmata/comments/`
+/// appears after it. Returns `Some(updated)` only when the content actually changes.
+fn rewrite_comments_unignored(content: &str, add_if_absent: bool) -> Option<String> {
+    let eol = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let mut changed = false;
+    for line in &mut lines {
+        if is_lemmata_dir_ignore(line.trim()) {
+            *line = ".lemmata/*".to_string();
+            changed = true;
+        }
+    }
+    let last_ignore = lines.iter().rposition(|l| is_lemmata_star_ignore(l.trim()));
+    let last_unignore = lines.iter().rposition(|l| is_comments_unignore(l.trim()));
+    match last_ignore {
+        Some(ign_idx) => {
+            if last_unignore.is_none_or(|unign_idx| unign_idx < ign_idx) {
+                lines.push("!.lemmata/comments/".to_string());
+                changed = true;
+            }
+        }
+        None => {
+            if add_if_absent && last_unignore.is_none() {
+                lines.push(".lemmata/*".to_string());
+                lines.push("!.lemmata/comments/".to_string());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Some(out)
+}
+
+/// Ensures `.lemmata/comments/` is not ignored by Git (`OV-10`).
+///
+/// Rewrites any `.lemmata/` directory ignore rule in `.gitignore` to `.lemmata/*` before adding
+/// `!.lemmata/comments/` (since Git cannot re-include files beneath an excluded directory), and
+/// updates `.git/info/exclude` as well if it contains a `.lemmata/` ignore rule.
+///
+/// Writes atomically via `lemmata_env::fs::write_atomic`. Returns `Ok(true)` if any ignore file
+/// was created or modified, or `Ok(false)` when already configured.
+pub fn ensure_comments_unignored(root: &Path) -> Result<bool> {
+    let ignore = root.join(".gitignore");
+    let existing = if ignore.exists() {
+        lemmata_env::fs::read_to_string(&ignore)?
+    } else {
+        String::new()
+    };
+    let mut changed = false;
+    if let Some(updated) = rewrite_comments_unignored(&existing, true) {
+        lemmata_env::fs::write_atomic(&ignore, updated.as_bytes())?;
+        changed = true;
+    }
+    // If `.git/info/exclude` also ignores `.lemmata/`, Git skips `.lemmata/` before checking
+    // `.gitignore` negations, so rewrite it there too when present.
+    let exclude = Repo::open(root)
+        .ok()
+        .map(|r| r.git_dir.join("info/exclude"))
+        .or_else(|| {
+            let p = root.join(".git/info/exclude");
+            p.is_file().then_some(p)
+        });
+    if let Some(exclude_path) = exclude
+        && exclude_path.is_file()
+    {
+        let excl_text = lemmata_env::fs::read_to_string(&exclude_path)?;
+        if let Some(updated_excl) = rewrite_comments_unignored(&excl_text, false) {
+            lemmata_env::fs::write_atomic(&exclude_path, updated_excl.as_bytes())?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// `git init` and a first commit of everything (with a small .gitignore for
 /// Lemmata's own folder when the project has none).
 pub fn init(root: &Path) -> Result<()> {
@@ -648,17 +841,16 @@ pub fn init(root: &Path) -> Result<()> {
     run(&["init"])?;
     let ignore = root.join(".gitignore");
     if !ignore.exists() {
-        std::fs::write(&ignore, ".lemmata/\n")?;
+        lemmata_env::fs::write_atomic(&ignore, b".lemmata/*\n!.lemmata/comments/\n")?;
     } else {
-        // The user's own .gitignore stays as it is; the build output and snapshots still stay out.
+        // The user's own .gitignore stays as it is; the build output and snapshots still stay out,
+        // while `.lemmata/comments/` stays shareable when co-authors opt in.
         let exclude = root.join(".git/info/exclude");
-        let mut text = lemmata_env::fs::read_to_string(&exclude).unwrap_or_default();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let text = lemmata_env::fs::read_to_string(&exclude).unwrap_or_default();
+        if let Some(updated) = rewrite_comments_unignored(&text, true) {
+            std::fs::create_dir_all(root.join(".git/info"))?;
+            lemmata_env::fs::write_atomic(&exclude, updated.as_bytes())?;
         }
-        text.push_str(".lemmata/\n");
-        std::fs::create_dir_all(root.join(".git/info"))?;
-        std::fs::write(&exclude, text)?;
     }
     run(&["add", "-A"])?;
     run(&["commit", "-m", "Initial commit", "--allow-empty"])
@@ -704,14 +896,22 @@ pub fn commit(root: &Path, message: &str) -> Result<()> {
     }
 }
 
-pub fn fetch(root: &Path) -> Result<String> {
+fn fetch_inner(root: &Path, auth: Option<&GitAuthEnv>) -> Result<String> {
     let r = Repo::open(root)?;
-    let o = r.run_user(&["fetch"], NETWORK)?;
+    let o = r.run_user_with_env(&["fetch"], NETWORK, auth)?;
     if o.ok {
         Ok("Fetched.".into())
     } else {
         Err(net_error(&o.stderr))
     }
+}
+
+pub fn fetch(root: &Path) -> Result<String> {
+    fetch_inner(root, None)
+}
+
+pub fn fetch_with_auth(root: &Path, auth: &GitAuthEnv) -> Result<String> {
+    fetch_inner(root, Some(auth))
 }
 
 /// How `pull_mode` reconciles diverged history.
@@ -726,14 +926,14 @@ pub fn pull(root: &Path) -> Result<String> {
     pull_mode(root, PullMode::FfOnly)
 }
 
-pub fn pull_mode(root: &Path, mode: PullMode) -> Result<String> {
+fn pull_mode_inner(root: &Path, mode: PullMode, auth: Option<&GitAuthEnv>) -> Result<String> {
     let r = Repo::open(root)?;
     let flag = match mode {
         PullMode::FfOnly => "--ff-only",
         PullMode::Merge => "--no-rebase",
         PullMode::Rebase => "--rebase",
     };
-    let o = r.run_user(&["pull", flag], NETWORK)?;
+    let o = r.run_user_with_env(&["pull", flag], NETWORK, auth)?;
     if o.ok {
         return Ok(tidy(&o.stdout));
     }
@@ -755,8 +955,25 @@ pub fn pull_mode(root: &Path, mode: PullMode) -> Result<String> {
             "This branch isn't linked to a remote branch yet. Push it first; that sets the link up.",
         )
     } else {
-        Err(net_error(e))
+        let detail = if e.trim().is_empty() { &o.stdout } else { e };
+        Err(net_error(detail))
     }
+}
+
+pub fn pull_mode(root: &Path, mode: PullMode) -> Result<String> {
+    pull_mode_inner(root, mode, None)
+}
+
+pub fn pull_mode_with_auth(root: &Path, mode: PullMode, auth: &GitAuthEnv) -> Result<String> {
+    pull_mode_inner(root, mode, Some(auth))
+}
+
+pub fn pull_ff_only_with_auth(root: &Path, auth: &GitAuthEnv) -> Result<String> {
+    pull_mode_inner(root, PullMode::FfOnly, Some(auth))
+}
+
+pub fn pull_rebase_with_auth(root: &Path, auth: &GitAuthEnv) -> Result<String> {
+    pull_mode_inner(root, PullMode::Rebase, Some(auth))
 }
 
 /// Aborts an in-progress merge or rebase, putting the working tree back cleanly.
@@ -773,6 +990,26 @@ pub fn abort(root: &Path) -> Result<String> {
         }
         _ => msg("No merge or rebase is in progress."),
     }
+}
+
+/// Aborts an in-progress rebase, returning an error if no rebase is active.
+pub fn rebase_abort(root: &Path) -> Result<String> {
+    let r = Repo::open(root)?;
+    if r.in_progress() != Some("rebase") {
+        return msg("No rebase is in progress.");
+    }
+    r.ok_user(&["rebase", "--abort"])?;
+    Ok("Rebase aborted.".into())
+}
+
+/// Aborts an in-progress merge, returning an error if no merge is active.
+pub fn merge_abort(root: &Path) -> Result<String> {
+    let r = Repo::open(root)?;
+    if r.in_progress() != Some("merge") {
+        return msg("No merge is in progress.");
+    }
+    r.ok_user(&["merge", "--abort"])?;
+    Ok("Merge aborted.".into())
 }
 
 /// Remote-tracking branches (`origin/feature`, excluding `HEAD` pointers).
@@ -833,10 +1070,8 @@ pub fn delete_branch(root: &Path, name: &str) -> Result<()> {
     r.ok_user(&["branch", "-d", "--", name]).map(|_| ())
 }
 
-/// Adds a named remote (e.g. `origin`).
-pub fn add_remote(root: &Path, name: &str, url: &str) -> Result<()> {
-    let r = Repo::open(root)?;
-    let (name, url) = (name.trim(), url.trim());
+fn validate_remote_name(name: &str) -> Result<&str> {
+    let name = name.trim();
     if name.is_empty()
         || name.starts_with('-')
         || !name
@@ -845,10 +1080,50 @@ pub fn add_remote(root: &Path, name: &str, url: &str) -> Result<()> {
     {
         return msg("Remote name can only contain letters, digits, -, _ and .");
     }
-    if url.is_empty() || url.starts_with('-') || url.contains("::") {
+    Ok(name)
+}
+
+fn validate_remote_url(url: &str) -> Result<&str> {
+    let url = url.trim();
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.contains("::")
+        || url.chars().any(char::is_control)
+    {
         return msg("Enter a valid remote URL.");
     }
+    Ok(url)
+}
+
+/// Adds a named remote (e.g. `origin`).
+pub fn add_remote(root: &Path, name: &str, url: &str) -> Result<()> {
+    let r = Repo::open(root)?;
+    let name = validate_remote_name(name)?;
+    let url = validate_remote_url(url)?;
     r.ok_user(&["remote", "add", "--", name, url]).map(|_| ())
+}
+
+/// Updates the URL of an existing named remote (e.g. `origin`).
+pub fn set_remote_url(root: &Path, name: &str, url: &str) -> Result<()> {
+    let r = Repo::open(root)?;
+    let name = validate_remote_name(name)?;
+    let url = validate_remote_url(url)?;
+    r.ok_user(&["remote", "set-url", "--", name, url])
+        .map(|_| ())
+}
+
+/// Returns the configured URL for remote `name`, or `Ok(None)` if that remote doesn't exist.
+pub fn remote_url(root: &Path, name: &str) -> Result<Option<String>> {
+    let r = Repo::open(root)?;
+    let name = validate_remote_name(name)?;
+    let o = r.run_guarded(&["remote", "get-url", "--", name], LOCAL)?;
+    if o.ok {
+        Ok(Some(o.stdout.trim().to_string()))
+    } else if o.stderr.contains("No such remote") {
+        Ok(None)
+    } else {
+        msg(tidy(&o.stderr))
+    }
 }
 
 /// Lists saved stashes (`stash@{0}: ...`).
@@ -865,8 +1140,14 @@ pub fn stash_push(root: &Path, message: &str) -> Result<String> {
     } else {
         vec!["stash", "push", "--include-untracked", "-m", message.trim()]
     };
-    let out = r.ok_user(&args)?;
-    Ok(tidy(&out))
+    // Avoid `GIT_LITERAL_PATHSPECS=1` here: Git 2.56 breaks `stash push --include-untracked`
+    // when literal pathspecs are forced globally, leaving untracked files on disk.
+    let o = exec_with_opts(&r.git, Some(&r.top), &args, LOCAL, None, false)?;
+    if o.ok {
+        Ok(tidy(&o.stdout))
+    } else {
+        msg(tidy(&o.stderr))
+    }
 }
 
 /// Reapplies and removes the most recent stash entry.
@@ -893,8 +1174,7 @@ pub fn diff(root: &Path, path: Option<&str>, staged: bool) -> Result<String> {
     r.ok_guarded(&args)
 }
 
-/// The first push of a branch sets its upstream (`-u`).
-pub fn push(root: &Path) -> Result<String> {
+fn push_inner(root: &Path, auth: Option<&GitAuthEnv>) -> Result<String> {
     let r = Repo::open(root)?;
     let s = r.status()?;
     let Some(branch) = s.branch else {
@@ -906,7 +1186,7 @@ pub fn push(root: &Path) -> Result<String> {
         ));
     }
     let o = if s.upstream.is_some() {
-        r.run_user(&["push"], NETWORK)?
+        r.run_user_with_env(&["push"], NETWORK, auth)?
     } else {
         let remotes = r.ok_guarded(&["remote"])?;
         let mut names = remotes.lines();
@@ -926,7 +1206,7 @@ pub fn push(root: &Path) -> Result<String> {
             ));
         }
         let refspec = format!("refs/heads/{branch}");
-        r.run_user(&["push", "-u", remote, "--", &refspec], NETWORK)?
+        r.run_user_with_env(&["push", "-u", remote, "--", &refspec], NETWORK, auth)?
     };
     if o.ok {
         Ok("Pushed.".into())
@@ -935,6 +1215,16 @@ pub fn push(root: &Path) -> Result<String> {
     } else {
         Err(net_error(&o.stderr))
     }
+}
+
+/// The first push of a branch sets its upstream (`-u`).
+pub fn push(root: &Path) -> Result<String> {
+    push_inner(root, None)
+}
+
+/// Like [`push`], passing caller-supplied auth environment variables (such as `GIT_ASKPASS`).
+pub fn push_with_auth(root: &Path, auth: &GitAuthEnv) -> Result<String> {
+    push_inner(root, Some(auth))
 }
 
 pub fn branches(root: &Path) -> Result<Vec<String>> {
@@ -1022,8 +1312,344 @@ pub fn repo_name(url: &str) -> String {
     }
 }
 
-/// Clones `url` into `parent/name` (the name comes from the URL when empty) and returns that folder.
-pub fn clone(url: &str, parent: &Path, name: &str) -> Result<PathBuf> {
+fn is_overleaf_project_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Normalizes an Overleaf browser or Git bridge URL into `https://git.overleaf.com/<24-hex-id>` (`OV-5`).
+///
+/// Accepts:
+/// - `https://www.overleaf.com/project/<24-hex>` (also `http://`, without `www.`, or without scheme)
+/// - `https://git.overleaf.com/<24-hex>` (also `http://`, without scheme, or with `.git` suffix)
+///
+/// Rejects URLs containing embedded `@` credentials, non-Overleaf hosts, or malformed project IDs.
+pub fn normalize_overleaf_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("::")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return msg(
+            "Enter an Overleaf project URL, such as https://www.overleaf.com/project/<id>.",
+        );
+    }
+    if trimmed.contains('@') {
+        return msg(
+            "Do not embed credentials or tokens in the Overleaf URL. Lemmata stores your Overleaf token securely.",
+        );
+    }
+    let rest = if let Some((scheme, after)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return msg("Overleaf URLs must use https:// (or omit the scheme).");
+        }
+        after
+    } else {
+        if trimmed
+            .split_once('/')
+            .is_some_and(|(host, _)| host.contains(':'))
+            || (!trimmed.contains('/') && trimmed.contains(':'))
+        {
+            return msg("Enter an Overleaf project URL without a custom scheme or port.");
+        }
+        trimmed
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return msg("Overleaf URL must include a 24-character project ID.");
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let path_clean = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let id = match host_lower.as_str() {
+        "overleaf.com" | "www.overleaf.com" => {
+            let Some(id) = path_clean.strip_prefix("project/") else {
+                return msg(
+                    "Overleaf project URLs must have the form https://www.overleaf.com/project/<24-hex-id>.",
+                );
+            };
+            id
+        }
+        "git.overleaf.com" => path_clean.strip_suffix(".git").unwrap_or(path_clean),
+        _ => {
+            return msg(
+                "Not an Overleaf URL. Expected overleaf.com/project/<id> or git.overleaf.com/<id>.",
+            );
+        }
+    };
+    if !is_overleaf_project_id(id) {
+        return msg("Overleaf project ID must be exactly 24 hexadecimal characters.");
+    }
+    Ok(format!("https://git.overleaf.com/{id}"))
+}
+
+fn valid_tree_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !rev.contains("..")
+        && !rev.contains(':')
+}
+
+fn is_lfs_pointer(size: u64, prefix: &[u8]) -> bool {
+    if size > LFS_POINTER_MAX_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    text.lines().next() == Some(LFS_POINTER_HEADER)
+}
+
+fn reset_dir(dest: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = dest.symlink_metadata() {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            std::fs::remove_file(dest)?;
+        } else {
+            std::fs::remove_dir_all(dest)?;
+        }
+    }
+    std::fs::create_dir_all(dest)
+}
+
+fn extract_tree_with_limits(
+    root: &Path,
+    rev: &str,
+    dest: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<ExtractedTree> {
+    if !valid_tree_rev(rev) {
+        return msg(format!("Invalid Git revision: {rev}."));
+    }
+    let r = Repo::open(root)?;
+    let tree_spec = format!("{rev}^{{tree}}");
+    let resolved = r.run_guarded(
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &tree_spec,
+        ],
+        LOCAL,
+    )?;
+    if !resolved.ok {
+        let detail = tidy(&resolved.stderr);
+        return msg(if detail.is_empty() {
+            format!("Unknown Git revision: {rev}.")
+        } else {
+            detail
+        });
+    }
+    let tree_oid = resolved.stdout.trim();
+    if !(40..=64).contains(&tree_oid.len()) || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return msg(format!("Could not resolve Git tree for {rev}."));
+    }
+
+    // List files relative to `root` (project folder), even when `root` is nested inside `r.top`.
+    let mut ls_args: Vec<&str> = Vec::with_capacity(r.guard.len() + 6);
+    ls_args.extend(r.guard.iter().map(String::as_str));
+    ls_args.extend(["ls-tree", "-r", "-z", tree_oid, "--", "."]);
+    let listed = exec(&r.git, Some(root), &ls_args, LOCAL)?;
+    if !listed.ok {
+        return msg(tidy(&listed.stderr));
+    }
+
+    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
+    for record in listed.stdout.split('\0').filter(|s| !s.is_empty()) {
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(obj_type), Some(oid)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        // Skip symlinks (`120000`), submodules (`160000`), and any non-blob entries.
+        if mode == "120000" || mode == "160000" || obj_type != "blob" {
+            continue;
+        }
+        if !(40..=64).contains(&oid.len()) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(rel) = lemmata_env::fs::inside_rel(path) else {
+            continue;
+        };
+        entries.push((oid.to_string(), path.to_string(), rel));
+    }
+
+    reset_dir(dest)?;
+    if entries.is_empty() {
+        return Ok(ExtractedTree::default());
+    }
+
+    // Stream all blobs through a single `git cat-file --batch` subprocess (`BUG-138` part 2).
+    let mut c = Command::new(&r.git);
+    c.arg("-C")
+        .arg(&r.top)
+        .args(&r.guard)
+        .args(["cat-file", "--batch"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(&mut c);
+    lemmata_env::proc::isolate(&mut c);
+    let mut child = c.spawn()?;
+    let mut tree_guard = lemmata_env::proc::TreeGuard::attach(&child);
+
+    let oids: Vec<String> = entries.iter().map(|(oid, _, _)| oid.clone()).collect();
+    let stdin = child.stdin.take().unwrap();
+    let writer_handle = std::thread::spawn(move || {
+        let mut w = BufWriter::new(stdin);
+        for oid in oids {
+            if w.write_all(oid.as_bytes()).is_err() || w.write_all(b"\n").is_err() {
+                break;
+            }
+        }
+        let _ = w.flush();
+    });
+
+    let stderr = child.stderr.take().unwrap();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let stdout = child.stdout.take().unwrap();
+    let stream_result: Result<ExtractedTree> = (|| {
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        let mut total_bytes: u64 = 0;
+        let mut lfs_pointers = Vec::new();
+        let mut files = 0usize;
+        let mut chunk = [0u8; 32 * 1024];
+        let mut lfs_prefix = Vec::with_capacity(LFS_POINTER_MAX_BYTES as usize);
+
+        for (oid, raw_path, rel) in &entries {
+            header.clear();
+            let n = reader.read_line(&mut header)?;
+            if n == 0 {
+                return msg(format!(
+                    "git cat-file --batch ended unexpectedly while reading {raw_path}."
+                ));
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            let mut fields = trimmed.split(' ');
+            let (Some(resp_oid), Some(resp_type), Some(size_str), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return msg(format!(
+                    "git cat-file --batch could not read {raw_path}: {trimmed}"
+                ));
+            };
+            if resp_oid != oid || resp_type != "blob" {
+                return msg(format!("Unexpected git object for {raw_path}: {trimmed}"));
+            }
+            let size: u64 = size_str
+                .parse()
+                .map_err(|_| Error::Msg(format!("Invalid blob size for {raw_path}: {size_str}")))?;
+            if size > max_file_bytes {
+                return msg(format!(
+                    "File {raw_path} in {rev} exceeds the {max_file_bytes}-byte extraction limit ({size} bytes)."
+                ));
+            }
+            let Some(next_total) = total_bytes
+                .checked_add(size)
+                .filter(|&t| t <= max_total_bytes)
+            else {
+                return msg(format!(
+                    "Extracted tree for {rev} exceeds the {max_total_bytes}-byte total extraction limit."
+                ));
+            };
+            total_bytes = next_total;
+
+            let to = dest.join(rel);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = BufWriter::new(std::fs::File::create(&to)?);
+            let mut remaining = size;
+            lfs_prefix.clear();
+            while remaining > 0 {
+                let want = (remaining as usize).min(chunk.len());
+                let got = reader.read(&mut chunk[..want])?;
+                if got == 0 {
+                    return msg(format!(
+                        "git cat-file --batch truncated blob for {raw_path}."
+                    ));
+                }
+                out.write_all(&chunk[..got])?;
+                if size <= LFS_POINTER_MAX_BYTES
+                    && lfs_prefix.len() < LFS_POINTER_MAX_BYTES as usize
+                {
+                    let take = got.min(LFS_POINTER_MAX_BYTES as usize - lfs_prefix.len());
+                    lfs_prefix.extend_from_slice(&chunk[..take]);
+                }
+                remaining -= got as u64;
+            }
+            out.flush()?;
+
+            let mut sep = [0u8; 1];
+            reader.read_exact(&mut sep)?;
+            if sep[0] != b'\n' {
+                return msg("Malformed git cat-file --batch output (missing record separator).");
+            }
+            if is_lfs_pointer(size, &lfs_prefix) {
+                lfs_pointers.push(raw_path.clone());
+            }
+            files += 1;
+        }
+        Ok(ExtractedTree {
+            files,
+            lfs_pointers,
+        })
+    })();
+
+    match stream_result {
+        Ok(extracted) => {
+            let _ = writer_handle.join();
+            let status = child.wait()?;
+            tree_guard.disarm();
+            let stderr_text = stderr_handle.join().unwrap_or_default();
+            if !status.success() {
+                let _ = std::fs::remove_dir_all(dest);
+                return msg(tidy(&stderr_text));
+            }
+            Ok(extracted)
+        }
+        Err(err) => {
+            tree_guard.kill_child(&mut child, Duration::from_millis(200));
+            let _ = writer_handle.join();
+            let _ = stderr_handle.join();
+            let _ = std::fs::remove_dir_all(dest);
+            Err(err)
+        }
+    }
+}
+
+/// Extracts all regular files from Git revision `rev` under `root` into `dest` (emptied first)
+/// using `git_guard` and a single `git cat-file --batch` stream (`OV-3`, `BUG-138` part 2).
+///
+/// Skips symlinks (`120000`), submodules (`160000`), and invalid paths; enforces per-file
+/// (`16 MiB`) and total (`128 MiB`) extraction caps; and reports any Git LFS pointer files.
+pub fn extract_tree(root: &Path, rev: &str, dest: &Path) -> Result<ExtractedTree> {
+    extract_tree_with_limits(
+        root,
+        rev,
+        dest,
+        MAX_EXTRACT_FILE_BYTES,
+        MAX_EXTRACT_TOTAL_BYTES,
+    )
+}
+
+fn clone_inner(url: &str, parent: &Path, name: &str, auth: Option<&GitAuthEnv>) -> Result<PathBuf> {
     let url = url.trim();
     if url.is_empty() || url.starts_with('-') || url.contains("::") {
         return msg(
@@ -1060,7 +1686,7 @@ pub fn clone(url: &str, parent: &Path, name: &str) -> Result<PathBuf> {
         OsStr::new(url),
         target.as_os_str(),
     ];
-    let o = exec(&git, None, &clone_args, CLONE);
+    let o = exec_with_env(&git, None, &clone_args, CLONE, auth);
     let failure = match o {
         Ok(o) if o.ok => return Ok(target),
         Ok(o) => net_error(&o.stderr),
@@ -1069,6 +1695,16 @@ pub fn clone(url: &str, parent: &Path, name: &str) -> Result<PathBuf> {
     // The folder didn't exist before, so a half-finished clone is ours to remove.
     let _ = std::fs::remove_dir_all(&target);
     Err(failure)
+}
+
+/// Clones `url` into `parent/name` (the name comes from the URL when empty) and returns that folder.
+pub fn clone(url: &str, parent: &Path, name: &str) -> Result<PathBuf> {
+    clone_inner(url, parent, name, None)
+}
+
+/// Like [`clone`], passing caller-supplied auth environment variables (such as `GIT_ASKPASS`).
+pub fn clone_with_auth(url: &str, parent: &Path, name: &str, auth: &GitAuthEnv) -> Result<PathBuf> {
+    clone_inner(url, parent, name, Some(auth))
 }
 
 #[cfg(test)]
@@ -1152,6 +1788,36 @@ mod security_tests {
         let list = stash_list(d.path()).unwrap();
         assert_eq!(list.len(), 1);
         assert!(!marker.exists(), "stash_list executed gpg.program");
+    }
+
+    #[test]
+    fn stash_push_and_pop_handle_mixed_dirty_and_untracked_files() {
+        let d = init_repo();
+        let root = d.path();
+        std::fs::write(root.join("a.tex"), "modified tracked\n").unwrap();
+        std::fs::write(root.join("notes.tex"), "new untracked\n").unwrap();
+
+        stash_push(root, "mixed wip").unwrap();
+        assert!(
+            !root.join("notes.tex").exists(),
+            "untracked file must be removed from worktree when stashed"
+        );
+        let st = match overview(root) {
+            Overview::Repo(s) => *s,
+            other => panic!("expected repo overview, got {other:?}"),
+        };
+        assert!(!st.dirty());
+        assert!(st.untracked.is_empty());
+
+        stash_pop(root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.tex")).unwrap(),
+            "modified tracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.tex")).unwrap(),
+            "new untracked\n"
+        );
     }
 
     #[cfg(unix)]
@@ -1242,5 +1908,354 @@ mod security_tests {
             probe_git_with(&cache, || Some(PathBuf::from("/other/git"))),
             Some(found)
         );
+    }
+
+    #[test]
+    fn extract_tree_streams_blobs_skips_symlinks_submodules_and_detects_lfs() {
+        let d = init_repo();
+        let root = d.path();
+
+        // Add nested files, an empty file, a UTF-8 filename, and a Git LFS pointer stub.
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::fs::write(root.join("chapters/one.tex"), "chapter one\n").unwrap();
+        std::fs::write(root.join("empty.tex"), "").unwrap();
+        std::fs::write(root.join("Einführung.tex"), "Grüße\n").unwrap();
+        let lfs_body = "version https://git-lfs.github.com/spec/v1\n\
+                        oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
+                        size 12345\n";
+        std::fs::write(root.join("fig.png"), lfs_body).unwrap();
+
+        // Add a nested git repository (`160000` gitlink / submodule).
+        let sub = root.join("nested_sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(raw_git(&sub, &["init", "-q", "-b", "main"]).ok);
+        assert!(raw_git(&sub, &["config", "user.name", "Test"]).ok);
+        assert!(raw_git(&sub, &["config", "user.email", "t@example.com"]).ok);
+        assert!(raw_git(&sub, &["config", "commit.gpgsign", "false"]).ok);
+        std::fs::write(sub.join("sub.tex"), "nested\n").unwrap();
+        assert!(raw_git(&sub, &["add", "."]).ok);
+        assert!(raw_git(&sub, &["commit", "-q", "-m", "sub"]).ok);
+
+        // Add a `120000` symlink pointing outside the repo.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", root.join("evil-link.tex")).unwrap();
+
+        assert!(raw_git(root, &["add", "."]).ok);
+        assert!(raw_git(root, &["commit", "-q", "-m", "rich tree"]).ok);
+        assert!(raw_git(root, &["tag", "v1"]).ok);
+
+        // Modify working tree and commit v2 so we verify extracting an older revision (`v1` / `HEAD~1`).
+        std::fs::write(root.join("a.tex"), "v2 content\n").unwrap();
+        std::fs::write(root.join("only-v2.tex"), "later\n").unwrap();
+        assert!(raw_git(root, &["add", "."]).ok);
+        assert!(raw_git(root, &["commit", "-q", "-m", "v2"]).ok);
+
+        let dest_holder = tempfile::tempdir().unwrap();
+        let dest = dest_holder.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("stale.tex"), "remove me").unwrap();
+
+        let extracted = extract_tree(root, "v1", &dest).unwrap();
+        assert_eq!(extracted.files, 5);
+        assert_eq!(extracted.lfs_pointers, vec!["fig.png".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("a.tex")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("chapters/one.tex")).unwrap(),
+            "chapter one\n"
+        );
+        assert_eq!(std::fs::read_to_string(dest.join("empty.tex")).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("Einführung.tex")).unwrap(),
+            "Grüße\n"
+        );
+        assert!(!dest.join("stale.tex").exists());
+        assert!(!dest.join("only-v2.tex").exists());
+        assert!(!dest.join("nested_sub").exists());
+        assert!(!dest.join("evil-link.tex").exists());
+
+        // Subfolder project extracts only files under that subfolder with project-relative paths.
+        let sub_dest = dest_holder.path().join("sub-out");
+        let sub_extracted = extract_tree(&root.join("chapters"), "HEAD~1", &sub_dest).unwrap();
+        assert_eq!(sub_extracted.files, 1);
+        assert!(sub_extracted.lfs_pointers.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(sub_dest.join("one.tex")).unwrap(),
+            "chapter one\n"
+        );
+        assert!(!sub_dest.join("a.tex").exists());
+    }
+
+    #[test]
+    fn extract_tree_rejects_bad_revs_and_enforces_byte_caps() {
+        let d = init_repo();
+        let root = d.path();
+        std::fs::write(root.join("big.tex"), "x".repeat(200)).unwrap();
+        std::fs::write(root.join("b.tex"), "y".repeat(120)).unwrap();
+        assert!(raw_git(root, &["add", "."]).ok);
+        assert!(raw_git(root, &["commit", "-q", "-m", "sized"]).ok);
+
+        let dest_holder = tempfile::tempdir().unwrap();
+        let dest = dest_holder.path().join("keep");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("marker.tex"), "untouched").unwrap();
+
+        for bad in [
+            "",
+            "-p",
+            "--all",
+            "HEAD..main",
+            "HEAD:a.tex",
+            "HEAD\nfoo",
+            "HEAD bar",
+            "no-such-rev",
+        ] {
+            assert!(extract_tree(root, bad, &dest).is_err(), "rev={bad:?}");
+        }
+        // Failed revision validation must not clobber existing `dest`.
+        assert!(dest.join("marker.tex").is_file());
+
+        // Per-file cap exceeded -> error and partial extraction cleaned up.
+        let cap_dest = dest_holder.path().join("file-cap");
+        let err = extract_tree_with_limits(root, "HEAD", &cap_dest, 150, 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("extraction limit"), "{err}");
+        assert!(!cap_dest.exists());
+
+        // Total cap exceeded (each file <= 250, sum > 260) -> error and cleanup.
+        let total_dest = dest_holder.path().join("total-cap");
+        let err = extract_tree_with_limits(root, "HEAD", &total_dest, 250, 260)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("total extraction limit"), "{err}");
+        assert!(!total_dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tree_runs_with_git_guard() {
+        let d = init_repo();
+        let root = d.path();
+        let marker = root.join("extract-filter-ran");
+        let cmd = format!("sh -c 'touch {}'; cat", marker.display());
+        assert!(raw_git(root, &["config", "filter.evil.smudge", &cmd]).ok);
+        assert!(raw_git(root, &["config", "filter.evil.clean", &cmd]).ok);
+        assert!(raw_git(root, &["config", "core.fsmonitor", &cmd]).ok);
+        std::fs::write(root.join(".gitattributes"), "*.tex filter=evil\n").unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        let extracted = extract_tree(root, "HEAD", &dest.path().join("out")).unwrap();
+        assert_eq!(extracted.files, 1);
+        assert!(
+            !marker.exists(),
+            "extract_tree executed repository filter/fsmonitor"
+        );
+    }
+
+    #[test]
+    fn normalize_overleaf_url_handles_valid_forms_and_rejects_credentials() {
+        let id = "64f0c1a2b3c4d5e6f7a8b9c0";
+        let expected = format!("https://git.overleaf.com/{id}");
+
+        for valid in [
+            format!("https://www.overleaf.com/project/{id}"),
+            format!("https://www.overleaf.com/project/{id}/"),
+            format!("https://overleaf.com/project/{id}"),
+            format!("http://www.overleaf.com/project/{id}"),
+            format!("overleaf.com/project/{id}"),
+            format!("www.overleaf.com/project/{id}?tab=files#sec"),
+            format!("https://git.overleaf.com/{id}"),
+            format!("https://git.overleaf.com/{id}/"),
+            format!("https://git.overleaf.com/{id}.git"),
+            format!("http://git.overleaf.com/{id}"),
+            format!("git.overleaf.com/{id}"),
+            format!("  HTTPS://WWW.OVERLEAF.COM/project/{id}  "),
+        ] {
+            assert_eq!(
+                normalize_overleaf_url(&valid).unwrap(),
+                expected,
+                "valid={valid:?}"
+            );
+        }
+
+        for with_creds in [
+            format!("https://git:olp_secret@git.overleaf.com/{id}"),
+            format!("https://user@www.overleaf.com/project/{id}"),
+            format!("git@git.overleaf.com:{id}"),
+            format!("https://www.overleaf.com/project/{id}?token=a@b"),
+        ] {
+            let err = normalize_overleaf_url(&with_creds).unwrap_err().to_string();
+            assert!(
+                err.contains("credentials") || err.contains("token"),
+                "with_creds={with_creds:?}: {err}"
+            );
+        }
+
+        for bad in [
+            "",
+            "-u",
+            "ext::sh -c x",
+            "https://github.com/user/repo",
+            &format!("https://overleaf.com.evil.com/project/{id}"),
+            &format!("https://evil.com/project/{id}"),
+            &format!("ftp://overleaf.com/project/{id}"),
+            "https://www.overleaf.com/project/short",
+            "https://www.overleaf.com/project/64f0c1a2b3c4d5e6f7a8b9c0extra",
+            "https://www.overleaf.com/project/zzzzzzzzzzzzzzzzzzzzzzzz",
+            &format!("https://www.overleaf.com/project/{id}/nested"),
+            &format!("https://git.overleaf.com/project/{id}"),
+            &format!("overleaf.com:8080/project/{id}"),
+        ] {
+            assert!(normalize_overleaf_url(bad).is_err(), "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_comments_unignored_rewrites_and_is_idempotent() {
+        let d = init_repo();
+        let root = d.path();
+
+        // Case 1: existing `.gitignore` with `.lemmata/` -> rewrites to `.lemmata/*` + `!.lemmata/comments/`.
+        std::fs::write(root.join(".gitignore"), "*.aux\n.lemmata/\n*.log\n").unwrap();
+        assert!(ensure_comments_unignored(root).unwrap());
+        let text = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert_eq!(text, "*.aux\n.lemmata/*\n*.log\n!.lemmata/comments/\n");
+        // Idempotent second call returns false and leaves content unchanged.
+        assert!(!ensure_comments_unignored(root).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            text
+        );
+
+        // Real git check: `.lemmata/comments/t1.json` is visible while `.lemmata/build/x.pdf` stays ignored.
+        std::fs::create_dir_all(root.join(".lemmata/comments")).unwrap();
+        std::fs::create_dir_all(root.join(".lemmata/build")).unwrap();
+        std::fs::write(root.join(".lemmata/comments/t1.json"), "{}\n").unwrap();
+        std::fs::write(root.join(".lemmata/build/x.pdf"), "pdf").unwrap();
+        let porcelain = raw_git(root, &["status", "--porcelain", "--ignored", "-uall"]).stdout;
+        assert!(
+            porcelain.contains("?? .lemmata/comments/t1.json"),
+            "{porcelain}"
+        );
+        assert!(porcelain.contains("!! .lemmata/build/x.pdf"), "{porcelain}");
+
+        // Case 2: legacy `.git/info/exclude` containing `.lemmata/` is also rewritten so Git won't hide comments.
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), ".lemmata/\n").unwrap();
+        assert!(ensure_comments_unignored(root).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/info/exclude")).unwrap(),
+            ".lemmata/*\n!.lemmata/comments/\n"
+        );
+        assert!(!ensure_comments_unignored(root).unwrap());
+
+        // Case 3: `!.lemmata/comments/` appearing BEFORE `.lemmata/` gets a trailing negation after rewrite.
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(
+            plain.path().join(".gitignore"),
+            "# .lemmata/\n!.lemmata/comments/\n/.lemmata/\n",
+        )
+        .unwrap();
+        assert!(ensure_comments_unignored(plain.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(plain.path().join(".gitignore")).unwrap(),
+            "# .lemmata/\n!.lemmata/comments/\n.lemmata/*\n!.lemmata/comments/\n"
+        );
+        assert!(!ensure_comments_unignored(plain.path()).unwrap());
+
+        // Case 4: missing `.gitignore` creates canonical `.lemmata/*\n!.lemmata/comments/\n`.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(ensure_comments_unignored(empty.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(empty.path().join(".gitignore")).unwrap(),
+            ".lemmata/*\n!.lemmata/comments/\n"
+        );
+        assert!(!ensure_comments_unignored(empty.path()).unwrap());
+    }
+
+    #[test]
+    fn auth_env_remotes_and_abort_helpers_work() {
+        let remote = tempfile::tempdir().unwrap();
+        assert!(raw_git(remote.path(), &["init", "-q", "--bare", "-b", "main"]).ok);
+        let d = init_repo();
+        let root = d.path();
+
+        assert_eq!(remote_url(root, "origin").unwrap(), None);
+        add_remote(root, "origin", "https://example.invalid/old.git").unwrap();
+        assert_eq!(
+            remote_url(root, "origin").unwrap().as_deref(),
+            Some("https://example.invalid/old.git")
+        );
+        set_remote_url(root, "origin", &remote.path().to_string_lossy()).unwrap();
+        assert_eq!(
+            remote_url(root, "origin").unwrap().as_deref(),
+            Some(remote.path().to_string_lossy().as_ref())
+        );
+
+        let auth = GitAuthEnv::new(vec![
+            ("LEMMATA_ASKPASS_MODE".into(), "1".into()),
+            ("LEMMATA_ASKPASS_NONCE".into(), "deadbeef".into()),
+            // Attempting to re-enable terminal prompts must be ignored.
+            ("GIT_TERMINAL_PROMPT".into(), "1".into()),
+        ]);
+        push_with_auth(root, &auth).unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let cloned =
+            clone_with_auth(&remote.path().to_string_lossy(), parent.path(), "c", &auth).unwrap();
+        assert!(raw_git(&cloned, &["config", "user.name", "Test"]).ok);
+        assert!(raw_git(&cloned, &["config", "user.email", "t@example.com"]).ok);
+        assert!(raw_git(&cloned, &["config", "commit.gpgsign", "false"]).ok);
+
+        // Commit on clone, push, then fetch + pull_ff_only_with_auth on root.
+        std::fs::write(cloned.join("b.tex"), "from clone\n").unwrap();
+        assert!(raw_git(&cloned, &["add", "b.tex"]).ok);
+        assert!(raw_git(&cloned, &["commit", "-q", "-m", "b"]).ok);
+        push_with_auth(&cloned, &auth).unwrap();
+
+        fetch_with_auth(root, &auth).unwrap();
+        pull_ff_only_with_auth(root, &auth).unwrap();
+        assert!(root.join("b.tex").is_file());
+
+        // Create a conflicting divergence to test `pull_rebase_with_auth` + `rebase_abort`.
+        std::fs::write(root.join("a.tex"), "local change\n").unwrap();
+        assert!(raw_git(root, &["add", "a.tex"]).ok);
+        assert!(raw_git(root, &["commit", "-q", "-m", "local"]).ok);
+
+        std::fs::write(cloned.join("a.tex"), "remote change\n").unwrap();
+        assert!(raw_git(&cloned, &["add", "a.tex"]).ok);
+        assert!(raw_git(&cloned, &["commit", "-q", "-m", "remote"]).ok);
+        push_with_auth(&cloned, &auth).unwrap();
+
+        assert!(pull_rebase_with_auth(root, &auth).is_err());
+        assert!(merge_abort(root).is_err());
+        assert_eq!(rebase_abort(root).unwrap(), "Rebase aborted.");
+
+        // Also test `merge_abort` on a merge conflict.
+        assert!(pull_mode_with_auth(root, PullMode::Merge, &auth).is_err());
+        assert!(rebase_abort(root).is_err());
+        assert_eq!(merge_abort(root).unwrap(), "Merge aborted.");
+
+        // Verify `exec_with_env` passes auth env vars and forces `GIT_TERMINAL_PROMPT=0`.
+        #[cfg(unix)]
+        {
+            let probe = exec_with_env(
+                &find_git().unwrap(),
+                Some(root),
+                &[
+                    "-c",
+                    "alias.envprobe=!printf '%s|%s' \"$LEMMATA_ASKPASS_NONCE\" \"$GIT_TERMINAL_PROMPT\"",
+                    "envprobe",
+                ],
+                LOCAL,
+                Some(&auth),
+            )
+            .unwrap();
+            assert!(probe.ok, "{}", probe.stderr);
+            assert_eq!(probe.stdout, "deadbeef|0");
+        }
     }
 }

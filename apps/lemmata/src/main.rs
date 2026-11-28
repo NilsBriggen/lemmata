@@ -28,6 +28,10 @@ mod workspace;
 mod writing;
 
 fn main() -> eframe::Result {
+    // Started as Git's `GIT_ASKPASS` helper for Overleaf clone/sync (`OV-5`).
+    if let Some(code) = lemmata_shell::overleaf::run_askpass_client_if_requested() {
+        std::process::exit(code);
+    }
     // Started as texlab's stand-in latexmk for a restricted project (lemmata_shell::lsp::latexmk_stub).
     #[cfg(windows)]
     if std::env::current_exe()

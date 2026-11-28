@@ -39,6 +39,12 @@ enum Cmd {
         /// Project folder.
         #[arg(default_value = ".")]
         dir: PathBuf,
+        /// Build only the named target from lemmata.toml.
+        #[arg(long, conflicts_with = "all_targets")]
+        target: Option<String>,
+        /// Build every target configured in lemmata.toml.
+        #[arg(long, conflicts_with = "target")]
+        all_targets: bool,
         /// Print diagnostics as JSON.
         #[arg(long)]
         json: bool,
@@ -58,6 +64,12 @@ enum Cmd {
         /// Project folder.
         #[arg(default_value = ".")]
         dir: PathBuf,
+        /// Lint only the named target from lemmata.toml.
+        #[arg(long, conflicts_with = "all_targets")]
+        target: Option<String>,
+        /// Lint every target configured in lemmata.toml.
+        #[arg(long, conflicts_with = "target")]
+        all_targets: bool,
         /// Print diagnostics as JSON.
         #[arg(long)]
         json: bool,
@@ -104,7 +116,11 @@ enum Cmd {
         with_pdf: bool,
         /// Build, then write the files the build used, plus the compiled
         /// bibliography, to this zip, with comments removed.
-        #[arg(long, value_name = "OUT.ZIP", required_unless_present = "zip")]
+        #[arg(
+            long,
+            value_name = "OUT.ZIP",
+            required_unless_present_any = ["zip", "preflight"]
+        )]
         arxiv: Option<PathBuf>,
         /// With --arxiv: merge \input and \include files into the main file.
         #[arg(long, requires = "arxiv")]
@@ -112,10 +128,42 @@ enum Cmd {
         /// With --arxiv: keep the % comments in the .tex files.
         #[arg(long, requires = "arxiv")]
         keep_comments: bool,
-        /// With --arxiv: export even if the build has errors.
+        /// With --arxiv: export even if the build or preflight has errors.
         #[arg(long, requires = "arxiv")]
         anyway: bool,
+        /// With --arxiv: include an arXiv v2 00README.json manifest in the zip.
+        #[arg(long, requires = "arxiv")]
+        readme: bool,
+        /// Run arXiv submission preflight checks and print the report.
+        #[arg(long, conflicts_with = "zip")]
+        preflight: bool,
+        /// With --preflight: warnings also fail the check (exit 1).
+        #[arg(long, requires = "preflight")]
+        strict: bool,
         /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new project from a bundled or user template.
+    New {
+        /// Template id (pass --list to see available templates).
+        #[arg(required_unless_present = "list")]
+        template: Option<String>,
+        /// Destination folder (defaults to the template name in the current folder).
+        dir: Option<PathBuf>,
+        /// List available bundled and user templates.
+        #[arg(long)]
+        list: bool,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize a minimal LaTeX project (main.tex and lemmata.toml) without overwriting existing files.
+    Init {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Print as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -240,9 +288,32 @@ async fn main() -> anyhow::Result<()> {
     TRUST.store(cli.trust, std::sync::atomic::Ordering::Relaxed);
     let ok = match cli.command {
         Cmd::Doctor => return doctor(),
-        Cmd::Build { dir, json } => build(&dir, json).await?.status == Status::Success,
+        Cmd::Build {
+            dir,
+            target,
+            all_targets,
+            json,
+        } => {
+            if target.is_none() && !all_targets {
+                build(&dir, json).await?.status == Status::Success
+            } else {
+                build_targets(&dir, target.as_deref(), all_targets, json).await?
+            }
+        }
         Cmd::Watch { dir, json } => return watch(dir, json).await,
-        Cmd::Lint { dir, json, strict } => lint::run(&dir, json, strict).await?,
+        Cmd::Lint {
+            dir,
+            target,
+            all_targets,
+            json,
+            strict,
+        } => {
+            if target.is_none() && !all_targets {
+                lint::run(&dir, json, strict).await?
+            } else {
+                lint_targets(&dir, target.as_deref(), all_targets, json, strict).await?
+            }
+        }
         Cmd::Wordcount { dir, json } => return wordcount(&dir, json),
         Cmd::Bib {
             dir,
@@ -258,6 +329,9 @@ async fn main() -> anyhow::Result<()> {
             flatten,
             keep_comments,
             anyway,
+            readme,
+            preflight,
+            strict,
             json,
         } => match (zip, arxiv) {
             (Some(zip), _) => export::run(&dir, &zip, with_pdf, None, json).await?,
@@ -266,11 +340,22 @@ async fn main() -> anyhow::Result<()> {
                     strip: !keep_comments,
                     flatten,
                     anyway,
+                    readme,
+                    preflight,
+                    strict,
                 };
                 export::run(&dir, &out, false, Some(a), json).await?
             }
-            (None, None) => unreachable!("clap requires --zip or --arxiv"),
+            (None, None) if preflight => export::run_preflight(&dir, strict, json)?,
+            (None, None) => unreachable!("clap requires --zip, --arxiv, or --preflight"),
         },
+        Cmd::New {
+            template,
+            dir,
+            list,
+            json,
+        } => return new_cmd(template.as_deref(), dir.as_deref(), list, json),
+        Cmd::Init { dir, json } => return init_cmd(&dir, json),
         Cmd::Outline { dir, json } => return outline(&dir, json),
         Cmd::Clean { dir, json } => return clean(&dir, json),
         Cmd::Format {
@@ -493,6 +578,64 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Applies a configured build target (`lemmata.toml` `[[targets]]`) to a copy of `base`.
+fn apply_target(base: &Project, target: &lemmata_project::Target) -> anyhow::Result<Project> {
+    let main = PathBuf::from(&target.main);
+    if !lemmata_project::main_inside(&base.root, &main) {
+        bail!(
+            "Target {:?} names {}, which doesn't exist inside the project.",
+            plain(&target.name),
+            plain(&target.main)
+        );
+    }
+    let mut p = base.clone();
+    p.main = main;
+    if let Some(engine) = target.engine {
+        p.config.engine = engine;
+    }
+    Ok(p)
+}
+
+/// Resolves `--target <name>` or `--all-targets` against `project.config.targets` (`OV-8`).
+fn resolve_targets(
+    project: &Project,
+    target: Option<&str>,
+    all_targets: bool,
+) -> anyhow::Result<Vec<(String, Project)>> {
+    if all_targets {
+        if project.config.targets.is_empty() {
+            let name = project.main.to_string_lossy().replace('\\', "/");
+            return Ok(vec![(name, project.clone())]);
+        }
+        let mut out = Vec::with_capacity(project.config.targets.len());
+        for t in &project.config.targets {
+            out.push((t.name.clone(), apply_target(project, t)?));
+        }
+        return Ok(out);
+    }
+    if let Some(name) = target {
+        let Some(found) = project.config.targets.iter().find(|t| t.name == name) else {
+            if project.config.targets.is_empty() {
+                bail!("No build targets are configured in lemmata.toml.");
+            }
+            let available: Vec<String> = project
+                .config
+                .targets
+                .iter()
+                .map(|t| plain(&t.name))
+                .collect();
+            bail!(
+                "Unknown target {:?}. Configured targets: {}",
+                plain(name),
+                available.join(", ")
+            );
+        };
+        return Ok(vec![(found.name.clone(), apply_target(project, found)?)]);
+    }
+    let name = project.main.to_string_lossy().replace('\\', "/");
+    Ok(vec![(name, project.clone())])
+}
+
 /// Compiles the project and prints its diagnostics.
 async fn build(dir: &Path, json: bool) -> anyhow::Result<Outcome> {
     let project = open(dir)?;
@@ -502,22 +645,311 @@ async fn build(dir: &Path, json: bool) -> anyhow::Result<Outcome> {
         println!("{}", serde_json::to_string_pretty(&outcome.diagnostics)?);
     } else {
         print_diagnostics(&outcome.diagnostics);
-        match &outcome.pdf {
-            Some(p) => println!(
-                "{} in {} ms",
-                plain(&p.display().to_string()),
-                outcome.duration_ms
-            ),
-            // Nothing changed since the last good build, so TeX didn't write the PDF again.
-            None if outcome.status == Status::Success && project.pdf_path().is_file() => println!(
-                "{} is up to date ({} ms)",
-                plain(&project.pdf_path().display().to_string()),
-                outcome.duration_ms
-            ),
-            None => println!("no PDF written ({} ms)", outcome.duration_ms),
-        }
+        print_build_summary(&project, &outcome);
     }
     Ok(outcome)
+}
+
+fn print_build_summary(project: &Project, outcome: &Outcome) {
+    match &outcome.pdf {
+        Some(p) => println!(
+            "{} in {} ms",
+            plain(&p.display().to_string()),
+            outcome.duration_ms
+        ),
+        // Nothing changed since the last good build, so TeX didn't write the PDF again.
+        None if outcome.status == Status::Success && project.pdf_path().is_file() => println!(
+            "{} is up to date ({} ms)",
+            plain(&project.pdf_path().display().to_string()),
+            outcome.duration_ms
+        ),
+        None => println!("no PDF written ({} ms)", outcome.duration_ms),
+    }
+}
+
+/// Compiles one named target or all configured targets (`OV-8`), returning whether all succeeded.
+async fn build_targets(
+    dir: &Path,
+    target: Option<&str>,
+    all_targets: bool,
+    json: bool,
+) -> anyhow::Result<bool> {
+    let base = open(dir)?;
+    let list = resolve_targets(&base, target, all_targets)?;
+    let mut all_ok = true;
+    let mut passed = 0usize;
+    let mut json_results = Vec::with_capacity(list.len());
+
+    for (name, proj) in &list {
+        let outcome = compile(proj).await?;
+        let ok = outcome.status == Status::Success;
+        if ok {
+            passed += 1;
+        } else {
+            all_ok = false;
+        }
+        let main_str = proj.main.to_string_lossy().replace('\\', "/");
+        if json {
+            let pdf = outcome
+                .pdf
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| {
+                    (ok && proj.pdf_path().is_file()).then(|| proj.pdf_path().display().to_string())
+                });
+            json_results.push(serde_json::json!({
+                "target": name,
+                "main": main_str,
+                "engine": proj.config.engine.binary(),
+                "ok": ok,
+                "duration_ms": outcome.duration_ms,
+                "pdf": pdf,
+                "diagnostics": outcome.diagnostics,
+            }));
+        } else {
+            println!("=== Target: {} ({}) ===", plain(name), plain(&main_str));
+            print_diagnostics(&outcome.diagnostics);
+            print_build_summary(proj, &outcome);
+        }
+    }
+
+    if json {
+        if all_targets {
+            println!("{}", serde_json::to_string_pretty(&json_results)?);
+        } else if let Some(first) = json_results.first() {
+            println!("{}", serde_json::to_string_pretty(first)?);
+        }
+    } else if all_targets {
+        println!("{passed}/{} target(s) built successfully.", list.len());
+    }
+    Ok(all_ok)
+}
+
+/// Runs build + static citation/label checks for one target or all configured targets (`OV-8`).
+async fn lint_targets(
+    dir: &Path,
+    target: Option<&str>,
+    all_targets: bool,
+    json: bool,
+    strict: bool,
+) -> anyhow::Result<bool> {
+    use lemmata_log::Kind;
+    use lemmata_project::symbols::{self, Kind as Sym, Role};
+    use std::collections::HashSet;
+
+    let base = open(dir)?;
+    let list = resolve_targets(&base, target, all_targets)?;
+    let mut all_ok = true;
+    let mut passed = 0usize;
+    let mut json_results = Vec::with_capacity(list.len());
+
+    for (name, proj) in &list {
+        let outcome = compile(proj).await?;
+        let missing: HashSet<String> = bib::missing_keys(proj).into_iter().collect();
+        let occurrences = symbols::scan(proj);
+        let defined_labels: HashSet<&str> = occurrences
+            .iter()
+            .filter(|o| o.kind == Sym::Label && o.role == Role::Def)
+            .map(|o| o.name.as_str())
+            .collect();
+        let mut seen: HashSet<(bool, String)> = HashSet::new();
+        let mut checks = Vec::new();
+        for o in occurrences.iter().filter(|o| o.role == Role::Use) {
+            if !seen.insert((o.kind == Sym::Cite, o.name.clone())) {
+                continue;
+            }
+            let (kind, message, hint) = match o.kind {
+                Sym::Cite if missing.contains(&o.name) => (
+                    Kind::UndefinedCitation {
+                        key: o.name.clone(),
+                    },
+                    format!("citation `{}` is in no .bib file", o.name),
+                    "Check the spelling, or add the entry to a .bib file.",
+                ),
+                Sym::Label
+                    if !defined_labels.contains(o.name.as_str())
+                        && outcome.diagnostics.iter().any(|d| {
+                            d.kind
+                                == Kind::UndefinedReference {
+                                    key: o.name.clone(),
+                                }
+                        }) =>
+                {
+                    (
+                        Kind::UndefinedReference {
+                            key: o.name.clone(),
+                        },
+                        format!("reference to label `{}`, which is never defined", o.name),
+                        "Check the spelling, or add a \\label with this name.",
+                    )
+                }
+                _ => continue,
+            };
+            checks.push(Diagnostic {
+                severity: Severity::Error,
+                kind,
+                file: Some(o.file.clone()),
+                line: Some(o.line),
+                message,
+                hint: Some(hint.into()),
+                fix: None,
+                secondary: false,
+            });
+        }
+
+        let mut diagnostics: Vec<Diagnostic> = outcome
+            .diagnostics
+            .into_iter()
+            .filter(|d| !checks.iter().any(|c| c.kind == d.kind))
+            .collect();
+        diagnostics.extend(checks);
+
+        let errors = diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count();
+        let ok = outcome.status == Status::Success && errors == 0 && !(strict && warnings > 0);
+        if ok {
+            passed += 1;
+        } else {
+            all_ok = false;
+        }
+        let main_str = proj.main.to_string_lossy().replace('\\', "/");
+        if json {
+            json_results.push(serde_json::json!({
+                "target": name,
+                "main": main_str,
+                "engine": proj.config.engine.binary(),
+                "ok": ok,
+                "errors": errors,
+                "warnings": warnings,
+                "diagnostics": diagnostics,
+            }));
+        } else {
+            println!("=== Target: {} ({}) ===", plain(name), plain(&main_str));
+            print_diagnostics(&diagnostics);
+            if diagnostics.is_empty() {
+                println!("No problems found.");
+            } else {
+                println!("{errors} error(s), {warnings} warning(s)");
+            }
+        }
+    }
+
+    if json {
+        if all_targets {
+            println!("{}", serde_json::to_string_pretty(&json_results)?);
+        } else if let Some(first) = json_results.first() {
+            println!("{}", serde_json::to_string_pretty(first)?);
+        }
+    } else if all_targets {
+        println!("{passed}/{} target(s) passed lint.", list.len());
+    }
+    Ok(all_ok)
+}
+
+/// Lists available templates or creates a new project from a template (`OV-9`).
+fn new_cmd(
+    template: Option<&str>,
+    dir: Option<&Path>,
+    list: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    use lemmata_project::templates;
+
+    let bundled = templates::default_bundled_dir();
+    let user = templates::default_user_dir();
+    let available = templates::discover(bundled.as_deref(), user.as_deref());
+
+    if list {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&available)?);
+        } else if available.is_empty() {
+            println!("No templates found.");
+        } else {
+            for t in &available {
+                println!(
+                    "{:<20}  {:<16}  {}",
+                    plain(&t.id),
+                    plain(&t.name),
+                    plain(&t.description)
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let query =
+        template.ok_or_else(|| anyhow::anyhow!("Specify a template id, or pass --list."))?;
+    let Some(found) = templates::find_template(&available, query) else {
+        if available.is_empty() {
+            bail!(
+                "Template {:?} not found (no templates directory located).",
+                plain(query)
+            );
+        }
+        let ids: Vec<String> = available.iter().map(|t| plain(&t.id)).collect();
+        bail!(
+            "Unknown template {:?}. Available templates: {}",
+            plain(query),
+            ids.join(", ")
+        );
+    };
+
+    let default_name = found
+        .id
+        .strip_prefix(templates::USER_PREFIX)
+        .or_else(|| found.id.strip_prefix(templates::ONLINE_PREFIX))
+        .unwrap_or(&found.id);
+    let dest = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(default_name));
+    let created =
+        templates::create_from_template_info(found, &dest).map_err(|e| anyhow::anyhow!(e))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "template": found.id,
+                "path": created.display().to_string(),
+            })
+        );
+    } else {
+        println!(
+            "Created project in {} from template {}.",
+            plain(&created.display().to_string()),
+            plain(&found.id)
+        );
+    }
+    Ok(())
+}
+
+/// Initializes minimal `main.tex` and `lemmata.toml` without overwriting existing files (`OV-9`).
+fn init_cmd(dir: &Path, json: bool) -> anyhow::Result<()> {
+    let res = lemmata_project::templates::init_project(dir).map_err(|e| anyhow::anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        for f in &res.created {
+            println!("Created {}", plain(&res.dir.join(f).display().to_string()));
+        }
+        for f in &res.skipped {
+            println!(
+                "Kept existing {}",
+                plain(&res.dir.join(f).display().to_string())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_TEX_BIN: PathBuf;
 }
 
 /// Builds the project without printing anything: with latexmk, or with Tectonic when the
@@ -527,6 +959,19 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
     let mut project = project.clone();
     project.trusted = project.trusted || TRUST.load(std::sync::atomic::Ordering::Relaxed);
     let project = &project;
+    #[cfg(test)]
+    if let Ok(bin) = TEST_TEX_BIN.try_with(|p| p.clone()) {
+        let latexmk = bin.join("latexmk");
+        let (_cancel, rx) = tokio::sync::oneshot::channel();
+        let opts = BuildOptions {
+            latexmk: &latexmk,
+            bin_dir: Some(&bin),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+        return Ok(lemmata_tex::build_with(project, &opts, rx, false, false).await?);
+    }
     let det = lemmata_tex::detect(&[]);
     let has_engine = det.tool(project.config.engine.binary()).is_some();
     if project.config.engine == lemmata_project::Engine::Tectonic
@@ -680,14 +1125,107 @@ fn decode_formatter_output(stdout: Vec<u8>) -> anyhow::Result<String> {
     })
 }
 
+/// Locates a formatter binary in `bin_dir` or on `search_path`.
+fn find_formatter_in(
+    name: &str,
+    bin_dir: Option<&Path>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    bin_dir
+        .map(|d| d.join(&exe))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            search_path.and_then(|paths| {
+                std::env::split_paths(paths)
+                    .map(|d| d.join(&exe))
+                    .find(|p| p.is_file())
+            })
+        })
+}
+
+/// Locates a formatter binary in `bin_dir` or on the host's `PATH` (with AppImage mounts
+/// stripped via `lemmata_env::host_path()`, `BUG-184`).
+fn find_formatter(name: &str, bin_dir: Option<&Path>) -> Option<PathBuf> {
+    find_formatter_in(name, bin_dir, lemmata_env::host_path().as_deref())
+}
+
+/// Runs a formatter subprocess with host environment, isolated process tree, and `TreeGuard`
+/// cleanup so timeouts terminate the child and any grandchildren (`BUG-184`).
+fn run_formatter_command(
+    mut cmd: std::process::Command,
+    input: &[u8],
+    timeout: std::time::Duration,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    lemmata_env::host(&mut cmd);
+    lemmata_env::proc::isolate(&mut cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("starting formatter")?;
+    let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
+    let input = input.to_vec();
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let out_reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            guard.disarm();
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            guard.kill_child(&mut child, std::time::Duration::from_millis(500));
+            if let Some(t) = writer {
+                let _ = t.join();
+            }
+            if let Some(t) = out_reader {
+                let _ = t.join();
+            }
+            if let Some(t) = err_reader {
+                let _ = t.join();
+            }
+            bail!("Formatter timed out after {} seconds.", timeout.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if let Some(t) = writer {
+        let _ = t.join();
+    }
+    let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() {
+        bail!("{}", plain(String::from_utf8_lossy(&stderr).trim()));
+    }
+    Ok(stdout)
+}
+
 fn format_cmd(
     dir: &Path,
     file: Option<&Path>,
     indent: &str,
     check_only: bool,
 ) -> anyhow::Result<bool> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     let project = open(dir)?;
     let target = resolve_format_target(&project.root, &project.main, file)?;
@@ -710,27 +1248,14 @@ fn format_cmd(
         " ".repeat(n)
     };
     let det = lemmata_tex::detect(&[]);
-    let find = |name: &str| {
-        let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        det.bin_dir
-            .as_deref()
-            .map(|d| d.join(&exe))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                std::env::var_os("PATH").and_then(|paths| {
-                    std::env::split_paths(&paths)
-                        .map(|d| d.join(&exe))
-                        .find(|p| p.is_file())
-                })
-            })
-    };
-    let mut cmd = if unit != "\t"
-        && let Some(bin) = find("tex-fmt")
+    let bin_dir = det.bin_dir.as_deref();
+    let cmd = if unit != "\t"
+        && let Some(bin) = find_formatter("tex-fmt", bin_dir)
     {
         let mut c = Command::new(bin);
         c.args(["--stdin", "--tabsize", &unit.len().to_string()]);
         c
-    } else if let Some(bin) = find("latexindent") {
+    } else if let Some(bin) = find_formatter("latexindent", bin_dir) {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let y = if unit == "\t" {
             "\"\\t\"".to_string()
@@ -743,51 +1268,7 @@ fn format_cmd(
     } else {
         bail!("Formatting needs tex-fmt or latexindent.");
     };
-    lemmata_env::host(&mut cmd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("starting formatter")?;
-    let input = text.as_bytes().to_vec();
-    let writer = child.stdin.take().map(|mut stdin| {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        })
-    });
-    let out_reader = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
-    let err_reader = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Formatter timed out after 30 seconds.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    if let Some(t) = writer {
-        let _ = t.join();
-    }
-    let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
-    let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
-    if !status.success() {
-        bail!("{}", plain(String::from_utf8_lossy(&stderr).trim()));
-    }
+    let stdout = run_formatter_command(cmd, text.as_bytes(), std::time::Duration::from_secs(30))?;
     let formatted = decode_formatter_output(stdout)?;
     if formatted == text {
         return Ok(true);
@@ -1207,5 +1688,373 @@ mod tests {
             lemmata_history::History::open(&nested, false),
             Err(lemmata_history::Error::UntrustedRepo(_) | lemmata_history::Error::NoGit)
         ));
+    }
+
+    #[test]
+    fn cli_parses_new_init_export_preflight_readme_and_multi_target_flags() {
+        // `lemmata new --list`
+        let cli = Cli::try_parse_from(["lemmata", "new", "--list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::New {
+                template: None,
+                list: true,
+                ..
+            }
+        ));
+
+        // `lemmata new article my-paper`
+        let cli = Cli::try_parse_from(["lemmata", "new", "article", "my-paper"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::New {
+                template: Some(ref t),
+                dir: Some(ref d),
+                list: false,
+                ..
+            } if t == "article" && d == Path::new("my-paper")
+        ));
+
+        // `lemmata new` without template or --list fails usage check
+        assert!(Cli::try_parse_from(["lemmata", "new"]).is_err());
+
+        // `lemmata init [dir]`
+        let cli = Cli::try_parse_from(["lemmata", "init", "proj"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Init { ref dir, .. } if dir == Path::new("proj")));
+
+        // `lemmata export --arxiv out.zip --preflight --readme`
+        let cli = Cli::try_parse_from([
+            "lemmata",
+            "export",
+            "proj",
+            "--arxiv",
+            "out.zip",
+            "--preflight",
+            "--readme",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Export {
+                arxiv: Some(_),
+                preflight: true,
+                readme: true,
+                ..
+            }
+        ));
+
+        // Standalone `lemmata export proj --preflight --strict`
+        let cli =
+            Cli::try_parse_from(["lemmata", "export", "proj", "--preflight", "--strict"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Export {
+                arxiv: None,
+                preflight: true,
+                strict: true,
+                ..
+            }
+        ));
+
+        // `lemmata build --target` / `--all-targets` and `lemmata lint --target` / `--all-targets`
+        let cli = Cli::try_parse_from(["lemmata", "build", "proj", "--all-targets"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Build {
+                target: None,
+                all_targets: true,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["lemmata", "lint", "proj", "--target", "slides"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Lint {
+                target: Some(ref t),
+                all_targets: false,
+                ..
+            } if t == "slides"
+        ));
+        // Conflicting `--target` and `--all-targets` rejected by clap
+        assert!(
+            Cli::try_parse_from(["lemmata", "build", "--target", "paper", "--all-targets"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_targets_selects_named_and_all_configured_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("paper.tex"),
+            "\\documentclass{article}\n\\begin{document}Paper\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("slides.tex"),
+            "\\documentclass{beamer}\n\\begin{document}Slides\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("lemmata.toml"),
+            concat!(
+                "main = \"paper.tex\"\n",
+                "[[targets]]\nname = \"paper\"\nmain = \"paper.tex\"\n",
+                "[[targets]]\nname = \"slides\"\nmain = \"slides.tex\"\nengine = \"xelatex\"\n",
+            ),
+        )
+        .unwrap();
+        let p = Project::open(tmp.path()).unwrap();
+
+        let all = resolve_targets(&p, None, true).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0, "paper");
+        assert_eq!(all[0].1.main, PathBuf::from("paper.tex"));
+        assert_eq!(all[0].1.config.engine, lemmata_project::Engine::Pdflatex);
+        assert_eq!(all[1].0, "slides");
+        assert_eq!(all[1].1.main, PathBuf::from("slides.tex"));
+        assert_eq!(all[1].1.config.engine, lemmata_project::Engine::Xelatex);
+
+        let one = resolve_targets(&p, Some("slides"), false).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].1.main, PathBuf::from("slides.tex"));
+
+        let err = resolve_targets(&p, Some("missing"), false).unwrap_err();
+        assert!(err.to_string().contains("paper, slides"), "{err}");
+    }
+
+    #[test]
+    fn new_and_init_commands_create_projects_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `lemmata new --list` succeeds.
+        new_cmd(None, None, true, false).unwrap();
+
+        // `lemmata new article <dest>` creates a valid project without template.toml.
+        let dest = tmp.path().join("my-article");
+        new_cmd(Some("article"), Some(&dest), false, false).unwrap();
+        assert!(dest.join("main.tex").is_file());
+        assert!(!dest.join("template.toml").exists());
+        assert!(Project::open(&dest).is_ok());
+
+        // `lemmata init <dir>` creates main.tex + lemmata.toml and preserves existing files.
+        let init_dir = tmp.path().join("inited");
+        init_cmd(&init_dir, false).unwrap();
+        assert!(init_dir.join("main.tex").is_file());
+        assert!(init_dir.join("lemmata.toml").is_file());
+        std::fs::write(
+            init_dir.join("main.tex"),
+            "% keep me\n\\documentclass{article}\n",
+        )
+        .unwrap();
+        init_cmd(&init_dir, false).unwrap();
+        assert!(
+            std::fs::read_to_string(init_dir.join("main.tex"))
+                .unwrap()
+                .contains("% keep me")
+        );
+    }
+
+    /// BUG-184: `run_formatter_command` isolates the process tree and terminates both child and
+    /// grandchildren when the timeout expires.
+    #[cfg(unix)]
+    #[test]
+    fn formatter_timeout_kills_grandchild_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("grandchild.pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "sleep 30 & echo $! > '{}' ; wait",
+            pidfile.display()
+        ));
+        let err =
+            run_formatter_command(cmd, b"", std::time::Duration::from_millis(250)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        if let Ok(raw) = std::fs::read_to_string(&pidfile)
+            && let Ok(gpid) = raw.trim().parse::<u32>()
+        {
+            // Give the kernel a moment to transition the killed grandchild out of runnable state.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if !lemmata_env::proc::process_group_alive(gpid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Verify via /proc on Linux (ignoring unreaped zombies) or kill(-pgid, 0).
+            #[cfg(target_os = "linux")]
+            {
+                let alive =
+                    std::fs::read_to_string(format!("/proc/{gpid}/status")).is_ok_and(|s| {
+                        !s.lines()
+                            .any(|l| l.starts_with("State:\tZ") || l.starts_with("State:\tX"))
+                    });
+                assert!(!alive, "grandchild PID {gpid} survived formatter timeout");
+            }
+        }
+    }
+
+    /// BUG-184: AppImage-stripped host PATH ignores binaries inside `APPDIR` / `/.mount_*`.
+    #[cfg(unix)]
+    #[test]
+    fn host_path_filtering_skips_appimage_formatter_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let appdir = tmp.path().join("appdir");
+        let app_bin = appdir.join("usr/bin");
+        let host_bin = tmp.path().join("host-bin");
+        std::fs::create_dir_all(&app_bin).unwrap();
+        std::fs::create_dir_all(&host_bin).unwrap();
+        std::fs::write(app_bin.join("tex-fmt"), "#!/bin/sh\n").unwrap();
+        std::fs::write(host_bin.join("tex-fmt"), "#!/bin/sh\n").unwrap();
+
+        let raw_path = std::env::join_paths([&app_bin, &host_bin]).unwrap();
+        let cleaned = lemmata_env::changes(
+            Some(appdir.as_os_str()),
+            [(std::ffi::OsString::from("PATH"), raw_path)],
+        )
+        .into_iter()
+        .find_map(|(k, v)| (k == "PATH").then_some(v))
+        .flatten();
+        assert_eq!(
+            find_formatter_in("tex-fmt", None, cleaned.as_deref()),
+            Some(host_bin.join("tex-fmt"))
+        );
+    }
+
+    /// End-to-end async test covering `lemmata build --all-targets`, `lemmata lint --all-targets`,
+    /// and `lemmata export --arxiv --preflight --readme` using an isolated mock `latexmk`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_all_targets_lint_all_targets_and_export_arxiv_preflight_readme() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        std::fs::write(
+            proj.join("paper.tex"),
+            "\\documentclass{article}\n\\begin{document}\n% private note\nPaper body.\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("slides.tex"),
+            "\\documentclass{beamer}\n\\begin{document}\nSlides body.\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("lemmata.toml"),
+            concat!(
+                "main = \"paper.tex\"\n",
+                "[[targets]]\nname = \"paper\"\nmain = \"paper.tex\"\n",
+                "[[targets]]\nname = \"slides\"\nmain = \"slides.tex\"\nengine = \"xelatex\"\n",
+            ),
+        )
+        .unwrap();
+
+        // Mock latexmk/pdflatex/xelatex: handle `--version`, parse `-outdir=`/`-output-directory=`
+        // and the `.tex` arg, and write valid PDF, log, and `.fls` recorder files.
+        let mock_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'pdfTeX 3.141592653 (TeX Live 2024)\n'
+  exit 0
+fi
+outdir=".lemmata/build"
+tex=""
+for arg in "$@"; do
+  case "$arg" in
+    -outdir=*) outdir="${arg#-outdir=}" ;;
+    -output-directory=*) outdir="${arg#-output-directory=}" ;;
+    *.tex) tex="$arg" ;;
+  esac
+done
+[ -z "$tex" ] && exit 0
+stem="$(basename "$tex" .tex)"
+mkdir -p "$outdir"
+printf '%s\n%s\n%s\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > "$outdir/$stem.pdf"
+printf 'Output written on %s.pdf.\n' "$stem" > "$outdir/$stem.log"
+printf 'PWD %s\nINPUT %s\n' "$PWD" "$tex" > "$outdir/$stem.fls"
+"#;
+        for tool in ["latexmk", "pdflatex", "xelatex"] {
+            let path = bin.join(tool);
+            std::fs::write(&path, mock_script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        TEST_TEX_BIN
+            .scope(bin.clone(), async {
+                // 1. `lemmata build --all-targets` builds both paper.pdf and slides.pdf.
+                assert!(build_targets(&proj, None, true, true).await.unwrap());
+                assert!(proj.join(".lemmata/build/paper.pdf").is_file());
+                assert!(proj.join(".lemmata/build/slides.pdf").is_file());
+
+                // 2. `lemmata build --target slides` succeeds for the named target.
+                assert!(
+                    build_targets(&proj, Some("slides"), false, false)
+                        .await
+                        .unwrap()
+                );
+
+                // 3. `lemmata lint --all-targets` succeeds across all targets.
+                assert!(lint_targets(&proj, None, true, true, false).await.unwrap());
+
+                // 4. `lemmata export --arxiv out.zip --preflight --readme` writes zip + 00README.json.
+                let out_zip = tmp.path().join("arxiv.zip");
+                let ok = export::run(
+                    &proj,
+                    &out_zip,
+                    false,
+                    Some(export::Arxiv {
+                        strip: true,
+                        flatten: false,
+                        anyway: false,
+                        readme: true,
+                        preflight: true,
+                        strict: false,
+                    }),
+                    true,
+                )
+                .await
+                .unwrap();
+                assert!(ok);
+                assert!(out_zip.is_file());
+                let zip_bytes = std::fs::read(&out_zip).unwrap();
+                assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+                assert!(
+                    zip_bytes
+                        .windows(b"00README.json".len())
+                        .any(|w| w == b"00README.json"),
+                    "00README.json missing from archive"
+                );
+                assert!(
+                    zip_bytes
+                        .windows(b"paper.tex".len())
+                        .any(|w| w == b"paper.tex"),
+                    "paper.tex missing from archive"
+                );
+                if let Ok(readme_out) = std::process::Command::new("unzip")
+                    .args(["-p", &out_zip.to_string_lossy(), "00README.json"])
+                    .output()
+                    && readme_out.status.success()
+                {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&readme_out.stdout).unwrap();
+                    assert_eq!(parsed["spec_version"], 1);
+                    assert_eq!(parsed["sources"][0]["filename"], "paper.tex");
+                    assert_eq!(parsed["sources"][0]["usage"], "toplevel");
+                    assert_eq!(parsed["process"]["compiler"], "pdflatex");
+                }
+                if let Ok(tex_out) = std::process::Command::new("unzip")
+                    .args(["-p", &out_zip.to_string_lossy(), "paper.tex"])
+                    .output()
+                    && tex_out.status.success()
+                {
+                    let tex = String::from_utf8_lossy(&tex_out.stdout);
+                    assert!(!tex.contains("private note"), "{tex}");
+                }
+            })
+            .await;
     }
 }

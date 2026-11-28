@@ -352,6 +352,17 @@ fn switching_files_while_completion_is_coming_is_safe() {
     assert_ok(&h, "after switching");
 }
 
+fn comment_files_contain(project: &std::path::Path, needle: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(project.join(".lemmata/comments")) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.extension().and_then(|x| x.to_str()) == Some("json")
+            && std::fs::read_to_string(p).is_ok_and(|t| t.contains(needle))
+    })
+}
+
 /// A comment names its file; moving the file used to leave it pointing at the old name.
 #[test]
 fn a_comment_moves_with_its_file() {
@@ -384,9 +395,8 @@ fn a_comment_moves_with_its_file() {
     h.run_steps(2);
     // The left sidebar's composer button comes before the editor toolbar's.
     h.query_all_by_label("Comment").next().unwrap().click();
-    let comments = project.join(".lemmata/comments.json");
     wait_for(&mut h, "the comment on disk", |_| {
-        std::fs::read_to_string(&comments).is_ok_and(|t| t.contains("Check this."))
+        comment_files_contain(&project, "Check this.")
     });
     std::fs::create_dir_all(project.join("parts")).unwrap();
     {
@@ -394,7 +404,7 @@ fn a_comment_moves_with_its_file() {
         ws.move_paths(backend, settings, vec!["notes.tex".into()], "parts".into());
     }
     wait_for(&mut h, "the comment moved", |_| {
-        std::fs::read_to_string(&comments).is_ok_and(|t| t.contains("parts/notes.tex"))
+        comment_files_contain(&project, "parts/notes.tex")
     });
 }
 
@@ -463,8 +473,7 @@ fn a_resolved_comment_is_no_longer_marked() {
     });
     // Saved in the background: the mark can show first.
     wait_for(&mut h, "the comment on disk", |_| {
-        std::fs::read_to_string(project.join(".lemmata/comments.json"))
-            .is_ok_and(|t| t.contains("Is this the right title?"))
+        comment_files_contain(&project, "Is this the right title?")
     });
     h.run_steps(2);
     h.get_by_label("Resolve").click();

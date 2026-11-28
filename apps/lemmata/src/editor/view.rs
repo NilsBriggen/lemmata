@@ -33,6 +33,8 @@ const PAD_RIGHT: f32 = 16.0;
 const PAD_TOP: f32 = 12.0;
 /// The lint gutter is 1.4em wide.
 const LINT_EM: f32 = 1.4;
+/// Height of the compact inline Git conflict action bar anchored above each `<<<<<<<` line (`OV-4`).
+const CONFLICT_BAR_H: f32 = 24.0;
 const MAC: bool = cfg!(target_os = "macos");
 
 /// How the editor looks and behaves, from the settings.
@@ -275,6 +277,12 @@ pub struct Editor {
     pub comments_key: (u64, u64),
     /// The hover card on screen: its line, what it shows, and where the card was drawn.
     pub(crate) hover: Option<(usize, super::hover::Target, Rect)>,
+    /// Active Git operation (`"merge"` / `"rebase"` / `None`) for conflict button labels (`OV-4`).
+    pub conflict_operation: Option<String>,
+    /// Cached Git conflict scan result keyed by `doc.version` (`OV-4`).
+    conflicts: (u64, crate::panels::conflicts::ScanResult),
+    /// Conflict start lines baked into `tops` so `tops_dirty` triggers when conflict lines change.
+    tops_conflict_lines: Vec<usize>,
 }
 
 impl Editor {
@@ -353,7 +361,57 @@ impl Editor {
             grammar_target: None,
             grammar_window: 0,
             grammar_marks: (((u64::MAX, 0, 0), u64::MAX), Vec::new()),
+            conflict_operation: None,
+            conflicts: (u64::MAX, Default::default()),
+            tops_conflict_lines: Vec::new(),
         }
+    }
+
+    fn ensure_conflicts(&mut self) {
+        if self.conflicts.0 == self.doc.version {
+            return;
+        }
+        // Fast zero-allocation pre-check on rope lines before materializing full text.
+        let any_marker = self.doc.rope.lines().any(|line| {
+            if line.len_bytes() < 7 {
+                return false;
+            }
+            let mut buf = [0u8; 7];
+            let mut filled = 0;
+            for chunk in line.chunks() {
+                let take = (7 - filled).min(chunk.len());
+                buf[filled..filled + take].copy_from_slice(&chunk.as_bytes()[..take]);
+                filled += take;
+                if filled == 7 {
+                    break;
+                }
+            }
+            matches!(&buf, b"<<<<<<<" | b"|||||||" | b"=======" | b">>>>>>>")
+        });
+        let scan = if any_marker {
+            crate::panels::conflicts::scan(&self.doc.text())
+        } else {
+            crate::panels::conflicts::ScanResult::default()
+        };
+        self.conflicts = (self.doc.version, scan);
+    }
+
+    /// Number of well-formed Git conflict blocks in this buffer (rescanned lazily on `doc.version`, `OV-4`).
+    pub fn conflict_count(&mut self) -> usize {
+        self.ensure_conflicts();
+        self.conflicts.1.blocks.len()
+    }
+
+    /// Whether this buffer contains unbalanced or malformed Git conflict markers (`OV-4`).
+    pub fn has_unbalanced_conflicts(&mut self) -> bool {
+        self.ensure_conflicts();
+        self.conflicts.1.unbalanced
+    }
+
+    /// 1-based line number of the first conflict block, if any (`OV-4`).
+    pub fn first_conflict_line(&mut self) -> Option<usize> {
+        self.ensure_conflicts();
+        self.conflicts.1.blocks.first().map(|b| b.start_line + 1)
     }
 
     /// The main cursor's line, 1-based.
@@ -1251,13 +1309,27 @@ pub fn show(
         ed.folds_gen += 1;
     }
 
+    ed.ensure_conflicts();
+    let conflict_starts: Vec<usize> = ed.conflicts.1.blocks.iter().map(|b| b.start_line).collect();
+    if ed.tops_conflict_lines != conflict_starts {
+        ed.tops_conflict_lines = conflict_starts;
+        ed.tops_dirty = true;
+    }
+
     update_heights(ui, ed, &lay);
     if ed.tops_dirty || ed.tops.len() != ed.heights.len() {
         let tops_vec = Arc::make_mut(&mut ed.tops);
         tops_vec.clear();
         tops_vec.reserve(ed.heights.len());
         let mut y = PAD_TOP;
-        for h in &ed.heights {
+        let mut ci = 0usize;
+        for (idx, h) in ed.heights.iter().enumerate() {
+            while ci < ed.tops_conflict_lines.len() && ed.tops_conflict_lines[ci] < idx {
+                ci += 1;
+            }
+            if *h > 0.0 && ed.tops_conflict_lines.get(ci) == Some(&idx) {
+                y += CONFLICT_BAR_H;
+            }
             tops_vec.push(y);
             y += h;
         }
@@ -1592,6 +1664,29 @@ pub fn show(
                 let full_row =
                     Rect::from_min_max(pos2(gutter.left(), line_rect.top()), line_rect.max);
                 painter.rect_filled(full_row, 0, p.line_hl);
+            }
+            // Subtle conflict-block line shading (`OV-4`).
+            if !ed.conflicts.1.blocks.is_empty()
+                && let Some(cb) = ed
+                    .conflicts
+                    .1
+                    .blocks
+                    .iter()
+                    .find(|b| n >= b.start_line && n <= b.end_line)
+            {
+                let ours_end = cb.base_line.unwrap_or(cb.sep_line);
+                let tint = if n == cb.start_line {
+                    Palette::mix(p.accent, 18.0)
+                } else if n < ours_end {
+                    Palette::mix(p.accent, 8.0)
+                } else if n <= cb.sep_line {
+                    p.surface_3
+                } else if n < cb.end_line {
+                    Palette::mix(p.warn, 10.0)
+                } else {
+                    Palette::mix(p.warn, 18.0)
+                };
+                painter.rect_filled(line_rect, 0, tint);
             }
             // Indent guides under each level but the first.
             let unit = style.indent.width() as f32 * cw;
@@ -2161,6 +2256,26 @@ pub fn show(
             }
         }
 
+        // Visible inline conflict action bars anchored above each `<<<<<<<` line (`OV-4`).
+        let mut conflict_bars: Vec<(usize, Rect)> = Vec::new();
+        if !ed.conflicts.1.blocks.is_empty() {
+            let bar_x0 = screen(gutter_w, 0.0).x;
+            let bar_x1 = screen(content_w, 0.0).x.max(visible.right());
+            for (bi, b) in ed.conflicts.1.blocks.iter().enumerate() {
+                if b.start_line < tops.len() && ed.heights[b.start_line] > 0.0 {
+                    let bar_top = screen(0.0, tops[b.start_line] - CONFLICT_BAR_H).y;
+                    let bar_rect =
+                        Rect::from_min_max(pos2(bar_x0, bar_top), pos2(bar_x1, bar_top + CONFLICT_BAR_H));
+                    if bar_rect.intersects(visible) {
+                        conflict_bars.push((bi, bar_rect));
+                    }
+                }
+            }
+        }
+        let conflict_hit = ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| conflict_bars.iter().any(|(_, r)| r.contains(pos)));
+
         // The pointer: fold markers and placeholders first.
         let mut fold_hit = false;
         if ui.input(|i| i.pointer.primary_pressed())
@@ -2229,7 +2344,7 @@ pub fn show(
                 node.set_value(text.clone());
             });
         }
-        if response.hovered() {
+        if response.hovered() && !conflict_hit {
             ui.ctx().set_cursor_icon(if mods.alt {
                 egui::CursorIcon::Crosshair
             } else {
@@ -2581,6 +2696,7 @@ pub fn show(
         }
         if response.is_pointer_button_down_on()
             && !fold_hit
+            && !conflict_hit
             && ed.drag.is_none()
             // Only the primary button selects: a right-click keeps the selection for its menu.
             && ui.input(|i| i.pointer.primary_pressed())
@@ -2657,15 +2773,146 @@ pub fn show(
         if !ui.input(|i| i.pointer.any_down()) {
             ed.drag = None;
         }
+        // Paint and interact inline Git conflict action bars on top of the editor surface (`OV-4`).
+        let mut resolve_choice: Option<(usize, crate::panels::conflicts::ConflictChoice)> = None;
+        if !conflict_bars.is_empty() {
+            let (ours_lbl, theirs_lbl) =
+                crate::panels::conflicts::button_labels(ed.conflict_operation.as_deref());
+            let unbalanced = ed.conflicts.1.unbalanced;
+            let disabled_tip =
+                "Conflict markers in this file are unbalanced. Fix them manually before using one-click resolution.";
+            for &(bi, bar_rect) in &conflict_bars {
+                let clipped = bar_rect.intersect(visible);
+                if clipped.height() <= 0.0 || clipped.width() <= 0.0 {
+                    continue;
+                }
+                painter.rect_filled(bar_rect, 0, p.surface_2);
+                painter.hline(
+                    bar_rect.x_range(),
+                    bar_rect.top() + 0.5,
+                    Stroke::new(1.0, p.border),
+                );
+                let content_rect = Rect::from_min_max(
+                    pos2(screen(text_x, 0.0).x, bar_rect.top()),
+                    bar_rect.max,
+                );
+                let mut bar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("conflict-bar", bi))
+                        .max_rect(content_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                bar_ui.set_clip_rect(clipped);
+                bar_ui.spacing_mut().item_spacing.x = 6.0;
+                let mut btn = |label: &str, choice: crate::panels::conflicts::ConflictChoice| {
+                    let fg = if unbalanced { p.faint } else { p.accent_text };
+                    let galley = bar_ui.painter().layout_no_wrap(
+                        label.to_owned(),
+                        FontId::new(11.5, crate::theme::font::sans_500()),
+                        fg,
+                    );
+                    let size = vec2(galley.size().x + 12.0, 18.0);
+                    let sense = if unbalanced {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    };
+                    let (r, resp) = bar_ui.allocate_exact_size(size, sense);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, !unbalanced, label)
+                    });
+                    let fill = if unbalanced {
+                        p.surface_3
+                    } else if resp.hovered() {
+                        p.accent_soft
+                    } else {
+                        p.surface
+                    };
+                    let stroke = if unbalanced {
+                        p.border
+                    } else if resp.hovered() {
+                        p.accent
+                    } else {
+                        p.border_strong
+                    };
+                    bar_ui.painter().rect(
+                        r,
+                        egui::CornerRadius::same(4),
+                        fill,
+                        Stroke::new(1.0, stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    bar_ui
+                        .painter()
+                        .galley(r.center() - galley.size() / 2.0, galley, fg);
+                    let resp = if unbalanced {
+                        resp.on_hover_text(disabled_tip)
+                    } else {
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
+                    if !unbalanced && resp.clicked() {
+                        resolve_choice = Some((bi, choice));
+                    }
+                };
+                btn(ours_lbl, crate::panels::conflicts::ConflictChoice::Ours);
+                btn(theirs_lbl, crate::panels::conflicts::ConflictChoice::Theirs);
+                btn("Keep both", crate::panels::conflicts::ConflictChoice::Both);
+                if unbalanced {
+                    bar_ui
+                        .label(
+                            egui::RichText::new("Unbalanced conflict markers — resolve manually")
+                                .size(11.0)
+                                .color(p.error),
+                        )
+                        .on_hover_text(disabled_tip);
+                }
+            }
+        } else if ed.conflicts.1.unbalanced {
+            let warn_rect = Rect::from_min_size(
+                pos2(screen(gutter_w, 0.0).x, visible.top()),
+                vec2((content_w - gutter_w).max(area.width() - gutter_w), 22.0),
+            );
+            painter.rect_filled(warn_rect, 0, p.error_soft);
+            painter.text(
+                pos2(screen(text_x, 0.0).x, warn_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Unbalanced Git conflict markers detected — edit markers manually.",
+                FontId::new(11.5, crate::theme::font::sans_500()),
+                p.error,
+            );
+        }
         (
             visible,
             origin,
             spell_words,
             response.hovered(),
             tooltip_shown,
+            resolve_choice,
         )
     });
-    let (visible, scroll_origin, spell_words, editor_hovered, tooltip_shown) = scrolled.inner;
+    let (visible, scroll_origin, spell_words, editor_hovered, tooltip_shown, resolve_choice) =
+        scrolled.inner;
+    if let Some((block_idx, choice)) = resolve_choice {
+        let text = ed.doc.text();
+        if let Some((from, to, replacement)) =
+            crate::panels::conflicts::resolve_edit(&text, &ed.conflicts.1, block_idx, choice)
+        {
+            let cursor = from + replacement.chars().count();
+            ed.doc.apply(
+                super::buffer::ChangeSet::new(vec![super::buffer::Change {
+                    from,
+                    to,
+                    insert: replacement,
+                }]),
+                Selection::cursor(cursor),
+                super::buffer::EditKind::Other,
+            );
+            ed.doc.break_group();
+            ed.last_activity = now;
+            ed.reveal = true;
+            ui.ctx().request_repaint();
+        }
+    }
 
     let hit_outside = |geo: &mut Geo, ui: &Ui, d: &Doc, pos: Pos2| -> (usize, usize, f32) {
         let y = pos.y - scroll_origin.y;
@@ -7652,5 +7899,94 @@ mod tests {
             .push(egui::Event::Paste("a\tb\nc\td".into()));
         h2.step();
         assert_eq!(h2.state().doc.text(), "L1: a\tb\nL2: c\td");
+    }
+
+    #[test]
+    fn ov4_inline_conflict_bar_labels_resolve_single_undo_and_unbalanced_guard() {
+        use egui_kittest::kittest::Queryable;
+        let p = theme::LIGHT;
+        let src = "intro\n<<<<<<< HEAD\nours line\n=======\ntheirs line\n>>>>>>> branch\noutro\n";
+
+        // 1. Merge operation: labels reflect merge; clicking "Keep mine (HEAD)" resolves cleanly
+        // and a single undo restores the full conflict block.
+        let mut ed = Editor::new(src, true);
+        ed.conflict_operation = Some("merge".into());
+        assert_eq!(ed.conflict_count(), 1);
+        assert!(!ed.has_unbalanced_conflicts());
+        assert_eq!(ed.first_conflict_line(), Some(2));
+
+        let mut h = crate::testing::cpu_harness_state(
+            [620.0, 260.0],
+            p,
+            move |ui, ed: &mut Editor| {
+                let rect = ui.ctx().content_rect();
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let _ = show(
+                    &mut child,
+                    &p,
+                    ed,
+                    &style(),
+                    egui::Id::unique("ed-ov4-merge"),
+                    "Editor",
+                    &Lookups::default(),
+                    &mut crate::writing::Checks::default(),
+                );
+            },
+            ed,
+        );
+        h.run_steps(3);
+        assert!(h.query_by_label("Keep mine (HEAD)").is_some());
+        assert!(h.query_by_label("Keep theirs").is_some());
+        assert!(h.query_by_label("Keep both").is_some());
+
+        h.get_by_label("Keep mine (HEAD)").click();
+        h.run_steps(2);
+        assert_eq!(h.state().doc.text(), "intro\nours line\noutro\n");
+        assert_eq!(h.state_mut().conflict_count(), 0);
+        assert!(h.state_mut().doc.undo());
+        assert_eq!(h.state().doc.text(), src);
+        assert_eq!(h.state_mut().conflict_count(), 1);
+
+        // 2. Rebase operation: labels flip to upstream/my commit; clicking "Keep my commit" keeps theirs.
+        h.state_mut().conflict_operation = Some("rebase".into());
+        h.run_steps(2);
+        assert!(h.query_by_label("Keep upstream (HEAD)").is_some());
+        h.get_by_label("Keep my commit").click();
+        h.run_steps(2);
+        assert_eq!(h.state().doc.text(), "intro\ntheirs line\noutro\n");
+        assert!(h.state_mut().doc.undo());
+        assert_eq!(h.state().doc.text(), src);
+
+        // 3. Unbalanced markers disable resolution and leave the document intact.
+        let broken = "intro\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n>>>>>>> stray\n";
+        let mut ed_bad = Editor::new(broken, true);
+        ed_bad.conflict_operation = Some("merge".into());
+        assert!(ed_bad.has_unbalanced_conflicts());
+        let mut h_bad = crate::testing::cpu_harness_state(
+            [620.0, 260.0],
+            p,
+            move |ui, ed: &mut Editor| {
+                let rect = ui.ctx().content_rect();
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let _ = show(
+                    &mut child,
+                    &p,
+                    ed,
+                    &style(),
+                    egui::Id::unique("ed-ov4-unbalanced"),
+                    "Editor",
+                    &Lookups::default(),
+                    &mut crate::writing::Checks::default(),
+                );
+            },
+            ed_bad,
+        );
+        h_bad.run_steps(3);
+        let btn = h_bad.get_by_label("Keep mine (HEAD)");
+        assert!(
+            btn.accesskit_node().is_disabled(),
+            "unbalanced conflict markers must disable one-click resolution buttons"
+        );
+        assert_eq!(h_bad.state().doc.text(), broken);
     }
 }

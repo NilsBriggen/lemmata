@@ -317,12 +317,7 @@ impl App {
             // The dialogs live on the start screen: the project closes (saving) first.
             Request::Clone { url } => self.leave(
                 LEAVE_PROJECT,
-                Leaving::Then(Box::new(move |app| {
-                    app.dialog = Some(Dialog::Clone(dialogs::Clone::new(
-                        app.default_parent(),
-                        url,
-                    )))
-                })),
+                Leaving::Then(Box::new(move |app| app.open_clone_dialog(url))),
             ),
             Request::NewProject { template } => self.leave(
                 LEAVE_PROJECT,
@@ -343,6 +338,23 @@ impl App {
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         }
+    }
+
+    fn open_clone_dialog(&mut self, url: String) {
+        let probe = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe_bg = probe.clone();
+        let shell = self.backend.shell.clone();
+        let ctx = self.backend.ctx().clone();
+        std::thread::spawn(move || {
+            let has = shell.overleaf_has_token().has_token;
+            if let Ok(mut g) = probe_bg.lock() {
+                *g = Some(has);
+            }
+            ctx.request_repaint();
+        });
+        self.dialog = Some(Dialog::Clone(
+            dialogs::Clone::new(self.default_parent(), url).with_token_probe(probe),
+        ));
     }
 
     fn open_new_project(&mut self, initial: String) {
@@ -558,8 +570,25 @@ impl App {
                 st.busy = true;
                 st.error = None;
                 let (url, parent, name) = (st.url.clone(), st.parent.clone(), st.name());
+                let overleaf = dialogs::is_overleaf(&url);
+                let token = st.submitted_token();
                 self.backend.spawn_async(move |shell| async move {
-                    Msg::Cloned(shell.git_clone(url, parent, name).await)
+                    if overleaf {
+                        if let Some(tok) = token {
+                            let sh = shell.clone();
+                            let saved =
+                                tokio::task::spawn_blocking(move || sh.overleaf_set_token(tok))
+                                    .await
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r);
+                            if let Err(e) = saved {
+                                return Msg::Cloned(Err(e));
+                            }
+                        }
+                        Msg::Cloned(shell.overleaf_clone(url, parent, name).await)
+                    } else {
+                        Msg::Cloned(shell.git_clone(url, parent, name).await)
+                    }
                 });
             }
             (dialogs::Action::Submit, Dialog::Import(st)) => {
@@ -1495,12 +1524,7 @@ impl App {
             A::Settings => self.save_settings(ctx),
             A::Groups => self.groups.save(&self.dirs),
             A::NewProject => self.open_new_project(String::new()),
-            A::Clone => {
-                self.dialog = Some(Dialog::Clone(dialogs::Clone::new(
-                    self.default_parent(),
-                    String::new(),
-                )))
-            }
+            A::Clone => self.open_clone_dialog(String::new()),
             A::SaveTemplate(path) => {
                 let name = library::name_of(&path).to_owned();
                 self.dialog = Some(Dialog::SaveTemplate(dialogs::SaveTemplate::new(path, name)));
@@ -2684,7 +2708,7 @@ pub(crate) mod tests {
         wait_for(
             &mut h,
             "the PDF viewer",
-            |h| matches!(h.state().project.as_ref().unwrap().viewers.get("copy.pdf"), Some(super::workspace::viewer::Viewer::Pdf(v)) if v.page_count() == 1),
+            |h| matches!(h.state().project.as_ref().unwrap().viewers.get("copy.pdf"), Some(super::workspace::viewer::Viewer::Pdf { view: v, .. }) if v.page_count() == 1),
         );
     }
 
@@ -3022,9 +3046,14 @@ pub(crate) mod tests {
         h.run_steps(2);
         // The left sidebar panel's button comes before the editor toolbar's.
         h.query_all_by_label("Comment").next().unwrap().click();
-        wait_for(&mut h, "comments.json", |_| {
-            std::fs::read_to_string(project.join(".lemmata/comments.json"))
-                .is_ok_and(|t| t.contains("final title"))
+        wait_for(&mut h, "comment thread file", |_| {
+            std::fs::read_dir(project.join(".lemmata/comments")).is_ok_and(|rd| {
+                rd.flatten().any(|e| {
+                    let p = e.path();
+                    p.extension().and_then(|x| x.to_str()) == Some("json")
+                        && std::fs::read_to_string(p).is_ok_and(|t| t.contains("final title"))
+                })
+            })
         });
         h.run_steps(3);
         assert!(

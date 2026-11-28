@@ -2,7 +2,7 @@
 //! they are used, and renaming one everywhere. This works without texlab, so
 //! "go to label" and "rename" are there even when the language server isn't.
 
-use super::{CodeScanner, Entry, Project, tree};
+use super::{CodeScanner, Entry, Project, tree_with_trust};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -200,7 +200,7 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
 
 /// All occurrences in the project's .tex and .bib files.
 pub fn scan(project: &Project) -> Vec<Occurrence> {
-    let entries = tree(&project.root, &project.config.outdir);
+    let entries = tree_with_trust(&project.root, &project.config.outdir, project.trusted);
     let (mut tex, mut bib) = (Vec::new(), Vec::new());
     files_with(&entries, ".tex", &mut tex);
     files_with(&entries, ".bib", &mut bib);

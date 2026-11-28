@@ -124,10 +124,10 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("open-external", "Open the PDF in an external viewer", ""),
     ("save-template", "Save as template…", ""),
     ("export-zip", "Export project (.zip)…", ""),
-    ("export-arxiv", "Export for arXiv (.zip)…", ""),
+    ("export-arxiv", "Export for arXiv…", ""),
     (
         "export-arxiv-flat",
-        "Export for arXiv as one .tex file (.zip)…",
+        "Export for arXiv as one .tex file…",
         "",
     ),
     ("save", "Save all files", "save"),
@@ -907,8 +907,8 @@ impl Workspace {
                 });
             }
             "export-zip" => self.export(backend, settings, Save::Zip),
-            "export-arxiv" => self.export(backend, settings, Save::Arxiv { flatten: false }),
-            "export-arxiv-flat" => self.export(backend, settings, Save::Arxiv { flatten: true }),
+            "export-arxiv" => self.open_arxiv_export(backend, false),
+            "export-arxiv-flat" => self.open_arxiv_export(backend, true),
             "project-settings" => self.open_project_settings(),
             "preferences" => return Some(Action::Preferences),
             "guide" => backend.spawn(|s| Msg::Done(s.open_url(GUIDE.into()))),

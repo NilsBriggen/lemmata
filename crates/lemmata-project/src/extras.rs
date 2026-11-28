@@ -1,7 +1,7 @@
 //! Project-wide scans the editor asks for: labels (for `\ref` completion)
 //! and the detailed word count.
 
-use super::{CodeScanner, Entry, Project, braced, include_target, skip_optional, tree};
+use super::{CodeScanner, Entry, Project, braced, include_target, skip_optional, tree_with_trust};
 use crate::prose;
 use regex::Regex;
 use serde::Serialize;
@@ -108,7 +108,7 @@ struct Open {
 pub fn labels(project: &Project) -> Vec<Label> {
     labels_with(
         project,
-        &tree(&project.root, &project.config.outdir),
+        &tree_with_trust(&project.root, &project.config.outdir, project.trusted),
         &std::collections::HashMap::new(),
     )
 }

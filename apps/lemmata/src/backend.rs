@@ -121,8 +121,8 @@ pub enum Msg {
 
 pub enum Viewed {
     Pdf(Vec<u8>),
-    /// The decoded picture (maybe scaled down), and its size in the file.
-    Image(egui::ColorImage, [usize; 2]),
+    /// The decoded picture (maybe scaled down), its size in pixels, and its raw file byte length (`OV-7`).
+    Image(egui::ColorImage, [usize; 2], usize),
 }
 
 /// The exports that ask where to save.
@@ -131,7 +131,7 @@ pub enum Save {
     Pdf,
     AnnotatedPdf { include_notes: bool },
     Zip,
-    Arxiv { flatten: bool },
+    Arxiv { flatten: bool, include_readme: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

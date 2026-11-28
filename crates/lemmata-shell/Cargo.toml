@@ -38,6 +38,8 @@ ring = "0.17"
 minisign-verify = "0.3"
 semver = "1"
 base64 = "0.23"
+# Overleaf Git token storage in the OS keychain (with session-memory fallback when no daemon exists).
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

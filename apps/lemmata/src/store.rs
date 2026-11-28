@@ -37,6 +37,21 @@ pub struct Snippet {
     pub description: String,
 }
 
+/// Machine-local link from a project to a Zotero / Better BibTeX collection (`OV-1`).
+/// Kept in `settings.json` (keyed by canonical project path via [`trust_key`]) rather than
+/// committed `lemmata.toml` so co-authors' local Zotero library IDs never churn Git.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoteroLink {
+    #[serde(alias = "library_id")]
+    pub library_id: u64,
+    #[serde(alias = "collection_key")]
+    pub collection_key: String,
+    pub label: String,
+    #[serde(default, alias = "auto_sync")]
+    pub auto_sync: bool,
+}
+
 /// App-wide settings. Project-specific options live in lemmata.toml instead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +119,9 @@ pub struct Settings {
     pub last_seen_version: String,
     /// Shortcut id → the keys the user chose instead ("Mod-Shift-b"); "" turns one off.
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Canonical project path (`trust_key`) → machine-local Zotero collection link (`OV-1`).
+    #[serde(default)]
+    pub zotero_links: std::collections::BTreeMap<String, ZoteroLink>,
     /// settings.json was there but couldn't be read: it is kept as settings.json.bak, and the
     /// app says so instead of losing the user's choices without a word.
     #[serde(skip)]
@@ -163,6 +181,7 @@ impl Default for Settings {
             pdf_layout: "single".into(),
             last_seen_version: String::new(),
             keybindings: Default::default(),
+            zotero_links: Default::default(),
             damaged: false,
             reduce_motion: false,
             line_numbers: true,
@@ -189,8 +208,8 @@ fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
             if !matches_kind {
                 return None;
             }
-            // One bad keybinding entry must not cost all custom keybindings: salvage string entries
-            // before validating the Settings shape.
+            // One bad keybinding or Zotero link entry must not cost all other entries: salvage
+            // valid entries before validating the Settings shape.
             let candidate = if k.as_str() == "keybindings"
                 && let Value::Object(map) = v
             {
@@ -198,6 +217,17 @@ fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
                     map.iter()
                         .filter(|(_, val)| val.is_string())
                         .map(|(bk, bv)| (bk.clone(), bv.clone()))
+                        .collect(),
+                )
+            } else if k.as_str() == "zoteroLinks"
+                && let Value::Object(map) = v
+            {
+                Value::Object(
+                    map.iter()
+                        .filter(|(_, val)| {
+                            serde_json::from_value::<ZoteroLink>((*val).clone()).is_ok()
+                        })
+                        .map(|(zk, zv)| (zk.clone(), zv.clone()))
                         .collect(),
                 )
             } else {
@@ -324,6 +354,55 @@ impl Settings {
             "light" => false,
             _ => system_dark,
         }
+    }
+
+    /// Returns the machine-local Zotero collection linked to `root`, matching through
+    /// canonicalized project paths (`trust_key`) so symlinked folders stay linked (`OV-1`).
+    #[allow(dead_code)]
+    pub fn zotero_link(&self, root: &str) -> Option<&ZoteroLink> {
+        let key = trust_key(root);
+        self.zotero_links
+            .get(&key)
+            .or_else(|| self.zotero_links.get(root))
+            .or_else(|| {
+                self.zotero_links
+                    .iter()
+                    .find(|(k, _)| trust_key(k) == key)
+                    .map(|(_, v)| v)
+            })
+    }
+
+    /// Associates a machine-local Zotero collection link with `root` under its canonical
+    /// `trust_key`, removing any older non-canonical alias for the same folder (`OV-1`).
+    #[allow(dead_code)]
+    pub fn set_zotero_link(&mut self, root: &str, link: ZoteroLink) {
+        let key = trust_key(root);
+        self.zotero_links
+            .retain(|k, _| k != root && k != &key && trust_key(k) != key);
+        self.zotero_links.insert(key, link);
+    }
+
+    /// Removes any machine-local Zotero collection link associated with `root` (`OV-1`).
+    #[allow(dead_code)]
+    pub fn remove_zotero_link(&mut self, root: &str) -> Option<ZoteroLink> {
+        let key = trust_key(root);
+        let mut removed = self.zotero_links.remove(&key);
+        if removed.is_none() {
+            removed = self.zotero_links.remove(root);
+        }
+        let aliases: Vec<String> = self
+            .zotero_links
+            .keys()
+            .filter(|k| trust_key(k) == key)
+            .cloned()
+            .collect();
+        for alias in aliases {
+            let val = self.zotero_links.remove(&alias);
+            if removed.is_none() {
+                removed = val;
+            }
+        }
+        removed
     }
 }
 
@@ -971,5 +1050,101 @@ mod tests {
         let enabled: Map<String, Value> =
             serde_json::from_value(json!({ "autoItem": true })).unwrap();
         assert!(Settings::from_saved(&enabled).auto_item);
+    }
+
+    #[test]
+    fn zotero_links_serde_round_trip_and_salvage() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let dirs = Dirs {
+            config: dir.path().join("cfg"),
+            data: dir.path().join("data"),
+            cache: dir.path().join("cache"),
+        };
+
+        let mut s = Settings::default();
+        assert!(s.zotero_link(&proj_str).is_none());
+
+        let link = ZoteroLink {
+            library_id: 42,
+            collection_key: "ABCD1234".into(),
+            label: "My Library / Thesis".into(),
+            auto_sync: true,
+        };
+        s.set_zotero_link(&proj_str, link.clone());
+        assert_eq!(s.zotero_link(&proj_str), Some(&link));
+        // Stored under canonical trust_key.
+        assert!(s.zotero_links.contains_key(&trust_key(&proj_str)));
+
+        s.save(&dirs);
+        let reloaded = Settings::load(&dirs);
+        assert!(!reloaded.damaged);
+        assert_eq!(reloaded.zotero_link(&proj_str), Some(&link));
+        assert_eq!(reloaded, s);
+
+        // Removing clears the link.
+        let mut s2 = reloaded;
+        assert_eq!(s2.remove_zotero_link(&proj_str), Some(link.clone()));
+        assert!(s2.zotero_link(&proj_str).is_none());
+        assert!(s2.zotero_links.is_empty());
+
+        // Legacy settings JSON without zoteroLinks defaults cleanly to empty map.
+        let legacy: Map<String, Value> =
+            serde_json::from_value(json!({ "fontSize": 14.0 })).unwrap();
+        assert!(Settings::from_saved(&legacy).zotero_links.is_empty());
+
+        // Snake-case aliases also deserialize cleanly and default auto_sync to false.
+        let snake: Map<String, Value> = serde_json::from_value(json!({
+            "zoteroLinks": {
+                "/proj/a": {
+                    "library_id": 1,
+                    "collection_key": "XYZ98765",
+                    "label": "Refs"
+                },
+                "/proj/bad": {
+                    "library_id": "not-a-number"
+                }
+            }
+        }))
+        .unwrap();
+        let salvaged = Settings::from_saved(&snake);
+        assert_eq!(salvaged.zotero_links.len(), 1);
+        assert_eq!(
+            salvaged.zotero_links.get("/proj/a"),
+            Some(&ZoteroLink {
+                library_id: 1,
+                collection_key: "XYZ98765".into(),
+                label: "Refs".into(),
+                auto_sync: false,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zotero_links_follow_canonical_project_path_across_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_parent = dir.path().join("real");
+        let real_proj = real_parent.join("proj");
+        std::fs::create_dir_all(&real_proj).unwrap();
+        std::os::unix::fs::symlink(&real_parent, dir.path().join("link")).unwrap();
+
+        let link_str = dir.path().join("link/proj").to_string_lossy().into_owned();
+        let real_str = real_proj.to_string_lossy().into_owned();
+        let entry = ZoteroLink {
+            library_id: 7,
+            collection_key: "KEY12345".into(),
+            label: "Group / Paper".into(),
+            auto_sync: false,
+        };
+
+        let mut s = Settings::default();
+        s.set_zotero_link(&link_str, entry.clone());
+        assert_eq!(s.zotero_link(&real_str), Some(&entry));
+        assert_eq!(s.zotero_link(&link_str), Some(&entry));
+        assert_eq!(s.remove_zotero_link(&real_str), Some(entry));
+        assert!(s.zotero_link(&link_str).is_none());
     }
 }
