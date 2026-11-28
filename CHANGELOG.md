@@ -2,6 +2,40 @@
 
 All notable changes to Lemmata.
 
+## 4.3.0 (2026-11-28)
+
+A comprehensive stability, performance, and workflow release delivering Overleaf-parity collaboration and publishing tools, smarter LaTeX editor intelligence, stronger build and SyncTeX reliability, faster navigation and PDF reading, hardened untrusted-project sandboxing, and over 200 bug fixes across every crate.
+
+### Added
+- **Collaboration, Git & Overleaf workflows:**
+  - **Overleaf Git sync:** Automatic Overleaf URL rewrite, OS keyring credential storage, and a clean sync state machine.
+  - **In-editor Git conflict resolution & prose diffs:** Resolve merge conflicts right inside Lemmata with readable prose diffs.
+  - **Git-aware `latexdiff` with built-in PDF preview:** Generate and inspect redlined diff PDFs across commits or snapshots directly inside the workspace.
+  - **Co-author-ready review comments:** Author attribution, Markdown handoff export, and merge-safe Git storage.
+- **References, publishing & templates:**
+  - **Zotero live-sync & actionable Bibliography Manager:** Sync Zotero collections with in-picker search, merge duplicate fields, click missing citation keys, and bulk-prune unused entries.
+  - **Submission preflight & arXiv export:** Built-in submission preflight checks and arXiv `00README.json` packaging.
+  - **Multi-target & `\includeonly` builds:** Surface multi-target switching and `\includeonly` workflows across both the workspace and CLI.
+  - **User templates & CLI scaffolding:** First-class custom user templates with thumbnails and escaped variables, plus `lemmata new` / `lemmata init` in the CLI.
+- **Navigation, search, PDF reading & presenter upgrades:**
+  - **Offline cross-reference & file navigation:** `F12` Go to Definition, `Shift+F12` Find All References, hover jumps, and a workspace Back/Forward navigation jump stack.
+  - **Unified Command Palette & Project Quick-Switch:** Prefix modes, rich symbols, calibrated MRU ranking, and instant project switching.
+  - **Project search & outline ergonomics:** Selection prefill, glob filters, dirty-buffer search, keyboard navigation, outline filtering, structural actions, and responsive status-bar breadcrumbs.
+  - **PDF reading & review bridge:** 2D internal link history, keyboard navigation, and right-click PDF-to-source inverse sync & comment anchoring.
+  - **Presenter multi-monitor swap & live recompile sync:** Swap presenter/audience monitors on the fly, stay synced across live recompiles, and inspect enhanced rehearsal summaries.
+- **Writing, math & table ergonomics:**
+  - **Math-safe table & image workflows:** Math-safe TSV spreadsheet paste, `TableDialog` column alignment, *Align Table Columns* command, non-blocking PNG paste, `FigureDialog` thumbnails with styled width slider, and asset metadata/reference jump in the image viewer.
+  - **Two-tier dictionaries & keyboard quick-fixes:** User + project dictionaries, compound/case matching, streaming dictionary downloads, and `Alt+Enter` / `Cmd+.` quick-fixes with session ignore.
+
+### Changed & Faster
+- **Smarter LaTeX editor intelligence:** Name-aware environment pairing and synced paired-tag rename; Tab-to-accept completion with tail replacement, brace-aware snippet insertion (`$0`, balanced braces), prefix-reusable LSP caching with request cancellation, and project-wide loaded-package ranking; LaTeX-aware auto-closing (`$`, `\{`, `\(`, `\[`, `$$` promotion); smart `Enter` indentation and opt-in `\item` continuation.
+- **Build reliability, SyncTeX & diagnostics:** Deterministic artifact-driven `Bib::Auto` (BibTeX/Biber) detection; direct-build support for `makeindex`, `nomencl`, and trusted `makeglossaries`; transparent `minted` `outdir` integration; stem-keyed `.last-good` PDF/SyncTeX preservation with tri-state freshness banners and collapsible cascade errors; 2D multi-column & Beamer `\pause` SyncTeX accuracy with relative `Input:` path resolution and anchor-preserving rebuilds; `.fls`-validated error attribution, expanded CTAN package typo suggestions, and one-click diagnostic fixes.
+- **Large-thesis performance:** Incremental `LineStateCache<S>` shared across syntax highlighting and prose tokenization, verbatim-safe `O(log E)` folding and `O(N)` fold-all, viewport-scoped grammar checking, zero-syscall `\input` hover previews, selective transitive math macro extraction with persistent worker font caching, and a shared 32 MiB LRU image cache.
+
+### Fixed
+- **Security & stability hardening:** Enforced untrusted-project read/write sandboxing across builds, Git, bibliography, hover, CLI, and images; bounded HTTP streams, SyncTeX gzip-bomb rejection, BibTeX macro expansion cycle caps, and cross-platform subprocess cleanup (Unix process groups + Windows Job Objects).
+- **Over 200 bug fixes across editor, PDF, Git, History, Presenter, CLI, and UI:** Resolved Quit-saving lockouts, Wayland pinch drop UAF, multi-cursor edit/caret mapping, dirty-file reload conflict preservation, Presenter VRAM cap and whiteboard indexing, Editor/PDF workspace card rounded-corner clipping, and all remaining P0–P3 issues from the full codebase audit.
+
 ## 4.2.1 (2026-11-27)
 
 ### Added
