@@ -20,15 +20,27 @@ pub fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {limit} bytes"),
+        ));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(std::io::Error::other(format!(
-            "larger than {} MB",
-            limit >> 20
-        )));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {limit} bytes"),
+        ));
     }
     Ok(bytes)
 }
@@ -151,9 +163,13 @@ fn canonical_clean(path: &Path) -> Option<PathBuf> {
     Some(real)
 }
 
-/// Resolves `path` through its longest existing ancestor, failing if any existing component is a
-/// dangling symlink or if a missing tail contains non-normal segments (`..`).
+/// Resolves `path` through its longest existing ancestor, failing if `path` is empty, if any
+/// existing component is a dangling symlink, or if a missing tail contains non-normal segments
+/// (`..`).
 fn resolved_checked(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
     let mut tail = Vec::new();
     let mut cur = path;
     loop {
@@ -180,6 +196,134 @@ fn resolved(path: &Path) -> PathBuf {
     resolved_checked(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+#[cfg(windows)]
+fn has_foreign_prefix(root: &Path, full: &Path) -> bool {
+    use std::path::Prefix;
+    let unc_pair = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some((
+                server.to_string_lossy().to_ascii_lowercase(),
+                share.to_string_lossy().to_ascii_lowercase(),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    let verbatim_ns = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Verbatim(ns) => Some(ns.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match full.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => unc_pair(full) != unc_pair(root),
+            Prefix::Verbatim(_) => verbatim_ns(full) != verbatim_ns(root),
+            Prefix::DeviceNS(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn has_foreign_prefix(_root: &Path, _full: &Path) -> bool {
+    false
+}
+
+/// Whether `rel` is lexically confined beneath a project root (no absolute root, Windows prefix /
+/// UNC share, `..` traversal, or NUL byte).
+fn is_safe_project_rel(rel: &Path) -> bool {
+    if rel.as_os_str().as_encoded_bytes().contains(&0) {
+        return false;
+    }
+    rel.components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Whether `full`, a path associated with the project in `root`, may be read.
+/// Always `true` when `trusted`; otherwise requires `full` to exist and canonicalize inside
+/// `canonical(root)` (handling Windows `\\?\` / UNC prefixes and macOS `/var -> /private/var`).
+pub fn may_read(root: &Path, trusted: bool, full: &Path) -> bool {
+    if trusted {
+        return true;
+    }
+    if has_foreign_prefix(root, full) {
+        return false;
+    }
+    let (Some(root_real), Some(target)) = (canonical_clean(root), canonical_clean(full)) else {
+        return false;
+    };
+    target.starts_with(&root_real)
+}
+
+/// Reads raw bytes of a project file at `rel` under `root`, enforcing:
+/// - lexical and canonical containment under `root` when `!trusted` (blocking symlinks outside
+///   `root`, `..` traversal, absolute paths, and Windows UNC shares),
+/// - `metadata().is_file()` before open and `file.metadata()?.is_file()` after open (rejecting
+///   FIFOs, devices, and directories),
+/// - a strict `max_bytes` size limit (returning `ErrorKind::InvalidData` when exceeded).
+pub fn read_project_bytes(
+    root: &Path,
+    trusted: bool,
+    rel: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    if !trusted && !is_safe_project_rel(rel) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is outside the project, and Lemmata reads outside the project only when trusted",
+                rel.display()
+            ),
+        ));
+    }
+    let full = root.join(rel);
+    if !trusted && !may_read(root, false, &full) {
+        let root_real = canonical_clean(root);
+        if root_real.is_none()
+            && root
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} not found", rel.display()),
+            ));
+        }
+        if let (Some(root_real), Some(target)) = (root_real, resolved_checked(&full))
+            && target.starts_with(&root_real)
+            && full.symlink_metadata().is_err()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} not found", rel.display()),
+            ));
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is outside the project, and Lemmata reads outside the project only when trusted",
+                rel.display()
+            ),
+        ));
+    }
+    read_limited(&full, max_bytes)
+}
+
+/// Reads a project text file at `rel` under `root` with the same sandbox, regular-file, and
+/// `max_bytes` guarantees as [`read_project_bytes`], decoding UTF-8 with Windows-1252 fallback
+/// (via [`decode_text`]).
+pub fn read_project_text(
+    root: &Path,
+    trusted: bool,
+    rel: &Path,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    Ok(decode_text(read_project_bytes(root, trusted, rel, max_bytes)?).0)
+}
+
 /// Whether `path`, a file of the project in `root`, may be written. A link there is followed by
 /// `stage`; one that leads out of the project only in a project the user trusts, so a project
 /// can't point its `refs.bib` at `~/.bashrc` and have an edit or a sync overwrite it.
@@ -190,7 +334,8 @@ pub fn may_write(root: &Path, trusted: bool, path: &Path) -> std::io::Result<()>
     // Resolve both root and target through their longest existing ancestor: handles macOS's
     // `/var -> /private/var` even for nested missing folders, while rejecting symlinked folders
     // pointing outside the project and dangling links.
-    if let (Some(root_real), Some(target)) = (resolved_checked(root), resolved_checked(path))
+    if !has_foreign_prefix(root, path)
+        && let (Some(root_real), Some(target)) = (resolved_checked(root), resolved_checked(path))
         && target.starts_with(&root_real)
     {
         return Ok(());
@@ -201,28 +346,112 @@ pub fn may_write(root: &Path, trusted: bool, path: &Path) -> std::io::Result<()>
     )))
 }
 
-/// New text for one file, written beside it and not yet in place. Dropped without `commit`, it
-/// leaves the file as it was.
+/// Truncates `name` to at most `max_bytes` on a UTF-8 character boundary so staged temp filenames
+/// never hit `ENAMETOOLONG` on 255-byte filesystems (`BUG-140`).
+fn truncate_name(name: &str, max_bytes: usize) -> &str {
+    if name.len() <= max_bytes {
+        return name;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+fn is_replace_blocked(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+fn needs_defer_perms(perms: &std::fs::Permissions) -> bool {
+    if perms.readonly() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (perms.mode() & 0o600) != 0o600 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fallback when atomic rename is refused (Windows open-file lock, or a read-only folder containing
+/// a writable file): stream the staged temp file into `dst` in place without buffering in memory.
+fn overwrite_in_place(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(src) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o400) == 0 {
+            let _ = std::fs::set_permissions(src, std::fs::Permissions::from_mode(mode | 0o400));
+        }
+    }
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    Ok(())
+}
+
+/// New content for one file, written beside it and not yet in place. Dropped without `commit`, it
+/// removes the temporary file and leaves the target as it was.
 pub struct Staged {
     tmp: PathBuf,
     target: PathBuf,
-    bytes: Vec<u8>,
+    preserve_perms: Option<std::fs::Permissions>,
     done: bool,
 }
 
-/// Writes `bytes` beside `path` and waits until they are on the disk, so the rename in `commit`
-/// can't leave an empty file after a power cut. A link at `path` is followed: the file it names
-/// gets the text, the link stays (a bibliography shared between projects). The temporary file is
-/// created anew under a fresh name, so a link a project planted there can't redirect the write.
-pub fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<Staged> {
+/// Creates a uniquely named temporary file beside `path` using `create_new(true)` (PID, timestamp,
+/// and atomic counter) and returns `(Staged, File)` for streaming writes. A link at `path` is
+/// followed to its resolved target so the link itself stays intact.
+pub fn stage_file(path: &Path) -> std::io::Result<(Staged, std::fs::File)> {
     static N: AtomicU64 = AtomicU64::new(0);
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path has no file name",
+        ));
+    }
     let target = resolved(path);
-    let dir = target.parent().unwrap_or(Path::new("."));
-    let name = target
+    let raw_name = target
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let old = std::fs::metadata(&target).ok();
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path has no file name",
+            )
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let preserve_perms = match std::fs::metadata(&target) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                format!("{} is a directory", target.display()),
+            ));
+        }
+        Ok(meta) => Some(meta.permissions()),
+        Err(_) => None,
+    };
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = truncate_name(&raw_name, 64);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -233,7 +462,7 @@ pub fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<Staged> {
             ".{name}.{}-{stamp:x}-{n}.lemmata-tmp",
             std::process::id()
         ));
-        let mut f = match std::fs::OpenOptions::new()
+        let file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
@@ -242,49 +471,103 @@ pub fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<Staged> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
+        let mut deferred_perms = None;
+        if let Some(perms) = preserve_perms {
+            if needs_defer_perms(&perms) {
+                deferred_perms = Some(perms);
+            } else {
+                let _ = std::fs::set_permissions(&tmp, perms);
+            }
+        }
         let staged = Staged {
             tmp,
             target,
-            bytes: bytes.to_vec(),
+            preserve_perms: deferred_perms,
             done: false,
         };
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        // The file keeps its permissions (an edited script stays executable).
-        if let Some(m) = old {
-            let _ = std::fs::set_permissions(&staged.tmp, m.permissions());
-        }
-        return Ok(staged);
+        return Ok((staged, file));
     }
     Err(std::io::Error::other(
         "no free name for a temporary file beside it",
     ))
 }
 
+/// Writes `bytes` beside `path` and waits until they are on the disk, so the rename in `commit`
+/// can't leave an empty file after a power cut. A link at `path` is followed: the file it names
+/// gets the text, the link stays (a bibliography shared between projects). The temporary file is
+/// created anew under a fresh name, so a link a project planted there can't redirect the write.
+pub fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<Staged> {
+    let (staged, mut file) = stage_file(path)?;
+    let res = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Close the handle before returning on error so Windows allows `Drop` to unlink `tmp`.
+    drop(file);
+    res?;
+    Ok(staged)
+}
+
+fn remove_tmp(path: &Path) {
+    if std::fs::remove_file(path).is_err() {
+        #[cfg(windows)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                // Windows-only: clears FILE_ATTRIBUTE_READONLY so the staged temp file can be unlinked.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 impl Staged {
-    /// The file the text goes to: the one a link at the given path names.
+    /// The file the content goes to: the one a link at the given path names.
     pub fn target(&self) -> &Path {
         &self.target
     }
 
-    /// Puts the text in place. Windows refuses to rename over a file another program holds open
-    /// (TeX keeps its input open while it runs); then the file is overwritten in place.
+    /// The uniquely named temporary file currently holding the staged content.
+    pub fn temp_path(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Explicitly sets permissions on the staged file (overriding any permissions preserved from an
+    /// existing target). Useful for executable updates (`0o755` on Unix).
+    pub fn set_permissions(&mut self, perm: std::fs::Permissions) -> std::io::Result<()> {
+        std::fs::set_permissions(&self.tmp, perm)?;
+        self.preserve_perms = None;
+        Ok(())
+    }
+
+    /// Puts the staged content in place. Windows refuses to rename over a file another program
+    /// holds open (TeX keeps its input open while it runs); then the file is overwritten in place.
     pub fn commit(mut self) -> std::io::Result<PathBuf> {
-        let result = std::fs::rename(&self.tmp, &self.target).or_else(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => std::fs::write(&self.target, &self.bytes),
-            _ => Err(e),
-        });
-        self.done = result.is_ok();
-        let _ = std::fs::remove_file(&self.tmp);
-        result.map(|()| std::mem::take(&mut self.target))
+        // The file keeps its existing permissions (an edited script stays executable) unless the
+        // caller explicitly called `set_permissions`.
+        if let Some(perms) = self.preserve_perms.take() {
+            let _ = std::fs::set_permissions(&self.tmp, perms);
+        }
+        match std::fs::rename(&self.tmp, &self.target) {
+            Ok(()) => {
+                self.done = true;
+                Ok(std::mem::take(&mut self.target))
+            }
+            Err(e) if is_replace_blocked(&e) => {
+                let res = overwrite_in_place(&self.tmp, &self.target);
+                remove_tmp(&self.tmp);
+                self.done = true;
+                res.map(|()| std::mem::take(&mut self.target))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.done {
-            let _ = std::fs::remove_file(&self.tmp);
+            remove_tmp(&self.tmp);
         }
     }
 }
@@ -292,6 +575,34 @@ impl Drop for Staged {
 /// `stage` and `commit` in one go. Returns the file written, as `Staged::target`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     stage(path, bytes)?.commit()
+}
+
+/// Copies a regular file `src` to `dst` atomically via [`stage_file`] (unique `create_new(true)`
+/// temp file beside `dst`, `sync_all`, and atomic rename with Windows in-place fallback).
+/// Rejects non-regular files (FIFOs, devices, directories) both before and after opening `src`,
+/// and cleans up the temporary file on any error.
+pub fn copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !std::fs::metadata(src)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", src.display()),
+        ));
+    }
+    let mut reader = std::fs::File::open(src)?;
+    if !reader.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", src.display()),
+        ));
+    }
+    let (staged, mut writer) = stage_file(dst)?;
+    let copy_res = std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all());
+    // Close both handles before returning or committing so Windows never blocks unlink/rename.
+    drop(writer);
+    drop(reader);
+    copy_res?;
+    staged.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -453,5 +764,419 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         let mode = std::fs::metadata(&library).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "keeps its permissions");
+    }
+
+    #[test]
+    fn copy_atomic_replaces_cleanly_and_handles_same_file_and_long_names() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.pdf");
+        let dst = d.path().join("dst.pdf");
+        std::fs::write(&src, b"%PDF-1.7\x00binary\xff").unwrap();
+
+        copy_atomic(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"%PDF-1.7\x00binary\xff");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+
+        // Overwrite existing destination atomically.
+        std::fs::write(&src, b"updated-bytes").unwrap();
+        copy_atomic(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"updated-bytes");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+
+        // Copying a file onto itself must not truncate it.
+        copy_atomic(&dst, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"updated-bytes");
+
+        // Non-existent parent fails without leaving stray files.
+        assert!(copy_atomic(&src, &d.path().join("nope/out.pdf")).is_err());
+
+        // Long filenames (>225 bytes) and multi-byte UTF-8 names must not hit ENAMETOOLONG (BUG-140).
+        let long_ascii = format!("{}.tex", "a".repeat(235));
+        let long_dst = d.path().join(&long_ascii);
+        copy_atomic(&src, &long_dst).unwrap();
+        assert_eq!(std::fs::read(&long_dst).unwrap(), b"updated-bytes");
+
+        let long_utf8 = format!("{}.tex", "ü".repeat(100)); // 200 UTF-8 bytes
+        let utf8_dst = d.path().join(&long_utf8);
+        write_atomic(&utf8_dst, b"ok").unwrap();
+        assert_eq!(std::fs::read(&utf8_dst).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn truncate_name_respects_utf8_boundaries() {
+        assert_eq!(truncate_name("short.tex", 64), "short.tex");
+        // 3-byte UTF-8 chars ('€'): 64 bytes -> 21 chars = 63 bytes.
+        let euros = "€".repeat(30);
+        let t = truncate_name(&euros, 64);
+        assert_eq!(t.len(), 63);
+        assert_eq!(t.chars().count(), 21);
+        // 4-byte UTF-8 chars ('🦀'): 64 bytes -> 16 chars = 64 bytes; 63 -> 15 chars = 60 bytes.
+        let crabs = "🦀".repeat(20);
+        assert_eq!(truncate_name(&crabs, 64).len(), 64);
+        assert_eq!(truncate_name(&crabs, 63).len(), 60);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_atomic_rejects_non_regular_files_and_stage_file_supports_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let zero = d.path().join("zero");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let fifo = d.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let subdir = d.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let out = d.path().join("out");
+
+        assert_eq!(
+            copy_atomic(&zero, &out).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            copy_atomic(&fifo, &out).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            copy_atomic(&subdir, &out).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(!out.exists());
+
+        // `stage_file` + `set_permissions` (for AppImage updater 0o755 & streaming zip exports).
+        let bin = d.path().join("app.bin");
+        let (mut staged, mut f) = stage_file(&bin).unwrap();
+        let tmp = staged.temp_path().to_path_buf();
+        assert!(tmp.exists());
+        f.write_all(b"#!/bin/sh\n").unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        staged
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        staged.commit().unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(
+            std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn may_read_and_read_project_text_enforce_sandbox_caps_and_encoding() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("proj");
+        let sibling = parent.path().join("proj-evil");
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let main = root.join("main.tex");
+        let ch1 = root.join("chapters/ch1.tex");
+        let latin1 = root.join("latin1.tex");
+        let secret = sibling.join("secret.tex");
+        std::fs::write(&main, "hello utf-8").unwrap();
+        std::fs::write(&ch1, "chapter 1").unwrap();
+        std::fs::write(&latin1, b"% Autor: M\xfcller \x80 \x93\x94\n").unwrap();
+        std::fs::write(&secret, "top secret").unwrap();
+
+        // Containment checks.
+        assert!(may_read(&root, false, &main));
+        assert!(may_read(&root, false, &ch1));
+        assert!(!may_read(&root, false, &secret));
+        assert!(may_read(&root, true, &secret));
+        assert!(!may_read(&root, false, &root.join("missing.tex")));
+
+        // Reading UTF-8, ./relative, Windows-1252, and raw bytes.
+        assert_eq!(
+            read_project_text(&root, false, Path::new("main.tex"), TEXT_LIMIT).unwrap(),
+            "hello utf-8"
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("./chapters/ch1.tex"), TEXT_LIMIT).unwrap(),
+            "chapter 1"
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("latin1.tex"), TEXT_LIMIT).unwrap(),
+            "% Autor: M\u{fc}ller \u{20ac} \u{201c}\u{201d}\n"
+        );
+        assert_eq!(
+            read_project_bytes(&root, false, Path::new("latin1.tex"), TEXT_LIMIT).unwrap(),
+            b"% Autor: M\xfcller \x80 \x93\x94\n"
+        );
+
+        // Missing file inside root -> NotFound.
+        assert_eq!(
+            read_project_text(&root, false, Path::new("missing.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // Traversal & absolute path escapes -> PermissionDenied when untrusted, allowed when trusted.
+        assert_eq!(
+            read_project_text(
+                &root,
+                false,
+                Path::new("../proj-evil/secret.tex"),
+                TEXT_LIMIT
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_project_text(&root, false, &secret, TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_project_text(
+                &root,
+                true,
+                Path::new("../proj-evil/secret.tex"),
+                TEXT_LIMIT
+            )
+            .unwrap(),
+            "top secret"
+        );
+        assert_eq!(
+            read_project_text(&root, true, &secret, TEXT_LIMIT).unwrap(),
+            "top secret"
+        );
+
+        // Directory rejected with InvalidInput.
+        assert_eq!(
+            read_project_text(&root, false, Path::new("chapters"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("."), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Byte cap enforcement including boundary and 0 / u64::MAX edge cases.
+        let ten = root.join("ten.tex");
+        let empty = root.join("empty.tex");
+        std::fs::write(&ten, "0123456789").unwrap();
+        std::fs::write(&empty, "").unwrap();
+
+        assert_eq!(
+            read_project_text(&root, false, Path::new("ten.tex"), 10).unwrap(),
+            "0123456789"
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("ten.tex"), 9)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("empty.tex"), 0).unwrap(),
+            ""
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("ten.tex"), 0)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("ten.tex"), u64::MAX).unwrap(),
+            "0123456789"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_project_text_blocks_symlinks_outside_root_and_fifos() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("proj");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let real = root.join("real.tex");
+        let secret = outside.join("secret.tex");
+        std::fs::write(&real, "inside").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+
+        // Inner symlink stays inside project -> allowed even when untrusted.
+        let inner_link = root.join("inner.tex");
+        std::os::unix::fs::symlink("real.tex", &inner_link).unwrap();
+        assert!(may_read(&root, false, &inner_link));
+        assert_eq!(
+            read_project_text(&root, false, Path::new("inner.tex"), TEXT_LIMIT).unwrap(),
+            "inside"
+        );
+
+        // Outer symlink escapes project -> blocked when untrusted, allowed when trusted.
+        let escape_link = root.join("escape.tex");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+        assert!(!may_read(&root, false, &escape_link));
+        assert!(may_read(&root, true, &escape_link));
+        assert_eq!(
+            read_project_text(&root, false, Path::new("escape.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_project_text(&root, true, Path::new("escape.tex"), TEXT_LIMIT).unwrap(),
+            "secret"
+        );
+
+        // Symlinked directory pointing outside project.
+        let out_dir = root.join("linked_dir");
+        std::os::unix::fs::symlink(&outside, &out_dir).unwrap();
+        assert!(!may_read(&root, false, &out_dir.join("secret.tex")));
+        assert_eq!(
+            read_project_text(&root, false, Path::new("linked_dir/secret.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Dangling symlink -> PermissionDenied (not NotFound).
+        let dangling = root.join("dangling.tex");
+        std::os::unix::fs::symlink(outside.join("missing.tex"), &dangling).unwrap();
+        assert!(!may_read(&root, false, &dangling));
+        assert_eq!(
+            read_project_text(&root, false, Path::new("dangling.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Project root reached through a symlink (like macOS /var -> /private/var).
+        let via = parent.path().join("via");
+        std::os::unix::fs::symlink(&root, &via).unwrap();
+        assert!(may_read(&via, false, &via.join("real.tex")));
+        assert!(may_read(&via, false, &via.join("inner.tex")));
+        assert!(!may_read(&via, false, &via.join("escape.tex")));
+        assert_eq!(
+            read_project_text(&via, false, Path::new("real.tex"), TEXT_LIMIT).unwrap(),
+            "inside"
+        );
+        assert_eq!(
+            read_project_text(&via, false, Path::new("escape.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // FIFO inside project -> rejected immediately without blocking even when trusted!
+        let fifo = root.join("pipe.tex");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            read_project_text(&root, false, Path::new("pipe.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_project_text(&root, true, Path::new("pipe.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Symlink to /dev/zero -> blocked when untrusted, InvalidInput when trusted.
+        let zero = root.join("zero.tex");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert_eq!(
+            read_project_text(&root, false, Path::new("zero.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_project_text(&root, true, Path::new("zero.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Nonexistent project root -> NotFound (not misleading PermissionDenied); dangling root
+        // symlink -> PermissionDenied.
+        let missing_root = parent.path().join("no-such-project");
+        assert_eq!(
+            read_project_text(&missing_root, false, Path::new("main.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let dangling_root = parent.path().join("dangling-root");
+        std::os::unix::fs::symlink(parent.path().join("absent"), &dangling_root).unwrap();
+        assert_eq!(
+            read_project_text(&dangling_root, false, Path::new("main.tex"), TEXT_LIMIT)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn stage_file_and_copy_atomic_reject_empty_root_and_directory_targets() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.tex");
+        let sub = d.path().join("sub");
+        std::fs::write(&src, "hello").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        assert_eq!(
+            stage_file(Path::new("")).err().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            copy_atomic(&src, Path::new("")).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            copy_atomic(&src, Path::new("/")).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            copy_atomic(&src, &sub).unwrap_err().kind(),
+            std::io::ErrorKind::IsADirectory
+        );
+        // No stray temp files left in parent directory `d` or `sub`.
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+        // Empty path must never pass `may_write`.
+        assert!(may_write(d.path(), false, Path::new("")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_only_file_in_readonly_dir_commits_via_in_place_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("writeonly.tex");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o222)).unwrap();
+        let staged = stage(&f, b"updated").unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = staged.commit();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        res.unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "updated");
     }
 }

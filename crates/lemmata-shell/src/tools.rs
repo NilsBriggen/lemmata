@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const MAX_TEXT: usize = 120;
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum bytes read from a formatter's stdout or stderr (16 MiB).
+const MAX_FORMAT_OUTPUT: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Todo {
@@ -99,26 +101,40 @@ pub fn scan_text(file: &str, text: &str) -> Vec<Todo> {
     out
 }
 
-fn scan_entries(root: &Path, entries: &[lemmata_project::Entry], out: &mut Vec<Todo>) {
+fn scan_entries(
+    root: &Path,
+    trusted: bool,
+    entries: &[lemmata_project::Entry],
+    out: &mut Vec<Todo>,
+) {
     for e in entries {
         if e.is_dir {
-            scan_entries(root, &e.children, out);
+            scan_entries(root, trusted, &e.children, out);
         } else if Path::new(&e.name)
             .extension()
             .and_then(|x| x.to_str())
             .is_some_and(|x| x.eq_ignore_ascii_case("tex"))
-            && let Ok(text) = lemmata_env::fs::read_text(root.join(&e.path))
         {
-            out.extend(scan_text(&e.path, &text));
+            let full = root.join(&e.path);
+            if lemmata_env::fs::may_read(root, trusted, &full)
+                && let Ok(text) = lemmata_env::fs::read_text(&full)
+            {
+                out.extend(scan_text(&e.path, &text));
+            }
         }
     }
 }
 
 /// Every TODO, FIXME, XXX comment and `\todo` note in the project's `.tex`
 /// files, sorted by file and line. The build folder is skipped.
-pub fn scan_project(root: &Path, outdir: &str) -> Vec<Todo> {
+pub fn scan_project(root: &Path, outdir: &str, trusted: bool) -> Vec<Todo> {
     let mut out = Vec::new();
-    scan_entries(root, &lemmata_project::tree(root, outdir), &mut out);
+    scan_entries(
+        root,
+        trusted,
+        &lemmata_project::tree(root, outdir),
+        &mut out,
+    );
     out.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
     out
 }
@@ -126,7 +142,7 @@ pub fn scan_project(root: &Path, outdir: &str) -> Vec<Todo> {
 impl Shell {
     pub fn todos(&self) -> CmdResult<Vec<Todo>> {
         let p = project(self)?;
-        Ok(scan_project(&p.root, &p.config.outdir))
+        Ok(scan_project(&p.root, &p.config.outdir, p.trusted))
     }
 }
 
@@ -170,8 +186,68 @@ fn find_tool(name: &str, bin_dir: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| which::which(name).ok())
 }
 
+/// Reads at most `limit` bytes from `reader`, returning `(bytes, truncated)`.
+/// Dropping the reader once `limit + 1` bytes are seen closes the pipe promptly on runaway output.
+fn read_capped(reader: impl Read, limit: u64) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let _ = reader.take(limit.saturating_add(1)).read_to_end(&mut buf);
+    if buf.len() as u64 > limit {
+        buf.truncate(limit as usize);
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+/// An empty temporary working directory removed on drop, so untrusted formatting never loads
+/// `localSettings.yaml` or `tex-fmt.toml` from an untrusted project or Lemmata's inherited CWD.
+struct IsolatedDir(Option<PathBuf>);
+
+impl IsolatedDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        for _ in 0..16 {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(".lemmata-fmt-{pid}-{stamp:x}-{n}"));
+            if std::fs::create_dir(&dir).is_ok() {
+                return Self(Some(dir));
+            }
+        }
+        Self(None)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone().unwrap_or_else(std::env::temp_dir)
+    }
+}
+
+impl Drop for IsolatedDir {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Runs `cmd` with `input` on stdin and returns stdout, or stderr as the error.
-fn run(mut cmd: Command, input: &str, timeout: Duration) -> Result<String, String> {
+/// Isolates the process tree via `lemmata_env::proc`, kills the whole tree on timeout, caps
+/// stdout/stderr reads, and joins all I/O threads before returning.
+fn run(cmd: Command, input: &str, timeout: Duration) -> Result<String, String> {
+    run_with_limit(cmd, input, timeout, MAX_FORMAT_OUTPUT)
+}
+
+fn run_with_limit(
+    mut cmd: Command,
+    input: &str,
+    timeout: Duration,
+    output_limit: u64,
+) -> Result<String, String> {
     lemmata_env::host(&mut cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -181,47 +257,61 @@ fn run(mut cmd: Command, input: &str, timeout: Duration) -> Result<String, Strin
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    lemmata_env::proc::isolate(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start the formatter: {e}"))?;
+    let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
     // Each pipe gets its own thread so a full pipe can't stall the child, and the timeout can still fire.
     let text = input.to_owned();
-    std::thread::spawn(move || stdin.write_all(text.as_bytes()));
-    let out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b);
-        b
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(text.as_bytes());
     });
-    let err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b);
-        b
-    });
+    let out = std::thread::spawn(move || read_capped(stdout, output_limit));
+    let err = std::thread::spawn(move || read_capped(stderr, output_limit));
 
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => {
+                // Terminate any surviving detached grandchildren still in the isolated process
+                // group/job so `out.join()`/`err.join()` can never hang waiting for pipe EOF.
+                guard.terminate(Duration::from_millis(50));
+                guard.disarm();
+                break status;
+            }
             Ok(None) if started.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                guard.kill_child(&mut child, Duration::from_millis(200));
+                let _ = writer.join();
+                let _ = out.join();
+                let _ = err.join();
                 return Err(format!(
                     "Formatting took longer than {} s and was stopped.",
                     timeout.as_secs()
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("Formatting failed: {e}")),
+            Err(e) => {
+                guard.kill_child(&mut child, Duration::from_millis(200));
+                let _ = writer.join();
+                let _ = out.join();
+                let _ = err.join();
+                return Err(format!("Formatting failed: {e}"));
+            }
         }
     };
-    let stdout = out.join().unwrap_or_default();
+    let _ = writer.join();
+    let (stdout, stdout_truncated) = out.join().unwrap_or_default();
+    let (stderr, _) = err.join().unwrap_or_default();
+    if stdout_truncated {
+        return Err("The formatter output exceeded the 16 MB limit and was stopped.".into());
+    }
     if status.success() {
         return Ok(String::from_utf8_lossy(&stdout).into_owned());
     }
-    let stderr = err.join().unwrap_or_default();
     let msg = String::from_utf8_lossy(&stderr);
     Err(match msg.trim() {
         "" => format!("The formatter failed ({status})."),
@@ -247,18 +337,33 @@ fn missing_perl_module(err: &str) -> Option<String> {
 }
 
 /// tex-fmt if present (and the indent is spaces), else latexindent.
-fn format_with(bin_dir: Option<&Path>, text: &str, indent: &str) -> CmdResult<String> {
+/// Runs in `trusted_root` when trusted, otherwise in a fresh isolated temp directory.
+fn format_with(
+    bin_dir: Option<&Path>,
+    trusted_root: Option<&Path>,
+    text: &str,
+    indent: &str,
+) -> CmdResult<String> {
     check_indent(indent)?;
+    let isolated = trusted_root
+        .filter(|d| d.is_dir())
+        .is_none()
+        .then(IsolatedDir::new);
+    let cwd = match (&isolated, trusted_root) {
+        (None, Some(root)) => root.to_path_buf(),
+        (Some(iso), _) => iso.path(),
+        (None, None) => std::env::temp_dir(),
+    };
     if indent != "\t"
         && let Some(tex_fmt) = find_tool("tex-fmt", bin_dir)
     {
         let mut cmd = Command::new(tex_fmt);
-        cmd.args(tex_fmt_args(indent.len()));
+        cmd.current_dir(&cwd).args(tex_fmt_args(indent.len()));
         return run(cmd, text, FORMAT_TIMEOUT);
     }
     if let Some(latexindent) = find_tool("latexindent", bin_dir) {
         let mut cmd = Command::new(latexindent);
-        cmd.args(latexindent_args(indent));
+        cmd.current_dir(&cwd).args(latexindent_args(indent));
         return run(cmd, text, FORMAT_TIMEOUT).map_err(|e| missing_perl_module(&e).unwrap_or(e));
     }
     Err("Formatting needs latexindent (part of TeX Live) or tex-fmt.".into())
@@ -271,7 +376,13 @@ impl Shell {
             .lock_safe()
             .as_ref()
             .and_then(|d| d.bin_dir.clone());
-        format_with(bin_dir.as_deref(), &text, &indent)
+        let trusted_root = self
+            .project
+            .lock_safe()
+            .as_ref()
+            .filter(|p| p.trusted)
+            .map(|p| p.root.clone());
+        format_with(bin_dir.as_deref(), trusted_root.as_deref(), &text, &indent)
     }
 }
 
@@ -353,7 +464,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
-        let found: Vec<(String, usize)> = scan_project(root, ".lemmata/build")
+        let found: Vec<(String, usize)> = scan_project(root, ".lemmata/build", false)
             .into_iter()
             .map(|t| (t.file, t.line))
             .collect();
@@ -424,7 +535,155 @@ mod tests {
             return;
         }
         let src = "\\begin{itemize}\n\\item a\n  \\item b\n\\end{itemize}\n";
-        let out = format_with(None, src, "    ").unwrap();
+        let out = format_with(None, None, src, "    ").unwrap();
         assert!(out.contains("    \\item a"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_kills_grandchild_process_group_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let err = run(cmd, "", Duration::from_millis(250)).unwrap_err();
+        assert!(err.contains("stopped"), "{err}");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && lemmata_env::proc::process_group_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !lemmata_env::proc::process_group_alive(pid),
+            "grandchild process {pid} survived formatter timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_caps_runaway_stdout_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "dd if=/dev/zero bs=4096 count=16 2>/dev/null"]);
+        let err = run_with_limit(cmd, "", Duration::from_secs(5), 4096).unwrap_err();
+        assert!(err.contains("16 MB") || err.contains("limit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_with_isolates_cwd_when_untrusted_and_uses_root_when_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let fake_fmt = bin.path().join("tex-fmt");
+        std::fs::write(&fake_fmt, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&fake_fmt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proj = tempfile::tempdir().unwrap();
+        let proj_real = std::fs::canonicalize(proj.path()).unwrap();
+
+        let untrusted_cwd = format_with(Some(bin.path()), None, "hi", "  ").unwrap();
+        assert_ne!(
+            PathBuf::from(untrusted_cwd.trim()),
+            proj_real,
+            "untrusted formatter must not run in project root"
+        );
+        assert_ne!(
+            PathBuf::from(untrusted_cwd.trim()),
+            std::env::current_dir().unwrap(),
+            "untrusted formatter must not inherit Lemmata's CWD"
+        );
+
+        let trusted_cwd = format_with(Some(bin.path()), Some(proj.path()), "hi", "  ").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(trusted_cwd.trim()).unwrap(),
+            proj_real
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_project_blocks_untrusted_external_symlinks() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("secret.tex"),
+            "% TODO external secret\n",
+        )
+        .unwrap();
+        std::fs::write(proj.path().join("main.tex"), "% TODO local item\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.tex"),
+            proj.path().join("leak.tex"),
+        )
+        .unwrap();
+
+        let untrusted = scan_project(proj.path(), ".lemmata/build", false);
+        assert_eq!(untrusted.len(), 1);
+        assert_eq!(untrusted[0].file, "main.tex");
+
+        let trusted = scan_project(proj.path(), ".lemmata/build", true);
+        assert_eq!(trusted.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_terminates_detached_grandchild_after_normal_exit() {
+        fn pid_alive(pid: u32) -> bool {
+            let Ok(p) = i32::try_from(pid) else {
+                return false;
+            };
+            unsafe extern "C" {
+                fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+            }
+            if unsafe { kill(p, 0) } != 0 {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{p}/status"))
+                && status
+                    .lines()
+                    .any(|l| l.starts_with("State:\tZ") || l.starts_with("State:\tX"))
+            {
+                return false;
+            }
+            true
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("detached.pid");
+        // Leader writes stdout, spawns a detached grandchild that inherits stdout/stderr, and exits 0.
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; printf 'formatted\\n'; exit 0",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let started = Instant::now();
+        let out = run(cmd, "", Duration::from_secs(10)).unwrap();
+        assert_eq!(out, "formatted\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run hung waiting on detached grandchild: {:?}",
+            started.elapsed()
+        );
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_alive(pid),
+            "detached grandchild {pid} survived normal leader exit"
+        );
     }
 }

@@ -56,7 +56,7 @@ pub struct App {
     quit: Quit,
     /// Leaving the project (the window, the library, another project): the saving or asking
     /// dialog's title, and what happens after.
-    leaving: Option<(&'static str, Then)>,
+    leaving: Option<(&'static str, Leaving)>,
 }
 
 /// What runs once the window has closed: an installed update (main.rs starts it).
@@ -83,6 +83,18 @@ enum Quit {
 
 /// What follows once the open project is closed, everything saved or let go.
 type Then = Box<dyn FnOnce(&mut App)>;
+
+/// Next action queued while an open project finishes saving and closes (BUG-019).
+enum Leaving {
+    /// Open another project once the current workspace has finished writing and closed.
+    OpenProject {
+        path: std::path::PathBuf,
+        trusted: Option<bool>,
+        open_file_after: Option<String>,
+    },
+    /// Any other continuation (return to library, close window, open start-screen dialog).
+    Then(Then),
+}
 
 /// The dialog open over the welcome or the library.
 enum Dialog {
@@ -189,6 +201,9 @@ impl App {
 
     fn save_settings(&mut self, ctx: &egui::Context) {
         self.settings_dirty = Some(std::time::Instant::now());
+        if let Some(ws) = &mut self.project {
+            ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         theme::reduce_motion(ctx, self.settings.reduce_motion);
         let palette = palette_for(ctx, &self.settings);
@@ -242,6 +257,10 @@ impl App {
 
     /// `trusted`: the answer, when it is already known (just given, or a project Lemmata made).
     fn open_project_as(&mut self, path: String, trusted: Option<bool>) {
+        // Already leaving an open project: don't stack a Trust modal or clobber `open_file_after`.
+        if self.project.is_some() && self.leaving.is_some() {
+            return;
+        }
         let root = lemmata_project::canonical(std::path::Path::new(&path))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| path.clone());
@@ -250,6 +269,20 @@ impl App {
             self.dialog = Some(Dialog::Trust(dialogs::Trust { path, root }));
             return;
         };
+        if self.project.is_some() {
+            // Always leave (save & close) the open project *before* `shell.open_project`
+            // swaps the active project generation, so saves are never dropped (BUG-019).
+            let open_file_after = self.open_file_after.take();
+            self.leave(
+                LEAVE_PROJECT,
+                Leaving::OpenProject {
+                    path: std::path::PathBuf::from(path),
+                    trusted: Some(trusted),
+                    open_file_after,
+                },
+            );
+            return;
+        }
         self.open_error = None;
         self.no_main_in = None;
         let generation = self.backend.next_project();
@@ -284,16 +317,16 @@ impl App {
             // The dialogs live on the start screen: the project closes (saving) first.
             Request::Clone { url } => self.leave(
                 LEAVE_PROJECT,
-                Box::new(move |app| {
+                Leaving::Then(Box::new(move |app| {
                     app.dialog = Some(Dialog::Clone(dialogs::Clone::new(
                         app.default_parent(),
                         url,
                     )))
-                }),
+                })),
             ),
             Request::NewProject { template } => self.leave(
                 LEAVE_PROJECT,
-                Box::new(move |app| app.open_new_project(template)),
+                Leaving::Then(Box::new(move |app| app.open_new_project(template))),
             ),
         }
     }
@@ -489,6 +522,10 @@ impl App {
                 | Dialog::Import(dialogs::Import { busy: true, .. })
                 | Dialog::SaveTemplate(dialogs::SaveTemplate { busy: true, .. }),
             ) => {}
+            (dialogs::Action::Close, Dialog::Trust(_)) => {
+                self.dialog = None;
+                self.open_file_after = None;
+            }
             (dialogs::Action::Close, _) => self.dialog = None,
             (dialogs::Action::Trust(trusted), Dialog::Trust(st)) => {
                 let (path, root) = (st.path.clone(), st.root.clone());
@@ -568,22 +605,24 @@ impl App {
         };
         // The open project's answers go to it.
         let msg = match &mut self.project {
-            Some(ws) => match ws.on_msg(&self.backend, &self.settings, msg) {
-                Some(m) => m,
-                None => return,
-            },
+            Some(ws) => {
+                ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
+                match ws.on_msg(&self.backend, &self.settings, msg) {
+                    Some(m) => m,
+                    None => return,
+                }
+            }
             None => msg,
         };
         match msg {
             Msg::OpenPreflight(request, target, Ok(())) if request == self.open_request => {
-                let path = target.project_root.to_string_lossy().into_owned();
-                let file = target.file;
                 self.leave(
                     LEAVE_PROJECT,
-                    Box::new(move |app| {
-                        app.open_file_after = file;
-                        app.open_project(path);
-                    }),
+                    Leaving::OpenProject {
+                        path: target.project_root,
+                        trusted: None,
+                        open_file_after: target.file,
+                    },
                 );
             }
             Msg::OpenPreflight(request, target, Err(e)) if request == self.open_request => {
@@ -614,9 +653,21 @@ impl App {
                 self.tex = Some(status);
             }
             Msg::Opened(path, Ok(info)) => {
+                if self.quit == Quit::Closing {
+                    return;
+                }
                 self.recents.remember(&path, now_ms());
                 self.recents.save(&self.dirs);
-                self.leave(LEAVE_PROJECT, Box::new(move |app| app.opened(info)));
+                // `open_project_as` always leaves any open project *before* calling
+                // `shell.open_project`. Never call `leave()` here: `shell.current_project()`
+                // has already swapped to the new generation, so saves for an old workspace
+                // would be rejected and deadlock `Quit::Saving` (BUG-019).
+                if self.project.is_some() {
+                    self.teardown_project();
+                    self.quit = Quit::No;
+                    self.leaving = None;
+                }
+                self.opened(info);
             }
             Msg::Opened(path, Err(e)) => {
                 self.open_file_after = None;
@@ -643,7 +694,14 @@ impl App {
                 }
                 // The dialog can answer while a project is open: that one is saved and closed first.
                 if self.project.is_some() {
-                    self.leave(LEAVE_PROJECT, Box::new(move |app| app.open_project(dir)));
+                    self.leave(
+                        LEAVE_PROJECT,
+                        Leaving::OpenProject {
+                            path: std::path::PathBuf::from(dir),
+                            trusted: None,
+                            open_file_after: None,
+                        },
+                    );
                 } else {
                     self.open_project(dir);
                 }
@@ -1082,46 +1140,55 @@ impl App {
     fn closing(&mut self, ctx: &egui::Context) {
         let p = self.palette;
         if ctx.input(|i| i.viewport().close_requested()) && self.quit != Quit::Closing {
-            let unsaved = self
+            let (unsaved, writing) = self
                 .project
                 .as_ref()
-                .map(|w| w.buffers.unsaved())
+                .map(|w| (w.buffers.unsaved(), w.writing()))
                 .unwrap_or_default();
-            if !unsaved.is_empty() {
+            if !unsaved.is_empty() || writing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let ctx = ctx.clone();
                 self.leave(
                     "Close Lemmata?",
-                    Box::new(move |app| {
+                    Leaving::Then(Box::new(move |app| {
                         app.quit = Quit::Closing;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }),
+                    })),
                 );
             } else {
                 self.close_project();
             }
         }
-        if self.quit == Quit::Saving
-            && let Some(ws) = &mut self.project
-            && !ws.writing()
-        {
-            let unsaved = ws.buffers.unsaved();
-            if !unsaved.is_empty()
-                && ws.buffers.failed.is_empty()
-                && ws.buffers.conflicts.is_empty()
-            {
-                // Typed while the last save ran: save that too.
-                ws.save_all(&self.backend, &self.settings);
-            } else if unsaved.is_empty() {
-                self.finish_leaving(true);
-            } else {
-                let failed = ws.buffers.failed.clone();
-                let why = if ws.buffers.conflicts.is_empty() {
-                    failed.join(", ")
-                } else {
-                    "they changed on disk".into()
-                };
-                self.quit = Quit::Asking(unsaved, Some(why));
+        if self.quit == Quit::Saving {
+            match &mut self.project {
+                None => self.finish_leaving(true),
+                Some(ws) if !ws.writing() => {
+                    let unsaved = ws.buffers.unsaved();
+                    if !unsaved.is_empty()
+                        && ws.buffers.failed.is_empty()
+                        && ws.buffers.conflicts.is_empty()
+                    {
+                        // Typed while the last save ran: save that too.
+                        ws.save_all(&self.backend, &self.settings);
+                        if !ws.writing() {
+                            // No write could be started (e.g. dirty path with no open editor):
+                            // never stay wedged in `Quit::Saving` (BUG-019).
+                            self.quit =
+                                Quit::Asking(unsaved, Some("could not start saving".into()));
+                        }
+                    } else if unsaved.is_empty() {
+                        self.finish_leaving(true);
+                    } else {
+                        let failed = ws.buffers.failed.clone();
+                        let why = if ws.buffers.conflicts.is_empty() {
+                            failed.join(", ")
+                        } else {
+                            "they changed on disk".into()
+                        };
+                        self.quit = Quit::Asking(unsaved, Some(why));
+                    }
+                }
+                Some(_) => {}
             }
         }
         let Quit::Asking(files, error) = &self.quit else {
@@ -1206,31 +1273,32 @@ impl App {
             self.open_generation,
             self.open_trusted,
         );
+        ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
         if let Some(file) = self.open_file_after.take() {
             ws.open_requested(&self.backend, &file);
         }
         self.project = Some(ws);
     }
 
-    /// Leaves the open project, then runs `then`. Unsaved files are saved first; when that can't
+    /// Leaves the open project, then runs `next`. Unsaved files are saved first; when that can't
     /// happen silently (autosave off, a failed save, a conflict), `closing` asks.
-    fn leave(&mut self, title: &'static str, then: Then) {
+    fn leave(&mut self, title: &'static str, next: Leaving) {
         // Already asked what to do with the unsaved files: that answer stays about the first request.
         if self.leaving.is_some() {
             return;
         }
-        let unsaved = self
+        let (unsaved, writing) = self
             .project
             .as_ref()
-            .map(|w| w.buffers.unsaved())
+            .map(|w| (w.buffers.unsaved(), w.writing()))
             .unwrap_or_default();
-        if unsaved.is_empty() {
+        if unsaved.is_empty() && !writing {
             self.close_project();
-            then(self);
+            self.run_leaving(next);
             return;
         }
-        self.leaving = Some((title, then));
-        if self.settings.autosave_ms > 0.0 {
+        self.leaving = Some((title, next));
+        if self.settings.autosave_ms > 0.0 || unsaved.is_empty() {
             if let Some(ws) = &mut self.project {
                 ws.save_all(&self.backend, &self.settings);
             }
@@ -1240,21 +1308,42 @@ impl App {
         }
     }
 
+    fn run_leaving(&mut self, next: Leaving) {
+        match next {
+            Leaving::OpenProject {
+                path,
+                trusted,
+                open_file_after,
+            } => {
+                self.open_file_after = open_file_after;
+                self.open_project_as(path.to_string_lossy().into_owned(), trusted);
+            }
+            Leaving::Then(then) => then(self),
+        }
+    }
+
     /// Everything is saved, or the user let it go: the project closes and what waited runs.
     fn finish_leaving(&mut self, save: bool) {
         self.quit = Quit::No;
         if save {
             self.close_project();
-        } else if let Some(mut ws) = self.project.take() {
+        } else {
+            self.teardown_project();
+        }
+        if let Some((_, next)) = self.leaving.take() {
+            self.run_leaving(next);
+        }
+    }
+
+    /// Stops background work and saves session state without writing any unsaved buffers.
+    fn teardown_project(&mut self) {
+        if let Some(mut ws) = self.project.take() {
             // Nothing more is saved; running builds and LSP still stop, and the session is kept.
             ws.stop_build(&self.backend);
             ws.stop_lsp(&self.backend);
             workspace::session::save(&self.dirs, &ws.root, &ws.session());
             // It may have been built since: the library loads the first pages again.
             self.library.clear_thumbs();
-        }
-        if let Some((_, then)) = self.leaving.take() {
-            then(self);
         }
     }
 
@@ -1266,6 +1355,38 @@ impl App {
             ws.stop_lsp(&self.backend);
             workspace::session::save(&self.dirs, &ws.root, &ws.session());
             self.library.clear_thumbs();
+        }
+    }
+
+    /// Safety net for BUG-019: if a workspace still thinks writes are in flight even though every
+    /// backend worker for its project generation has exited and every queued message has been
+    /// processed, fail the orphaned writes so `Quit::Saving` cannot hang indefinitely.
+    fn reconcile_stuck_writes(&mut self, ctx: &egui::Context) {
+        let Some(project) = self
+            .project
+            .as_ref()
+            .filter(|ws| ws.writing())
+            .map(|ws| ws.project)
+        else {
+            return;
+        };
+        if self.backend.pending_project_jobs(project) > 0 {
+            return;
+        }
+        // Workers send their message before decrementing `project_jobs`, so observing 0 guarantees
+        // every message from completed workers is already in `rx`. Drain once more to close any
+        // window between the prior drain and the count reaching 0.
+        while let Ok(msg) = self.backend.rx.try_recv() {
+            self.on_msg(ctx, msg);
+        }
+        if self.backend.pending_project_jobs(project) > 0 {
+            return;
+        }
+        if let Some(ws) = &mut self.project
+            && ws.project == project
+            && ws.writing()
+        {
+            ws.fail_stuck_writes(&self.backend, &self.settings, crate::backend::PANIC_MESSAGE);
         }
     }
 
@@ -1433,6 +1554,7 @@ impl eframe::App for App {
         while let Ok(msg) = self.backend.rx.try_recv() {
             self.on_msg(&ctx, msg);
         }
+        self.reconcile_stuck_writes(&ctx);
         if self
             .settings_dirty
             .is_some_and(|at| at.elapsed() >= std::time::Duration::from_millis(250))
@@ -1586,6 +1708,7 @@ impl App {
         }
 
         if let Some(ws) = &mut self.project {
+            ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
             let ready = self.tex.as_ref().is_some_and(|t| t.detection.ready);
             let became_ready = ready && !ws.tex_ready;
             ws.tex_ready = ready;
@@ -1605,7 +1728,9 @@ impl App {
                 ws.build_soon(false, false);
             }
             match ws.show(ui, &p, &mut self.settings, &self.backend) {
-                Some(workspace::Action::Library) => self.leave(LEAVE_PROJECT, Box::new(|_| {})),
+                Some(workspace::Action::Library) => {
+                    self.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})))
+                }
                 Some(workspace::Action::Settings) => self.save_settings(&ctx),
                 Some(workspace::Action::Preferences) => self.open_prefs(),
                 Some(workspace::Action::Snippets) => {
@@ -5972,5 +6097,776 @@ engine = "xelatex"
             h.query_by_role_and_label(egui::accesskit::Role::Dialog, "Rename main.tex")
                 .is_some()
         });
+    }
+
+    #[test]
+    fn bug019_open_project_as_leaves_dirty_project_before_swapping_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project_a) = minimal_project(tmp.path(), true, "");
+        let project_b = tmp.path().join("other");
+        std::fs::create_dir_all(&project_b).unwrap();
+        std::fs::write(
+            project_b.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nProject B\n\\end{document}\n",
+        )
+        .unwrap();
+
+        // Autosave on: open_project_as while Project A has unsaved edits must leave/save A
+        // before shell.open_project advances the generation to B.
+        h.state_mut().settings.autosave_ms = 60_000.0;
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        h.get_by_label("Text of main.tex")
+            .type_text("% edit in A before switch");
+        h.run_steps(2);
+        assert!(
+            h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .buffers
+                .is_dirty("main.tex")
+        );
+
+        let b_str = project_b.to_string_lossy().into_owned();
+        h.state_mut().open_project_as(b_str, Some(true));
+        wait_for(&mut h, "project B to open after saving A", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .is_some_and(|ws| ws.info.name == "other" && ws.editors.contains_key("main.tex"))
+        });
+        assert!(
+            std::fs::read_to_string(project_a.join("main.tex"))
+                .unwrap()
+                .contains("% edit in A before switch")
+        );
+        assert!(h.state().leaving.is_none());
+        assert!(h.state().quit == Quit::No);
+
+        // Autosave off + Cancel: shell generation must stay on B so subsequent Ctrl+S works.
+        h.state_mut().settings.autosave_ms = 0.0;
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        h.get_by_label("Text of main.tex").type_text("% stay in B");
+        h.run_steps(2);
+        let gen_b = h.state().project.as_ref().unwrap().project;
+        let a_str = project_a.to_string_lossy().into_owned();
+        h.state_mut().open_project_as(a_str, Some(true));
+        wait_for(
+            &mut h,
+            "close prompt when switching with autosave off",
+            |h| {
+                matches!(h.state().quit, Quit::Asking(..))
+                    && h.query_by_role_and_label(
+                        egui::accesskit::Role::Dialog,
+                        "Close the project?",
+                    )
+                    .is_some()
+            },
+        );
+        assert_eq!(h.state().backend.shell.current_project(), gen_b);
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(h.state().leaving.is_none());
+        assert!(h.state().quit == Quit::No);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        wait_for(&mut h, "saving B after cancelling switch", |_| {
+            std::fs::read_to_string(project_b.join("main.tex"))
+                .is_ok_and(|t| t.contains("% stay in B"))
+        });
+    }
+
+    #[test]
+    fn bug019_quit_saving_recovers_to_asking_when_file_write_panics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, _project) = minimal_project(tmp.path(), true, "");
+        h.state_mut().settings.autosave_ms = 60_000.0;
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        h.get_by_label("Text of main.tex")
+            .type_text("% write will panic");
+        h.run_steps(2);
+
+        // Path 1: worker panics during FileWritten while in Quit::Saving.
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            app.project
+                .as_mut()
+                .unwrap()
+                .write_panicking(backend, "main.tex");
+            app.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})));
+            assert!(app.quit == Quit::Saving);
+            assert!(app.leaving.is_some());
+        }
+        wait_for(&mut h, "Quit::Saving to recover to Quit::Asking", |h| {
+            matches!(h.state().quit, Quit::Asking(_, Some(_)))
+                && h.query_by_role_and_label(egui::accesskit::Role::Dialog, "Close the project?")
+                    .is_some()
+        });
+        {
+            let ws = h.state().project.as_ref().unwrap();
+            assert!(!ws.writing(), "in_flight must drain after panic");
+            assert!(ws.buffers.failed.contains(&"main.tex".into()));
+            assert!(ws.buffers.is_dirty("main.tex"));
+        }
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(h.state().quit == Quit::No);
+        assert!(h.state().leaving.is_none());
+
+        // Path 2: safety net reconciles an orphaned in_flight entry with no active worker.
+        {
+            let app = h.state_mut();
+            app.project.as_mut().unwrap().buffers.failed.clear();
+            app.project
+                .as_mut()
+                .unwrap()
+                .mark_orphaned_in_flight("main.tex");
+            app.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})));
+            assert!(app.quit == Quit::Saving);
+        }
+        wait_for(
+            &mut h,
+            "orphaned in_flight to recover to Quit::Asking",
+            |h| {
+                matches!(h.state().quit, Quit::Asking(_, Some(_)))
+                    && h.query_by_role_and_label(
+                        egui::accesskit::Role::Dialog,
+                        "Close the project?",
+                    )
+                    .is_some()
+            },
+        );
+        h.get_by_label("Close without saving").click();
+        h.run_steps(2);
+        assert!(h.state().project.is_none());
+        assert!(h.state().quit == Quit::No);
+        assert!(h.state().leaving.is_none());
+    }
+
+    #[test]
+    fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project) = minimal_project(tmp.path(), true, "");
+        std::fs::write(project.join("other.tex"), "Other tab\n").unwrap();
+        h.state_mut().settings.autosave_ms = 0.0;
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            app.project
+                .as_mut()
+                .unwrap()
+                .open_file(backend, "other.tex");
+        }
+        wait_for(&mut h, "other.tex to open and become active", |h| {
+            h.state().project.as_ref().is_some_and(|ws| {
+                ws.active.as_deref() == Some("other.tex") && ws.editors.contains_key("other.tex")
+            })
+        });
+
+        // 1. paste_image landing on background tab `main.tex`.
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            let img = egui::ColorImage::filled([2, 2], egui::Color32::RED);
+            app.project
+                .as_mut()
+                .unwrap()
+                .paste_image(backend, "main.tex", &img);
+        }
+        wait_for(&mut h, "paste_image to update background main.tex", |h| {
+            h.state().project.as_ref().is_some_and(|ws| {
+                ws.editors["main.tex"]
+                    .doc
+                    .text()
+                    .contains("\\includegraphics")
+            })
+        });
+        {
+            let ws = h.state().project.as_ref().unwrap();
+            assert_eq!(ws.active.as_deref(), Some("other.tex"));
+            assert!(
+                ws.buffers.is_dirty("main.tex"),
+                "background tab must be marked dirty immediately after paste_image"
+            );
+        }
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            app.project
+                .as_mut()
+                .unwrap()
+                .save_all(&app.backend, &settings);
+        }
+        wait_for(&mut h, "pasted image edit saved to disk", |h| {
+            !h.state().project.as_ref().unwrap().writing()
+                && !h
+                    .state()
+                    .project
+                    .as_ref()
+                    .unwrap()
+                    .buffers
+                    .is_dirty("main.tex")
+        });
+        assert!(
+            std::fs::read_to_string(project.join("main.tex"))
+                .unwrap()
+                .contains("\\includegraphics")
+        );
+
+        // 2. drop_figures landing on background tab `main.tex`.
+        let ext_png = tmp.path().join("dropped.png");
+        image::RgbaImage::new(2, 2).save(&ext_png).unwrap();
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            app.project.as_mut().unwrap().drop_figures(
+                backend,
+                "main.tex",
+                vec![ext_png.to_string_lossy().into_owned()],
+                0,
+            );
+        }
+        wait_for(&mut h, "drop_figures to update background main.tex", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .is_some_and(|ws| ws.editors["main.tex"].doc.text().contains("dropped"))
+        });
+        {
+            let ws = h.state().project.as_ref().unwrap();
+            assert_eq!(ws.active.as_deref(), Some("other.tex"));
+            assert!(
+                ws.buffers.is_dirty("main.tex"),
+                "background tab must be marked dirty immediately after drop_figures"
+            );
+        }
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            app.project
+                .as_mut()
+                .unwrap()
+                .save_all(&app.backend, &settings);
+        }
+        wait_for(&mut h, "dropped figure edit saved to disk", |h| {
+            !h.state().project.as_ref().unwrap().writing()
+                && !h
+                    .state()
+                    .project
+                    .as_ref()
+                    .unwrap()
+                    .buffers
+                    .is_dirty("main.tex")
+        });
+        assert!(
+            std::fs::read_to_string(project.join("main.tex"))
+                .unwrap()
+                .contains("dropped")
+        );
+
+        // 3. NoticeAction::PasteAsText landing on background tab `main.tex`.
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            let backend = &app.backend;
+            let ws = app.project.as_mut().unwrap();
+            let current = ws.editors["main.tex"].doc.text();
+            let prefix = current.lines().next().unwrap().to_owned();
+            ws.notice_action(
+                backend,
+                &settings,
+                workspace::NoticeAction::PasteAsText(
+                    "main.tex".into(),
+                    0,
+                    prefix,
+                    "% pasted-as-text".into(),
+                ),
+            );
+            assert_eq!(ws.active.as_deref(), Some("other.tex"));
+            assert!(
+                ws.editors["main.tex"]
+                    .doc
+                    .text()
+                    .starts_with("% pasted-as-text")
+            );
+            assert!(
+                ws.buffers.is_dirty("main.tex"),
+                "background tab must be marked dirty immediately after PasteAsText"
+            );
+        }
+
+        // Save PasteAsText edit first, then test 4. format_document (apply_formatted) on background tab.
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            app.project
+                .as_mut()
+                .unwrap()
+                .save_all(&app.backend, &settings);
+        }
+        wait_for(&mut h, "PasteAsText edit saved", |h| {
+            !h.state().project.as_ref().unwrap().writing()
+                && !h
+                    .state()
+                    .project
+                    .as_ref()
+                    .unwrap()
+                    .buffers
+                    .is_dirty("main.tex")
+        });
+        {
+            let ws = h.state_mut().project.as_mut().unwrap();
+            let before = ws.editors["main.tex"].doc.text();
+            // Stale format result is ignored and leaves tab clean.
+            assert!(!ws.apply_formatted("main.tex", "stale", "ignored"));
+            assert!(!ws.buffers.is_dirty("main.tex"));
+            // Identical format result leaves tab clean.
+            assert!(ws.apply_formatted("main.tex", &before, &before));
+            assert!(!ws.buffers.is_dirty("main.tex"));
+            // Changed format result on background tab marks it dirty immediately.
+            let formatted = format!("{before}% formatted\n");
+            assert!(ws.apply_formatted("main.tex", &before, &formatted));
+            assert_eq!(ws.active.as_deref(), Some("other.tex"));
+            assert!(
+                ws.buffers.is_dirty("main.tex"),
+                "background tab must be marked dirty immediately after format_document"
+            );
+        }
+
+        // Switching back to main.tex after saving must not spuriously re-dirty it.
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            app.project
+                .as_mut()
+                .unwrap()
+                .save_all(&app.backend, &settings);
+        }
+        wait_for(&mut h, "formatted edit saved", |h| {
+            !h.state().project.as_ref().unwrap().writing()
+                && !h
+                    .state()
+                    .project
+                    .as_ref()
+                    .unwrap()
+                    .buffers
+                    .is_dirty("main.tex")
+        });
+        assert!(
+            std::fs::read_to_string(project.join("main.tex"))
+                .unwrap()
+                .contains("% formatted")
+        );
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            app.project.as_mut().unwrap().open_file(backend, "main.tex");
+        }
+        h.run_steps(3);
+        assert!(
+            !h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .buffers
+                .is_dirty("main.tex")
+        );
+
+        // 5. With autosave enabled, a background-tab edit schedules a deadline and autosaves
+        // automatically without ever switching back to that tab.
+        h.state_mut().settings.autosave_ms = 50.0;
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            app.project
+                .as_mut()
+                .unwrap()
+                .open_file(backend, "other.tex");
+        }
+        h.run_steps(2);
+        {
+            let ws = h.state_mut().project.as_mut().unwrap();
+            assert_eq!(ws.active.as_deref(), Some("other.tex"));
+            let before = ws.editors["main.tex"].doc.text();
+            let formatted = format!("{before}% autosaved-background\n");
+            assert!(ws.apply_formatted("main.tex", &before, &formatted));
+            assert!(ws.buffers.is_dirty("main.tex"));
+            assert!(
+                ws.buffers.next_deadline().is_some(),
+                "background edit must schedule an autosave deadline when autosave_ms > 0"
+            );
+        }
+        wait_for(&mut h, "background edit autosaved to disk", |h| {
+            !h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .buffers
+                .is_dirty("main.tex")
+                && std::fs::read_to_string(project.join("main.tex"))
+                    .is_ok_and(|t| t.contains("% autosaved-background"))
+        });
+        assert_eq!(
+            h.state().project.as_ref().unwrap().active.as_deref(),
+            Some("other.tex")
+        );
+    }
+
+    #[test]
+    fn bug075_insert_citation_marks_clean_file_dirty_before_unsaved_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project) = minimal_project(tmp.path(), true, "");
+        h.state_mut().settings.autosave_ms = 0.0;
+        h.run_steps(2);
+        let saw_citation_on_disk = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            let backend = &app.backend;
+            let ws = app.project.as_mut().unwrap();
+            assert!(ws.buffers.unsaved().is_empty());
+            ws.insert_citation(&["knuth1984".into()]);
+            // Immediately (before any UI frame runs), unsaved() must include main.tex so
+            // cite_from_zotero writes it to disk before running sync_zotero.
+            assert_eq!(ws.buffers.unsaved(), vec!["main.tex"]);
+            assert!(
+                ws.editors["main.tex"]
+                    .doc
+                    .text()
+                    .contains("\\cite{knuth1984}")
+            );
+            for p in ws.buffers.unsaved() {
+                ws.write(backend, &p, &settings);
+            }
+            let main_path = project.join("main.tex");
+            let saw = saw_citation_on_disk.clone();
+            let ran = callback_ran.clone();
+            ws.after_writes.push(Box::new(move |_, _| {
+                let on_disk = std::fs::read_to_string(&main_path)
+                    .is_ok_and(|t| t.contains("\\cite{knuth1984}"));
+                saw.store(on_disk, std::sync::atomic::Ordering::SeqCst);
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        wait_for(
+            &mut h,
+            "after_writes callback runs after citation save",
+            |_| callback_ran.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(
+            saw_citation_on_disk.load(std::sync::atomic::Ordering::SeqCst),
+            "after_writes (sync_zotero) must observe the newly cited key already written on disk"
+        );
+        h.run_steps(3);
+        assert!(
+            !h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .buffers
+                .is_dirty("main.tex"),
+            "saved citation must stay clean after subsequent frames"
+        );
+    }
+
+    #[test]
+    fn bug019_concurrent_writes_panic_with_slow_unrelated_job_still_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project) = minimal_project(tmp.path(), true, "");
+        std::fs::write(project.join("other.tex"), "Initial other\n").unwrap();
+        h.state_mut().settings.autosave_ms = 60_000.0;
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            app.project
+                .as_mut()
+                .unwrap()
+                .open_file(backend, "other.tex");
+        }
+        wait_for(&mut h, "other.tex open", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .is_some_and(|ws| ws.editors.contains_key("other.tex"))
+        });
+
+        // Dirty both `main.tex` and `other.tex`.
+        {
+            let ws = h.state_mut().project.as_mut().unwrap();
+            let now = std::time::Instant::now();
+            ws.editors
+                .get_mut("main.tex")
+                .unwrap()
+                .doc
+                .replace_all("% main panics\n");
+            ws.editors.get_mut("main.tex").unwrap().mark_reported();
+            ws.buffers.edit("main.tex", now, 60_000);
+            ws.editors
+                .get_mut("other.tex")
+                .unwrap()
+                .doc
+                .replace_all("% other saves\n");
+            ws.editors.get_mut("other.tex").unwrap().mark_reported();
+            ws.buffers.edit("other.tex", now, 60_000);
+        }
+
+        // Start a slow unrelated `spawn_project` job so `pending_project_jobs` stays > 0.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let generation = h.state().project.as_ref().unwrap().project;
+        h.state().backend.spawn_project(generation, move |_| {
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            Msg::Done(Ok(()))
+        });
+
+        // Start panicking write for `main.tex` and normal write for `other.tex`, then leave.
+        {
+            let app = h.state_mut();
+            let settings = app.settings.clone();
+            let backend = &app.backend;
+            let ws = app.project.as_mut().unwrap();
+            ws.write_panicking(backend, "main.tex");
+            ws.write(backend, "other.tex", &settings);
+            app.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})));
+            assert!(app.quit == Quit::Saving);
+        }
+
+        // Without releasing the slow unrelated job, `JobGuard` must immediately fail `main.tex`
+        // while `other.tex` saves cleanly and `Quit::Saving` transitions to `Quit::Asking`.
+        wait_for(
+            &mut h,
+            "Quit::Asking listing only main.tex while unrelated job still runs",
+            |h| matches!(h.state().quit, Quit::Asking(_, Some(_))),
+        );
+        assert!(
+            h.state().backend.pending_project_jobs(generation) >= 1,
+            "recovery must not wait for unrelated spawn_project jobs"
+        );
+        match &h.state().quit {
+            Quit::Asking(files, Some(why)) => {
+                assert_eq!(files, &vec!["main.tex".to_owned()]);
+                assert_eq!(why, "main.tex");
+            }
+            _ => panic!("expected Quit::Asking for main.tex only"),
+        }
+        assert!(
+            std::fs::read_to_string(project.join("other.tex"))
+                .unwrap()
+                .contains("% other saves"),
+            "concurrent valid write must still succeed"
+        );
+
+        let _ = release_tx.send(());
+        wait_for(&mut h, "slow job drained", |h| {
+            h.state().backend.pending_project_jobs(generation) == 0
+        });
+    }
+
+    #[test]
+    fn bug019_untrusted_switch_direct_opened_and_undispatchable_dirty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project_a) = minimal_project(tmp.path(), true, "");
+        let project_b = tmp.path().join("untrusted_b");
+        std::fs::create_dir_all(&project_b).unwrap();
+        std::fs::write(
+            project_b.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nUntrusted B\n\\end{document}\n",
+        )
+        .unwrap();
+
+        // 1. Untrusted switch while A is dirty: Trust dialog appears without closing A or
+        // swapping shell generation; Escape/Cancel keeps A open and clears `open_file_after`.
+        h.state_mut().settings.autosave_ms = 60_000.0;
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        h.get_by_label("Text of main.tex")
+            .type_text("% edit in A before untrusted switch");
+        h.run_steps(2);
+        let gen_a = h.state().project.as_ref().unwrap().project;
+        let b_str = project_b.to_string_lossy().into_owned();
+        h.state_mut().open_file_after = Some("sec.tex".into());
+        h.state_mut().open_project_as(b_str.clone(), None);
+        wait_for(&mut h, "trust dialog over dirty A", |h| {
+            matches!(h.state().dialog, Some(Dialog::Trust(_)))
+                && h.query_by_label("Open restricted").is_some()
+        });
+        assert_eq!(h.state().backend.shell.current_project(), gen_a);
+        assert_eq!(
+            h.state().project.as_ref().unwrap().info.name,
+            "paper",
+            "Project A must stay open while Trust dialog is shown"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().dialog.is_none());
+        assert!(
+            h.state().open_file_after.is_none(),
+            "cancelling Trust dialog must clear pending open_file_after"
+        );
+        assert_eq!(h.state().project.as_ref().unwrap().info.name, "paper");
+
+        // Now accept "Open restricted": A must save to disk before B opens in restricted mode.
+        h.state_mut().open_project_as(b_str, None);
+        wait_for(&mut h, "trust dialog reopened", |h| {
+            h.query_by_label("Open restricted").is_some()
+        });
+        h.get_by_label("Open restricted").click();
+        wait_for(&mut h, "untrusted B opened after A saved", |h| {
+            h.state().project.as_ref().is_some_and(|ws| {
+                ws.info.name == "untrusted_b" && ws.editors.contains_key("main.tex")
+            })
+        });
+        assert!(!h.state().project.as_ref().unwrap().trusted);
+        assert!(
+            std::fs::read_to_string(project_a.join("main.tex"))
+                .unwrap()
+                .contains("% edit in A before untrusted switch")
+        );
+
+        // 2. Direct Msg::Opened arrival while B is open with unsaved edits and Quit::Saving:
+        // must tear down B cleanly without deadlocking.
+        let a_str = project_a.to_string_lossy().into_owned();
+        let next_gen = h.state().backend.next_project();
+        h.state_mut().open_generation = next_gen;
+        h.state_mut().open_trusted = true;
+        let analysis = h
+            .state()
+            .backend
+            .shell
+            .open_project(next_gen, a_str.clone(), true)
+            .unwrap();
+        {
+            let app = h.state_mut();
+            let ws = app.project.as_mut().unwrap();
+            ws.buffers.edit("main.tex", std::time::Instant::now(), 0);
+            app.quit = Quit::Saving;
+            app.leaving = Some((LEAVE_PROJECT, Leaving::Then(Box::new(|_| {}))));
+            let ctx = app.backend.ctx().clone();
+            app.on_msg(
+                &ctx,
+                Msg::Project(next_gen, Box::new(Msg::Opened(a_str.clone(), Ok(analysis)))),
+            );
+        }
+        assert_eq!(h.state().project.as_ref().unwrap().info.name, "paper");
+        assert!(h.state().quit == Quit::No);
+        assert!(h.state().leaving.is_none());
+
+        // 3. Undispatchable dirty buffer (no open editor) must not wedge `Quit::Saving`, and
+        // calling `open_project_as` while already leaving must not stack `Dialog::Trust`.
+        {
+            let app = h.state_mut();
+            app.settings.autosave_ms = 60_000.0;
+            app.project
+                .as_mut()
+                .unwrap()
+                .buffers
+                .dirty
+                .insert("ghost.tex".into());
+            app.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})));
+            assert!(app.quit == Quit::Saving);
+        }
+        wait_for(
+            &mut h,
+            "undispatchable dirty buffer recovers to Asking",
+            |h| matches!(h.state().quit, Quit::Asking(ref f, Some(_)) if f == &vec!["ghost.tex".to_owned()]),
+        );
+        let untrusted_c = tmp.path().join("untrusted_c");
+        std::fs::create_dir_all(&untrusted_c).unwrap();
+        h.state_mut()
+            .open_project_as(untrusted_c.to_string_lossy().into_owned(), None);
+        assert!(
+            h.state().dialog.is_none(),
+            "open_project_as while leaving must not stack Dialog::Trust"
+        );
+
+        // 4. Direct Msg::Opened during Quit::Closing must be ignored (no new workspace opened).
+        {
+            let app = h.state_mut();
+            app.teardown_project();
+            app.quit = Quit::Closing;
+            app.leaving = None;
+            let gen_close = app.backend.next_project();
+            app.open_generation = gen_close;
+            let analysis = app
+                .backend
+                .shell
+                .open_project(gen_close, a_str.clone(), true)
+                .unwrap();
+            let ctx = app.backend.ctx().clone();
+            app.on_msg(
+                &ctx,
+                Msg::Project(gen_close, Box::new(Msg::Opened(a_str, Ok(analysis)))),
+            );
+        }
+        assert!(h.state().project.is_none());
+    }
+
+    #[test]
+    fn bug021_tab_menu_close_to_right_survives_external_tab_deletion_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, project) = minimal_project(tmp.path(), true, "");
+        std::fs::write(project.join("b.tex"), "B\n").unwrap();
+        std::fs::write(project.join("c.tex"), "C\n").unwrap();
+        {
+            let app = h.state_mut();
+            let backend = &app.backend;
+            let ws = app.project.as_mut().unwrap();
+            ws.open_file(backend, "b.tex");
+            ws.open_file(backend, "c.tex");
+        }
+        wait_for(&mut h, "all three tabs open", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .is_some_and(|ws| ws.tabs.len() == 3)
+        });
+
+        // Case 1: Menu::Tab opened on `main.tex`, then every tab disappears before menu renders.
+        let anchor = egui::Rect::from_min_size(egui::pos2(100.0, 60.0), egui::vec2(80.0, 24.0));
+        {
+            let ws = h.state_mut().project.as_mut().unwrap();
+            ws.tabs.clear();
+            ws.menu = Some(workspace::Menu::Tab("main.tex".into(), anchor));
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Close to the right").is_some());
+
+        // Case 2: `main.tex` is gone while `b.tex` and `c.tex` remain open; "Close to the right"
+        // must remain disabled and must not target `c.tex` via an `unwrap_or(0)` fallback.
+        {
+            let ws = h.state_mut().project.as_mut().unwrap();
+            ws.tabs = vec!["b.tex".into(), "c.tex".into()];
+            ws.menu = Some(workspace::Menu::Tab("main.tex".into(), anchor));
+        }
+        h.run_steps(2);
+        h.get_by_label("Close to the right").click();
+        h.run_steps(2);
+        assert_eq!(
+            h.state().project.as_ref().unwrap().tabs,
+            vec!["b.tex".to_owned(), "c.tex".to_owned()],
+            "missing tab must never close unrelated tabs to the right of index 0"
+        );
+    }
+
+    #[test]
+    fn bug024_symbol_palette_insert_marks_buffer_dirty_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, _project) = minimal_project(tmp.path(), true, "");
+        h.state_mut().settings.autosave_ms = 0.0;
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        h.get_by_label("Symbols").click();
+        h.run_steps(4);
+        h.get_by_label("\\alpha").click();
+        h.step();
+        let ws = h.state().project.as_ref().unwrap();
+        assert!(ws.editors["main.tex"].doc.text().contains("\\alpha"));
+        assert!(
+            ws.buffers.is_dirty("main.tex"),
+            "symbol palette insert must mark active buffer dirty in the same frame"
+        );
     }
 }

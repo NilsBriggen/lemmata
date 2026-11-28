@@ -157,7 +157,12 @@ pub fn scan(project: &Project) -> Vec<Occurrence> {
     let mut out = Vec::new();
     for (files, is_bib) in [(tex, false), (bib, true)] {
         for f in files {
-            if let Ok(text) = lemmata_env::fs::read_text(project.root.join(&f)) {
+            if let Ok(text) = lemmata_env::fs::read_project_text(
+                &project.root,
+                project.trusted,
+                std::path::Path::new(&f),
+                lemmata_env::fs::TEXT_LIMIT,
+            ) {
                 out.extend(scan_text(&f, &text, is_bib));
             }
         }
@@ -294,5 +299,37 @@ mod tests {
         assert!(!valid_name("two words"));
         assert!(!valid_name("a,b"));
         assert!(!valid_name(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_scan_skips_external_symlinks() {
+        // BUG-012: symbols::scan must not follow symlinks outside an untrusted project.
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.tex"), "\\label{sec:secret}\n").unwrap();
+        std::fs::write(
+            outside.path().join("secret.bib"),
+            "@article{secretKey, title={S}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("main.tex"),
+            "\\documentclass{article}\n\\label{sec:local}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.tex"), d.path().join("leak.tex"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.bib"), d.path().join("leak.bib"))
+            .unwrap();
+
+        let mut p = Project::open(d.path()).unwrap();
+        let occ = scan(&p);
+        assert_eq!(names(&occ), [(Kind::Label, Role::Def, "sec:local")]);
+
+        p.trusted = true;
+        let occ_trusted = scan(&p);
+        assert!(occ_trusted.iter().any(|o| o.name == "sec:secret"));
+        assert!(occ_trusted.iter().any(|o| o.name == "secretKey"));
     }
 }

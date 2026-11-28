@@ -157,6 +157,9 @@ pub struct Backend {
     ctx: egui::Context,
     /// Counts the projects opened: a result started for one is dropped once another is open.
     pub project: std::sync::atomic::AtomicU64,
+    /// Active `spawn_project` worker jobs per project generation (incremented before spawn,
+    /// decremented by `JobGuard::drop` *after* sending the result message).
+    project_jobs: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,
 }
 
 /// Where the bundled templates/ and dictionaries/ are: where each package puts resources, or the
@@ -182,17 +185,70 @@ pub fn resources_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"))
 }
 
+/// Message shown when a background job panics before returning a result.
+pub(crate) const PANIC_MESSAGE: &str =
+    "Lemmata hit an internal error while doing that. Please try again.";
+
 /// What the UI is told when a job panicked: without it the job would never answer, and whatever
 /// waits for it (opening a project, a save) would wait for good.
 fn panicked() -> Msg {
-    Msg::Done(Err(
-        "Lemmata hit an internal error while doing that. Please try again.".into(),
-    ))
+    Msg::Done(Err(PANIC_MESSAGE.into()))
 }
 
 fn run_caught(job: impl FnOnce(&Shell) -> Msg, shell: &Shell) -> Msg {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(shell)))
         .unwrap_or_else(|_| panicked())
+}
+
+/// Ensures every `spawn_project` worker decrements `project_jobs` *after* sending its message,
+/// and that a file-write job that panics or aborts always resolves `Workspace::in_flight` via
+/// `Msg::FileWritten { result: Err(..) }` instead of hanging `Quit::Saving` (BUG-019).
+struct JobGuard {
+    jobs: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,
+    project: u64,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+    write_path: Option<String>,
+    sent: bool,
+}
+
+impl JobGuard {
+    fn send(mut self, msg: Msg) {
+        self.sent = true;
+        let _ = self.tx.send(msg);
+        self.ctx.request_repaint();
+    }
+
+    fn dismiss(mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.sent
+            && let Some(path) = self.write_path.take()
+        {
+            let _ = self.tx.send(Msg::Project(
+                self.project,
+                Box::new(Msg::FileWritten {
+                    project: self.project,
+                    path,
+                    written: String::new(),
+                    result: Err(PANIC_MESSAGE.into()),
+                }),
+            ));
+            self.ctx.request_repaint();
+        }
+        let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.project) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.project);
+                self.ctx.request_repaint();
+            }
+        }
+    }
 }
 
 impl Backend {
@@ -225,7 +281,18 @@ impl Backend {
             rx,
             ctx,
             project: Default::default(),
+            project_jobs: Default::default(),
         }
+    }
+
+    /// Number of `spawn_project` jobs currently queued or running for `project`.
+    pub fn pending_project_jobs(&self, project: u64) -> usize {
+        self.project_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&project)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The project now open, to tag work started for it.
@@ -253,14 +320,79 @@ impl Backend {
     }
 
     pub fn spawn_project(&self, project: u64, job: impl FnOnce(&Shell) -> Msg + Send + 'static) {
-        let (shell, tx, ctx) = (self.shell.clone(), self.tx.clone(), self.ctx.clone());
+        self.spawn_project_inner(project, None, job);
+    }
+
+    /// Spawns a file-write job for `project`/`path` with an explicit panic/drop guard that always
+    /// resolves `Msg::FileWritten` even if the job panics or is cancelled by a project change.
+    pub fn spawn_project_write(
+        &self,
+        project: u64,
+        path: String,
+        job: impl FnOnce(&Shell) -> Msg + Send + 'static,
+    ) {
+        self.spawn_project_inner(project, Some(path), job);
+    }
+
+    fn spawn_project_inner(
+        &self,
+        project: u64,
+        write_path: Option<String>,
+        job: impl FnOnce(&Shell) -> Msg + Send + 'static,
+    ) {
+        {
+            let mut map = self.project_jobs.lock().unwrap_or_else(|e| e.into_inner());
+            *map.entry(project).or_insert(0) += 1;
+        }
+        let (shell, tx, ctx, jobs) = (
+            self.shell.clone(),
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.project_jobs.clone(),
+        );
+        // Construct the guard *before* spawning so even if the blocking task is dropped before it
+        // starts executing, `JobGuard::drop` still emits `FileWritten(Err)` and drains the count.
+        let mut guard = JobGuard {
+            jobs,
+            project,
+            tx,
+            ctx,
+            write_path,
+            sent: false,
+        };
         self.rt().spawn_blocking(move || {
-            let _guard = shell.project_blocking_read();
+            let _lock = shell.project_blocking_read();
             if shell.current_project() != project {
+                if let Some(path) = guard.write_path.take() {
+                    guard.send(Msg::Project(
+                        project,
+                        Box::new(Msg::FileWritten {
+                            project,
+                            path,
+                            written: String::new(),
+                            result: Err(
+                                "The project changed before the file could be saved.".into()
+                            ),
+                        }),
+                    ));
+                } else {
+                    guard.dismiss();
+                }
                 return;
             }
-            let _ = tx.send(Msg::Project(project, Box::new(run_caught(job, &shell))));
-            ctx.request_repaint();
+            let msg = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&shell))) {
+                Ok(m) => m,
+                Err(_) => match guard.write_path.take() {
+                    Some(path) => Msg::FileWritten {
+                        project,
+                        path,
+                        written: String::new(),
+                        result: Err(PANIC_MESSAGE.into()),
+                    },
+                    None => panicked(),
+                },
+            };
+            guard.send(Msg::Project(project, Box::new(msg)));
         });
     }
 
@@ -275,7 +407,8 @@ impl Backend {
             if shell.current_project() != project {
                 return;
             }
-            let msg = tokio::spawn(job(shell.clone())).await;
+            let s = shell.clone();
+            let msg = tokio::spawn(async move { job(s).await }).await;
             let _ = tx.send(Msg::Project(
                 project,
                 Box::new(msg.unwrap_or_else(|_| panicked())),
@@ -292,7 +425,7 @@ impl Backend {
     {
         let (shell, tx, ctx) = (self.shell.clone(), self.tx.clone(), self.ctx.clone());
         self.rt().spawn(async move {
-            let msg = tokio::spawn(job(shell)).await;
+            let msg = tokio::spawn(async move { job(shell).await }).await;
             let _ = tx.send(msg.unwrap_or_else(|_| panicked()));
             ctx.request_repaint();
         });
@@ -465,5 +598,184 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+    }
+
+    #[test]
+    fn panicking_file_write_emits_file_written_error_and_drains_job_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("paper");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let b = super::Backend::new(eframe::egui::Context::default(), &dirs);
+        b.shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        b.spawn_project_write(1, "main.tex".into(), |_| -> super::Msg {
+            panic!("write exploded")
+        });
+        let got =
+            b.rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        match got {
+            super::Msg::Project(1, inner) => match *inner {
+                super::Msg::FileWritten {
+                    project: 1,
+                    path,
+                    result: Err(_),
+                    ..
+                } => assert_eq!(path, "main.tex"),
+                _ => panic!("expected FileWritten(Err)"),
+            },
+            _ => panic!("expected Project(1, FileWritten(Err))"),
+        }
+        // Wait briefly for JobGuard::drop to finish decrementing after tx.send.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while b.pending_project_jobs(1) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(b.pending_project_jobs(1), 0);
+    }
+
+    #[test]
+    fn stale_project_file_write_emits_file_written_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
+        }
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let b = super::Backend::new(eframe::egui::Context::default(), &dirs);
+        b.shell
+            .open_project(
+                1,
+                tmp.path().join("a").to_string_lossy().into_owned(),
+                false,
+            )
+            .unwrap();
+        b.shell
+            .open_project(
+                2,
+                tmp.path().join("b").to_string_lossy().into_owned(),
+                false,
+            )
+            .unwrap();
+
+        b.spawn_project_write(1, "main.tex".into(), |_| -> super::Msg {
+            panic!("stale project write should not execute")
+        });
+        let got =
+            b.rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        match got {
+            super::Msg::Project(1, inner) => match *inner {
+                super::Msg::FileWritten {
+                    project: 1,
+                    path,
+                    result: Err(_),
+                    ..
+                } => assert_eq!(path, "main.tex"),
+                _ => panic!("expected FileWritten(Err) for stale project write"),
+            },
+            _ => panic!("expected Project(1, FileWritten(Err))"),
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while b.pending_project_jobs(1) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(b.pending_project_jobs(1), 0);
+    }
+
+    #[test]
+    fn spawn_project_write_does_not_affect_sibling_jobs_and_job_guard_drop_resolves_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("paper");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let b = super::Backend::new(eframe::egui::Context::default(), &dirs);
+        b.shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        b.spawn_project_write(1, "main.tex".into(), |_| super::Msg::FileWritten {
+            project: 1,
+            path: "main.tex".into(),
+            written: "new".into(),
+            result: Ok(()),
+        });
+        b.spawn_project(1, |_| -> super::Msg { panic!("unrelated job panic") });
+
+        let mut saw_ok_write = false;
+        let mut saw_done_err = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(saw_ok_write && saw_done_err) && std::time::Instant::now() < deadline {
+            let msg =
+                b.rx.recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+            if let super::Msg::Project(1, inner) = msg {
+                match *inner {
+                    super::Msg::FileWritten {
+                        path,
+                        result: Ok(()),
+                        ..
+                    } if path == "main.tex" => saw_ok_write = true,
+                    super::Msg::Done(Err(_)) => saw_done_err = true,
+                    super::Msg::FileWritten {
+                        path,
+                        result: Err(_),
+                        ..
+                    } => {
+                        panic!("unrelated job leaked write_path for {path}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_ok_write && saw_done_err);
+
+        // Dropping a `JobGuard` without calling `send`/`dismiss` (e.g. cancelled before execution)
+        // must still emit `FileWritten(Err)` and decrement `project_jobs`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let jobs = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+            7u64, 1usize,
+        )])));
+        let guard = super::JobGuard {
+            jobs: jobs.clone(),
+            project: 7,
+            tx,
+            ctx: eframe::egui::Context::default(),
+            write_path: Some("cancelled.tex".into()),
+            sent: false,
+        };
+        drop(guard);
+        let msg = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            msg,
+            super::Msg::Project(7, inner)
+                if matches!(
+                    *inner,
+                    super::Msg::FileWritten {
+                        project: 7,
+                        ref path,
+                        result: Err(_),
+                        ..
+                    } if path == "cancelled.tex"
+                )
+        ));
+        assert!(jobs.lock().unwrap().is_empty());
     }
 }

@@ -7,6 +7,7 @@
 //! missing password produces an error instead of a hang.
 
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -190,7 +191,12 @@ struct Out {
 }
 
 /// Runs git with no stdin, never prompting, killed after `timeout`.
-fn exec(git: &Path, dir: Option<&Path>, args: &[&str], timeout: Duration) -> Result<Out> {
+fn exec<S: AsRef<OsStr>>(
+    git: &Path,
+    dir: Option<&Path>,
+    args: &[S],
+    timeout: Duration,
+) -> Result<Out> {
     let mut c = Command::new(git);
     if let Some(d) = dir {
         c.arg("-C").arg(d);
@@ -206,7 +212,10 @@ fn exec(git: &Path, dir: Option<&Path>, args: &[&str], timeout: Duration) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // ssh would ask for a passphrase on the terminal; fail instead, unless the user chose their own command.
-    let network = matches!(args.first(), Some(&("clone" | "fetch" | "pull" | "push")));
+    let network = matches!(
+        args.first().and_then(|a| a.as_ref().to_str()),
+        Some("clone" | "fetch" | "pull" | "push")
+    );
     // GIT_SSH_COMMAND would win over the user's GIT_SSH (plink) and GIT_SSH_VARIANT.
     if network
         && ["GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT"]
@@ -354,18 +363,75 @@ struct Repo {
     git_dir: PathBuf,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    config: Option<(u64, std::time::SystemTime)>,
+    worktree: Option<(u64, std::time::SystemTime)>,
+    common: Option<(u64, std::time::SystemTime)>,
+}
+
 #[derive(Clone)]
 struct CachedRepo {
     top: PathBuf,
     prefix: String,
     git_dir: PathBuf,
     guard: Vec<String>,
-    config_stamp: Option<(u64, std::time::SystemTime)>,
+    config_stamp: ConfigStamp,
 }
 
-fn config_stamp(git_dir: &Path) -> Option<(u64, std::time::SystemTime)> {
-    let m = std::fs::metadata(git_dir.join("config")).ok()?;
-    Some((m.len(), m.modified().ok()?))
+/// Stats a git config file and returns `None` if it is unreadable or contains an `[include` /
+/// `[includeIf` directive whose external target could change without altering this file's stamp.
+/// Returns `Some(None)` when the file does not exist and `Some(Some(stamp))` when cacheable.
+fn stamp_config_file(path: &Path) -> Option<Option<(u64, std::time::SystemTime)>> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+        Ok(m) => {
+            let bytes = lemmata_env::fs::read_limited(path, 1 << 20).ok()?;
+            if String::from_utf8_lossy(&bytes)
+                .to_ascii_lowercase()
+                .contains("[include")
+            {
+                return None;
+            }
+            Some(Some((m.len(), m.modified().ok()?)))
+        }
+    }
+}
+
+fn common_config_path(git_dir: &Path) -> Option<PathBuf> {
+    let commondir = git_dir.join("commondir");
+    if !commondir.is_file() {
+        return None;
+    }
+    let text = lemmata_env::fs::read_to_string(&commondir).ok()?;
+    let rel = text.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    Some(git_dir.join(rel).join("config"))
+}
+
+fn config_stamp(git_dir: &Path) -> Option<ConfigStamp> {
+    let config = stamp_config_file(&git_dir.join("config"))?;
+    let worktree = stamp_config_file(&git_dir.join("config.worktree"))?;
+    let common = match common_config_path(git_dir) {
+        Some(p) => stamp_config_file(&p)?,
+        None => None,
+    };
+    if config.is_none() && common.is_none() {
+        return None;
+    }
+    Some(ConfigStamp {
+        config,
+        worktree,
+        common,
+    })
+}
+
+/// Rejects branch/remote names that could be parsed as git flags or carry control characters.
+fn valid_ref_arg(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.chars().any(char::is_control)
 }
 
 impl Repo {
@@ -381,7 +447,7 @@ impl Repo {
             .get(root)
             .cloned()
             && hit.git_dir.exists()
-            && config_stamp(&hit.git_dir) == hit.config_stamp
+            && config_stamp(&hit.git_dir).as_ref() == Some(&hit.config_stamp)
         {
             return Ok(Repo {
                 git,
@@ -415,23 +481,30 @@ impl Repo {
         let prefix = lines.next().unwrap_or_default().trim().to_string();
         let git_dir = PathBuf::from(lines.next().unwrap_or_default().trim());
         let Some(guard) = lemmata_env::git_guard(&git, &top) else {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
             return msg(
                 "This repository's config names a filter Lemmata can't turn off, so the Git panel is off.",
             );
         };
-        let entry = CachedRepo {
-            top: top.clone(),
-            prefix: prefix.clone(),
-            git_dir: git_dir.clone(),
-            guard: guard.clone(),
-            config_stamp: config_stamp(&git_dir),
-        };
         {
             let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() > 32 {
-                map.clear();
+            if let Some(stamp) = config_stamp(&git_dir) {
+                if map.len() > 32 {
+                    map.clear();
+                }
+                map.insert(
+                    root.to_path_buf(),
+                    CachedRepo {
+                        top: top.clone(),
+                        prefix: prefix.clone(),
+                        git_dir: git_dir.clone(),
+                        guard: guard.clone(),
+                        config_stamp: stamp,
+                    },
+                );
+            } else {
+                map.remove(root);
             }
-            map.insert(root.to_path_buf(), entry);
         }
         Ok(Repo {
             git,
@@ -442,23 +515,33 @@ impl Repo {
         })
     }
 
-    fn run(&self, args: &[&str], timeout: Duration) -> Result<Out> {
-        let verb = args.iter().find(|a| !a.starts_with('-'));
-        let read = matches!(
-            verb,
-            Some(&("status" | "log" | "for-each-ref" | "remote" | "diff" | "rev-parse"))
-        );
-        let mut all: Vec<&str> = Vec::new();
-        if read {
-            all.extend(self.guard.iter().map(String::as_str));
-        }
+    /// Runs a read-only / automatic git command with `self.guard` disabling repo hooks, filters,
+    /// diff drivers, pagers, and signatures.
+    fn run_guarded(&self, args: &[&str], timeout: Duration) -> Result<Out> {
+        let mut all: Vec<&str> = Vec::with_capacity(self.guard.len() + args.len());
+        all.extend(self.guard.iter().map(String::as_str));
         all.extend(args);
         exec(&self.git, Some(&self.top), &all, timeout)
     }
 
-    /// Stdout on success; git's trimmed message otherwise.
-    fn ok(&self, args: &[&str]) -> Result<String> {
-        let o = self.run(args, LOCAL)?;
+    /// Runs a user-initiated git command with the repository's own config (as in a terminal).
+    fn run_user(&self, args: &[&str], timeout: Duration) -> Result<Out> {
+        exec(&self.git, Some(&self.top), args, timeout)
+    }
+
+    /// Guarded stdout on success; git's trimmed message otherwise.
+    fn ok_guarded(&self, args: &[&str]) -> Result<String> {
+        let o = self.run_guarded(args, LOCAL)?;
+        if o.ok {
+            Ok(o.stdout)
+        } else {
+            msg(tidy(&o.stderr))
+        }
+    }
+
+    /// User-initiated stdout on success; git's trimmed message otherwise.
+    fn ok_user(&self, args: &[&str]) -> Result<String> {
+        let o = self.run_user(args, LOCAL)?;
         if o.ok {
             Ok(o.stdout)
         } else {
@@ -467,7 +550,7 @@ impl Repo {
     }
 
     fn status(&self) -> Result<Status> {
-        let o = self.run(
+        let o = self.run_guarded(
             &[
                 "--no-optional-locks",
                 "status",
@@ -512,7 +595,7 @@ impl Repo {
         let mut args: Vec<&str> = verb.to_vec();
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
-        self.ok(&args).map(|_| ())
+        self.ok_user(&args).map(|_| ())
     }
 }
 
@@ -578,7 +661,7 @@ pub fn stage_all(root: &Path) -> Result<()> {
     let r = Repo::open(root)?;
     // Not `.`: the repository's top is where git runs, and only the project's folder is staged.
     let all = if r.prefix.is_empty() { "." } else { &r.prefix };
-    r.ok(&["add", "-A", "--", all]).map(|_| ())
+    r.ok_user(&["add", "-A", "--", all]).map(|_| ())
 }
 
 /// Takes files out of the next commit; their contents stay as they are.
@@ -600,7 +683,7 @@ pub fn commit(root: &Path, message: &str) -> Result<()> {
         return msg("Nothing is staged. Tick the files to include, or press Stage all.");
     }
     check_identity(&r.git, &r.top)?;
-    let o = r.run(&["commit", "-m", message], LOCAL)?;
+    let o = r.run_user(&["commit", "-m", message], LOCAL)?;
     if o.ok {
         Ok(())
     } else if o.stderr.contains("Please tell me who you are") || o.stderr.contains("empty ident") {
@@ -612,7 +695,7 @@ pub fn commit(root: &Path, message: &str) -> Result<()> {
 
 pub fn fetch(root: &Path) -> Result<String> {
     let r = Repo::open(root)?;
-    let o = r.run(&["fetch"], NETWORK)?;
+    let o = r.run_user(&["fetch"], NETWORK)?;
     if o.ok {
         Ok("Fetched.".into())
     } else {
@@ -639,7 +722,7 @@ pub fn pull_mode(root: &Path, mode: PullMode) -> Result<String> {
         PullMode::Merge => "--no-rebase",
         PullMode::Rebase => "--rebase",
     };
-    let o = r.run(&["pull", flag], NETWORK)?;
+    let o = r.run_user(&["pull", flag], NETWORK)?;
     if o.ok {
         return Ok(tidy(&o.stdout));
     }
@@ -670,11 +753,11 @@ pub fn abort(root: &Path) -> Result<String> {
     let r = Repo::open(root)?;
     match r.in_progress() {
         Some("merge") => {
-            r.ok(&["merge", "--abort"])?;
+            r.ok_user(&["merge", "--abort"])?;
             Ok("Merge aborted.".into())
         }
         Some("rebase") => {
-            r.ok(&["rebase", "--abort"])?;
+            r.ok_user(&["rebase", "--abort"])?;
             Ok("Rebase aborted.".into())
         }
         _ => msg("No merge or rebase is in progress."),
@@ -683,8 +766,11 @@ pub fn abort(root: &Path) -> Result<String> {
 
 /// Remote-tracking branches (`origin/feature`, excluding `HEAD` pointers).
 pub fn remote_branches(root: &Path) -> Result<Vec<String>> {
-    let out =
-        Repo::open(root)?.ok(&["for-each-ref", "--format=%(refname:short)", "refs/remotes"])?;
+    let out = Repo::open(root)?.ok_guarded(&[
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/remotes",
+    ])?;
     Ok(out
         .lines()
         .filter(|l| !l.ends_with("/HEAD") && l.contains('/'))
@@ -694,6 +780,15 @@ pub fn remote_branches(root: &Path) -> Result<Vec<String>> {
 
 /// Creates a local tracking branch from a remote branch (e.g. `origin/feature`).
 pub fn checkout_remote_branch(root: &Path, remote_branch: &str) -> Result<String> {
+    if !valid_ref_arg(remote_branch) {
+        return msg(format!("Invalid branch name: {remote_branch}."));
+    }
+    let local = remote_branch
+        .split_once('/')
+        .map_or(remote_branch, |(_, rest)| rest);
+    if !valid_ref_arg(local) {
+        return msg(format!("Invalid branch name: {local}."));
+    }
     let r = Repo::open(root)?;
     if !remote_branches(root)?.iter().any(|b| b == remote_branch) {
         return msg(format!("There is no remote branch called {remote_branch}."));
@@ -703,28 +798,28 @@ pub fn checkout_remote_branch(root: &Path, remote_branch: &str) -> Result<String
             "You have uncommitted changes. Commit or stash them first before switching branches.",
         );
     }
-    let local = remote_branch
-        .split_once('/')
-        .map_or(remote_branch, |(_, rest)| rest);
     if branches(root)?.iter().any(|b| b == local) {
-        r.ok(&["switch", "--no-guess", local])?;
+        r.ok_user(&["switch", "--no-guess", "--end-of-options", local])?;
     } else {
-        r.ok(&["switch", "--track", remote_branch])?;
+        r.ok_user(&["switch", "--track", "--end-of-options", remote_branch])?;
     }
     Ok(local.to_string())
 }
 
 /// Deletes a merged local branch safely (`git branch -d`, never `-D`).
 pub fn delete_branch(root: &Path, name: &str) -> Result<()> {
-    let r = Repo::open(root)?;
     let name = name.trim();
+    if !valid_ref_arg(name) {
+        return msg(format!("Invalid branch name: {name}."));
+    }
+    let r = Repo::open(root)?;
     if !branches(root)?.iter().any(|b| b == name) {
         return msg(format!("There is no branch called {name}."));
     }
     if r.status()?.branch.as_deref() == Some(name) {
         return msg("Switch to another branch before deleting the current one.");
     }
-    r.ok(&["branch", "-d", name]).map(|_| ())
+    r.ok_user(&["branch", "-d", "--", name]).map(|_| ())
 }
 
 /// Adds a named remote (e.g. `origin`).
@@ -742,12 +837,12 @@ pub fn add_remote(root: &Path, name: &str, url: &str) -> Result<()> {
     if url.is_empty() || url.starts_with('-') || url.contains("::") {
         return msg("Enter a valid remote URL.");
     }
-    r.ok(&["remote", "add", "--", name, url]).map(|_| ())
+    r.ok_user(&["remote", "add", "--", name, url]).map(|_| ())
 }
 
 /// Lists saved stashes (`stash@{0}: ...`).
 pub fn stash_list(root: &Path) -> Result<Vec<String>> {
-    let out = Repo::open(root)?.ok(&["stash", "list", "--format=%gd: %gs"])?;
+    let out = Repo::open(root)?.ok_guarded(&["stash", "list", "--format=%gd: %gs"])?;
     Ok(out.lines().map(str::to_string).collect())
 }
 
@@ -759,14 +854,14 @@ pub fn stash_push(root: &Path, message: &str) -> Result<String> {
     } else {
         vec!["stash", "push", "--include-untracked", "-m", message.trim()]
     };
-    let out = r.ok(&args)?;
+    let out = r.ok_user(&args)?;
     Ok(tidy(&out))
 }
 
 /// Reapplies and removes the most recent stash entry.
 pub fn stash_pop(root: &Path) -> Result<String> {
     let r = Repo::open(root)?;
-    let out = r.ok(&["stash", "pop"])?;
+    let out = r.ok_user(&["stash", "pop"])?;
     Ok(tidy(&out))
 }
 
@@ -784,7 +879,7 @@ pub fn diff(root: &Path, path: Option<&str>, staged: bool) -> Result<String> {
         args.push("--");
         args.push(&r.prefix);
     }
-    r.ok(&args)
+    r.ok_guarded(&args)
 }
 
 /// The first push of a branch sets its upstream (`-u`).
@@ -794,10 +889,15 @@ pub fn push(root: &Path) -> Result<String> {
     let Some(branch) = s.branch else {
         return msg("HEAD isn't on a branch. Switch to a branch before pushing.");
     };
+    if !valid_ref_arg(&branch) {
+        return msg(format!(
+            "Refusing to push branch with unsafe name: {branch}."
+        ));
+    }
     let o = if s.upstream.is_some() {
-        r.run(&["push"], NETWORK)?
+        r.run_user(&["push"], NETWORK)?
     } else {
-        let remotes = r.ok(&["remote"])?;
+        let remotes = r.ok_guarded(&["remote"])?;
         let mut names = remotes.lines();
         let Some(first) = names.next() else {
             return msg(
@@ -809,7 +909,13 @@ pub fn push(root: &Path) -> Result<String> {
         } else {
             first
         };
-        r.run(&["push", "-u", remote, &branch], NETWORK)?
+        if !valid_ref_arg(remote) {
+            return msg(format!(
+                "Refusing to push to remote with unsafe name: {remote}."
+            ));
+        }
+        let refspec = format!("refs/heads/{branch}");
+        r.run_user(&["push", "-u", remote, "--", &refspec], NETWORK)?
     };
     if o.ok {
         Ok("Pushed.".into())
@@ -821,11 +927,18 @@ pub fn push(root: &Path) -> Result<String> {
 }
 
 pub fn branches(root: &Path) -> Result<Vec<String>> {
-    let out = Repo::open(root)?.ok(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    let out = Repo::open(root)?.ok_guarded(&[
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/heads",
+    ])?;
     Ok(out.lines().map(str::to_string).collect())
 }
 
 pub fn switch_branch(root: &Path, name: &str) -> Result<()> {
+    if !valid_ref_arg(name) {
+        return msg(format!("Invalid branch name: {name}."));
+    }
     let r = Repo::open(root)?;
     if !branches(root)?.iter().any(|b| b == name) {
         return msg(format!("There is no branch called {name}."));
@@ -835,16 +948,17 @@ pub fn switch_branch(root: &Path, name: &str) -> Result<()> {
             "You have uncommitted changes. Commit them first, so switching branches can't mix up or lose your work.",
         );
     }
-    r.ok(&["switch", "--no-guess", name]).map(|_| ())
+    r.ok_user(&["switch", "--no-guess", "--end-of-options", name])
+        .map(|_| ())
 }
 
 /// A new branch at HEAD, which becomes the current one. Uncommitted work comes along unchanged.
 pub fn create_branch(root: &Path, name: &str) -> Result<()> {
     let r = Repo::open(root)?;
     let name = name.trim();
-    let valid = !name.is_empty()
-        && !name.starts_with('-')
-        && r.run(&["check-ref-format", "--branch", name], LOCAL)?.ok;
+    let valid = valid_ref_arg(name)
+        && r.run_guarded(&["check-ref-format", "--branch", name], LOCAL)?
+            .ok;
     if !valid {
         return msg(format!(
             "\"{name}\" can't be a branch name. Use letters, digits, - and /, without spaces."
@@ -853,13 +967,13 @@ pub fn create_branch(root: &Path, name: &str) -> Result<()> {
     if branches(root)?.iter().any(|b| b == name) {
         return msg(format!("A branch called {name} already exists."));
     }
-    r.ok(&["switch", "-c", name]).map(|_| ())
+    r.ok_user(&["switch", "-c", name]).map(|_| ())
 }
 
 /// The last 50 commits of the current branch.
 pub fn log(root: &Path) -> Result<Vec<Commit>> {
     let r = Repo::open(root)?;
-    let o = r.run(
+    let o = r.run_guarded(
         &["log", "-50", "--format=%h%x1f%s%x1f%an%x1f%ar%x1e"],
         LOCAL,
     )?;
@@ -923,14 +1037,19 @@ pub fn clone(url: &str, parent: &Path, name: &str) -> Result<PathBuf> {
         return msg(format!("{} isn't a folder.", parent.display()));
     }
     let target = parent.join(&name);
-    if target.exists() {
+    if target.symlink_metadata().is_ok() {
         return msg(format!(
             "{} already exists. Pick another folder name.",
             target.display()
         ));
     }
-    let target_arg = target.to_string_lossy();
-    let o = exec(&git, None, &["clone", "--", url, &target_arg], CLONE);
+    let clone_args: [&OsStr; 4] = [
+        OsStr::new("clone"),
+        OsStr::new("--"),
+        OsStr::new(url),
+        target.as_os_str(),
+    ];
+    let o = exec(&git, None, &clone_args, CLONE);
     let failure = match o {
         Ok(o) if o.ok => return Ok(target),
         Ok(o) => net_error(&o.stderr),
@@ -943,3 +1062,156 @@ pub fn clone(url: &str, parent: &Path, name: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn raw_git(dir: &Path, args: &[&str]) -> Out {
+        exec(
+            &find_git().expect("git"),
+            Some(dir),
+            args,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        assert!(raw_git(d.path(), &["init", "-q", "-b", "main"]).ok);
+        assert!(raw_git(d.path(), &["config", "user.name", "Test"]).ok);
+        assert!(raw_git(d.path(), &["config", "user.email", "t@example.com"]).ok);
+        assert!(raw_git(d.path(), &["config", "commit.gpgsign", "false"]).ok);
+        std::fs::write(d.path().join("a.tex"), "hello\n").unwrap();
+        assert!(raw_git(d.path(), &["add", "a.tex"]).ok);
+        assert!(raw_git(d.path(), &["commit", "-q", "-m", "init"]).ok);
+        d
+    }
+
+    #[test]
+    fn rejects_option_like_and_control_branch_and_remote_names() {
+        let d = init_repo();
+        let remote = tempfile::tempdir().unwrap();
+        assert!(raw_git(remote.path(), &["init", "-q", "--bare", "-b", "main"]).ok);
+        assert!(
+            raw_git(
+                d.path(),
+                &["remote", "add", "origin", &remote.path().to_string_lossy()]
+            )
+            .ok
+        );
+        // Push main first, then force-create a branch named `--force` via plumbing.
+        push(d.path()).unwrap();
+        let head = raw_git(d.path(), &["rev-parse", "HEAD"]).stdout;
+        let head = head.trim();
+        assert!(raw_git(d.path(), &["update-ref", "refs/heads/--force", head]).ok);
+        assert!(raw_git(d.path(), &["update-ref", "refs/heads/-D", head]).ok);
+
+        assert!(switch_branch(d.path(), "--force").is_err());
+        assert!(switch_branch(d.path(), "main\n--force").is_err());
+        assert!(delete_branch(d.path(), "-D").is_err());
+        assert!(delete_branch(d.path(), "--force").is_err());
+        assert!(checkout_remote_branch(d.path(), "--track").is_err());
+        assert!(checkout_remote_branch(d.path(), "origin/--force").is_err());
+        assert!(checkout_remote_branch(d.path(), "origin/bad\x1bname").is_err());
+
+        // Even if HEAD is pointing directly at a branch named `--force`, push refuses it.
+        assert!(raw_git(d.path(), &["symbolic-ref", "HEAD", "refs/heads/--force"]).ok);
+        assert!(push(d.path()).is_err());
+
+        // Normal branches still switch and delete safely.
+        assert!(raw_git(d.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]).ok);
+        create_branch(d.path(), "feature").unwrap();
+        switch_branch(d.path(), "main").unwrap();
+        delete_branch(d.path(), "feature").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stash_list_runs_with_git_guard() {
+        let d = init_repo();
+        std::fs::write(d.path().join("a.tex"), "modified\n").unwrap();
+        stash_push(d.path(), "wip").unwrap();
+        let marker = d.path().join("gpg-ran");
+        let cmd = format!("sh -c 'touch {}'; false", marker.display());
+        assert!(raw_git(d.path(), &["config", "log.showSignature", "true"]).ok);
+        assert!(raw_git(d.path(), &["config", "gpg.program", &cmd]).ok);
+
+        let list = stash_list(d.path()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!marker.exists(), "stash_list executed gpg.program");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_rejects_dangling_symlink_and_handles_non_utf8_parent() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let remote = init_repo();
+        let parent = tempfile::tempdir().unwrap();
+        let dangling = parent.path().join("dangling");
+        std::os::unix::fs::symlink(parent.path().join("nowhere"), &dangling).unwrap();
+        let err = clone(&remote.path().to_string_lossy(), parent.path(), "dangling")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(dangling.symlink_metadata().is_ok());
+
+        let non_utf8_dir = parent
+            .path()
+            .join(OsString::from_vec(b"dir-\xff-test".to_vec()));
+        std::fs::create_dir(&non_utf8_dir).unwrap();
+        let cloned = clone(&remote.path().to_string_lossy(), &non_utf8_dir, "repo").unwrap();
+        assert!(cloned.join("a.tex").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_open_cache_tracks_worktree_config_and_bypasses_includes() {
+        let d = init_repo();
+        let root = d.path();
+        // Prime cache.
+        assert!(matches!(overview(root), Overview::Repo(_)));
+
+        // Enable worktreeConfig and add a malicious filter in config.worktree after caching.
+        let marker = root.join("wt-filter-ran");
+        let cmd = format!("sh -c 'touch {}'; cat", marker.display());
+        assert!(raw_git(root, &["config", "extensions.worktreeConfig", "true"]).ok);
+        std::fs::write(
+            root.join(".git/config.worktree"),
+            format!("[filter \"wt\"]\n\tclean = {cmd}\n\trequired = true\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitattributes"), "*.tex filter=wt\n").unwrap();
+        std::fs::write(root.join("a.tex"), "changed-1\n").unwrap();
+
+        assert!(matches!(overview(root), Overview::Repo(_)));
+        assert!(!marker.exists(), "worktree filter ran via stale Repo cache");
+
+        // Now test `[include]`: cache must be bypassed so changes to the included file are seen.
+        let d2 = init_repo();
+        let root2 = d2.path();
+        let inc = root2.join("extra.gitconfig");
+        std::fs::write(&inc, "# empty\n").unwrap();
+        assert!(raw_git(root2, &["config", "include.path", &inc.to_string_lossy()]).ok);
+        assert!(matches!(overview(root2), Overview::Repo(_)));
+
+        let marker2 = root2.join("inc-filter-ran");
+        let cmd2 = format!("sh -c 'touch {}'; cat", marker2.display());
+        std::fs::write(
+            &inc,
+            format!("[filter \"inc\"]\n\tclean = {cmd2}\n\trequired = true\n"),
+        )
+        .unwrap();
+        std::fs::write(root2.join(".gitattributes"), "*.tex filter=inc\n").unwrap();
+        std::fs::write(root2.join("a.tex"), "changed-2\n").unwrap();
+
+        assert!(matches!(overview(root2), Overview::Repo(_)));
+        assert!(
+            !marker2.exists(),
+            "included config filter ran because Repo::open cached [include]"
+        );
+    }
+}

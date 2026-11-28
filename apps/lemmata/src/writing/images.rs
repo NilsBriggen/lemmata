@@ -51,16 +51,26 @@ pub enum State {
 
 /// The image's texture once it is decoded; None while loading or if it can't be read.
 #[cfg(test)]
-pub fn get(ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
-    match state(ctx, path) {
+pub fn get(ctx: &egui::Context, root: &Path, trusted: bool, path: &Path) -> Option<TextureHandle> {
+    match state(ctx, root, trusted, path) {
         State::Ready(t) => Some(t),
         State::Loading | State::Failed => None,
     }
 }
 
 /// The image's current load state so hover cards can distinguish loading from failure.
-pub fn state(ctx: &egui::Context, path: &Path) -> State {
-    let stamp: Stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+/// Enforces `lemmata_env::fs::may_read(root, trusted, path)` before consulting the cache and
+/// again inside the worker thread before reading (which checks regular-file metadata pre- and
+/// post-open via `lemmata_env::fs::read`).
+pub fn state(ctx: &egui::Context, root: &Path, trusted: bool, path: &Path) -> State {
+    if !lemmata_env::fs::may_read(root, trusted, path) {
+        return State::Failed;
+    }
+    let meta = std::fs::metadata(path).ok();
+    if !meta.as_ref().is_some_and(|m| m.is_file()) {
+        return State::Failed;
+    }
+    let stamp: Stamp = meta.and_then(|m| m.modified().ok());
     CACHE.with_borrow_mut(|cache| {
         if cache.len() > 64 {
             cache.retain(|_, s| matches!(s, Slot::Loading(..)));
@@ -72,19 +82,31 @@ pub fn state(ctx: &egui::Context, path: &Path) -> State {
         }
         let slot = cache.entry(path.to_owned()).or_insert_with(|| {
             let cell = Arc::new(Mutex::new(None));
-            let (c, p, ctx) = (cell.clone(), path.to_owned(), ctx.clone());
+            let (c, r, p, ctx) = (cell.clone(), root.to_owned(), path.to_owned(), ctx.clone());
             std::thread::spawn(move || {
-                let img = lemmata_env::fs::read(&p)
-                    .ok()
-                    .and_then(|b| crate::workspace::viewer::decode(&p.to_string_lossy(), &b).ok())
-                    .map(shrink);
-                *c.lock().unwrap() = Some(img);
+                let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !lemmata_env::fs::may_read(&r, trusted, &p) {
+                        return None;
+                    }
+                    lemmata_env::fs::read(&p)
+                        .ok()
+                        .and_then(|b| {
+                            crate::workspace::viewer::decode(&p.to_string_lossy(), &b).ok()
+                        })
+                        .map(shrink)
+                }))
+                .ok()
+                .flatten();
+                *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(img);
                 ctx.request_repaint();
             });
             Slot::Loading(cell, stamp)
         });
         if let Slot::Loading(cell, then) = slot {
-            let done = cell.lock().unwrap().take();
+            let done = match cell.lock() {
+                Ok(mut g) => g.take(),
+                Err(e) => e.into_inner().take().or(Some(None)),
+            };
             match done {
                 Some(img) => {
                     let then = *then;
@@ -122,7 +144,7 @@ mod tests {
         let wait = |want: Option<[usize; 2]>| {
             let start = std::time::Instant::now();
             loop {
-                let got = get(&ctx, &f).map(|t| t.size());
+                let got = get(&ctx, d.path(), false, &f).map(|t| t.size());
                 if got == want {
                     return;
                 }
@@ -133,7 +155,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        assert!(get(&ctx, &f).is_none());
+        assert!(get(&ctx, d.path(), false, &f).is_none());
         std::thread::sleep(std::time::Duration::from_millis(50));
         let png = |w: u32| image::RgbaImage::new(w, 2).save(&f).unwrap();
         png(4);
@@ -151,5 +173,100 @@ mod tests {
         assert_eq!(small.pixels[0], egui::Color32::RED);
         let icon = ColorImage::filled([64, 64], egui::Color32::BLUE);
         assert_eq!(shrink(icon).size, [64, 64]);
+    }
+
+    #[test]
+    fn poisoned_loading_slot_recovers_without_panicking() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+
+        // Case 1: worker poisoned the mutex after writing `Some(None)`.
+        let f1 = d.path().join("poisoned_written.png");
+        std::fs::write(&f1, b"").unwrap();
+        let cell1: Arc<Mutex<Option<Option<ColorImage>>>> = Arc::new(Mutex::new(None));
+        let c1 = cell1.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = c1.lock().unwrap();
+            *guard = Some(None);
+            panic!("simulated image decode panic after writing");
+        })
+        .join();
+        assert!(cell1.is_poisoned());
+        let stamp1 = std::fs::metadata(&f1).and_then(|m| m.modified()).ok();
+        CACHE.with_borrow_mut(|cache| {
+            cache.insert(f1.clone(), Slot::Loading(cell1, stamp1));
+        });
+        assert!(matches!(state(&ctx, d.path(), false, &f1), State::Failed));
+
+        // Case 2: worker poisoned the mutex *before* writing `Some(...)` (inner stays `None`).
+        // Must still resolve to `State::Failed` instead of staying stuck in `State::Loading`.
+        let f2 = d.path().join("poisoned_empty.png");
+        std::fs::write(&f2, b"").unwrap();
+        let cell2: Arc<Mutex<Option<Option<ColorImage>>>> = Arc::new(Mutex::new(None));
+        let c2 = cell2.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = c2.lock().unwrap();
+            panic!("simulated image decode panic before writing");
+        })
+        .join();
+        assert!(cell2.is_poisoned());
+        let stamp2 = std::fs::metadata(&f2).and_then(|m| m.modified()).ok();
+        CACHE.with_borrow_mut(|cache| {
+            cache.insert(f2.clone(), Slot::Loading(cell2, stamp2));
+        });
+        assert!(matches!(state(&ctx, d.path(), false, &f2), State::Failed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_image_hover_blocks_external_symlinks_fifos_and_cache_after_revocation() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("figs")).unwrap();
+        let secret_png = outside.path().join("secret.png");
+        image::RgbaImage::new(4, 2).save(&secret_png).unwrap();
+        let leak = proj.path().join("figs/leak.png");
+        std::os::unix::fs::symlink(&secret_png, &leak).unwrap();
+        let fifo = proj.path().join("figs/pipe.png");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ctx = egui::Context::default();
+        // Untrusted: external symlink and FIFO fail immediately without blocking.
+        assert!(matches!(
+            state(&ctx, proj.path(), false, &leak),
+            State::Failed
+        ));
+        assert!(matches!(
+            state(&ctx, proj.path(), false, &fifo),
+            State::Failed
+        ));
+
+        // Trusted: external symlink loads and populates `CACHE`.
+        let start = std::time::Instant::now();
+        loop {
+            match state(&ctx, proj.path(), true, &leak) {
+                State::Ready(tex) => {
+                    assert_eq!(tex.size(), [4, 2]);
+                    break;
+                }
+                State::Loading => {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                State::Failed => panic!("expected trusted external image symlink to load"),
+            }
+        }
+
+        // Revoking trust must immediately block even though `CACHE` still holds the entry.
+        assert!(matches!(
+            state(&ctx, proj.path(), false, &leak),
+            State::Failed
+        ));
     }
 }

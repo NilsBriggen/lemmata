@@ -302,8 +302,10 @@ impl Settings {
     /// Records the answer for `root`; None forgets it (the project was trashed or forgotten).
     pub fn set_trust(&mut self, root: &str, trusted: Option<bool>) {
         let key = trust_key(root);
-        self.trusted_projects.retain(|r| r != root && r != &key);
-        self.restricted_projects.retain(|r| r != root && r != &key);
+        self.trusted_projects
+            .retain(|r| r != root && r != &key && trust_key(r) != key);
+        self.restricted_projects
+            .retain(|r| r != root && r != &key && trust_key(r) != key);
         match trusted {
             Some(true) => self.trusted_projects.push(key),
             Some(false) => self.restricted_projects.push(key),
@@ -722,6 +724,46 @@ mod tests {
         assert!(s.trusted_projects.is_empty());
         s.set_trust("/p", None);
         assert_eq!(s.trust_of("/p"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_trust_revokes_non_canonical_symlink_entries() {
+        // BUG-032: trusting via `/link/proj` (stored uncanonicalized) then restricting via
+        // `/real/proj` must remove the symlink alias so reopening via `/link/proj` stays restricted.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_parent = tmp.path().join("real");
+        let real_proj = real_parent.join("proj");
+        std::fs::create_dir_all(&real_proj).unwrap();
+        std::os::unix::fs::symlink(&real_parent, tmp.path().join("link")).unwrap();
+
+        let link_str = tmp.path().join("link/proj").to_string_lossy().into_owned();
+        let real_str = lemmata_project::canonical(&real_proj)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let mut s = Settings {
+            trusted_projects: vec![link_str.clone()],
+            ..Settings::default()
+        };
+        assert_eq!(s.trust_of(&link_str), Some(true));
+
+        // Restricting by canonical path must clear the non-canonical symlink entry too.
+        s.set_trust(&real_str, Some(false));
+        assert!(s.trusted_projects.is_empty(), "{:?}", s.trusted_projects);
+        assert_eq!(s.trust_of(&real_str), Some(false));
+        assert_eq!(s.trust_of(&link_str), Some(false));
+
+        // Forgetting trust (`None`) must also clear any symlink alias in restricted_projects.
+        s.restricted_projects.push(link_str.clone());
+        s.set_trust(&real_str, None);
+        assert!(
+            s.restricted_projects.is_empty(),
+            "{:?}",
+            s.restricted_projects
+        );
+        assert_eq!(s.trust_of(&link_str), None);
     }
 
     #[test]

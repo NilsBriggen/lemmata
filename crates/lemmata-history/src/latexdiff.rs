@@ -39,6 +39,7 @@ impl History {
     /// Writes every file the project had in snapshot `id` below `dest`
     /// (emptied first). Returns how many files.
     pub fn extract_tree(&self, id: &str, dest: &Path) -> Result<usize> {
+        let id = crate::valid_rev(id)?;
         let _ = std::fs::remove_dir_all(dest);
         std::fs::create_dir_all(dest)?;
         let prefix = self.run(&["rev-parse", "--show-prefix"])?;
@@ -195,6 +196,17 @@ fn explain_latexdiff_failure(stderr: &str) -> String {
 /// files, starting from the main file `main` (relative to `root`), and
 /// compiles the result. Returns the PDF's path. Unpacked files are removed afterwards.
 pub fn latexdiff_pdf(root: &Path, main: &Path, tools: &Tools) -> Result<PathBuf> {
+    let main_rel = main
+        .to_str()
+        .map(|s| s.replace(std::path::MAIN_SEPARATOR, "/"))
+        .and_then(|s| lemmata_env::fs::inside_rel(&s))
+        .ok_or_else(|| {
+            Error::Tool(format!(
+                "{} is outside the project, so it cannot be compared.",
+                main.display()
+            ))
+        })?;
+    let main = main_rel.as_path();
     let work = PathBuf::from(LATEXDIFF_DIR);
     let old_main = work.join("old").join(main);
     if !root.join(&old_main).is_file() {
@@ -505,5 +517,32 @@ mod tests {
         };
         let e = latexdiff_pdf(d.path(), Path::new("main.tex"), &tools).unwrap_err();
         assert!(e.to_string().contains("didn't exist yet"));
+    }
+
+    #[test]
+    fn latexdiff_pdf_rejects_path_traversal_main() {
+        let d = tempfile::tempdir().unwrap();
+        let tools = Tools {
+            latexdiff: Path::new("latexdiff"),
+            latexmk: Path::new("latexmk"),
+            engine_flag: "-pdf",
+            installer: None,
+            extra_args: Vec::new(),
+            path_dirs: Vec::new(),
+            timeout: Duration::from_secs(1),
+        };
+        for bad in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            "../outside.tex",
+            "./main.tex",
+            "",
+        ] {
+            let e = latexdiff_pdf(d.path(), Path::new(bad), &tools).unwrap_err();
+            assert!(
+                e.to_string().contains("outside the project"),
+                "bad={bad:?}: {e}"
+            );
+        }
     }
 }

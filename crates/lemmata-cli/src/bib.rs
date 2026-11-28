@@ -41,7 +41,7 @@ pub fn run(dir: &Path, filter: Filter, json: bool) -> anyhow::Result<bool> {
 
     let files = lemmata_bib::bib_files(&project);
     let cited = lemmata_bib::cited_keys(&project);
-    let lib: Library = lemmata_bib::manage::library(&project.root, &files, &cited);
+    let lib: Library = lemmata_bib::manage::library(&project.root, project.trusted, &files, &cited);
     let entries: Vec<&ManagedEntry> = lib
         .entries
         .iter()
@@ -70,7 +70,7 @@ pub fn missing_keys(project: &Project) -> Vec<String> {
     let files = lemmata_bib::bib_files(project);
     let cited = lemmata_bib::cited_keys(project);
     let own = bibitem_keys(project);
-    lemmata_bib::manage::library(&project.root, &files, &cited)
+    lemmata_bib::manage::library(&project.root, project.trusted, &files, &cited)
         .missing
         .into_iter()
         .filter(|k| !own.contains(k))
@@ -111,6 +111,9 @@ fn bibitem_keys(project: &Project) -> HashSet<String> {
 
     let mut keys = HashSet::new();
     for path in paths {
+        if !lemmata_env::fs::may_read(&project.root, project.trusted, &path) {
+            continue;
+        }
         let Ok(text) = lemmata_env::fs::read_text(&path) else {
             continue;
         };
@@ -145,4 +148,47 @@ fn bibitem_keys(project: &Project) -> HashSet<String> {
         }
     }
     keys
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_missing_keys_ignores_external_symlinks() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("secret.bib"),
+            "@misc{extbib, title={Secret}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("secret.bbl"),
+            "\\bibitem{extbbl} External\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.bib"),
+            proj.path().join("refs.bib"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.bbl"),
+            proj.path().join("main.bbl"),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("main.tex"),
+            "\\documentclass{article}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\cite{extbib, extbbl}\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let mut p = Project::open(proj.path()).unwrap();
+        assert!(!p.trusted);
+        assert_eq!(missing_keys(&p), vec!["extbib", "extbbl"]);
+
+        p.trusted = true;
+        assert!(missing_keys(&p).is_empty());
+    }
 }

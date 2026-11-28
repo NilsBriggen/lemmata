@@ -106,6 +106,38 @@ impl BuildState {
             *f = super::files::remap(f, from, to);
         }
     }
+
+    /// Lines `from..=to` (1-based, inclusive) of `file` as read for the current diagnostic
+    /// generation. Cached per `diag_gen` so closed files aren't re-read on every frame.
+    pub(crate) fn source_excerpt(
+        &self,
+        root: &std::path::Path,
+        file: &str,
+        from: usize,
+        to: usize,
+    ) -> Vec<String> {
+        if from == 0 || to < from {
+            return Vec::new();
+        }
+        // The file as the build read it, not the editor: lines typed since shift the excerpt.
+        let mut cache = self.sources.borrow_mut();
+        if cache.0 != self.diag_gen {
+            *cache = (self.diag_gen, Default::default());
+        }
+        let text = cache
+            .1
+            .entry(file.to_owned())
+            .or_insert_with(|| lemmata_env::fs::read_text(root.join(file)).ok());
+        let start = from.saturating_sub(1);
+        let count = to.saturating_sub(from).saturating_add(1);
+        text.as_deref().map_or(Vec::new(), |t| {
+            t.split('\n')
+                .skip(start)
+                .take(count)
+                .map(|l| l.trim_end_matches('\r').to_owned())
+                .collect()
+        })
+    }
 }
 
 impl Workspace {
@@ -538,35 +570,19 @@ impl Workspace {
         backend: &Backend,
         settings: &mut Settings,
     ) -> bool {
-        let root = &self.info.root;
-        let (sources, generation) = (&self.build.sources, self.build.diag_gen);
-        let source = |f: &str, from: usize, to: usize| -> Vec<String> {
-            let mut cache = sources.borrow_mut();
-            if cache.0 != generation {
-                *cache = (generation, Default::default());
-            }
-            let text = cache
-                .1
-                .entry(f.to_owned())
-                .or_insert_with(|| lemmata_env::fs::read_text(root.join(f)).ok());
-            text.as_deref().map_or(Vec::new(), |t| {
-                t.split('\n')
-                    .skip(from - 1)
-                    .take(to + 1 - from)
-                    .map(|l| l.trim_end_matches('\r').to_owned())
-                    .collect()
-            })
-        };
         let combined_diags = self.all_panel_diagnostics();
+        let root = &self.info.root;
+        let build = &self.build;
+        let source = |f: &str, from: usize, to: usize| build.source_excerpt(root, f, from, to);
         let b = pane::Build {
             diagnostics: &combined_diags,
-            building: self.build.building,
-            note: self.build.note.as_deref(),
-            failed: self.build.failed(),
-            status: self.build.outcome.as_ref().map(|o| o.status),
-            id: self.build.seq,
+            building: build.building,
+            note: build.note.as_deref(),
+            failed: build.failed(),
+            status: build.outcome.as_ref().map(|o| o.status),
+            id: build.seq,
             problems_open: true,
-            raw_log_open: self.build.raw_log_open,
+            raw_log_open: build.raw_log_open,
             source: &source,
         };
         let actions = self.pane.problems.show_sidebar(ui, p, &b);
@@ -583,39 +599,22 @@ impl Workspace {
     ) -> bool {
         self.pane.view.dark = settings.pdf_dark && p.dark;
         self.pane.view.layout = crate::pdf::view::Layout::from_setting(&settings.pdf_layout);
-        let root = &self.info.root;
-        let (sources, generation) = (&self.build.sources, self.build.diag_gen);
-        let source = |f: &str, from: usize, to: usize| -> Vec<String> {
-            // The file as the build read it, not the editor: lines typed since shift the excerpt.
-            let mut cache = sources.borrow_mut();
-            if cache.0 != generation {
-                *cache = (generation, Default::default());
-            }
-            let text = cache
-                .1
-                .entry(f.to_owned())
-                .or_insert_with(|| lemmata_env::fs::read_text(root.join(f)).ok());
-            text.as_deref().map_or(Vec::new(), |t| {
-                t.split('\n')
-                    .skip(from - 1)
-                    .take(to + 1 - from)
-                    .map(|l| l.trim_end_matches('\r').to_owned())
-                    .collect()
-            })
-        };
         let combined_diags = self.all_panel_diagnostics();
         let problems_open = settings.sidebar_open
             && !self.focus_mode
             && self.side_panel == super::panels::SidePanel::Problems;
+        let root = &self.info.root;
+        let build = &self.build;
+        let source = |f: &str, from: usize, to: usize| build.source_excerpt(root, f, from, to);
         let b = pane::Build {
             diagnostics: &combined_diags,
-            building: self.build.building,
-            note: self.build.note.as_deref(),
-            failed: self.build.failed(),
-            status: self.build.outcome.as_ref().map(|o| o.status),
-            id: self.build.diag_gen,
+            building: build.building,
+            note: build.note.as_deref(),
+            failed: build.failed(),
+            status: build.outcome.as_ref().map(|o| o.status),
+            id: build.diag_gen,
             problems_open,
-            raw_log_open: self.build.raw_log_open,
+            raw_log_open: build.raw_log_open,
             source: &source,
         };
         self.pane.allow_shortcuts =
@@ -682,12 +681,10 @@ impl Workspace {
                     let id = self.build.diag_gen;
                     self.spawn(backend, move |shell| Msg::Log(id, shell.read_log()));
                 }
-                PaneAction::OpenCommand(command) => {
+                PaneAction::InstallTool(tool) => {
                     self.spawn(backend, move |shell| {
                         Msg::Done(
-                            shell.open_install_terminal(lemmata_shell::InstallRequest::Command(
-                                command,
-                            )),
+                            shell.open_install_terminal(lemmata_shell::InstallRequest::Tool(tool)),
                         )
                     });
                 }
@@ -1013,10 +1010,13 @@ impl Workspace {
             NoticeAction::ProjectSettings => self.open_project_trust_settings(),
             NoticeAction::PasteAsText(path, from, table, text) => {
                 if let Some(ed) = self.editors.get_mut(&path) {
-                    let to = from + table.chars().count();
+                    let to = from.saturating_add(table.chars().count());
                     if to <= ed.doc.len() && ed.doc.slice(from, to) == table {
                         ed.replace_range(from, to, &text);
                         ed.refocus = true;
+                        ed.mark_reported();
+                        self.buffers
+                            .edit(&path, Instant::now(), Self::autosave_ms(settings));
                     }
                 }
             }
@@ -1095,6 +1095,52 @@ impl Workspace {
             ws.write_config(b, latest);
         });
     }
+
+    /// Fails any writes still marked `in_flight` when no backend worker remains for this project
+    /// generation, so `Quit::Saving` cannot deadlock (BUG-019).
+    pub(crate) fn fail_stuck_writes(
+        &mut self,
+        backend: &Backend,
+        settings: &Settings,
+        reason: &str,
+    ) {
+        let stuck: Vec<String> = self.in_flight.iter().cloned().collect();
+        for path in stuck {
+            let _ = self.on_msg(
+                backend,
+                settings,
+                Msg::FileWritten {
+                    project: self.project,
+                    path,
+                    written: String::new(),
+                    result: Err(reason.to_owned()),
+                },
+            );
+        }
+    }
+
+    /// Test helper mirroring `Workspace::write` except the spawned worker panics before returning
+    /// `Msg::FileWritten`, exercising `BUG-019`'s panic-to-`FileWritten(Err)` recovery end to end.
+    #[cfg(test)]
+    pub(crate) fn write_panicking(&mut self, backend: &Backend, path: &str) {
+        if self.in_flight.contains(path) {
+            return;
+        }
+        if self.buffers.begin_write(path).is_none() {
+            return;
+        }
+        self.in_flight.insert(path.into());
+        backend.spawn_project_write(self.project, path.to_owned(), |_| {
+            panic!("simulated write worker panic")
+        });
+    }
+
+    /// Test helper simulating an orphaned `in_flight` entry whose worker vanished without ever
+    /// calling `begin_write`, exercising `App::reconcile_stuck_writes`.
+    #[cfg(test)]
+    pub(crate) fn mark_orphaned_in_flight(&mut self, path: &str) {
+        self.in_flight.insert(path.into());
+    }
 }
 
 #[cfg(test)]
@@ -1142,5 +1188,64 @@ mod tests {
         ));
         // "build" is the build folder, "builder.tex" is not in it.
         assert!(is_editable_source("builder.tex", true, "build"));
+    }
+
+    #[test]
+    fn source_excerpt_handles_zero_inverted_and_huge_bounds_without_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("main.tex"), "one\r\ntwo\nthree\r\nfour").unwrap();
+        let mut b = BuildState {
+            diag_gen: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 0, 0),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 0, 3),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 4, 2),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 1, 1),
+            vec!["one".to_owned()]
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 2, 3),
+            vec!["two".to_owned(), "three".to_owned()]
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 1, usize::MAX),
+            vec![
+                "one".to_owned(),
+                "two".to_owned(),
+                "three".to_owned(),
+                "four".to_owned()
+            ]
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", usize::MAX, usize::MAX),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "missing.tex", 1, 3),
+            Vec::<String>::new()
+        );
+        // Updating the file refreshes the excerpt once `diag_gen` advances.
+        std::fs::write(tmp.path().join("main.tex"), "updated\nline").unwrap();
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 1, 1),
+            vec!["one".to_owned()],
+            "cached within the same diag_gen"
+        );
+        b.diag_gen = 2;
+        assert_eq!(
+            b.source_excerpt(tmp.path(), "main.tex", 1, 1),
+            vec!["updated".to_owned()]
+        );
     }
 }

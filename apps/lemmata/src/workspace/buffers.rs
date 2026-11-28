@@ -34,6 +34,10 @@ pub struct Buffers {
     pub conflicts: Vec<String>,
     pub failed: Vec<String>,
     deadlines: HashMap<String, Instant>,
+    /// Current autosave delay (ms; 0 = manual save only), kept in sync with app `Settings` so
+    /// async `Workspace::job` callbacks that mutate a buffer without `&Settings` still schedule
+    /// autosaves accurately (BUG-024 / BUG-075).
+    pub autosave_ms: u64,
 }
 
 impl Buffers {
@@ -186,9 +190,13 @@ impl Buffers {
         OutsideChange::Reload
     }
 
-    /// A file or folder moved: unsaved marks and conflicts follow; the text is read again under the new name.
+    /// A file or folder moved: unsaved marks, saved baselines and conflicts follow.
     pub fn rename(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
         let inside = |p: &str| p == from || p.starts_with(&format!("{from}/"));
+        let overwrites = |p: &str| p == to || p.starts_with(&format!("{to}/"));
         let moved = |p: &str| {
             if p == from {
                 to.to_owned()
@@ -198,16 +206,50 @@ impl Buffers {
                 p.to_owned()
             }
         };
-        self.last_saved.retain(|p, _| !inside(p));
+        let mut next_saved = HashMap::with_capacity(self.last_saved.len());
+        let mut renamed_saved = Vec::new();
+        for (p, t) in self.last_saved.drain() {
+            if inside(&p) {
+                renamed_saved.push((moved(&p), t));
+            } else if !overwrites(&p) {
+                next_saved.insert(p, t);
+            }
+        }
+        next_saved.extend(renamed_saved);
+        self.last_saved = next_saved;
         // A pending autosave moves with its file.
-        self.deadlines = self
-            .deadlines
-            .drain()
-            .map(|(p, t)| (moved(&p), t))
+        let mut next_deadlines = HashMap::with_capacity(self.deadlines.len());
+        let mut renamed_deadlines = Vec::new();
+        for (p, t) in self.deadlines.drain() {
+            if inside(&p) {
+                renamed_deadlines.push((moved(&p), t));
+            } else if !overwrites(&p) {
+                next_deadlines.insert(p, t);
+            }
+        }
+        next_deadlines.extend(renamed_deadlines);
+        self.deadlines = next_deadlines;
+        self.dirty = self
+            .dirty
+            .iter()
+            .filter(|p| inside(p) || !overwrites(p))
+            .map(|p| moved(p))
             .collect();
-        self.dirty = self.dirty.iter().map(|p| moved(p)).collect();
-        self.conflicts = self.conflicts.iter().map(|p| moved(p)).collect();
-        self.failed = self.failed.iter().map(|p| moved(p)).collect();
+        let dedup_moved = |list: &[String]| {
+            let mut seen = HashSet::with_capacity(list.len());
+            let mut out = Vec::with_capacity(list.len());
+            for p in list {
+                if inside(p) || !overwrites(p) {
+                    let m = moved(p);
+                    if seen.insert(m.clone()) {
+                        out.push(m);
+                    }
+                }
+            }
+            out
+        };
+        self.conflicts = dedup_moved(&self.conflicts);
+        self.failed = dedup_moved(&self.failed);
     }
 }
 
@@ -380,5 +422,130 @@ mod tests {
         // contentHash("") in contentHash.ts is the FNV-1a offset basis.
         assert_eq!(content_hash(""), 0x811c9dc5);
         assert_eq!(content_hash("a"), 0xe40c292c);
+    }
+
+    #[test]
+    fn rename_preserves_last_saved_conflict_baseline_for_files_and_folders() {
+        let t = Instant::now();
+        let mut b = Buffers::default();
+        b.loaded("a.tex", "original");
+        b.loaded("other.tex", "keep");
+        b.edit("a.tex", t, 600);
+        b.rename("a.tex", "b.tex");
+        assert!(!b.last_saved.contains_key("a.tex"));
+        assert_eq!(
+            b.last_saved.get("b.tex").map(String::as_str),
+            Some("original")
+        );
+        assert_eq!(
+            b.begin_write("b.tex"),
+            Some(Some(content_hash("original"))),
+            "renamed file must retain its expected disk hash to prevent silent overwrite"
+        );
+        // Folder rename remaps nested files without disturbing sibling prefixes.
+        b.loaded("ch/one.tex", "first");
+        b.loaded("ch/sub/two.tex", "second");
+        b.loaded("ch2/stay.tex", "untouched");
+        b.edit("ch/one.tex", t, 600);
+        b.edit("ch/sub/two.tex", t, 600);
+        b.rename("ch", "chapters");
+        assert!(!b.last_saved.contains_key("ch/one.tex"));
+        assert!(!b.last_saved.contains_key("ch/sub/two.tex"));
+        assert_eq!(
+            b.begin_write("chapters/one.tex"),
+            Some(Some(content_hash("first")))
+        );
+        assert_eq!(
+            b.begin_write("chapters/sub/two.tex"),
+            Some(Some(content_hash("second")))
+        );
+        assert_eq!(
+            b.last_saved.get("ch2/stay.tex").map(String::as_str),
+            Some("untouched")
+        );
+        assert_eq!(
+            b.last_saved.get("other.tex").map(String::as_str),
+            Some("keep")
+        );
+    }
+
+    #[test]
+    fn rename_handles_noop_and_overwrite_baselines_without_stale_hashes() {
+        let t = Instant::now();
+        let mut b = Buffers::default();
+        b.loaded("same.tex", "unchanged");
+        b.rename("same.tex", "same.tex");
+        assert_eq!(
+            b.last_saved.get("same.tex").map(String::as_str),
+            Some("unchanged"),
+            "no-op rename must preserve last_saved"
+        );
+
+        // Overwriting rename when `from` has a baseline: `from`'s baseline replaces `to`'s.
+        b.loaded("src.tex", "from-src");
+        b.loaded("dst.tex", "old-dst");
+        b.edit("src.tex", t, 600);
+        b.rename("src.tex", "dst.tex");
+        assert_eq!(
+            b.begin_write("dst.tex"),
+            Some(Some(content_hash("from-src")))
+        );
+
+        // Overwriting rename when `from` has NO baseline: stale `to` baseline must be cleared,
+        // and duplicate conflict/failed entries must be deduplicated.
+        let mut c = Buffers::default();
+        c.loaded("target.tex", "stale-target");
+        c.edit("fresh.tex", t, 600);
+        c.conflict("fresh.tex");
+        c.conflict("target.tex");
+        c.failed.push("fresh.tex".into());
+        c.failed.push("target.tex".into());
+        c.rename("fresh.tex", "target.tex");
+        assert!(!c.last_saved.contains_key("target.tex"));
+        assert_eq!(c.conflicts, vec!["target.tex"]);
+        assert_eq!(c.failed, vec!["target.tex"]);
+        c.conflicts.clear();
+        assert_eq!(c.begin_write("target.tex"), Some(None));
+    }
+
+    #[test]
+    fn rename_drops_overwritten_dirty_conflict_and_failed_marks() {
+        let t = Instant::now();
+        let mut b = Buffers::default();
+        // Clean file renamed over a dirty/conflicted/failed target drops the target's stale marks.
+        b.loaded("clean.tex", "clean");
+        b.loaded("target.tex", "old-target");
+        b.edit("target.tex", t, 600);
+        b.conflict("target.tex");
+        b.failed.push("target.tex".into());
+        // Unrelated file stays untouched.
+        b.edit("keep.tex", t, 600);
+        b.conflict("keep.tex");
+        b.failed.push("keep.tex".into());
+
+        b.rename("clean.tex", "target.tex");
+        assert!(!b.is_dirty("target.tex"));
+        assert_eq!(b.conflicts, vec!["keep.tex"]);
+        assert_eq!(b.failed, vec!["keep.tex"]);
+        assert!(b.is_dirty("keep.tex"));
+        assert_eq!(
+            b.last_saved.get("target.tex").map(String::as_str),
+            Some("clean")
+        );
+
+        // Folder overwrite: stale marks inside overwritten folder are cleared while moved marks stay.
+        let mut f = Buffers::default();
+        f.loaded("src_dir/a.tex", "a");
+        f.edit("src_dir/a.tex", t, 600);
+        f.loaded("dst_dir/stale.tex", "stale");
+        f.edit("dst_dir/stale.tex", t, 600);
+        f.conflict("dst_dir/stale.tex");
+        f.failed.push("dst_dir/stale.tex".into());
+
+        f.rename("src_dir", "dst_dir");
+        assert!(f.is_dirty("dst_dir/a.tex"));
+        assert!(!f.is_dirty("dst_dir/stale.tex"));
+        assert!(f.conflicts.is_empty());
+        assert!(f.failed.is_empty());
     }
 }

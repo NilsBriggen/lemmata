@@ -68,7 +68,7 @@ fn walks_after_a_save_on_a_big_project() {
     });
     time("bib entries", &|| {
         let files = lemmata_bib::bib_files(&p);
-        drop(lemmata_bib::entries(&p.root, &files));
+        drop(lemmata_bib::entries(&p.root, p.trusted, &files));
     });
     let tree = lemmata_project::tree(root, &p.config.outdir);
     time("separate analysis snapshots", &|| {

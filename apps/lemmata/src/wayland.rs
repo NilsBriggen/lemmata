@@ -30,10 +30,16 @@ impl Pinches {
 
     /// Before winit closes the display: the thread reads from it.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+impl Drop for Pinches {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -95,7 +101,7 @@ pub fn listen(
         return None;
     };
     // SAFETY: winit's display lives until the event loop ends; `Pinches::stop`, called from
-    // `on_exit` before that, ends the only user of this backend.
+    // `on_exit` and `Drop`, ends the only user of this backend before the display can be freed.
     let backend = unsafe { Backend::from_foreign_display(h.display.as_ptr().cast()) };
     let conn = Connection::from_backend(backend);
     let (globals, mut queue) = registry_queue_init::<State>(&conn).ok()?;
@@ -117,7 +123,7 @@ pub fn listen(
         .spawn(move || {
             let _objects = (gestures, seat, pointer, gesture);
             // Wakes every 100 ms to see whether to stop, rather than blocking on the socket.
-            while !stopped.load(Ordering::Relaxed) {
+            while !stopped.load(Ordering::Acquire) {
                 if queue.dispatch_pending(&mut state).is_err() || conn.flush().is_err() {
                     break;
                 }
@@ -141,4 +147,52 @@ pub fn listen(
         stop,
         thread: Some(thread),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_pinches() -> (Pinches, Arc<AtomicBool>) {
+        let (_tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let e = exited.clone();
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            e.store(true, Ordering::Release);
+        });
+        (
+            Pinches {
+                rx,
+                stop,
+                thread: Some(thread),
+            },
+            exited,
+        )
+    }
+
+    #[test]
+    fn drop_stops_and_joins_thread_without_explicit_stop() {
+        let (pinches, exited) = fake_pinches();
+        assert!(!exited.load(Ordering::Acquire));
+        drop(pinches);
+        assert!(
+            exited.load(Ordering::Acquire),
+            "Pinches::drop must stop and join the reader thread"
+        );
+    }
+
+    #[test]
+    fn stop_is_idempotent_before_drop() {
+        let (mut pinches, exited) = fake_pinches();
+        pinches.stop();
+        assert!(exited.load(Ordering::Acquire));
+        assert!(pinches.thread.is_none());
+        pinches.stop();
+        drop(pinches);
+    }
 }

@@ -60,8 +60,14 @@ pub fn forward(
     line: u32,
     column: u32,
 ) -> Result<Vec<PdfBox>> {
-    if let Some(idx) = load(pdf) {
-        return Ok(idx.forward(tex_file, line));
+    match load(pdf) {
+        LoadResult::Loaded(idx) => return Ok(idx.forward(tex_file, line)),
+        LoadResult::Rejected => {
+            return Err(Error::Failed(
+                "synctex file was rejected because it is oversized or not a regular file".into(),
+            ));
+        }
+        LoadResult::MissingOrUnsupported => {}
     }
     if !has_data(pdf) {
         return Err(Error::NoData);
@@ -82,8 +88,14 @@ pub fn backward(
     x: f64,
     y: f64,
 ) -> Result<Option<SourceLocation>> {
-    if let Some(idx) = load(pdf) {
-        return Ok(idx.backward(page, x, y));
+    match load(pdf) {
+        LoadResult::Loaded(idx) => return Ok(idx.backward(page, x, y)),
+        LoadResult::Rejected => {
+            return Err(Error::Failed(
+                "synctex file was rejected because it is oversized or not a regular file".into(),
+            ));
+        }
+        LoadResult::MissingOrUnsupported => {}
     }
     // Without the file the synctex tool can't help either; it would only print its usage.
     if !has_data(pdf) {
@@ -99,8 +111,16 @@ fn has_data(pdf: &Path) -> bool {
     pdf.with_extension("synctex.gz").is_file() || pdf.with_extension("synctex").is_file()
 }
 
-/// `None` as the index: the file was rejected, and the synctex program answers for it.
-type Cache = Option<(PathBuf, SystemTime, Option<Arc<Index>>)>;
+#[derive(Clone)]
+enum LoadResult {
+    Loaded(Arc<Index>),
+    /// Oversized, gzip-bomb, or non-regular file: never fall back to spawning the `synctex` CLI.
+    Rejected,
+    /// Missing or unreadable/unsupported syntax: external `synctex` CLI fallback is allowed.
+    MissingOrUnsupported,
+}
+
+type Cache = Option<(PathBuf, SystemTime, LoadResult)>;
 static CACHE: Mutex<Cache> = Mutex::new(None);
 
 /// Lets go of the parsed file: a long document's index is tens of MB, and once another project is
@@ -110,49 +130,86 @@ pub fn forget() {
 }
 
 /// The parsed synctex file of `pdf`, re-read only when its mtime changes.
-fn load(pdf: &Path) -> Option<Arc<Index>> {
+fn load(pdf: &Path) -> LoadResult {
     load_in(&CACHE, pdf)
 }
 
-fn load_in(cache: &Mutex<Cache>, pdf: &Path) -> Option<Arc<Index>> {
-    let (path, mtime) = [
+fn load_in(cache: &Mutex<Cache>, pdf: &Path) -> LoadResult {
+    for path in [
         pdf.with_extension("synctex.gz"),
         pdf.with_extension("synctex"),
-    ]
-    .into_iter()
-    .find_map(|p| Some((p.clone(), std::fs::metadata(&p).ok()?.modified().ok()?)))?;
-    if let Some((p, m, idx)) = cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        && *p == path
-        && *m == mtime
-    {
-        return idx.clone();
+    ] {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            return LoadResult::Rejected;
+        }
+        let Ok(mtime) = meta.modified() else {
+            return LoadResult::MissingOrUnsupported;
+        };
+        if let Some((p, m, res)) = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            && *p == path
+            && *m == mtime
+        {
+            return res.clone();
+        }
+        // Parsed without the lock: `forget` and other lookups don't wait for a big file.
+        let res = parse_file(&path);
+        *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, mtime, res.clone()));
+        return res;
     }
-    // Parsed without the lock: `forget` and other lookups don't wait for a big file.
-    let idx = parse_file(&path);
-    *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, mtime, idx.clone()));
-    idx
+    LoadResult::MissingOrUnsupported
 }
 
-fn parse_file(path: &Path) -> Option<Arc<Index>> {
-    use std::io::{BufRead, BufReader};
-    // A thesis's synctex is tens of megabytes; past this it is something else (a file that
-    // unpacks to gigabytes), and the synctex program answers instead.
+fn parse_file(path: &Path) -> LoadResult {
+    // A thesis's synctex is tens of megabytes; past this it is rejected to guard against gzip
+    // bombs and runaway allocations, without falling back to the external `synctex` CLI.
     const LIMIT: u64 = 512 << 20;
-    if std::fs::metadata(path).ok()?.len() > LIMIT {
-        return None;
+    parse_file_with_limit(path, LIMIT)
+}
+
+fn parse_file_with_limit(path: &Path, limit: u64) -> LoadResult {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(pre) = std::fs::metadata(path) else {
+        return LoadResult::MissingOrUnsupported;
+    };
+    if !pre.is_file() || pre.len() > limit {
+        return LoadResult::Rejected;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let is_gzip = reader.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]);
-    let parent = path.parent()?;
-    if is_gzip {
-        let gz = BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(reader));
-        Index::parse_reader(gz, parent, LIMIT).map(Arc::new)
+    let Ok(file) = std::fs::File::open(path) else {
+        return LoadResult::MissingOrUnsupported;
+    };
+    let Ok(post) = file.metadata() else {
+        return LoadResult::MissingOrUnsupported;
+    };
+    if !post.is_file() || post.len() > limit {
+        return LoadResult::Rejected;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(limit.saturating_add(1)));
+    let Ok(head) = reader.fill_buf() else {
+        return LoadResult::MissingOrUnsupported;
+    };
+    let is_gzip = head.starts_with(&[0x1f, 0x8b]);
+    let Some(parent) = path.parent() else {
+        return LoadResult::MissingOrUnsupported;
+    };
+    let parsed = if is_gzip {
+        let gz = BufReader::with_capacity(
+            64 * 1024,
+            flate2::read::GzDecoder::new(reader).take(limit.saturating_add(1)),
+        );
+        Index::parse_reader(gz, parent, limit)
     } else {
-        Index::parse_reader(reader, parent, LIMIT).map(Arc::new)
+        Index::parse_reader(reader, parent, limit)
+    };
+    match parsed {
+        Ok(idx) => LoadResult::Loaded(Arc::new(idx)),
+        Err(index::ParseError::Rejected) => LoadResult::Rejected,
+        Err(index::ParseError::Unsupported) => LoadResult::MissingOrUnsupported,
     }
 }
 
@@ -264,7 +321,10 @@ mod tests {
         std::fs::write(&file, "not a synctex file\n").unwrap();
         let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
         let cache = Mutex::new(None);
-        assert!(load_in(&cache, &pdf).is_none());
+        assert!(matches!(
+            load_in(&cache, &pdf),
+            LoadResult::MissingOrUnsupported
+        ));
         // Same mtime, so the verdict stands even though the content is now readable.
         let good = format!(
             "SyncTeX Version:1\nInput:1:{d}/./main.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n!1\n{{1\n[1,9:4736286,46220574:26673152,41484288,0\n(1,8:5000000,10000000:20000000,500000,100000\nx1,3:9000000,10000000\n)\n]\n}}1\nPostamble:\nCount:1\n",
@@ -282,9 +342,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|c| c.2.is_none())
+                .is_some_and(|c| matches!(c.2, LoadResult::MissingOrUnsupported))
         );
-        assert!(load_in(&cache, &pdf).is_none());
+        assert!(matches!(
+            load_in(&cache, &pdf),
+            LoadResult::MissingOrUnsupported
+        ));
     }
 
     #[test]
@@ -424,6 +487,14 @@ c & d
         ("chapters/a.tex", 5),
     ];
 
+    fn unwrap_loaded(res: LoadResult) -> Arc<Index> {
+        match res {
+            LoadResult::Loaded(idx) => idx,
+            LoadResult::Rejected => panic!("expected Loaded, got Rejected"),
+            LoadResult::MissingOrUnsupported => panic!("expected Loaded, got MissingOrUnsupported"),
+        }
+    }
+
     #[test]
     fn agrees_with_the_synctex_command() {
         if !tex_available() {
@@ -434,7 +505,7 @@ c & d
         let pdf = build_doc(&dir);
         let cli = Path::new("synctex");
         let t = Instant::now();
-        let idx = load(&pdf).expect("the synctex file should parse");
+        let idx = unwrap_loaded(load(&pdf));
         let first_load = t.elapsed();
 
         let (mut cli_time, mut new_time, mut n) = (Duration::ZERO, Duration::ZERO, 0u32);
@@ -526,7 +597,7 @@ c & d
         std::io::Write::write_all(&mut gz, text.as_bytes()).unwrap();
         std::fs::write(dir.join("main.synctex.gz"), gz.finish().unwrap()).unwrap();
 
-        let idx = load(&pdf).unwrap();
+        let idx = unwrap_loaded(load(&pdf));
         // Line 4 has nothing: the next line (5) answers. Units are bp: sp / 65781.76.
         let b = idx.forward(&dir.join("b.tex"), 4);
         assert_eq!(b.len(), 1);
@@ -572,11 +643,11 @@ c & d
             .len();
 
         let t = Instant::now();
-        let idx = load(&pdf).unwrap();
+        let idx = unwrap_loaded(load(&pdf));
         let parse = t.elapsed();
         let t = Instant::now();
         for _ in 0..100 {
-            load(&pdf).unwrap();
+            let _ = unwrap_loaded(load(&pdf));
         }
         let cached_load = t.elapsed() / 100;
 
@@ -633,5 +704,152 @@ c & d
         );
         assert!(matches!(err, Err(Error::Spawn(_))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gzip_bomb_synctex_is_bounded_and_rejected() {
+        // BUG-005: a small .synctex.gz decompressing to multi-MB without newlines must be rejected
+        // promptly without OOMing.
+        let dir = tempfile::tempdir().unwrap();
+        let gz_path = dir.path().join("bomb.synctex.gz");
+        {
+            let f = std::fs::File::create(&gz_path).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::best());
+            std::io::Write::write_all(&mut enc, b"SyncTeX Version:1\n").unwrap();
+            let zeros = vec![b'A'; 64 * 1024];
+            // 4 MiB of newline-free payload compresses to a few kilobytes.
+            for _ in 0..64 {
+                std::io::Write::write_all(&mut enc, &zeros).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!(std::fs::metadata(&gz_path).unwrap().len() < 32 * 1024);
+
+        let started = Instant::now();
+        // Hits per-line cap / take cap even under the full production 512 MiB limit.
+        assert!(matches!(parse_file(&gz_path), LoadResult::Rejected));
+        // And under a tight byte cap.
+        assert!(matches!(
+            parse_file_with_limit(&gz_path, 32 * 1024),
+            LoadResult::Rejected
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Multi-line gzip bomb exceeding `limit` bytes across lines.
+        let lines_path = dir.path().join("lines.synctex.gz");
+        {
+            let f = std::fs::File::create(&lines_path).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            std::io::Write::write_all(&mut enc, b"SyncTeX Version:1\n").unwrap();
+            for _ in 0..2000 {
+                std::io::Write::write_all(&mut enc, b"Input:1:main.tex\n").unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!(matches!(
+            parse_file_with_limit(&lines_path, 4 * 1024),
+            LoadResult::Rejected
+        ));
+    }
+
+    #[test]
+    fn rejected_gzip_bomb_never_falls_back_to_external_synctex_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("bomb.pdf");
+        std::fs::write(&pdf, "%PDF").unwrap();
+        let gz_path = dir.path().join("bomb.synctex.gz");
+        {
+            let f = std::fs::File::create(&gz_path).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::best());
+            std::io::Write::write_all(&mut enc, b"SyncTeX Version:1\n").unwrap();
+            let chunk = vec![b'A'; 64 * 1024];
+            for _ in 0..32 {
+                std::io::Write::write_all(&mut enc, &chunk).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        // If `forward`/`backward` attempted to spawn the external CLI, it would return
+        // `Error::Spawn` (for a missing binary) or execute our canary script on Unix.
+        let missing = Path::new("synctex-must-not-be-spawned");
+        let fwd = forward(missing, &pdf, &dir.path().join("main.tex"), 1, 1);
+        assert!(matches!(fwd, Err(Error::Failed(_))), "{fwd:?}");
+        let back = backward(missing, &pdf, 1, 10.0, 10.0);
+        assert!(matches!(back, Err(Error::Failed(_))), "{back:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let marker = dir.path().join("cli-was-spawned");
+            let fake_cli = dir.path().join("fake-synctex");
+            std::fs::write(
+                &fake_cli,
+                format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert!(matches!(
+                forward(&fake_cli, &pdf, &dir.path().join("main.tex"), 1, 1),
+                Err(Error::Failed(_))
+            ));
+            assert!(matches!(
+                backward(&fake_cli, &pdf, 1, 10.0, 10.0),
+                Err(Error::Failed(_))
+            ));
+            assert!(
+                !marker.exists(),
+                "external synctex CLI was spawned for a rejected gzip bomb!"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_synctex_files_are_refused_without_blocking() {
+        // BUG-005: FIFOs and /dev/zero symlinks must never hang, loop forever, or spawn CLI.
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_fifo = dir.path().join("fifo.pdf");
+        std::fs::write(&pdf_fifo, "%PDF").unwrap();
+        let fifo = dir.path().join("fifo.synctex");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cache = Mutex::new(None);
+        let started = Instant::now();
+        assert!(matches!(load_in(&cache, &pdf_fifo), LoadResult::Rejected));
+        assert!(matches!(parse_file(&fifo), LoadResult::Rejected));
+        assert!(matches!(
+            forward(
+                Path::new("synctex-must-not-be-spawned"),
+                &pdf_fifo,
+                &dir.path().join("main.tex"),
+                1,
+                1,
+            ),
+            Err(Error::Failed(_))
+        ));
+        assert!(matches!(
+            backward(
+                Path::new("synctex-must-not-be-spawned"),
+                &pdf_fifo,
+                1,
+                10.0,
+                10.0
+            ),
+            Err(Error::Failed(_))
+        ));
+
+        let pdf_zero = dir.path().join("zero.pdf");
+        std::fs::write(&pdf_zero, "%PDF").unwrap();
+        let zero = dir.path().join("zero.synctex");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(matches!(load_in(&cache, &pdf_zero), LoadResult::Rejected));
+        assert!(matches!(parse_file(&zero), LoadResult::Rejected));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

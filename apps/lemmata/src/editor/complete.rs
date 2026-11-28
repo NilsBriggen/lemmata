@@ -91,6 +91,8 @@ pub struct Lookups {
     pub generation: u64,
     /// The project folder, for hover cards that show a file.
     pub root: std::path::PathBuf,
+    /// Whether the project is trusted (links outside `root` are read only when trusted).
+    pub trusted: bool,
     /// texlab's command completions: file, cursor, where the name starts, and the items.
     pub server: Option<ServerItems>,
     /// texlab's hover note: file, doc version, line, column (0-based chars) and text.
@@ -1228,6 +1230,7 @@ mod tests {
             ],
             generation: 0,
             root: Default::default(),
+            trusted: false,
             server: None,
             hover: None,
             code_actions: None,

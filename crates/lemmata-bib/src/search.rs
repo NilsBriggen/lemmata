@@ -1,7 +1,7 @@
 //! Searching for references online by title, author or keywords (Crossref).
 //! Only runs when the user asks for it.
 
-use crate::{Error, client_builder, short_authors};
+use crate::{BodyError, Error, MAX_RESPONSE_BYTES, http_client, read_body_limited, short_authors};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -103,30 +103,37 @@ pub async fn search_online(query: &str) -> Result<Vec<Hit>, Error> {
         ],
     )
     .map_err(|e| Error(e.to_string()))?;
-    let client = client_builder()
+    let client = http_client()?;
+    let res = client
+        .get(url)
         .timeout(Duration::from_secs(8))
-        .user_agent("Lemmata (https://github.com/NilsBriggen/lemmata)")
-        .build()
-        .map_err(|e| Error(e.to_string()))?;
-    let res = client.get(url).send().await.map_err(|e| {
-        Error(if e.is_timeout() {
-            "Crossref took too long to answer. Try again in a moment.".into()
-        } else if e.is_connect() {
-            "Couldn't reach Crossref. Are you offline?".into()
-        } else {
-            format!("The search failed: {e}")
-        })
-    })?;
+        .send()
+        .await
+        .map_err(|e| {
+            Error(if e.is_timeout() {
+                "Crossref took too long to answer. Try again in a moment.".into()
+            } else if e.is_connect() {
+                "Couldn't reach Crossref. Are you offline?".into()
+            } else {
+                format!("The search failed: {e}")
+            })
+        })?;
     if !res.status().is_success() {
         return Err(Error(format!("Crossref answered {}.", res.status())));
     }
-    let body = res.text().await.map_err(|e| {
-        Error(if e.is_timeout() {
-            "Crossref took too long to answer. Try again in a moment.".into()
-        } else {
-            e.to_string()
-        })
-    })?;
+    let bytes = read_body_limited(res, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| match e {
+            BodyError::TooLarge(limit) => {
+                Error(format!("Crossref's response exceeded {} MB.", limit >> 20))
+            }
+            BodyError::Transport(err) => Error(if err.is_timeout() {
+                "Crossref took too long to answer. Try again in a moment.".into()
+            } else {
+                err.to_string()
+            }),
+        })?;
+    let body = String::from_utf8_lossy(&bytes);
     parse_response(&body)
 }
 

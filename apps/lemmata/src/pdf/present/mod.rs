@@ -41,6 +41,10 @@ fn scale_key(scale: f32) -> u32 {
 /// next-slide card, Beamer second-screen notes card, and filmstrip/overview thumbnails at once.
 pub(crate) const MAX_RENDERED_SIZES_PER_PAGE: usize = 5;
 
+/// Global GPU texture byte budget for rendered presentation pages and thumbnails (256 MiB),
+/// matching `PdfView::bound_textures` so Overview and Filmstrip cannot grow VRAM unboundedly.
+pub(crate) const MAX_TEX_BYTES: usize = 256 * 1024 * 1024;
+
 pub struct Presentation {
     engine: Engine,
     doc: u64,
@@ -60,6 +64,8 @@ pub struct Presentation {
     pub(crate) has_any_notes: bool,
     /// Rendered pages by (page, scale in 1/16 px per point), with when each was last drawn.
     tex: HashMap<(usize, u32), (TextureHandle, u64)>,
+    /// Global GPU texture byte budget enforced in `receive()`.
+    tex_budget: usize,
     /// Cached anti-aliased alpha masks for translucent highlighter strokes (uniform opacity,
     /// zero double-blending at caps, sharp turns, or self-intersections).
     hl_cache: HighlighterCache,
@@ -162,6 +168,7 @@ impl Presentation {
             frozen_page: None,
             has_any_notes: false,
             tex: HashMap::new(),
+            tex_budget: MAX_TEX_BYTES,
             hl_cache: HighlighterCache::default(),
             frame: 0,
             asked: HashSet::new(),
@@ -586,7 +593,8 @@ impl Presentation {
     /// The current slide has an image (for tests).
     #[cfg(test)]
     pub fn rendered(&self) -> bool {
-        self.tex.keys().any(|k| k.0 + 1 == self.page)
+        self.current_pdf_page()
+            .is_some_and(|p| self.tex.keys().any(|k| k.0 + 1 == p))
     }
 
     pub fn total(&self) -> usize {
@@ -752,6 +760,16 @@ impl Presentation {
         }
     }
 
+    fn texture_bytes(handle: &TextureHandle) -> usize {
+        handle.size().iter().product::<usize>().saturating_mul(4)
+    }
+
+    pub(crate) fn tex_bytes(&self) -> usize {
+        self.tex.values().fold(0usize, |acc, (t, _)| {
+            acc.saturating_add(Self::texture_bytes(t))
+        })
+    }
+
     pub(crate) fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(d) = self.engine.rx.try_recv() {
             match d {
@@ -762,7 +780,10 @@ impl Presentation {
                     self.has_any_notes = sizes.iter().any(|s| has_notes_page(s.x, s.y));
                     self.sizes = sizes;
                     self.sections = index_outline(&outline);
-                    self.page = clamp_page(self.start as f64, self.sizes.len());
+                    let start_pdf = clamp_page(self.start as f64, self.sizes.len());
+                    self.page = self
+                        .deck_index_for_pdf_page(start_pdf)
+                        .unwrap_or_else(|| clamp_page(self.start as f64, self.total()));
                 }
                 Done::Loaded { result: Err(e), .. } => self.error = Some(e),
                 Done::Rendered {
@@ -775,18 +796,9 @@ impl Presentation {
                         image,
                         egui::TextureOptions::LINEAR,
                     );
+                    self.frame = self.frame.saturating_add(1);
                     self.tex.insert(key, (t, self.frame));
-                    if !self.overview && !self.store.filmstrip {
-                        // Keep the pages around the current (and frozen) slide; drop the rest.
-                        let cur = self.page.saturating_sub(1);
-                        let frz = self.frozen_page.map(|p| p.saturating_sub(1));
-                        let keep = |p: usize| {
-                            (p + 2 >= cur && p <= cur + 2)
-                                || frz.is_some_and(|f| p + 1 >= f && p <= f + 1)
-                        };
-                        self.tex.retain(|k, _| keep(k.0));
-                        self.asked.retain(|k| keep(k.0));
-                    }
+
                     // Keep up to MAX_RENDERED_SIZES_PER_PAGE sizes per page (audience, presenter,
                     // next card, Beamer notes card, filmstrip/overview) to avoid eviction thrash.
                     let mut sizes: Vec<_> = self
@@ -799,6 +811,74 @@ impl Presentation {
                     for (_, k) in sizes.into_iter().skip(MAX_RENDERED_SIZES_PER_PAGE) {
                         self.tex.remove(&k);
                         self.asked.remove(&k);
+                    }
+
+                    // Resolve logical deck slides to 0-based PDF page indices so inserted
+                    // whiteboards never shift eviction windows away from the active PDF slide.
+                    let deck = self.deck_items();
+                    let deck_len = deck.len();
+                    let deck_pdf = |slide_num: usize| -> Option<usize> {
+                        slide_num
+                            .checked_sub(1)
+                            .and_then(|idx| deck.get(idx))
+                            .and_then(|&item| match item {
+                                DeckItem::Pdf(p) => Some(p),
+                                DeckItem::Whiteboard(_) => None,
+                            })
+                    };
+
+                    if !self.overview && !self.store.filmstrip {
+                        // Keep PDF pages corresponding to the deck window around current (page ± 2)
+                        // and frozen (fp ± 1) slides; drop the rest.
+                        let mut keep_pages = HashSet::new();
+                        let cur_start = self.page.saturating_sub(2).max(1);
+                        let cur_end = self.page.saturating_add(2).min(deck_len);
+                        for s in cur_start..=cur_end {
+                            if let Some(p) = deck_pdf(s) {
+                                keep_pages.insert(p);
+                            }
+                        }
+                        if let Some(fp) = self.frozen_page {
+                            let frz_start = fp.saturating_sub(1).max(1);
+                            let frz_end = fp.saturating_add(1).min(deck_len);
+                            for s in frz_start..=frz_end {
+                                if let Some(p) = deck_pdf(s) {
+                                    keep_pages.insert(p);
+                                }
+                            }
+                        }
+                        if let Some(p) = deck_pdf(self.audience_page()) {
+                            keep_pages.insert(p);
+                        }
+                        self.tex.retain(|k, _| keep_pages.contains(&k.0));
+                        self.asked.retain(|k| keep_pages.contains(&k.0));
+                    }
+
+                    // Enforce a global GPU texture byte budget even when Overview or Filmstrip
+                    // is active, evicting least-recently-used textures while exempting the current
+                    // slide, frozen slide, and next slide so active slides are never evicted.
+                    let exempt_pages = [
+                        deck_pdf(self.page),
+                        self.frozen_page.and_then(deck_pdf),
+                        deck_pdf(self.page.saturating_add(1)),
+                        deck_pdf(self.audience_page()),
+                    ];
+                    let is_exempt = |p: usize| exempt_pages.contains(&Some(p));
+                    let mut total_bytes = self.tex_bytes();
+                    while total_bytes > self.tex_budget {
+                        let victim = self
+                            .tex
+                            .iter()
+                            .filter(|(k, _)| !is_exempt(k.0))
+                            .min_by_key(|(k, (_, used))| (*used, *k))
+                            .map(|(k, _)| *k);
+                        let Some(victim) = victim else {
+                            break;
+                        };
+                        if let Some((removed, _)) = self.tex.remove(&victim) {
+                            total_bytes = total_bytes.saturating_sub(Self::texture_bytes(&removed));
+                        }
+                        self.asked.remove(&victim);
                     }
                 }
                 _ => {}
@@ -2957,5 +3037,325 @@ mod tests {
             .map(|s| s.tex.id())
             .collect();
         assert!(active_ids.is_subset(&committed_ids));
+    }
+
+    #[test]
+    fn receive_enforces_vram_budget_in_overview_and_filmstrip_while_keeping_active_slides() {
+        assert_eq!(MAX_TEX_BYTES, 256 * 1024 * 1024);
+
+        let img_64 = || egui::ColorImage::filled([64, 64], Color32::WHITE);
+        let one_tex_bytes = 64 * 64 * 4;
+
+        for (overview, filmstrip) in [(true, false), (false, true)] {
+            let ctx = egui::Context::default();
+            let mut p = Presentation::new(&ctx, Arc::new(Vec::new()), 1);
+            assert_eq!(p.tex_budget, MAX_TEX_BYTES);
+
+            p.sizes = vec![vec2(362.83, 272.13); 10];
+            p.overview = overview;
+            p.store.filmstrip = filmstrip;
+            // Insert 3 whiteboards before PDF page 1 so logical deck indices differ from PDF indices.
+            // Deck: [Wb1, Wb2, Wb3, Pdf0, Pdf1, Pdf2, Pdf3, Pdf4, Pdf5, Pdf6, Pdf7, Pdf8, Pdf9]
+            for id in 1..=3 {
+                p.store.whiteboards.push(WhiteboardSlide {
+                    id,
+                    after_pdf_page: 0,
+                    grid: false,
+                    strokes: Vec::new(),
+                });
+            }
+            // Current slide = deck 6 (Pdf 2), next slide = deck 7 (Pdf 3), frozen = deck 10 (Pdf 6).
+            p.page = 6;
+            p.frozen_page = Some(10);
+            assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(2)));
+            assert_eq!(p.deck_item(p.page + 1), Some(DeckItem::Pdf(3)));
+            assert_eq!(p.deck_item(10), Some(DeckItem::Pdf(6)));
+
+            // Cap total GPU texture cache to 5 textures (80 KiB).
+            p.tex_budget = 5 * one_tex_bytes;
+            let tx = p.engine.done_sender();
+            for page in 0..10 {
+                tx.send(Done::Rendered {
+                    doc: p.doc,
+                    page,
+                    scale: 1.0,
+                    dark: false,
+                    thumb: false,
+                    image: img_64(),
+                })
+                .unwrap();
+            }
+            p.receive(&ctx);
+
+            assert!(
+                p.tex_bytes() <= p.tex_budget,
+                "mode (overview={overview}, filmstrip={filmstrip}): tex_bytes {} exceeded budget {}",
+                p.tex_bytes(),
+                p.tex_budget
+            );
+            assert_eq!(p.tex.len(), 5);
+            // Active presentation slides (current=Pdf2, next=Pdf3, frozen=Pdf6) must never be evicted.
+            assert!(p.tex.contains_key(&(2, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(3, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(6, scale_key(1.0))));
+            // The 2 remaining budget slots must hold the most recently used non-exempt pages (8 and 9).
+            assert!(p.tex.contains_key(&(8, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(9, scale_key(1.0))));
+            // Older non-exempt pages must have been evicted.
+            for evicted in [0, 1, 4, 5, 7] {
+                assert!(
+                    !p.tex.contains_key(&(evicted, scale_key(1.0))),
+                    "expected LRU non-exempt page {evicted} to be evicted"
+                );
+            }
+
+            // Refresh page 8's `used` timestamp so page 9 becomes the LRU non-exempt texture,
+            // then receive page 0: page 9 must be evicted while page 8 and active slides stay.
+            p.frame += 1;
+            p.tex.get_mut(&(8, scale_key(1.0))).unwrap().1 = p.frame;
+            tx.send(Done::Rendered {
+                doc: p.doc,
+                page: 0,
+                scale: 1.0,
+                dark: false,
+                thumb: false,
+                image: img_64(),
+            })
+            .unwrap();
+            p.receive(&ctx);
+            assert!(p.tex_bytes() <= p.tex_budget);
+            assert!(p.tex.contains_key(&(0, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(8, scale_key(1.0))));
+            assert!(
+                !p.tex.contains_key(&(9, scale_key(1.0))),
+                "older page 9 should be evicted before recently used page 8"
+            );
+            assert!(p.tex.contains_key(&(2, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(3, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(6, scale_key(1.0))));
+
+            // Even if budget is smaller than the exempt slides alone, receive() must terminate
+            // cleanly, evict all non-exempt slides, and preserve current/next/frozen slides.
+            p.tex_budget = one_tex_bytes;
+            tx.send(Done::Rendered {
+                doc: p.doc,
+                page: 5,
+                scale: 1.0,
+                dark: false,
+                thumb: false,
+                image: img_64(),
+            })
+            .unwrap();
+            p.receive(&ctx);
+            assert_eq!(p.tex.len(), 3);
+            assert!(p.tex.contains_key(&(2, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(3, scale_key(1.0))));
+            assert!(p.tex.contains_key(&(6, scale_key(1.0))));
+        }
+    }
+
+    #[test]
+    fn receive_and_loaded_resolve_pdf_indices_with_preceding_whiteboards_without_thrash() {
+        let img_32 = || egui::ColorImage::filled([32, 32], Color32::WHITE);
+
+        let mut h = crate::testing::cpu_harness_state(
+            [1180.0, 740.0],
+            crate::theme::LIGHT,
+            |ui, state: &mut Option<Presentation>| {
+                let p = state.get_or_insert_with(|| {
+                    // Start presentation requesting 1-based PDF page 2.
+                    let mut pr = Presentation::new(ui.ctx(), Arc::new(Vec::new()), 2);
+                    // 3 whiteboards before PDF page 1 + 1 whiteboard after PDF page 1 = 4 preceding
+                    // whiteboards before PDF page 2.
+                    // Deck: [Wb1, Wb2, Wb3, Pdf0, Wb4, Pdf1, Pdf2, Pdf3, Pdf4, Pdf5, Pdf6, Pdf7]
+                    for id in 1..=3 {
+                        pr.store.whiteboards.push(WhiteboardSlide {
+                            id,
+                            after_pdf_page: 0,
+                            grid: false,
+                            strokes: Vec::new(),
+                        });
+                    }
+                    pr.store.whiteboards.push(WhiteboardSlide {
+                        id: 4,
+                        after_pdf_page: 1,
+                        grid: false,
+                        strokes: Vec::new(),
+                    });
+                    pr
+                });
+                p.receive(ui.ctx());
+                if !p.sizes.is_empty() {
+                    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+                    let _ = p.draw_deck_item(ui, rect, p.page);
+                    if p.page < p.total() {
+                        let _ = p.draw_deck_item(ui, rect, p.page + 1);
+                    }
+                    if let Some(fp) = p.frozen_page {
+                        let _ = p.draw_deck_item(ui, rect, fp);
+                    }
+                }
+            },
+            None,
+        );
+
+        // Initialize Presentation.
+        h.step();
+
+        // Deliver Done::Loaded with 8 PDF pages: start=2 must map to logical deck index 6 (Pdf(1)).
+        {
+            let p = h.state().as_ref().unwrap();
+            p.engine
+                .done_sender()
+                .send(Done::Loaded {
+                    doc: p.doc,
+                    result: Ok((vec![vec2(362.83, 272.13); 8], Vec::new())),
+                })
+                .unwrap();
+        }
+        h.step();
+        {
+            let p = h.state().as_ref().unwrap();
+            assert_eq!(
+                p.page, 6,
+                "Done::Loaded must map start PDF page 2 through deck_index_for_pdf_page to deck 6"
+            );
+            assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(1)));
+            assert!(!p.overview && !p.store.filmstrip);
+        }
+
+        // Navigate to deck 8 (Pdf(3), preceded by 4 whiteboards) and freeze on deck 4 (Pdf(0),
+        // preceded by 3 whiteboards). Previously `cur = 7` evicted Pdf(3) on arrival in an
+        // infinite render/evict loop, and `frz = 3` evicted Pdf(0).
+        {
+            let p = h.state_mut().as_mut().unwrap();
+            p.go(8.0);
+            p.frozen_page = Some(4);
+            assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(3)));
+            assert_eq!(p.deck_item(p.page + 1), Some(DeckItem::Pdf(4)));
+            assert_eq!(p.deck_item(4), Some(DeckItem::Pdf(0)));
+            p.asked.clear();
+        }
+
+        // Frame 1: draw current (Pdf 3), next (Pdf 4), frozen (Pdf 0) -> populates `asked`.
+        h.step();
+        let requested_keys: Vec<(usize, u32)> = {
+            let p = h.state().as_ref().unwrap();
+            let mut keys: Vec<_> = p.asked.iter().copied().collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert!(
+            requested_keys.iter().any(|&(pg, _)| pg == 3)
+                && requested_keys.iter().any(|&(pg, _)| pg == 4)
+                && requested_keys.iter().any(|&(pg, _)| pg == 0),
+            "expected render requests for current (3), next (4), and frozen (0), got {requested_keys:?}"
+        );
+
+        // Deliver rendered textures for all requested slides PLUS a far-away slide (Pdf 7, deck 12).
+        {
+            let p = h.state().as_ref().unwrap();
+            let tx = p.engine.done_sender();
+            for &(page, sk) in &requested_keys {
+                tx.send(Done::Rendered {
+                    doc: p.doc,
+                    page,
+                    scale: sk as f32 / 16.0,
+                    dark: false,
+                    thumb: false,
+                    image: img_32(),
+                })
+                .unwrap();
+            }
+            tx.send(Done::Rendered {
+                doc: p.doc,
+                page: 7,
+                scale: 1.0,
+                dark: false,
+                thumb: false,
+                image: img_32(),
+            })
+            .unwrap();
+        }
+
+        // Frame 2: receive() caches Pdf 3, 4, 0, evicts far-away Pdf 7, and draw() reuses cache.
+        h.step();
+        {
+            let p = h.state().as_ref().unwrap();
+            assert!(p.rendered(), "current slide Pdf(3) must remain cached");
+            for &(page, sk) in &requested_keys {
+                assert!(
+                    p.tex.contains_key(&(page, sk)),
+                    "active/frozen/next PDF page {page} must NOT be evicted"
+                );
+            }
+            assert!(
+                !p.tex.keys().any(|k| k.0 == 7),
+                "far-away PDF page 7 should be evicted outside deck window"
+            );
+            assert!(
+                p.asked.is_empty(),
+                "zero render/evict thrash expected after textures arrive, got asked={:?}",
+                p.asked
+            );
+        }
+
+        // Frame 3: drawing again must still issue zero new render requests.
+        h.step();
+        assert!(h.state().as_ref().unwrap().asked.is_empty());
+
+        // When standing on whiteboard deck 3 (Wb3), next slide deck 4 (Pdf 0) must still be kept.
+        {
+            let p = h.state_mut().as_mut().unwrap();
+            p.frozen_page = None;
+            p.go(3.0);
+            assert_eq!(p.deck_item(p.page), Some(DeckItem::Whiteboard(3)));
+            assert_eq!(p.deck_item(p.page + 1), Some(DeckItem::Pdf(0)));
+            p.engine
+                .done_sender()
+                .send(Done::Rendered {
+                    doc: p.doc,
+                    page: 0,
+                    scale: 1.0,
+                    dark: false,
+                    thumb: false,
+                    image: img_32(),
+                })
+                .unwrap();
+        }
+        let ctx = h.ctx.clone();
+        h.state_mut().as_mut().unwrap().receive(&ctx);
+        assert!(
+            h.state()
+                .as_ref()
+                .unwrap()
+                .tex
+                .contains_key(&(0, scale_key(1.0))),
+            "next PDF slide Pdf(0) must stay cached while viewing preceding whiteboard"
+        );
+
+        // Done::Loaded with out-of-range start (> sizes.len()) must clamp to the last PDF page's
+        // deck index rather than landing on a whiteboard or wrong index.
+        {
+            let mut p = Presentation::new(&ctx, Arc::new(Vec::new()), 99);
+            for id in 1..=3 {
+                p.store.whiteboards.push(WhiteboardSlide {
+                    id,
+                    after_pdf_page: 0,
+                    grid: false,
+                    strokes: Vec::new(),
+                });
+            }
+            p.engine
+                .done_sender()
+                .send(Done::Loaded {
+                    doc: p.doc,
+                    result: Ok((vec![vec2(362.83, 272.13); 4], Vec::new())),
+                })
+                .unwrap();
+            p.receive(&ctx);
+            assert_eq!(p.page, 7);
+            assert_eq!(p.deck_item(p.page), Some(DeckItem::Pdf(3)));
+        }
     }
 }

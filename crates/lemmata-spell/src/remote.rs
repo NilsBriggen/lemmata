@@ -299,42 +299,85 @@ fn decode(bytes: &[u8], upper: &[char]) -> String {
         .collect()
 }
 
-async fn fetch(client: &reqwest::Client, url: &str, label: &str) -> Result<Vec<u8>, Error> {
-    let offline = |e: reqwest::Error| {
-        Error(format!(
-            "Couldn't download the {label} dictionary. Check your internet connection and try again. ({e})"
-        ))
-    };
-    let res = client.get(url).send().await.map_err(offline)?;
-    if !res.status().is_success() {
-        return Err(Error(format!(
-            "Couldn't download the {label} dictionary: GitHub answered {}.",
-            res.status()
-        )));
-    }
-    Ok(res.bytes().await.map_err(offline)?.to_vec())
-}
+/// Maximum dictionary file size accepted when downloading (100 MiB).
+const MAX_DICT_BYTES: usize = 100 * 1024 * 1024;
 
-/// Downloads `code` into `<root>/<code>/index.{aff,dic}`. Files are checked
-/// before anything is written, and the folder appears all at once.
-pub async fn download(root: &Path, code: &str) -> Result<(), Error> {
-    let r = remote(code).ok_or_else(|| Error(format!("No dictionary for {code}.")))?;
+/// Shared HTTP client for dictionary downloads. Caches only `Ok(reqwest::Client)` so a build
+/// failure is never latched in `OnceLock`.
+fn http_client() -> Result<&'static reqwest::Client, Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     // Err means another provider is already installed, which is fine.
     PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    let client = reqwest::Client::builder()
+    let built = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(900))
         .user_agent(concat!("Lemmata/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| Error(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn fetch(client: &reqwest::Client, url: &str, label: &str) -> Result<Vec<u8>, Error> {
+    fetch_limited(client, url, label, MAX_DICT_BYTES).await
+}
+
+async fn fetch_limited(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let offline = |e: reqwest::Error| {
+        Error(format!(
+            "Couldn't download the {label} dictionary. Check your internet connection and try again. ({e})"
+        ))
+    };
+    let too_large = || {
+        Error(format!(
+            "Couldn't download the {label} dictionary: the server sent more than {} MB.",
+            limit >> 20
+        ))
+    };
+    let mut res = client.get(url).send().await.map_err(offline)?;
+    if !res.status().is_success() {
+        return Err(Error(format!(
+            "Couldn't download the {label} dictionary: GitHub answered {}.",
+            res.status()
+        )));
+    }
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let cap = res
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit).min(64 * 1024));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = res.chunk().await.map_err(offline)? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Downloads `code` into `<root>/<code>/index.{aff,dic}`. Files are checked
+/// before anything is written, and the folder appears all at once.
+pub async fn download(root: &Path, code: &str) -> Result<(), Error> {
+    let r = remote(code).ok_or_else(|| Error(format!("No dictionary for {code}.")))?;
+    let client = http_client()?;
     let [aff_url, dic_url] = r.urls();
-    let aff = fetch(&client, &aff_url, r.label).await?;
+    let aff = fetch(client, &aff_url, r.label).await?;
     verify(&aff, r.aff_sha256, r.label)?;
-    let dic = fetch(&client, &dic_url, r.label).await?;
+    let dic = fetch(client, &dic_url, r.label).await?;
     verify(&dic, r.dic_sha256, r.label)?;
     let (aff, dic) = to_utf8(&aff, &dic)?;
     let io = |e: std::io::Error| Error(format!("Couldn't save the {} dictionary: {e}", r.label));
@@ -457,5 +500,72 @@ mod tests {
         }
         let sp = crate::Speller::load(&[dir.path()], "pt-PT").unwrap();
         assert!(sp.check("computador") && !sp.check("computadro"));
+    }
+
+    #[tokio::test]
+    async fn http_client_is_cached_and_fetch_limited_rejects_oversized_bodies() {
+        // BUG-099: client is cached once and streaming downloads enforce byte caps.
+        let c1 = http_client().unwrap();
+        let c2 = http_client().unwrap();
+        assert!(std::ptr::eq(c1, c2));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let first = String::from_utf8_lossy(&req);
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                match path {
+                    "/ok" => {
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                    "/cl-big" => {
+                        let body = vec![b'd'; 200];
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(&mut stream, &body);
+                    }
+                    _ => {
+                        let chunk = "d".repeat(70);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                            chunk.len(),
+                            chunk.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            fetch_limited(&c, &format!("http://{addr}/ok"), "Test", 100)
+                .await
+                .unwrap(),
+            b"data"
+        );
+        assert!(
+            fetch_limited(&c, &format!("http://{addr}/cl-big"), "Test", 100)
+                .await
+                .unwrap_err()
+                .0
+                .contains("more than")
+        );
+        assert!(
+            fetch_limited(&c, &format!("http://{addr}/chunked"), "Test", 100)
+                .await
+                .unwrap_err()
+                .0
+                .contains("more than")
+        );
     }
 }

@@ -175,7 +175,11 @@ impl Shell {
         let mut out = Vec::new();
         let mut total = 0;
         for rel in text_files(&p) {
-            let Ok(text) = lemmata_env::fs::read_text(p.root.join(&rel)) else {
+            let abs = p.root.join(&rel);
+            if !lemmata_env::fs::may_read(&p.root, p.trusted, &abs) {
+                continue;
+            }
+            let Ok(text) = lemmata_env::fs::read_text(&abs) else {
                 continue;
             };
             let mut matches = search_in(&text, &re);
@@ -376,18 +380,61 @@ impl Shell {
     }
 }
 
+pub(crate) const MAX_COPY_DEPTH: usize = 32;
+
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut visited = std::collections::HashSet::new();
+    if let Ok(real) = std::fs::canonicalize(from) {
+        visited.insert(real);
+    }
+    copy_dir_bounded(from, to, None, true, 0, &mut visited)
+}
+
+pub(crate) fn copy_dir_bounded(
+    from: &Path,
+    to: &Path,
+    boundary: Option<&Path>,
+    trusted: bool,
+    depth: usize,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> std::io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(std::io::Error::other(
+            "directory nesting exceeds maximum depth",
+        ));
+    }
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        let src = entry.path();
         let dest = to.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            copy_dir(&entry.path(), &dest)?;
-        } else if kind.is_symlink() && entry.path().is_dir() {
+            if let Some(root) = boundary
+                && !lemmata_env::fs::may_read(root, trusted, &src)
+            {
+                continue;
+            }
+            let real = std::fs::canonicalize(&src).ok();
+            if let Some(ref r) = real
+                && !visited.insert(r.clone())
+            {
+                continue;
+            }
+            let res = copy_dir_bounded(&src, &dest, boundary, trusted, depth + 1, visited);
+            if let Some(r) = real {
+                visited.remove(&r);
+            }
+            res?;
+        } else if kind.is_symlink() && src.is_dir() {
             // A link to a folder is left out: following it could loop, and `copy` can't read a folder.
         } else {
-            lemmata_env::fs::copy(entry.path(), dest)?;
+            if let Some(root) = boundary
+                && !lemmata_env::fs::may_read(root, trusted, &src)
+            {
+                continue;
+            }
+            lemmata_env::fs::copy(&src, &dest)?;
         }
     }
     Ok(())
@@ -398,6 +445,14 @@ impl Shell {
     pub fn copy_path(&self, from: String, to: String) -> CmdResult<()> {
         let p = project(self)?;
         let (src, dest) = (p.root.join(safe_rel(&from)?), p.root.join(safe_rel(&to)?));
+        if src.symlink_metadata().is_err() {
+            return Err(format!("{from} does not exist."));
+        }
+        if !lemmata_env::fs::may_read(&p.root, p.trusted, &src) {
+            return Err(format!(
+                "{from} links to a file outside the project, and Lemmata reads outside the project only when trusted."
+            ));
+        }
         lemmata_env::fs::may_write(&p.root, p.trusted, &dest).map_err(err)?;
         if dest.exists() {
             return Err(format!("{to} already exists."));
@@ -407,9 +462,15 @@ impl Shell {
                 return Err("A folder can't be copied into itself.".into());
             }
             // A copy that stops halfway is not left in the project.
-            copy_dir(&src, &dest).map_err(err).inspect_err(|_| {
-                let _ = std::fs::remove_dir_all(&dest);
-            })
+            let mut visited = std::collections::HashSet::new();
+            if let Ok(real) = std::fs::canonicalize(&src) {
+                visited.insert(real);
+            }
+            copy_dir_bounded(&src, &dest, Some(&p.root), p.trusted, 0, &mut visited)
+                .map_err(err)
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_dir_all(&dest);
+                })
         } else {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(err)?;
@@ -439,6 +500,7 @@ impl Shell {
     pub fn trash_path(&self, path: String) -> CmdResult<()> {
         let p = project(self)?;
         let full = p.root.join(safe_rel(&path)?);
+        check_trash_target(&p.root, p.trusted, &full)?;
         trash::delete(&full).map_err(|e| format!("Could not move {path} to the trash: {e}"))?;
         self.latin1.lock_safe().retain(|k| !k.starts_with(&full));
         Ok(())
@@ -556,7 +618,11 @@ impl Shell {
         let re = reference_regex(&path);
         let mut out = Vec::new();
         for rel in text_files(&p) {
-            let Ok(text) = lemmata_env::fs::read_text(p.root.join(&rel)) else {
+            let abs = p.root.join(&rel);
+            if !lemmata_env::fs::may_read(&p.root, p.trusted, &abs) {
+                continue;
+            }
+            let Ok(text) = lemmata_env::fs::read_text(&abs) else {
                 continue;
             };
             for (i, line) in text.lines().enumerate() {
@@ -708,6 +774,9 @@ fn rename_one(
     if update_references {
         for rel in text_files(p) {
             let path = p.root.join(&rel);
+            if !lemmata_env::fs::may_read(&p.root, p.trusted, &path) {
+                continue;
+            }
             let Ok(text) = lemmata_env::fs::read_text(&path) else {
                 continue;
             };
@@ -898,15 +967,42 @@ pub struct TrashBatch {
     pub paths: Vec<String>,
 }
 
+/// Verifies that the parent directory of `full` does not escape `root` via a symlink when
+/// `!trusted`, while still allowing trashing a symlink entry itself (including a dangling one).
+fn check_trash_target(root: &Path, trusted: bool, full: &Path) -> CmdResult<()> {
+    let parent = full.parent().unwrap_or(root);
+    lemmata_env::fs::may_write(root, trusted, parent).map_err(err)
+}
+
+/// Verifies `.lemmata` and `.lemmata/trash` are not symlinks and remain inside `root`.
+fn check_trash_dir(root: &Path) -> CmdResult<PathBuf> {
+    let dot = root.join(".lemmata");
+    if dot
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(".lemmata is a symbolic link and cannot be used for trash.".into());
+    }
+    let trash = root.join(TRASH_DIR);
+    if trash
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(".lemmata/trash is a symbolic link and cannot be used for trash.".into());
+    }
+    lemmata_env::fs::may_write(root, false, &trash).map_err(err)?;
+    Ok(trash)
+}
+
 impl Shell {
     /// Moves files and folders into `.lemmata/trash/<id>/`, keeping their
     /// project-relative paths, so "Undo" can put them back exactly.
     pub fn trash_paths(&self, paths: Vec<String>) -> CmdResult<TrashBatch> {
-        let root = project(self)?.root;
-        let batch = trash_into(&root, &paths)?;
+        let p = project(self)?;
+        let batch = trash_into_with(&p.root, p.trusted, &paths)?;
         let mut latin1 = self.latin1.lock_safe();
-        for p in &batch.paths {
-            let full = root.join(p);
+        for rel in &batch.paths {
+            let full = p.root.join(rel);
             latin1.retain(|k| !k.starts_with(&full));
         }
         Ok(batch)
@@ -914,20 +1010,31 @@ impl Shell {
 }
 
 pub fn trash_into(root: &Path, paths: &[String]) -> CmdResult<TrashBatch> {
+    trash_into_with(root, false, paths)
+}
+
+fn trash_into_with(root: &Path, trusted: bool, paths: &[String]) -> CmdResult<TrashBatch> {
+    let trash_dir = check_trash_dir(root)?;
     let mut millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     // Two deletes in one millisecond must not share a folder (and a manifest).
-    while root.join(TRASH_DIR).join(millis.to_string()).exists() {
+    while trash_dir
+        .join(millis.to_string())
+        .symlink_metadata()
+        .is_ok()
+    {
         millis += 1;
     }
     let id = millis.to_string();
-    let batch = root.join(TRASH_DIR).join(&id);
+    let batch = trash_dir.join(&id);
     let paths = top_level(paths);
     for rel in &paths {
-        safe_rel(rel)?;
+        let safe = safe_rel(rel)?;
+        let full = root.join(safe);
+        check_trash_target(root, trusted, &full)?;
         // A link counts, even one pointing nowhere.
-        if std::fs::symlink_metadata(root.join(rel)).is_err() {
+        if std::fs::symlink_metadata(&full).is_err() {
             return Err(format!("{rel} no longer exists."));
         }
     }
@@ -937,9 +1044,9 @@ pub fn trash_into(root: &Path, paths: &[String]) -> CmdResult<TrashBatch> {
         .collect();
     move_all(&pairs, "to the trash").inspect_err(|_| prune_empty(&batch))?;
     let result = TrashBatch { id, paths };
-    let manifest = serde_json::to_vec(&result)
-        .map_err(err)
-        .and_then(|bytes| std::fs::write(batch.join(MANIFEST), bytes).map_err(err));
+    let manifest = serde_json::to_vec(&result).map_err(err).and_then(|bytes| {
+        lemmata_env::fs::write_atomic(&batch.join(MANIFEST), &bytes).map_err(err)
+    });
     if let Err(e) = manifest {
         // Without a manifest the batch can't be restored, so put it back.
         undo_moves(&pairs);
@@ -1087,7 +1194,12 @@ impl Shell {
         let p = project(self)?;
         let sources: Vec<String> = text_files(&p)
             .iter()
-            .filter_map(|rel| lemmata_env::fs::read_text(p.root.join(rel)).ok())
+            .filter_map(|rel| {
+                let abs = p.root.join(rel);
+                lemmata_env::fs::may_read(&p.root, p.trusted, &abs)
+                    .then(|| lemmata_env::fs::read_text(&abs).ok())
+                    .flatten()
+            })
             .collect();
         let main = p.main.to_string_lossy().replace('\\', "/");
         let mut unused = unused_in(&all_files(&p), &sources, &main);
@@ -1969,5 +2081,52 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), proj.path().join(".lemmata/trash")).unwrap();
         assert_eq!(purge_in(proj.path(), 0, u128::MAX), 0);
         assert!(victim.join("important.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_into_and_trash_path_refuse_symlink_escapes() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        touch(root, "main.tex", "\\documentclass{article}\n");
+        let external_file = outside.path().join("important.txt");
+        std::fs::write(&external_file, "secret").unwrap();
+
+        // 1. Symlinked .lemmata/trash -> outside dir must fail without writing to outside.
+        std::fs::create_dir_all(root.join(".lemmata")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(".lemmata/trash")).unwrap();
+        assert!(trash_into(root, &["main.tex".into()]).is_err());
+        assert!(root.join("main.tex").is_file());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        std::fs::remove_file(root.join(".lemmata/trash")).unwrap();
+
+        // 2. Symlinked parent directory -> outside dir must refuse trashing children inside it.
+        std::os::unix::fs::symlink(outside.path(), root.join("linked_dir")).unwrap();
+        assert!(trash_into(root, &["linked_dir/important.txt".into()]).is_err());
+        assert!(external_file.is_file());
+
+        // 3. Shell::trash_path must also refuse linked_dir/important.txt when untrusted.
+        let data = tempfile::tempdir().unwrap();
+        let shell = crate::Shell::new(
+            crate::Dirs {
+                resources: data.path().into(),
+                data: data.path().into(),
+                cache: data.path().into(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        assert!(shell.trash_path("linked_dir/important.txt".into()).is_err());
+        assert!(external_file.is_file());
+
+        // 4. Trashing a symlink entry itself (direct child of root) still works without touching target.
+        std::os::unix::fs::symlink(&external_file, root.join("link.tex")).unwrap();
+        trash_into(root, &["link.tex".into()]).unwrap();
+        assert!(root.join("link.tex").symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&external_file).unwrap(), "secret");
     }
 }

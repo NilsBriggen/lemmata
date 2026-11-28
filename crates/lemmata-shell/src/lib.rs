@@ -207,19 +207,37 @@ pub struct TexStatus {
     pub instructions: BTreeMap<String, Instructions>,
 }
 
-/// Detects TeX, remembers the result and gives latexmk another chance.
-/// HTTPS with rustls on ring, as lemmata-bib and lemmata-spell set it up.
-pub(crate) fn http_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+/// Installs rustls's ring crypto provider once per process.
+pub(crate) fn install_rustls_provider() {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    reqwest::Client::builder()
+}
+
+/// Pooled HTTPS client with rustls on ring, reused per timeout so TLS roots and connection pools
+/// are shared across requests. Only `Ok` clients are cached (never latching a transient `Err`).
+pub(crate) fn http_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    static CLIENTS: OnceLock<
+        Mutex<std::collections::HashMap<std::time::Duration, reqwest::Client>>,
+    > = OnceLock::new();
+    install_rustls_provider();
+    let pool = CLIENTS.get_or_init(Default::default);
+    if let Some(client) = pool.lock_safe().get(&timeout).cloned() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(timeout)
         .user_agent(concat!("Lemmata/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let mut map = pool.lock_safe();
+    if map.len() >= 16 && !map.contains_key(&timeout) {
+        map.clear();
+    }
+    map.insert(timeout, client.clone());
+    Ok(client)
 }
 
 fn run_detection(state: &Shell) -> Detection {
@@ -312,7 +330,8 @@ fn project_info_with_tree(p: &Project, tree: Vec<Entry>) -> ProjectInfo {
 
 fn analysis_of(p: &Project, tree: Vec<Entry>) -> ProjectAnalysis {
     analysis_of_with(p, tree, |path| {
-        lemmata_env::fs::read(path).map(|b| lemmata_env::fs::decode_text(b).0)
+        let rel = path.strip_prefix(&p.root).unwrap_or(path);
+        lemmata_env::fs::read_project_text(&p.root, p.trusted, rel, lemmata_env::fs::TEXT_LIMIT)
     })
 }
 
@@ -324,7 +343,7 @@ fn analysis_of_with(
     let sources = lemmata_project::source_snapshot_with(p, &tree, read);
     let analysis = lemmata_project::analyze_with_sources(p, &tree, &sources);
     let files = lemmata_bib::bib_files_with_sources(p, &tree, &sources);
-    let cites = lemmata_bib::entries(&p.root, &files);
+    let cites = lemmata_bib::entries(&p.root, p.trusted, &files);
     let pdf_current = lemmata_tex::up_to_date_with_tree(p, &tree);
     ProjectAnalysis {
         info: project_info_with_tree(p, tree),
@@ -338,11 +357,12 @@ fn analysis_of_with(
 
 fn analysis_of_cached(shell: &Shell, p: &Project, tree: Vec<Entry>) -> ProjectAnalysis {
     let sources = lemmata_project::source_snapshot_with(p, &tree, |path| {
-        lemmata_env::fs::read(path).map(|b| lemmata_env::fs::decode_text(b).0)
+        let rel = path.strip_prefix(&p.root).unwrap_or(path);
+        lemmata_env::fs::read_project_text(&p.root, p.trusted, rel, lemmata_env::fs::TEXT_LIMIT)
     });
     let analysis = lemmata_project::analyze_with_sources(p, &tree, &sources);
     let files = lemmata_bib::bib_files_with_sources(p, &tree, &sources);
-    let cites = shell.cached_bib_entries(&p.root, &files);
+    let cites = shell.cached_bib_entries(&p.root, p.trusted, &files);
     let pdf_current = lemmata_tex::up_to_date_with_tree(p, &tree);
     ProjectAnalysis {
         info: project_info_with_tree(p, tree),
@@ -355,13 +375,32 @@ fn analysis_of_cached(shell: &Shell, p: &Project, tree: Vec<Entry>) -> ProjectAn
 }
 
 impl Shell {
-    fn cached_bib_entries(&self, root: &Path, files: &[String]) -> Vec<lemmata_bib::Entry> {
+    fn cached_bib_entries(
+        &self,
+        root: &Path,
+        trusted: bool,
+        files: &[String],
+    ) -> Vec<lemmata_bib::Entry> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for rel in files {
+            if !trusted
+                && Path::new(rel).components().any(|c| {
+                    !matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                continue;
+            }
             let abs = root.join(rel);
+            if !lemmata_env::fs::may_read(root, trusted, &abs) {
+                continue;
+            }
             let stat = std::fs::metadata(&abs)
                 .ok()
+                .filter(|m| m.is_file())
                 .and_then(|m| Some((m.len(), m.modified().ok()?)));
             let cached = stat.and_then(|(len, mtime)| {
                 self.bib_cache
@@ -373,7 +412,11 @@ impl Shell {
             let entries = match cached {
                 Some(entries) => entries,
                 None => {
-                    let parsed = Arc::new(lemmata_bib::entries(root, std::slice::from_ref(rel)));
+                    let parsed = Arc::new(lemmata_bib::entries(
+                        root,
+                        trusted,
+                        std::slice::from_ref(rel),
+                    ));
                     if let Some((len, mtime)) = stat {
                         self.bib_cache
                             .lock_safe()
@@ -856,10 +899,16 @@ impl Shell {
         description: String,
     ) -> CmdResult<String> {
         let p = Project::open(&path).map_err(err)?;
+        let trusted = self
+            .project
+            .lock_safe()
+            .as_ref()
+            .is_some_and(|open| open.trusted && open.root == p.root);
         projects::save_as_template(
             &user_templates_dir(self)?,
             &p.root,
             &p.config.outdir,
+            trusted,
             &name,
             &description,
         )
@@ -1212,8 +1261,41 @@ impl Shell {
     }
 }
 
+/// Closed allowlist of helper tools Lemmata can offer to install or configure in a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolInstall {
+    Perl,
+    MiktexAutoInstall,
+    MiktexUpdateDb,
+    Pygments,
+}
+
+impl ToolInstall {
+    /// The fixed shell command for this tool, resolved purely in Rust.
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Perl => "winget install StrawberryPerl.StrawberryPerl",
+            Self::MiktexAutoInstall => "initexmf --set-config-value [MPM]AutoInstall=1",
+            Self::MiktexUpdateDb => "miktex packages update-package-database",
+            Self::Pygments => "pip install Pygments",
+        }
+    }
+
+    /// Maps one of Lemmata's known diagnostic `fix.command` strings back to its allowlisted tool.
+    pub fn from_command(cmd: &str) -> Option<Self> {
+        match cmd.trim() {
+            "winget install StrawberryPerl.StrawberryPerl" => Some(Self::Perl),
+            "initexmf --set-config-value [MPM]AutoInstall=1" => Some(Self::MiktexAutoInstall),
+            "miktex packages update-package-database" => Some(Self::MiktexUpdateDb),
+            "pip install Pygments" => Some(Self::Pygments),
+            _ => None,
+        }
+    }
+}
+
 /// What to install in a terminal. The command itself is always built here
-/// from Lemmata's own data, never taken from the webview.
+/// from Lemmata's own data, never taken as an arbitrary string from callers.
 #[derive(serde::Deserialize)]
 #[serde(tag = "what", rename_all = "lowercase")]
 pub enum InstallRequest {
@@ -1221,14 +1303,14 @@ pub enum InstallRequest {
     Tex { platform: String, full: bool },
     /// The package providing a missing file, e.g. `pgfplots.sty`.
     Package { file: String },
-    /// A command the app itself showed (Perl, MiKTeX, Pygments), as it is.
-    Command(String),
+    /// One of Lemmata's allowlisted helper tool commands (Perl, MiKTeX, Pygments).
+    Tool(ToolInstall),
 }
 
 impl Shell {
     pub fn open_install_terminal(&self, request: InstallRequest) -> CmdResult<()> {
         let command = match request {
-            InstallRequest::Command(command) => command,
+            InstallRequest::Tool(tool) => tool.command().to_string(),
             InstallRequest::Tex { platform, full } => {
                 let all = lemmata_tex::os::all_instructions();
                 let i = all.get(&platform).ok_or("Unknown platform.")?;
@@ -1602,5 +1684,194 @@ mod tests {
             .write_text(&root, "refs.bib".into(), "@misc{x}".into(), None)
             .unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "@misc{x}");
+    }
+
+    #[test]
+    fn tool_install_allowlist_maps_only_known_commands() {
+        use crate::ToolInstall;
+        for tool in [
+            ToolInstall::Perl,
+            ToolInstall::MiktexAutoInstall,
+            ToolInstall::MiktexUpdateDb,
+            ToolInstall::Pygments,
+        ] {
+            let cmd = tool.command();
+            assert_eq!(ToolInstall::from_command(cmd), Some(tool));
+            assert!(!cmd.chars().any(char::is_control));
+        }
+        assert_eq!(ToolInstall::from_command("rm -rf /"), None);
+        assert_eq!(
+            ToolInstall::from_command("pip install Pygments\ndo shell script \"id\""),
+            None
+        );
+    }
+
+    #[test]
+    fn http_client_pools_clients_per_timeout() {
+        let a = crate::http_client(std::time::Duration::from_secs(30)).unwrap();
+        let b = crate::http_client(std::time::Duration::from_secs(30)).unwrap();
+        let c = crate::http_client(std::time::Duration::from_secs(120)).unwrap();
+        // Both return valid pooled clients without error.
+        let _ = (a, b, c);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_symlinks_blocked_across_analysis_bib_cache_and_shell_ops() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(proj.path()).unwrap();
+
+        let secret_bib = outside.path().join("secret.bib");
+        std::fs::write(
+            &secret_bib,
+            "@article{secretkey, title={Secret Bib Entry}, author={Eve}}\n",
+        )
+        .unwrap();
+        let secret_tex = outside.path().join("secret.tex");
+        std::fs::write(
+            &secret_tex,
+            "% TODO secret todo\n\\addbibresource{refs.bib}\n\\input{target.tex}\n\\cite{secretcite}\nSECRET_SEARCH_TOKEN\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::os::unix::fs::symlink(&secret_bib, root.join("refs.bib")).unwrap();
+        std::os::unix::fs::symlink(&secret_tex, root.join("chapters/leak.tex")).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\cite{localcite}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target.tex"), "local target\n").unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let shell = crate::Shell::new(
+            crate::Dirs {
+                resources: data.path().into(),
+                data: data.path().into(),
+                cache: data.path().into(),
+                home: None,
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+
+        // 1. Open untrusted: ProjectAnalysis.cites, bib_entries, bib_library all block external symlinks.
+        let opened = shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        assert!(opened.cites.is_empty(), "untrusted open leaked cites");
+        assert!(shell.analyze_project().unwrap().cites.is_empty());
+        assert!(shell.bib_entries().unwrap().entries.is_empty());
+        let lib = shell.bib_library().unwrap();
+        assert!(lib.entries.is_empty());
+        assert_eq!(lib.missing, vec!["localcite"]);
+
+        // 2. Shell hardening: todos, search, find_references, unused_files, copy_path, edit_bib, zotero_link.
+        assert!(shell.todos().unwrap().is_empty());
+        let hits = shell
+            .search_project(
+                crate::files::SearchOptions {
+                    query: "SECRET_SEARCH_TOKEN".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(hits.is_empty(), "search_project leaked external symlink");
+        assert!(
+            shell
+                .find_references("target.tex".into())
+                .unwrap()
+                .is_empty(),
+            "find_references leaked external symlink"
+        );
+        let unused = shell.unused_files().unwrap();
+        assert!(
+            unused.contains(&"target.tex".to_string()),
+            "unused_files should ignore references from external symlink"
+        );
+        assert!(
+            shell
+                .copy_path("refs.bib".into(), "copied.bib".into())
+                .is_err()
+        );
+        assert!(!root.join("copied.bib").exists());
+        shell
+            .copy_path("chapters".into(), "chapters_copy".into())
+            .unwrap();
+        assert!(
+            !root.join("chapters_copy/leak.tex").exists(),
+            "copy_path on folder must skip external symlinks"
+        );
+        // edit_bib checks writable() before reading (also blocks FIFO without hanging).
+        let fifo = root.join("pipe.bib");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let outside_fifo_link = root.join("ext_pipe.bib");
+        let outside_fifo = outside.path().join("ext_pipe.bib");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&outside_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::os::unix::fs::symlink(&outside_fifo, &outside_fifo_link).unwrap();
+        let edit_err = shell
+            .bib_remove_entry("ext_pipe.bib".into(), "k".into(), 1)
+            .unwrap_err();
+        assert!(
+            edit_err.contains("outside the project"),
+            "edit_bib must reject external link before reading: {edit_err}"
+        );
+        // zotero_link must skip external symlink chapters/leak.tex (main.tex has addbibresource,
+        // so test with a main.tex that does NOT declare a bibliography).
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\end{document}\n",
+        )
+        .unwrap();
+        assert!(shell.zotero_link().is_err());
+        assert!(
+            !std::fs::read_to_string(&secret_tex)
+                .unwrap()
+                .contains("zotero.bib")
+        );
+
+        // 3. Trust the project -> warms `bib_cache` with `secretkey`.
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\cite{localcite}\n\\end{document}\n",
+        )
+        .unwrap();
+        shell.set_trusted(true);
+        let trusted_analysis = shell.analyze_project().unwrap();
+        assert_eq!(trusted_analysis.cites.len(), 1);
+        assert_eq!(trusted_analysis.cites[0].key, "secretkey");
+        assert!(
+            !shell.bib_cache.lock().unwrap().is_empty(),
+            "trusted analyze_project should warm bib_cache"
+        );
+
+        // 4. Revoke trust -> `cached_bib_entries` and `analyze_project` must NOT serve cached external entries!
+        shell.set_trusted(false);
+        assert!(
+            shell
+                .cached_bib_entries(&root, false, &["refs.bib".to_string()])
+                .is_empty(),
+            "cached_bib_entries served cached external entry after trust revocation"
+        );
+        assert!(
+            shell.analyze_project().unwrap().cites.is_empty(),
+            "analyze_project served cached external entry after trust revocation"
+        );
     }
 }

@@ -14,7 +14,7 @@ impl Shell {
     pub fn bib_entries(&self) -> CmdResult<Bibliography> {
         let p = project(self)?;
         let files = lemmata_bib::bib_files(&p);
-        let entries = lemmata_bib::entries(&p.root, &files);
+        let entries = lemmata_bib::entries(&p.root, p.trusted, &files);
         Ok(Bibliography { files, entries })
     }
 }
@@ -36,7 +36,8 @@ impl Shell {
         }
         let doi = lemmata_bib::to_doi(&id).ok_or("That doesn't look like a DOI or an arXiv ID.")?;
         // Already in the library: cite that entry rather than add a second copy.
-        let lib = lemmata_bib::manage::library(&p.root, &lemmata_bib::bib_files(&p), &[]);
+        let lib =
+            lemmata_bib::manage::library(&p.root, p.trusted, &lemmata_bib::bib_files(&p), &[]);
         if let Some(e) = lib.with_doi(&doi) {
             return Ok(Added {
                 key: e.entry.key.clone(),
@@ -59,7 +60,8 @@ impl Shell {
         if !file.ends_with(".bib") || crate::files::safe_rel(&file).is_err() {
             return Err("Choose a .bib file inside the project.".into());
         }
-        let lib = lemmata_bib::manage::library(&p.root, &lemmata_bib::bib_files(&p), &[]);
+        let lib =
+            lemmata_bib::manage::library(&p.root, p.trusted, &lemmata_bib::bib_files(&p), &[]);
         let known: Vec<(String, String)> = lib
             .entries
             .into_iter()
@@ -99,6 +101,7 @@ impl Shell {
         let files = lemmata_bib::bib_files(&p);
         Ok(lemmata_bib::manage::library(
             &p.root,
+            p.trusted,
             &files,
             &lemmata_bib::cited_keys(&p),
         ))
@@ -117,8 +120,8 @@ fn edit_bib(
         return Err("Choose a .bib file inside the project.".into());
     }
     let path = p.root.join(file);
-    let text = edit(&lemmata_env::fs::read_text(&path).map_err(crate::err)?).map_err(crate::err)?;
     writable(&p, &path)?;
+    let text = edit(&lemmata_env::fs::read_text(&path).map_err(crate::err)?).map_err(crate::err)?;
     let bytes = lemmata_env::fs::encode_like_disk(&path, &text).map_err(crate::err)?;
     lemmata_bib::manage::write_atomic(&path, bytes).map_err(crate::err)?;
     Ok(vec![file.to_string()])
@@ -148,7 +151,7 @@ impl Shell {
         new_key: String,
     ) -> CmdResult<Vec<String>> {
         let p = project(self)?;
-        let taken = lemmata_bib::entries(&p.root, &lemmata_bib::bib_files(&p))
+        let taken = lemmata_bib::entries(&p.root, p.trusted, &lemmata_bib::bib_files(&p))
             .into_iter()
             .any(|e| e.key.eq_ignore_ascii_case(&new_key));
         if taken {
@@ -192,10 +195,11 @@ impl Shell {
             .filter(|f| f.as_str() != ZOTERO_BIB)
             .cloned()
             .collect();
-        let known: std::collections::HashSet<String> = lemmata_bib::entries(&p.root, &others)
-            .into_iter()
-            .map(|e| e.key.to_ascii_lowercase())
-            .collect();
+        let known: std::collections::HashSet<String> =
+            lemmata_bib::entries(&p.root, p.trusted, &others)
+                .into_iter()
+                .map(|e| e.key.to_ascii_lowercase())
+                .collect();
         let wanted: Vec<String> = lemmata_bib::cited_keys(&p)
             .into_iter()
             .filter(|k| !known.contains(&k.to_ascii_lowercase()))
@@ -233,6 +237,12 @@ impl Shell {
     pub fn zotero_link(&self) -> CmdResult<()> {
         let p = project(self)?;
         let main = p.main_abs();
+        if !lemmata_env::fs::may_read(&p.root, p.trusted, &main) {
+            return Err(format!(
+                "{} links to a file outside the project, and Lemmata reads outside the project only when trusted.",
+                p.main.display()
+            ));
+        }
         let text = lemmata_env::fs::read_text(&main).map_err(crate::err)?;
         // The bibliography may be declared in a file the main one includes.
         let others = crate::files::text_files(&p)
@@ -241,9 +251,11 @@ impl Shell {
             .map(|f| p.root.join(f))
             .filter(|f| *f != main);
         let mut first_error = None;
-        for (file, text) in std::iter::once((main.clone(), text))
-            .chain(others.filter_map(|f| lemmata_env::fs::read_text(&f).ok().map(|t| (f, t))))
-        {
+        for (file, text) in std::iter::once((main.clone(), text)).chain(others.filter_map(|f| {
+            lemmata_env::fs::may_read(&p.root, p.trusted, &f)
+                .then(|| lemmata_env::fs::read_text(&f).ok().map(|t| (f, t)))
+                .flatten()
+        })) {
             match link_zotero(&text) {
                 Ok(new) => {
                     writable(&p, &file)?;

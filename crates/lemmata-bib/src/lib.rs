@@ -75,10 +75,12 @@ pub fn bib_files_with_sources(
                 }
                 let p = p.to_string_lossy().replace('\\', "/");
                 // Outside the project only for a trusted one: on Windows a network path makes
-                // the computer contact that server.
+                // the computer contact that server, and an untrusted symlink must not escape root.
                 let inside = lemmata_env::fs::inside_rel(p.trim_start_matches("./")).is_some();
+                let full = project.root.join(&p);
                 if (inside || project.trusted)
-                    && project.root.join(&p).is_file()
+                    && lemmata_env::fs::may_read(&project.root, project.trusted, &full)
+                    && full.is_file()
                     && !named.contains(&p)
                 {
                     named.push(p);
@@ -87,7 +89,13 @@ pub fn bib_files_with_sources(
         }
     }
     if named.is_empty() {
-        named = all_files(entries, "bib");
+        named = all_files(entries, "bib")
+            .into_iter()
+            .filter(|p| {
+                let full = project.root.join(p);
+                lemmata_env::fs::may_read(&project.root, project.trusted, &full) && full.is_file()
+            })
+            .collect();
     }
     named
 }
@@ -135,7 +143,12 @@ pub fn cited_keys(project: &lemmata_project::Project) -> Vec<String> {
         &project.root,
         &project.config.outdir,
     )) {
-        let Ok(text) = lemmata_env::fs::read_text(project.root.join(&rel)) else {
+        let Ok(text) = lemmata_env::fs::read_project_text(
+            &project.root,
+            project.trusted,
+            Path::new(&rel),
+            lemmata_env::fs::TEXT_LIMIT,
+        ) else {
             continue;
         };
         let code = live_tex(&text);
@@ -198,21 +211,41 @@ pub fn parse_bib(src: &str) -> Result<Bibliography, String> {
     }
     let mut raw = biblatex::RawBibliography::parse(src).map_err(|e| e.to_string())?;
 
-    // @string names that lead back to themselves.
-    let uses: HashMap<&str, Vec<&str>> = raw
-        .abbreviations
-        .iter()
-        .map(|p| {
-            let names = p.value.v.iter().filter_map(|c| match c.v {
-                biblatex::RawChunk::Abbreviation(n) => Some(n),
-                biblatex::RawChunk::Normal(_) => None,
-            });
-            (p.key.v, names.collect())
-        })
-        .collect();
-    let looping = cyclic(&uses, MAX_DEPTH);
+    // @string names that loop, nest too deep, or expand past the size cap.
+    // Normalize keys to ASCII lowercase and merge duplicate definitions so
+    // case-mismatched or repeated `@string` keys cannot bypass cycle detection.
+    let mut uses: HashMap<String, NodeSpec> = HashMap::new();
+    for p in &raw.abbreviations {
+        let spec = uses.entry(p.key.v.to_ascii_lowercase()).or_default();
+        for c in &p.value.v {
+            match c.v {
+                biblatex::RawChunk::Abbreviation(n) => {
+                    spec.kids.push(n.to_ascii_lowercase());
+                }
+                biblatex::RawChunk::Normal(s) => {
+                    spec.base_size = spec.base_size.saturating_add(s.len());
+                }
+            }
+        }
+    }
+    let abbrev_audit = audit_graph(&uses, MAX_DEPTH, MAX_EXPANDED);
+    let mut kept_abbrev_bytes = 0usize;
+    let mut cut_abbrevs = abbrev_audit.bad;
     for p in &mut raw.abbreviations {
-        if looping.contains(p.key.v) {
+        let key_lower = p.key.v.to_ascii_lowercase();
+        let over_total = if cut_abbrevs.contains(&key_lower) {
+            true
+        } else {
+            let sz = abbrev_audit
+                .safe_sizes
+                .get(&key_lower)
+                .copied()
+                .unwrap_or(1);
+            kept_abbrev_bytes = kept_abbrev_bytes.saturating_add(sz);
+            kept_abbrev_bytes > MAX_TOTAL_EXPANDED
+        };
+        if over_total {
+            cut_abbrevs.insert(key_lower);
             let span = p.value.span.clone();
             p.value.v = vec![biblatex::Spanned::new(
                 biblatex::RawChunk::Normal(p.key.v),
@@ -221,7 +254,43 @@ pub fn parse_bib(src: &str) -> Result<Bibliography, String> {
         }
     }
 
-    // Entries whose crossref/xdata parents loop or go on too long.
+    // Prevent an entry field from concatenating safe `@string`s past `MAX_EXPANDED`.
+    for e in &mut raw.entries {
+        for f in &mut e.v.fields {
+            let mut has_abbrev = false;
+            let mut expanded = 0usize;
+            for c in &f.value.v {
+                match c.v {
+                    biblatex::RawChunk::Normal(s) => {
+                        expanded = expanded.saturating_add(s.len());
+                    }
+                    biblatex::RawChunk::Abbreviation(n) => {
+                        has_abbrev = true;
+                        let key_lower = n.to_ascii_lowercase();
+                        let sz = if cut_abbrevs.contains(&key_lower) {
+                            n.len().max(1)
+                        } else {
+                            abbrev_audit
+                                .safe_sizes
+                                .get(&key_lower)
+                                .copied()
+                                .unwrap_or_else(|| n.len().max(1))
+                        };
+                        expanded = expanded.saturating_add(sz);
+                    }
+                }
+            }
+            if has_abbrev && expanded > MAX_EXPANDED {
+                for c in &mut f.value.v {
+                    if let biblatex::RawChunk::Abbreviation(n) = c.v {
+                        c.v = biblatex::RawChunk::Normal(n);
+                    }
+                }
+            }
+        }
+    }
+
+    // Entries whose crossref/xdata parents loop, go on too long, or form an exponential DAG.
     let text = |f: &biblatex::Field| -> String {
         f.iter()
             .map(|c| match c.v {
@@ -229,29 +298,30 @@ pub fn parse_bib(src: &str) -> Result<Bibliography, String> {
             })
             .collect()
     };
-    let parents: HashMap<&str, Vec<String>> = raw
-        .entries
-        .iter()
-        .filter_map(|e| {
-            let mut ps = Vec::new();
-            for f in &e.v.fields {
-                if f.key.v.eq_ignore_ascii_case("crossref") || f.key.v.eq_ignore_ascii_case("xdata")
-                {
-                    ps.extend(text(&f.value.v).split(',').map(|s| s.trim().to_string()));
-                }
+    let mut parents: HashMap<String, NodeSpec> = HashMap::new();
+    for e in &raw.entries {
+        let mut ps = Vec::new();
+        for f in &e.v.fields {
+            if f.key.v.eq_ignore_ascii_case("crossref") || f.key.v.eq_ignore_ascii_case("xdata") {
+                ps.extend(
+                    text(&f.value.v)
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty()),
+                );
             }
-            (!ps.is_empty()).then_some((e.v.key.v, ps))
-        })
-        .collect();
+        }
+        if !ps.is_empty() {
+            let spec = parents.entry(e.v.key.v.to_ascii_lowercase()).or_default();
+            spec.base_size = spec.base_size.max(1);
+            spec.kids.extend(ps);
+        }
+    }
     if !parents.is_empty() {
-        let graph: HashMap<&str, Vec<&str>> = parents
-            .iter()
-            .map(|(k, ps)| (*k, ps.iter().map(String::as_str).collect()))
-            .collect();
-        let cut = cyclic(&graph, MAX_DEPTH);
+        let cut = audit_graph(&parents, MAX_DEPTH, MAX_XREF_VISITS).bad;
         if !cut.is_empty() {
             for e in &mut raw.entries {
-                if cut.contains(e.v.key.v) {
+                if cut.contains(&e.v.key.v.to_ascii_lowercase()) {
                     e.v.fields.retain(|f| {
                         !f.key.v.eq_ignore_ascii_case("crossref")
                             && !f.key.v.eq_ignore_ascii_case("xdata")
@@ -263,42 +333,155 @@ pub fn parse_bib(src: &str) -> Result<Bibliography, String> {
     Bibliography::from_raw(raw).map_err(|e| e.to_string())
 }
 
-/// The nodes of `graph` from which following edges loops, or runs longer than `max` steps.
-/// Without recursion, so no input can overflow the stack here either.
-fn cyclic<'a>(
-    graph: &HashMap<&'a str, Vec<&'a str>>,
-    max: usize,
-) -> std::collections::HashSet<&'a str> {
-    let mut bad = std::collections::HashSet::new();
-    for &start in graph.keys() {
-        // Depth-first, the path kept: a node seen again on it is a loop.
-        let mut path: Vec<(&str, usize)> = vec![(start, 0)];
-        while let Some(&mut (node, ref mut next)) = path.last_mut() {
-            let kids = graph.get(node).map(Vec::as_slice).unwrap_or(&[]);
-            if *next >= kids.len() {
-                path.pop();
+/// Maximum expanded byte size allowed for a single `@string` / entry field (1 MiB).
+const MAX_EXPANDED: usize = 1 << 20;
+/// Cumulative expanded byte budget across all `@string` definitions in one file (4 MiB).
+const MAX_TOTAL_EXPANDED: usize = 4 << 20;
+/// Maximum recursive `crossref`/`xdata` resolution weight per entry (prevents diamond-DAG blowup).
+const MAX_XREF_VISITS: usize = 256;
+
+#[derive(Default)]
+struct NodeSpec {
+    base_size: usize,
+    kids: Vec<String>,
+}
+
+struct GraphAudit {
+    bad: std::collections::HashSet<String>,
+    safe_sizes: HashMap<String, usize>,
+}
+
+/// Audits `graph` in O(V + E) time via iterative 3-color DFS (`Unvisited | Active | Safe(depth, size)`
+/// plus `Rejected`), identifying every node that leads to a cycle, exceeds `max_depth` steps, or
+/// expands past `max_size` bytes. Without recursion, so no input can overflow the stack here either.
+fn audit_graph(graph: &HashMap<String, NodeSpec>, max_depth: usize, max_size: usize) -> GraphAudit {
+    #[derive(Clone, Copy)]
+    enum Color {
+        Unvisited,
+        Active,
+        Safe(usize, usize),
+        Rejected,
+    }
+
+    struct Frame<'a> {
+        node: &'a str,
+        next: usize,
+        depth: usize,
+        size: usize,
+        rejected: bool,
+    }
+
+    let mut colors: HashMap<&str, Color> = graph
+        .keys()
+        .map(|k| (k.as_str(), Color::Unvisited))
+        .collect();
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+
+    for start in graph.keys() {
+        let start = start.as_str();
+        if !matches!(colors.get(start), Some(Color::Unvisited)) {
+            continue;
+        }
+        colors.insert(start, Color::Active);
+        let base = graph[start].base_size;
+        stack.push(Frame {
+            node: start,
+            next: 0,
+            depth: 0,
+            size: base,
+            rejected: base > max_size,
+        });
+
+        while let Some(top) = stack.last_mut() {
+            let kids = &graph[top.node].kids;
+            if top.next >= kids.len() {
+                let frame = stack.pop().unwrap();
+                let final_size = frame.size.max(1);
+                let result = if frame.rejected || frame.depth > max_depth || final_size > max_size {
+                    Color::Rejected
+                } else {
+                    Color::Safe(frame.depth, final_size)
+                };
+                colors.insert(frame.node, result);
+                if let Some(parent) = stack.last_mut() {
+                    match result {
+                        Color::Safe(child_depth, child_size) => {
+                            parent.depth = parent.depth.max(child_depth.saturating_add(1));
+                            parent.size = parent.size.saturating_add(child_size);
+                            if parent.depth > max_depth || parent.size > max_size {
+                                parent.rejected = true;
+                            }
+                        }
+                        Color::Rejected | Color::Active | Color::Unvisited => {
+                            parent.rejected = true;
+                        }
+                    }
+                }
                 continue;
             }
-            let kid = kids[*next];
-            *next += 1;
-            if path.iter().any(|(n, _)| *n == kid) || path.len() > max {
-                bad.insert(start);
-                break;
-            }
-            if graph.contains_key(kid) {
-                path.push((kid, 0));
+
+            let kid = kids[top.next].as_str();
+            top.next += 1;
+            match colors.get(kid).copied() {
+                Some(Color::Unvisited) => {
+                    colors.insert(kid, Color::Active);
+                    let base = graph[kid].base_size;
+                    stack.push(Frame {
+                        node: kid,
+                        next: 0,
+                        depth: 0,
+                        size: base,
+                        rejected: base > max_size,
+                    });
+                }
+                Some(Color::Active) | Some(Color::Rejected) => {
+                    top.rejected = true;
+                }
+                Some(Color::Safe(child_depth, child_size)) => {
+                    top.depth = top.depth.max(child_depth.saturating_add(1));
+                    top.size = top.size.saturating_add(child_size);
+                    if top.depth > max_depth || top.size > max_size {
+                        top.rejected = true;
+                    }
+                }
+                None => {
+                    top.depth = top.depth.max(1);
+                    top.size = top.size.saturating_add(kid.len().max(1));
+                    if top.depth > max_depth || top.size > max_size {
+                        top.rejected = true;
+                    }
+                }
             }
         }
     }
-    bad
+
+    let mut bad = std::collections::HashSet::new();
+    let mut safe_sizes = HashMap::new();
+    for (node, color) in colors {
+        match color {
+            Color::Safe(_, size) => {
+                safe_sizes.insert(node.to_string(), size);
+            }
+            Color::Rejected | Color::Active | Color::Unvisited => {
+                bad.insert(node.to_string());
+            }
+        }
+    }
+    GraphAudit { bad, safe_sizes }
 }
 
 /// Every entry in the given .bib files. A file that doesn't parse as a whole (a duplicate key,
 /// an unknown `@string`) is read entry by entry, so one bad entry doesn't hide the rest.
-pub fn entries(root: &Path, files: &[String]) -> Vec<Entry> {
+/// When `!trusted`, files that escape `root` (including external symlinks) are skipped.
+pub fn entries(root: &Path, trusted: bool, files: &[String]) -> Vec<Entry> {
     let mut out = Vec::new();
     for file in files {
-        let Ok(src) = lemmata_env::fs::read_text(root.join(file)) else {
+        let Ok(src) = lemmata_env::fs::read_project_text(
+            root,
+            trusted,
+            Path::new(file),
+            lemmata_env::fs::TEXT_LIMIT,
+        ) else {
             continue;
         };
         match parse_bib(&src) {
@@ -412,6 +595,37 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// Maximum HTTP response body size for bibliography metadata / BibTeX lookups (10 MiB).
+pub(crate) const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
+pub(crate) enum BodyError {
+    TooLarge(usize),
+    Transport(reqwest::Error),
+}
+
+/// Streams a `reqwest::Response` body up to `limit` bytes, rejecting oversized responses early
+/// without buffering unbounded data into memory.
+pub(crate) async fn read_body_limited(
+    mut res: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BodyError> {
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(BodyError::TooLarge(limit));
+    }
+    let cap = res
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit).min(64 * 1024));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = res.chunk().await.map_err(BodyError::Transport)? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(BodyError::TooLarge(limit));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// A client builder with ring installed as rustls' crypto provider (reqwest
 /// is built without its own, so only one TLS crypto stack is compiled in).
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
@@ -423,10 +637,14 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
-/// Fetches BibTeX for a DOI from doi.org (content negotiation).
-pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
-    let client = client_builder()
-        .timeout(Duration::from_secs(15))
+/// Shared HTTP client for online bibliography lookups (doi.org, Crossref).
+/// Caches only `Ok(reqwest::Client)` so a transient build error is never latched.
+pub(crate) fn http_client() -> Result<&'static reqwest::Client, Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = client_builder()
         .user_agent(concat!(
             "Lemmata/",
             env!("CARGO_PKG_VERSION"),
@@ -434,8 +652,15 @@ pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
         ))
         .build()
         .map_err(|e| Error(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+/// Fetches BibTeX for a DOI from doi.org (content negotiation).
+pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
+    let client = http_client()?;
     let res = client
         .get(format!("https://doi.org/{doi}"))
+        .timeout(Duration::from_secs(15))
         .header("Accept", "application/x-bibtex; charset=utf-8")
         .send()
         .await
@@ -446,7 +671,15 @@ pub async fn fetch_bibtex(doi: &str) -> Result<String, Error> {
     if !res.status().is_success() {
         return Err(Error(format!("doi.org answered {}.", res.status())));
     }
-    res.text().await.map_err(|e| Error(e.to_string()))
+    let bytes = read_body_limited(res, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| match e {
+            BodyError::TooLarge(limit) => {
+                Error(format!("doi.org's response exceeded {} MB.", limit >> 20))
+            }
+            BodyError::Transport(err) => Error(err.to_string()),
+        })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Renames the fetched entry to a readable key (`schulman2017proximal`),
@@ -710,7 +943,7 @@ mod tests {
         let p = lemmata_project::Project::open(d.path()).unwrap();
         let files = bib_files(&p);
         assert_eq!(files, ["refs.bib", "more.bib"]);
-        let e = entries(&p.root, &files);
+        let e = entries(&p.root, p.trusted, &files);
         assert_eq!(e[0].authors, "Knuth");
         assert_eq!(e[0].title, "The TeXbook");
         assert_eq!(e[1].authors, "A et al.");
@@ -808,7 +1041,7 @@ mod tests {
             "@string{jfm = {J. Fluid Mech.}}\n@article{a, title={One Title Here}, journal=jfm}\n@article{a, title={Dup}}\n@article{b, title={Bee}, journal=nosuchstring}\n",
         )
         .unwrap();
-        let got = entries(d.path(), &["refs.bib".to_string()]);
+        let got = entries(d.path(), false, &["refs.bib".to_string()]);
         let titles: Vec<_> = got
             .iter()
             .map(|e| (e.key.as_str(), e.title.as_str()))
@@ -824,7 +1057,7 @@ mod tests {
             b"@book{m, author={M\xfcller, A}}\n",
         )
         .unwrap();
-        let got = entries(d.path(), &["refs.bib".to_string()]);
+        let got = entries(d.path(), false, &["refs.bib".to_string()]);
         assert_eq!(got[0].authors, "M\u{fc}ller");
     }
 
@@ -843,5 +1076,208 @@ mod tests {
             to_doi("10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-O").as_deref(),
             Some("10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-O")
         );
+    }
+
+    #[test]
+    fn diamond_dag_and_case_mismatched_bib_do_not_hang_or_oom() {
+        // BUG-004: 30-level diamond DAG (2^30 expansion) completes in O(V+E) time without OOM.
+        let mut dag = String::new();
+        for i in 0..30 {
+            dag.push_str(&format!("@string{{s{i} = s{} # s{}}}\n", i + 1, i + 1));
+        }
+        dag.push_str("@string{s30 = \"x\"}\n@misc{k, title = s0}\n");
+        let start = std::time::Instant::now();
+        let b = parse_bib(&dag).expect("diamond DAG must be cut safely");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "diamond DAG took too long: {:?}",
+            start.elapsed()
+        );
+        // s0 exceeded 1 MiB so it was cut to its own name.
+        assert_eq!(b.get("k").unwrap().title().unwrap().format_verbatim(), "s0");
+
+        // Empty-string diamond DAG must also be rejected (minimum node weight >= 1).
+        let mut empty_dag = String::new();
+        for i in 0..25 {
+            empty_dag.push_str(&format!("@string{{e{i} = e{} # e{}}}\n", i + 1, i + 1));
+        }
+        empty_dag.push_str("@string{e25 = \"\"}\n@misc{k, title = e0}\n");
+        let b = parse_bib(&empty_dag).expect("empty diamond DAG must be cut safely");
+        assert_eq!(b.get("k").unwrap().title().unwrap().format_verbatim(), "e0");
+
+        // Case-insensitive `@string` cycle and duplicate-key merging.
+        let ci_str = "@string{A = \"ok\"}\n@string{a = b}\n@string{B = a}\n@misc{k, title = A}\n";
+        let b = parse_bib(ci_str).expect("case-mismatched @string cycle must be cut");
+        assert_eq!(b.get("k").unwrap().title().unwrap().format_verbatim(), "A");
+
+        // Case-insensitive `crossref` cycle.
+        let ci_xref =
+            "@misc{A, crossref = {b}, title = {TA}}\n@misc{B, crossref = {a}, title = {TB}}\n";
+        let b = parse_bib(ci_xref).expect("case-mismatched crossref cycle must be cut");
+        assert!(b.get("A").is_some() && b.get("B").is_some());
+
+        // Exponential xdata diamond DAG (2^22 paths) must be cut in O(V+E).
+        let mut xdata_dag = String::new();
+        for i in 0..22 {
+            xdata_dag.push_str(&format!(
+                "@misc{{x{i}, xdata = {{x{}, x{}}}, title = {{T}}}}\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        xdata_dag.push_str("@misc{x22, publisher = {P}}\n");
+        let start = std::time::Instant::now();
+        let b = parse_bib(&xdata_dag).expect("xdata diamond DAG must be cut safely");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(b.get("x0").is_some());
+
+        // Entry field concatenating safe @strings past 1 MiB must be cut too.
+        let mut big = String::new();
+        big.push_str("@string{b0 = \"");
+        big.push_str(&"a".repeat(1024));
+        big.push_str("\"}\n");
+        for i in 1..=9 {
+            // b9 = 512 KiB (under 1 MiB limit, so safe individually).
+            big.push_str(&format!("@string{{b{i} = b{} # b{}}}\n", i - 1, i - 1));
+        }
+        big.push_str("@misc{k, title = b9 # b9 # b9}\n");
+        let b = parse_bib(&big).expect("entry field over 1 MiB must be cut safely");
+        assert!(b.get("k").unwrap().title().unwrap().format_verbatim().len() < 100);
+    }
+
+    #[tokio::test]
+    async fn http_client_is_cached_and_read_body_limited_enforces_cap() {
+        // BUG-099: client is cached once and reused across calls.
+        let c1 = http_client().unwrap();
+        let c2 = http_client().unwrap();
+        assert!(std::ptr::eq(c1, c2));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let first = String::from_utf8_lossy(&req);
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                match path {
+                    "/ok" => {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                    "/cl-big" => {
+                        let body = vec![b'x'; 200];
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(&mut stream, &body);
+                    }
+                    _ => {
+                        // Chunked (no Content-Length) exceeding limit.
+                        let chunk = "a".repeat(60);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                            chunk.len(),
+                            chunk.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let c = crate::client_builder().no_proxy().build().unwrap();
+        let ok = c.get(format!("http://{addr}/ok")).send().await.unwrap();
+        assert_eq!(
+            read_body_limited(ok, 100).await.ok().as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        let cl_big = c.get(format!("http://{addr}/cl-big")).send().await.unwrap();
+        assert!(matches!(
+            read_body_limited(cl_big, 100).await,
+            Err(BodyError::TooLarge(100))
+        ));
+
+        let chunked = c
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_body_limited(chunked, 100).await,
+            Err(BodyError::TooLarge(100))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_external_symlinks_are_blocked_in_bib_files_entries_and_cited_keys() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("secret.bib"),
+            "@article{secretkey, title={Secret Title}, author={Eve}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("secret.tex"),
+            "External citation \\cite{secretcite}.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(proj.path().join("chapters")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.bib"),
+            proj.path().join("refs.bib"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.tex"),
+            proj.path().join("chapters/leak.tex"),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("local.bib"),
+            "@article{localkey, title={Local Title}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("main.tex"),
+            "\\documentclass{article}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\cite{localcite}\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let mut p = lemmata_project::Project::open(proj.path()).unwrap();
+        assert!(!p.trusted);
+
+        // Named external symlink `refs.bib` is rejected; fallback picks only `local.bib`.
+        assert_eq!(bib_files(&p), ["local.bib"]);
+        // Direct calls to `entries` and `manage::library` with untrusted external symlink return nothing.
+        assert!(entries(&p.root, false, &["refs.bib".to_string()]).is_empty());
+        let lib = manage::library(&p.root, false, &["refs.bib".to_string()], &[]);
+        assert!(lib.entries.is_empty());
+        assert!(lib.files.is_empty());
+        // `cited_keys` skips `chapters/leak.tex`.
+        assert_eq!(cited_keys(&p), ["localcite"]);
+
+        // Fallback discovery also rejects external symlinks when no local .bib exists.
+        std::fs::remove_file(proj.path().join("local.bib")).unwrap();
+        assert!(bib_files(&p).is_empty());
+
+        // Once trusted, external symlinks work as shared libraries/chapters.
+        p.trusted = true;
+        assert_eq!(bib_files(&p), ["refs.bib"]);
+        let trusted_entries = entries(&p.root, true, &["refs.bib".to_string()]);
+        assert_eq!(trusted_entries.len(), 1);
+        assert_eq!(trusted_entries[0].key, "secretkey");
+        let trusted_lib = manage::library(&p.root, true, &["refs.bib".to_string()], &[]);
+        assert_eq!(trusted_lib.entries.len(), 1);
+        assert_eq!(trusted_lib.entries[0].entry.key, "secretkey");
+        let keys = cited_keys(&p);
+        assert!(keys.contains(&"localcite".to_string()));
+        assert!(keys.contains(&"secretcite".to_string()));
     }
 }

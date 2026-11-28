@@ -104,14 +104,23 @@ fn dist(span: (f32, f32), p: f32) -> f32 {
     }
 }
 
+/// Why in-process SyncTeX parsing failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseError {
+    /// Exceeded byte or line limits (e.g. a gzip bomb): callers must NOT fall back to the CLI.
+    Rejected,
+    /// Unrecognized, malformed, or unreadable content: CLI fallback may be tried.
+    Unsupported,
+}
+
 impl Index {
     /// Streams lines from `reader` using a single reused buffer, avoiding materializing the
     /// entire uncompressed `.synctex` file in memory at once.
-    pub fn parse_reader<R: std::io::BufRead>(
+    pub(crate) fn parse_reader<R: std::io::BufRead>(
         mut reader: R,
         base: &Path,
         limit: u64,
-    ) -> Option<Index> {
+    ) -> Result<Index, ParseError> {
         let (mut unit, mut mag, mut xoff, mut yoff) = (1.0f64, 1000.0f64, 0.0f64, 0.0f64);
         let mut inputs = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
@@ -122,18 +131,33 @@ impl Index {
         let mut open: Vec<u32> = Vec::new();
         let mut last: Vec<u32> = vec![NONE];
         let mut saw_header = false;
+        // No legitimate SyncTeX record exceeds 1 MiB; capping per-line reads prevents a single
+        // newline-free stream from allocating up to `limit` bytes before failing.
+        const MAX_LINE: u64 = 1 << 20;
         let mut buf = Vec::with_capacity(256);
         let mut total_bytes = 0u64;
 
         loop {
             buf.clear();
-            let n = reader.read_until(b'\n', &mut buf).ok()?;
+            let remaining = limit.saturating_sub(total_bytes).saturating_add(1);
+            let step = remaining.min(MAX_LINE.saturating_add(1));
+            let n = {
+                use std::io::{BufRead, Read};
+                reader
+                    .by_ref()
+                    .take(step)
+                    .read_until(b'\n', &mut buf)
+                    .map_err(|_| ParseError::Unsupported)?
+            };
             if n == 0 {
                 break;
             }
+            if n as u64 > MAX_LINE {
+                return Err(ParseError::Rejected);
+            }
             total_bytes = total_bytes.saturating_add(n as u64);
             if total_bytes > limit {
-                return None;
+                return Err(ParseError::Rejected);
             }
             if buf.ends_with(b"\n") {
                 buf.pop();
@@ -146,7 +170,7 @@ impl Index {
             if !saw_header {
                 saw_header = true;
                 if !raw.starts_with("SyncTeX Version") {
-                    return None;
+                    return Err(ParseError::Unsupported);
                 }
                 continue;
             }
@@ -156,10 +180,10 @@ impl Index {
             let rest = &raw[c.len_utf8()..];
             // Inputs are listed before the content and again after it (aux files).
             if let Some(r) = raw.strip_prefix("Input:") {
-                let (tag, path) = r.split_once(':')?;
+                let (tag, path) = r.split_once(':').ok_or(ParseError::Unsupported)?;
                 let joined = base.join(path);
                 let norm = crate::normalize(&joined.to_string_lossy());
-                inputs.push((tag.parse().ok()?, norm));
+                inputs.push((tag.parse().map_err(|_| ParseError::Unsupported)?, norm));
                 continue;
             }
             if !in_content {
@@ -190,7 +214,7 @@ impl Index {
                     {
                         prev.end = nodes.len();
                     }
-                    page = rest.trim().parse().ok()?;
+                    page = rest.trim().parse().map_err(|_| ParseError::Unsupported)?;
                     sheets.push(Sheet {
                         page,
                         first: NONE,
@@ -214,19 +238,35 @@ impl Index {
                 }
                 '[' | '(' | 'h' | 'v' | 'x' | 'k' | 'g' | '$' => {
                     let mut parts = rest.split(':');
-                    let mut ids = parts.next()?.split(',');
-                    let tag: u32 = ids.next()?.parse().ok()?;
-                    let line: u32 = ids.next()?.parse().ok()?;
-                    let mut pos = parts.next()?.split(',');
-                    let h = pos.next()?.parse::<i64>().ok()? as f64;
-                    let v = pos.next()?.parse::<i64>().ok()? as f64;
+                    let mut ids = parts.next().ok_or(ParseError::Unsupported)?.split(',');
+                    let tag: u32 = ids
+                        .next()
+                        .ok_or(ParseError::Unsupported)?
+                        .parse()
+                        .map_err(|_| ParseError::Unsupported)?;
+                    let line: u32 = ids
+                        .next()
+                        .ok_or(ParseError::Unsupported)?
+                        .parse()
+                        .map_err(|_| ParseError::Unsupported)?;
+                    let mut pos = parts.next().ok_or(ParseError::Unsupported)?.split(',');
+                    let h = pos
+                        .next()
+                        .ok_or(ParseError::Unsupported)?
+                        .parse::<i64>()
+                        .map_err(|_| ParseError::Unsupported)? as f64;
+                    let v = pos
+                        .next()
+                        .ok_or(ParseError::Unsupported)?
+                        .parse::<i64>()
+                        .map_err(|_| ParseError::Unsupported)? as f64;
                     // Width, height and depth, as many as the record has.
                     let mut dims = [0.0f64; 3];
                     for (slot, n) in dims
                         .iter_mut()
                         .zip(parts.next().into_iter().flat_map(|s| s.split(',')))
                     {
-                        *slot = n.parse::<i64>().ok()? as f64 * f;
+                        *slot = n.parse::<i64>().map_err(|_| ParseError::Unsupported)? as f64 * f;
                     }
                     let d = |i: usize| dims[i];
                     let kind = match c {
@@ -255,7 +295,7 @@ impl Index {
                         depth: if kind == Kind::Kern { 0.0 } else { d(2) as f32 },
                     });
                     // Link as the next sibling, or as the first child of the open box.
-                    let prev = *last.last()?;
+                    let prev = *last.last().ok_or(ParseError::Unsupported)?;
                     if prev != NONE {
                         nodes[prev as usize].next = idx;
                     } else if parent != NONE {
@@ -263,7 +303,7 @@ impl Index {
                     } else if let Some(s) = sheets.last_mut() {
                         s.first = idx;
                     }
-                    *last.last_mut()? = idx;
+                    *last.last_mut().ok_or(ParseError::Unsupported)? = idx;
                     if matches!(c, '[' | '(') {
                         open.push(idx);
                         last.push(NONE);
@@ -273,7 +313,7 @@ impl Index {
             }
         }
         if !in_content || sheets.is_empty() {
-            return None;
+            return Err(ParseError::Unsupported);
         }
         if let Some(s) = sheets.last_mut().filter(|s| s.end == usize::MAX) {
             s.end = nodes.len();
@@ -293,7 +333,7 @@ impl Index {
             v.sort_unstable();
             v.dedup();
         }
-        Some(Index {
+        Ok(Index {
             nodes,
             sheets,
             by_line,

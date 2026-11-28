@@ -11,9 +11,23 @@ use std::sync::LazyLock;
 
 pub const ISSUES: &str = "https://github.com/NilsBriggen/lemmata/issues/new";
 
-/// Replaces absolute paths (Unix, Windows, ~) with <path>. Folder names may hold spaces: a
-/// Windows path keeps going through them, and so does any path a quote or bracket opens.
+fn current_home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .map(|h| h.trim_end_matches(['/', '\\']).to_owned())
+        .filter(|h| h.len() > 1)
+}
+
+/// Replaces absolute paths (Unix, Windows, ~) with <path>. Folder names may hold spaces: both
+/// Windows and Unix paths keep going through space-containing directory segments, and any path
+/// starting with the user's known home directory or opened by a quote/bracket is scrubbed first.
 pub fn scrub_paths(text: &str) -> String {
+    let home = current_home_dir();
+    scrub_paths_with_home(text, home.as_deref())
+}
+
+fn scrub_paths_with_home(text: &str, home: Option<&str>) -> String {
     // C:\Users\Jane Doe\a.tex, D:/x/a.tex, \\server\share\a.tex
     static WIN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(^|[\s'"`(=])(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\n'"`)]*[\\/])*[^\s'"`)\\/]*"#)
@@ -22,11 +36,29 @@ pub fn scrub_paths(text: &str) -> String {
     // `/home/jane/My Thesis/x.sty' : up to the closing quote or bracket
     static QUOTED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(['"`(])(?:~|/)[^'"`)\n]*"#).unwrap());
-    // /data/thesis/main.tex, ~/texlive: not "and/or", not ./relative/paths
-    static UNIX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(^|[\s=])(?:~|/[^\s'"`/]+)/[^\s'"`]+"#).unwrap());
-    let text = WIN.replace_all(text, "${1}<path>");
-    let text = QUOTED.replace_all(&text, "${1}<path>");
+    // /data/thesis/main.tex, /home/jane doe/My Thesis/main.tex, ~/texlive:
+    // allows space-containing directory segments followed by `/`, without matching "and/or",
+    // "3 / 4", "https://...", or crossing into a subsequent relative (` ./`) or absolute (` /`) path.
+    static UNIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(^|[\s=])(?:~|/(?:[^\s'"`/():,;=]+(?: [^\s'"`/():,;=.][^\s'"`/():,;=]*)*))/(?:[^\s'"`/():,;=]+(?: [^\s'"`/():,;=.][^\s'"`/():,;=]*)*\/)*[^\s'"`]+"#,
+        )
+        .unwrap()
+    });
+    let mut text = WIN.replace_all(text, "${1}<path>").into_owned();
+    text = QUOTED.replace_all(&text, "${1}<path>").into_owned();
+    if let Some(home) = home
+        .map(|h| h.trim_end_matches(['/', '\\']))
+        .filter(|h| h.len() > 1)
+    {
+        let pat = format!(
+            r#"(?P<pre>^|[\s'"`(=]){}(?:[/\\](?:[^\s'"`/\\():,;=]+(?: [^\s'"`/\\():,;=.][^\s'"`/\\():,;=]*)*[/\\])*[^\s'"`()\\/]*|(?P<post>[\s'"`():,;]|$))"#,
+            regex::escape(home)
+        );
+        if let Ok(re) = Regex::new(&pat) {
+            text = re.replace_all(&text, "${pre}<path>${post}").into_owned();
+        }
+    }
     UNIX.replace_all(&text, "${1}<path>").into_owned()
 }
 
@@ -242,6 +274,36 @@ mod tests {
         );
         assert_eq!(
             scrub_paths("see ~/texlive/2026 and ./chapters/a.tex"),
+            "see <path> and ./chapters/a.tex"
+        );
+        // Unquoted Unix paths with spaces in username or directory names (BUG-106).
+        assert_eq!(
+            scrub_paths_with_home("File /home/jane doe/My Thesis/main.tex not found", None),
+            "File <path> not found"
+        );
+        assert_eq!(
+            scrub_paths_with_home(
+                "File /Users/Jane Doe/Documents/My Paper/main.tex not found",
+                None
+            ),
+            "File <path> not found"
+        );
+        assert_eq!(
+            scrub_paths_with_home(
+                "opened /home/jane doe/a.tex and /home/jane doe/My Thesis/b.tex",
+                Some("/home/jane doe")
+            ),
+            "opened <path> and <path>"
+        );
+        assert_eq!(
+            scrub_paths_with_home("HOME=/home/jane doe", Some("/home/jane doe")),
+            "HOME=<path>"
+        );
+        assert_eq!(
+            scrub_paths_with_home(
+                "see /home/jane doe/texlive/2026 and ./chapters/a.tex",
+                Some("/home/jane doe")
+            ),
             "see <path> and ./chapters/a.tex"
         );
         let d = |severity, file: Option<&str>, line, message: &str| Diagnostic {

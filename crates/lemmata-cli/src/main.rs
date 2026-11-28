@@ -432,11 +432,15 @@ async fn build(dir: &Path, json: bool) -> anyhow::Result<Outcome> {
     } else {
         print_diagnostics(&outcome.diagnostics);
         match &outcome.pdf {
-            Some(p) => println!("{} in {} ms", p.display(), outcome.duration_ms),
+            Some(p) => println!(
+                "{} in {} ms",
+                plain(&p.display().to_string()),
+                outcome.duration_ms
+            ),
             // Nothing changed since the last good build, so TeX didn't write the PDF again.
             None if outcome.status == Status::Success && project.pdf_path().is_file() => println!(
                 "{} is up to date ({} ms)",
-                project.pdf_path().display(),
+                plain(&project.pdf_path().display().to_string()),
                 outcome.duration_ms
             ),
             None => println!("no PDF written ({} ms)", outcome.duration_ms),
@@ -489,35 +493,37 @@ pub(crate) fn plain(s: &str) -> String {
         .collect()
 }
 
+/// Formats one diagnostic block, compiler style, with every field sanitized via `plain()`.
+fn format_diagnostic(d: &Diagnostic) -> String {
+    let mut out = String::new();
+    let file = d.file.as_deref().map(plain);
+    let loc = match (&file, d.line) {
+        (Some(f), Some(l)) => format!("{f}:{l}: "),
+        (Some(f), None) => format!("{f}: "),
+        _ => String::new(),
+    };
+    let sev = match d.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+    };
+    out.push_str(&format!("{loc}{sev}: {}\n", plain(&d.message)));
+    if let Some(h) = &d.hint {
+        out.push_str(&format!("    {}\n", plain(h)));
+    }
+    if let Some(fix) = &d.fix {
+        out.push_str(&format!("    {}\n", plain(&fix.explanation)));
+        if let Some(cmd) = &fix.command {
+            out.push_str(&format!("    Install it with: {}\n", plain(cmd)));
+        }
+    }
+    out
+}
+
 /// One diagnostic per block, compiler style: `file:line: error: message`, then the hint.
 fn print_diagnostics(diagnostics: &[Diagnostic]) {
     for d in diagnostics {
-        let d = Diagnostic {
-            message: plain(&d.message),
-            hint: d.hint.as_deref().map(plain),
-            file: d.file.as_deref().map(plain),
-            ..d.clone()
-        };
-        let loc = match (&d.file, d.line) {
-            (Some(f), Some(l)) => format!("{f}:{l}: "),
-            (Some(f), None) => format!("{f}: "),
-            _ => String::new(),
-        };
-        let sev = match d.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-            Severity::Info => "info",
-        };
-        println!("{loc}{sev}: {}", d.message);
-        if let Some(h) = &d.hint {
-            println!("    {h}");
-        }
-        if let Some(fix) = &d.fix {
-            println!("    {}", fix.explanation);
-            if let Some(cmd) = &fix.command {
-                println!("    Install it with: {cmd}");
-            }
-        }
+        print!("{}", format_diagnostic(d));
     }
 }
 
@@ -584,14 +590,18 @@ fn format_cmd(
     let target = match file {
         Some(f) => {
             let rel = f.to_string_lossy().replace('\\', "/");
-            let safe = lemmata_env::fs::inside_rel(&rel)
-                .with_context(|| format!("{} isn't inside the project", f.display()))?;
+            let safe = lemmata_env::fs::inside_rel(&rel).with_context(|| {
+                format!(
+                    "{} isn't inside the project",
+                    plain(&f.display().to_string())
+                )
+            })?;
             project.root.join(safe)
         }
         None => project.main_abs(),
     };
     let text = lemmata_env::fs::read_text(&target)
-        .with_context(|| format!("reading {}", target.display()))?;
+        .with_context(|| format!("reading {}", plain(&target.display().to_string())))?;
     let unit = if indent.eq_ignore_ascii_case("tab") {
         "\t".to_string()
     } else {
@@ -679,21 +689,24 @@ fn format_cmd(
     let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
     let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
     if !status.success() {
-        bail!("{}", String::from_utf8_lossy(&stderr).trim());
+        bail!("{}", plain(String::from_utf8_lossy(&stderr).trim()));
     }
     let formatted = String::from_utf8_lossy(&stdout).into_owned();
     if formatted == text {
         return Ok(true);
     }
     if check_only {
-        println!("{} would be reformatted", target.display());
+        println!(
+            "{} would be reformatted",
+            plain(&target.display().to_string())
+        );
         return Ok(false);
     }
     let trusted = TRUST.load(std::sync::atomic::Ordering::Relaxed);
     lemmata_env::fs::may_write(&project.root, trusted, &target)?;
     let bytes = lemmata_env::fs::encode_like_disk(&target, &formatted)?;
     lemmata_env::fs::write_atomic(&target, &bytes)?;
-    println!("Formatted {}", target.display());
+    println!("Formatted {}", plain(&target.display().to_string()));
     Ok(true)
 }
 
@@ -757,6 +770,44 @@ fn history_cmd(dir: &Path, json: bool, action: HistoryCmd) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Formats a `lemmata git status` overview for plain terminal output with all untrusted strings
+/// sanitized via `plain()`.
+fn format_git_overview(ov: &lemmata_git::Overview) -> anyhow::Result<String> {
+    let mut out = String::new();
+    match ov {
+        lemmata_git::Overview::NoGit { message } => bail!("{}", plain(message)),
+        lemmata_git::Overview::NotARepo => out.push_str("Not a git repository.\n"),
+        lemmata_git::Overview::Repo(s) => {
+            out.push_str(&format!(
+                "Branch: {}\n",
+                s.branch
+                    .as_deref()
+                    .map(plain)
+                    .unwrap_or_else(|| "(detached HEAD)".to_string())
+            ));
+            if let Some(op) = &s.operation {
+                out.push_str(&format!("In progress: {}\n", plain(op)));
+            }
+            for (label, list) in [
+                ("Conflicted", &s.conflicted),
+                ("Staged", &s.staged),
+                ("Unstaged", &s.unstaged),
+                ("Untracked", &s.untracked),
+            ] {
+                for c in list {
+                    out.push_str(&format!(
+                        "  {:<10} {} {}\n",
+                        label,
+                        plain(&c.status),
+                        plain(&c.path)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn git_cmd(dir: &Path, json: bool, action: GitCmd) -> anyhow::Result<()> {
     let project = open(dir)?;
     if !TRUST.load(std::sync::atomic::Ordering::Relaxed) {
@@ -770,29 +821,7 @@ fn git_cmd(dir: &Path, json: bool, action: GitCmd) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&ov)?);
             } else {
-                match ov {
-                    lemmata_git::Overview::NoGit { message } => bail!("{message}"),
-                    lemmata_git::Overview::NotARepo => println!("Not a git repository."),
-                    lemmata_git::Overview::Repo(s) => {
-                        println!(
-                            "Branch: {}",
-                            s.branch.as_deref().unwrap_or("(detached HEAD)")
-                        );
-                        if let Some(op) = &s.operation {
-                            println!("In progress: {op}");
-                        }
-                        for (label, list) in [
-                            ("Conflicted", &s.conflicted),
-                            ("Staged", &s.staged),
-                            ("Unstaged", &s.unstaged),
-                            ("Untracked", &s.untracked),
-                        ] {
-                            for c in list {
-                                println!("  {:<10} {} {}", label, c.status, plain(&c.path));
-                            }
-                        }
-                    }
-                }
+                print!("{}", format_git_overview(&ov)?);
             }
         }
         GitCmd::Log => {
@@ -801,7 +830,12 @@ fn git_cmd(dir: &Path, json: bool, action: GitCmd) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&commits)?);
             } else {
                 for c in &commits {
-                    println!("{}  {}  ({})", c.hash, plain(&c.subject), plain(&c.date));
+                    println!(
+                        "{}  {}  ({})",
+                        plain(&c.hash),
+                        plain(&c.subject),
+                        plain(&c.date)
+                    );
                 }
             }
         }
@@ -827,6 +861,58 @@ mod tests {
     fn escape_sequences_from_a_document_never_reach_the_terminal() {
         assert_eq!(plain("a\u{1b}]52;c;x\u{7}b\u{9b}2J"), "a]52;c;xb2J");
         assert_eq!(plain("line\n\tnext"), "line\n\tnext");
+    }
+
+    #[test]
+    fn diagnostics_and_git_overview_strip_escape_sequences() {
+        let d = Diagnostic {
+            severity: Severity::Error,
+            kind: lemmata_log::Kind::Other,
+            file: Some("main\x1b[31m.tex".into()),
+            line: Some(10),
+            message: "bad\u{9b}2Jmsg".into(),
+            hint: Some("hint\x1b]0;title\x07".into()),
+            fix: Some(lemmata_log::Fix {
+                explanation: "fix\x1b[31m explanation\u{9b}1m".into(),
+                command: Some("cmd \x1b]52;c;pwn\x07".into()),
+                package: None,
+            }),
+        };
+        let rendered = format_diagnostic(&d);
+        assert!(
+            !rendered
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("fix[31m explanation1m"), "{rendered}");
+        assert!(
+            rendered.contains("Install it with: cmd ]52;c;pwn"),
+            "{rendered}"
+        );
+
+        let ov = lemmata_git::Overview::Repo(Box::new(lemmata_git::Status {
+            branch: Some("feat/\u{9b}2J\x1b[31mred".into()),
+            operation: Some("merge\x1b[0m".into()),
+            ..Default::default()
+        }));
+        let out = format_git_overview(&ov).unwrap();
+        assert!(
+            !out.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{out:?}"
+        );
+        assert!(out.contains("Branch: feat/2J[31mred"), "{out}");
+
+        let no_git = lemmata_git::Overview::NoGit {
+            message: "err\x1b[31m\u{9b}2J".into(),
+        };
+        let err = format_git_overview(&no_git).unwrap_err().to_string();
+        assert!(
+            !err.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{err:?}"
+        );
     }
 
     #[test]

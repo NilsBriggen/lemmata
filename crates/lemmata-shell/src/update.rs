@@ -33,6 +33,61 @@ fn platform() -> Option<&'static str> {
     })
 }
 
+/// Maximum size of the JSON update manifest (1 MiB).
+const MAX_MANIFEST: u64 = 1 << 20;
+
+/// Hosts that an update download URL (and any HTTP redirect it returns) may contact.
+fn is_allowed_download_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com")
+        || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+        || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+}
+
+fn validate_download_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| "The update download address is not a valid URL.".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Refusing to download an update over an insecure connection.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err("The update download address is not allowed.".into());
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) if is_allowed_download_host(host) => Ok(parsed),
+        _ => Err("The update download address is not on an allowed release host.".into()),
+    }
+}
+
+/// Pooled download client whose redirect policy refuses redirects off HTTPS or off the allowlisted
+/// release hosts. Never caches `Err`.
+fn download_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<std::sync::Mutex<Option<reqwest::Client>>> =
+        std::sync::OnceLock::new();
+    crate::install_rustls_provider();
+    let slot = CLIENT.get_or_init(Default::default);
+    if let Some(c) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(c);
+    }
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Err(reason) = validate_download_url(attempt.url().as_str()) {
+            return attempt.error(reason);
+        }
+        attempt.follow()
+    });
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30 * 60))
+        .redirect(policy)
+        .user_agent(concat!("Lemmata/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+    Ok(client)
+}
+
 /// The update `manifest` offers `platform`, if it is newer than `current`.
 fn pick(manifest: &[u8], platform: &str, current: &str) -> Result<Option<Update>, String> {
     let bad = || "The update information can't be read.".to_string();
@@ -51,6 +106,7 @@ fn pick(manifest: &[u8], platform: &str, current: &str) -> Result<Option<Update>
             "Lemmata {version} has no download for this computer yet."
         ));
     };
+    validate_download_url(url)?;
     Ok(Some(Update {
         version: version.to_owned(),
         url: url.to_owned(),
@@ -111,7 +167,7 @@ pub async fn check(current: &str) -> Result<Option<Update>, String> {
     if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
         return Err("This Lemmata was installed by a package manager: update it there.".into());
     }
-    let res = crate::http_client(Duration::from_secs(30))?
+    let mut res = crate::http_client(Duration::from_secs(30))?
         .get(MANIFEST)
         .send()
         .await
@@ -119,13 +175,24 @@ pub async fn check(current: &str) -> Result<Option<Update>, String> {
     if !res.status().is_success() {
         return Err(format!("The update server answered {}.", res.status()));
     }
-    pick(&res.bytes().await.map_err(offline)?, platform, current)
+    if res.content_length().is_some_and(|n| n > MAX_MANIFEST) {
+        return Err("The update information is unexpectedly large.".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(offline)? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > MAX_MANIFEST {
+            return Err("The update information is unexpectedly large.".into());
+        }
+    }
+    pick(&body, platform, current)
 }
 
 /// Downloads the update, checks its signature and puts it in place. `progress` gets the
 /// fraction done.
 pub async fn install(u: &Update, progress: impl Fn(f32)) -> Result<AfterExit, String> {
-    let mut res = crate::http_client(Duration::from_secs(30 * 60))?
+    validate_download_url(&u.url)?;
+    let mut res = download_client()?
         .get(&u.url)
         .send()
         .await
@@ -155,22 +222,25 @@ pub async fn install(u: &Update, progress: impl Fn(f32)) -> Result<AfterExit, St
         .map_err(|e| e.to_string())?
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn put_in_place_at(target: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = target.parent().ok_or("The AppImage has no folder.")?;
+    let mut staged = lemmata_env::fs::stage(target, data)
+        .map_err(|e| format!("Couldn't replace {}: {e}", target.display()))?;
+    staged
+        .set_permissions(std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Couldn't replace {}: {e}", target.display()))?;
+    staged
+        .commit()
+        .map_err(|e| format!("Couldn't replace {}: {e}", target.display()))?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn put_in_place(data: &[u8], _version: &str) -> Result<AfterExit, String> {
-    use std::os::unix::fs::PermissionsExt;
     let target = PathBuf::from(std::env::var_os("APPIMAGE").ok_or("Not an AppImage.")?);
-    let dir = target.parent().ok_or("The AppImage has no folder.")?;
-    // Beside it, so the rename that swaps them can't be half done.
-    let tmp = dir.join(format!(".lemmata-update-{}", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        std::fs::write(&tmp, data)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&tmp, &target)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Couldn't replace {}: {e}", target.display())
-    })?;
+    put_in_place_at(&target, data)?;
     Ok((target, Vec::new()))
 }
 
@@ -185,11 +255,14 @@ fn put_in_place(data: &[u8], _version: &str) -> Result<AfterExit, String> {
         .ok_or("Lemmata isn't running from an app bundle.")?
         .to_path_buf();
     let dir = app.parent().ok_or("The app has no folder.")?;
-    let work = dir.join(format!(".lemmata-update-{}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let work = dir.join(format!(".lemmata-update-{}-{stamp:x}", std::process::id()));
+    std::fs::create_dir(&work).map_err(|e| format!("Couldn't replace {}: {e}", app.display()))?;
     let result = (|| {
-        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let archive = work.join("update.tar.gz");
-        std::fs::write(&archive, data).map_err(|e| e.to_string())?;
+        lemmata_env::fs::write_atomic(&archive, data).map_err(|e| e.to_string())?;
         let args = [
             std::ffi::OsString::from("-xzf"),
             archive.into(),
@@ -342,12 +415,13 @@ mod tests {
 
     #[test]
     fn picks_a_newer_version_for_this_platform() {
-        let m = br#"{"version":"v2.3.0","notes":"","platforms":{"linux-x86_64":{"url":"https://x/a.AppImage","signature":"s"}}}"#;
-        let u = pick(m, "linux-x86_64", "2.2.1").unwrap().unwrap();
-        assert_eq!(
-            (u.version.as_str(), u.url.as_str()),
-            ("2.3.0", "https://x/a.AppImage")
+        let url = "https://github.com/NilsBriggen/lemmata/releases/download/v2.3.0/a.AppImage";
+        let m = format!(
+            r#"{{"version":"v2.3.0","notes":"","platforms":{{"linux-x86_64":{{"url":"{url}","signature":"s"}}}}}}"#
         );
+        let m = m.as_bytes();
+        let u = pick(m, "linux-x86_64", "2.2.1").unwrap().unwrap();
+        assert_eq!((u.version.as_str(), u.url.as_str()), ("2.3.0", url));
         assert_eq!(
             pick(m, "linux-x86_64", "2.3.0").unwrap(),
             None,
@@ -364,5 +438,69 @@ mod tests {
                 .contains("no download")
         );
         assert!(pick(b"<html>", "linux-x86_64", "2.2.1").is_err());
+    }
+
+    #[test]
+    fn download_url_requires_https_on_allowlisted_hosts() {
+        for good in [
+            "https://github.com/NilsBriggen/lemmata/releases/download/v4.2.2/Lemmata.AppImage",
+            "https://objects.githubusercontent.com/github-production-release-asset-1/asset",
+            "https://release-assets.githubusercontent.com/github-production-release-asset-1/asset",
+        ] {
+            assert!(validate_download_url(good).is_ok(), "rejected {good}");
+        }
+        for bad in [
+            "http://127.0.0.1:8080/update",
+            "http://github.com/NilsBriggen/lemmata/releases/download/v4.2.2/Lemmata.AppImage",
+            "file:///etc/passwd",
+            "https://evil.example/Lemmata.AppImage",
+            "https://github.com.evil.example/Lemmata.AppImage",
+            "https://user:pass@github.com/NilsBriggen/lemmata/releases/download/v4.2.2/a",
+            "https://github.com:8443/NilsBriggen/lemmata/releases/download/v4.2.2/a",
+            "not a url",
+        ] {
+            assert!(validate_download_url(bad).is_err(), "accepted {bad}");
+            let m = format!(
+                r#"{{"version":"v9.9.9","notes":"","platforms":{{"linux-x86_64":{{"url":"{bad}","signature":"s"}}}}}}"#
+            );
+            assert!(
+                pick(m.as_bytes(), "linux-x86_64", "1.0.0").is_err(),
+                "pick accepted {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn install_rejects_disallowed_url_before_connecting() {
+        let u = Update {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:1/evil.AppImage".into(),
+            signature: SIG.into(),
+        };
+        let err = install(&u, |_| {}).await.unwrap_err();
+        assert!(err.contains("insecure"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_in_place_ignores_planted_predictable_symlink_and_sets_0755() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let target = dir.path().join("Lemmata.AppImage");
+        std::fs::write(&target, b"old").unwrap();
+        // Plant the old predictable temp symlink name.
+        let planted = dir
+            .path()
+            .join(format!(".lemmata-update-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        put_in_place_at(&target, b"new-appimage").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-appimage");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 }

@@ -1423,7 +1423,7 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
                 ui.label(RichText::new("No snippets yet.").color(p.muted));
             }
             let vh = ui.ctx().content_rect().height();
-            let max_h = (vh - 250.0).clamp(140.0, vh * 0.5);
+            let max_h = snippets_list_max_height(vh);
             let w = ui.available_width();
             let mut remove = None;
             let bad: Vec<bool> = (0..list.len())
@@ -1458,7 +1458,7 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
                                             });
                                         });
                                         ui.allocate_ui(
-                                            vec2(ui.available_width() - 38.0, 32.0),
+                                            vec2((ui.available_width() - 38.0).max(0.0), 32.0),
                                             |ui| {
                                                 let r = widgets::text_input(
                                                     ui,
@@ -1552,4 +1552,71 @@ fn snippets(ctx: &egui::Context, p: &Palette, st: &mut Prefs, s: &mut Settings) 
         st.snippets = None;
     }
     None
+}
+
+fn snippets_list_max_height(vh: f32) -> f32 {
+    if !vh.is_finite() {
+        return 80.0;
+    }
+    (vh - 250.0).clamp(80.0, (vh * 0.5).max(80.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippets_max_height_never_panics_on_small_viewports() {
+        for vh in [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -100.0,
+            0.0,
+            50.0,
+            100.0,
+            160.0,
+            186.7,
+            256.0,
+            279.0,
+            280.0,
+            400.0,
+            900.0,
+        ] {
+            let h = snippets_list_max_height(vh);
+            assert!(h >= 80.0 && h.is_finite(), "vh={vh} -> h={h}");
+        }
+        assert_eq!(snippets_list_max_height(f32::NAN), 80.0);
+        assert_eq!(snippets_list_max_height(f32::INFINITY), 80.0);
+        assert_eq!(snippets_list_max_height(-50.0), 80.0);
+        assert_eq!(snippets_list_max_height(186.7), 80.0);
+        assert_eq!(snippets_list_max_height(256.0), 80.0);
+        assert_eq!(snippets_list_max_height(400.0), 150.0);
+        assert_eq!(snippets_list_max_height(900.0), 450.0);
+    }
+
+    #[test]
+    fn snippets_modal_renders_under_high_zoom_small_viewport() {
+        let p = theme::LIGHT;
+        let mut settings = Settings::default();
+        let mut st = Prefs {
+            snippets: Some(vec![Snippet {
+                trigger: "thm".into(),
+                body: "\\begin{theorem}\n  ${}\n\\end{theorem}".into(),
+                description: "Theorem".into(),
+            }]),
+            only_snippets: true,
+            ..Prefs::default()
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([300.0, 180.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui(move |ui| {
+                let _ = show(ui.ctx(), &p, &mut st, &mut settings, None, false, None);
+            });
+        h.run_steps(2);
+    }
 }

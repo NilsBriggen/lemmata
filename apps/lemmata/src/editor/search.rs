@@ -289,17 +289,26 @@ pub fn parse_goto(
     current_line: usize,
     lines: usize,
 ) -> Option<(usize, Option<usize>)> {
+    if lines == 0 {
+        return None;
+    }
     let t = input.trim();
     if let Some(pct) = t.strip_suffix('%') {
         let v: f64 = pct.parse().ok()?;
-        return Some((((v / 100.0) * lines as f64).round().max(1.0) as usize, None));
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        let n = ((v / 100.0) * lines as f64)
+            .round()
+            .clamp(1.0, lines as f64) as usize;
+        return Some((n.clamp(1, lines), None));
     }
     let (line, col) = match t.split_once(':') {
         Some((l, c)) => (l, Some(c.parse::<usize>().ok()?)),
         None => (t, None),
     };
     let n = if let Some(r) = line.strip_prefix('+') {
-        current_line + r.parse::<usize>().ok()?
+        current_line.saturating_add(r.parse::<usize>().ok()?)
     } else if let Some(r) = line.strip_prefix('-') {
         current_line.saturating_sub(r.parse::<usize>().ok()?)
     } else {
@@ -684,6 +693,35 @@ mod tests {
         assert_eq!(parse_goto("50%", 1, 200), Some((100, None)));
         assert_eq!(parse_goto("999", 1, 100), Some((100, None)));
         assert_eq!(parse_goto("x", 1, 100), None);
+    }
+
+    #[test]
+    fn goto_saturates_relative_overflow_and_validates_percentages() {
+        // BUG-015: huge relative offsets must saturate rather than overflow/wrap.
+        let max = format!("+{}", usize::MAX);
+        assert_eq!(parse_goto(&max, 10, 100), Some((100, None)));
+        assert_eq!(parse_goto("+1", usize::MAX, 100), Some((100, None)));
+        assert_eq!(
+            parse_goto(&format!("{max}:5"), 10, 100),
+            Some((100, Some(5)))
+        );
+        assert_eq!(
+            parse_goto(&format!("-{}", usize::MAX), 10, 100),
+            Some((1, None))
+        );
+
+        // Percentages: non-finite or negative are rejected; >100% and 0% clamp to 1..=lines.
+        assert_eq!(parse_goto("200%", 1, 100), Some((100, None)));
+        assert_eq!(parse_goto("0%", 1, 100), Some((1, None)));
+        assert_eq!(parse_goto("1e308%", 1, 1000), Some((1000, None)));
+        assert_eq!(parse_goto("inf%", 1, 100), None);
+        assert_eq!(parse_goto("-inf%", 1, 100), None);
+        assert_eq!(parse_goto("NaN%", 1, 100), None);
+        assert_eq!(parse_goto("-10%", 1, 100), None);
+
+        // Zero-line guard prevents clamp(1, 0) panic.
+        assert_eq!(parse_goto("1", 1, 0), None);
+        assert_eq!(parse_goto("50%", 1, 0), None);
     }
 
     #[test]

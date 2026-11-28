@@ -91,21 +91,50 @@ pub fn utf16_to_byte(text: &str, utf16_offset: usize) -> usize {
     text.len()
 }
 
+/// Maximum response body accepted from a LanguageTool server (10 MiB).
+const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 /// reqwest is built without a TLS crypto provider; install ring (once) so a
 /// self-hosted https server works without a second crypto stack, and reuse a single client pool.
+/// Caches only `Ok(reqwest::Client)` so a transient build error is never latched.
 fn client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
-        std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    static PROVIDER: std::sync::Once = std::sync::Once::new();
+    PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn read_body_limited(mut res: reqwest::Response, limit: usize) -> Result<String, String> {
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(format!(
+            "LanguageTool's response exceeded {} MB.",
+            limit >> 20
+        ));
+    }
+    let cap = res
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit).min(64 * 1024));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(format!(
+                "LanguageTool's response exceeded {} MB.",
+                limit >> 20
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn endpoint(url: &str, path: &str) -> Result<String, String> {
@@ -138,7 +167,7 @@ pub async fn check(url: &str, language: &str, text: &str) -> Result<Vec<Match>, 
         .await
         .map_err(|e| unreachable(url, &e))?;
     let status = res.status();
-    let body = res.text().await.map_err(|e| e.to_string())?;
+    let body = read_body_limited(res, MAX_RESPONSE_BYTES).await?;
     if !status.is_success() {
         let detail = body.lines().next().unwrap_or("").trim();
         return Err(format!("LanguageTool answered {status}: {detail}"));
@@ -202,5 +231,48 @@ mod tests {
             e.starts_with("No LanguageTool server at http://127.0.0.1:1."),
             "{e}"
         );
+    }
+
+    #[tokio::test]
+    async fn client_is_cached_and_read_body_limited_enforces_cap() {
+        // BUG-099: client is cached once without latching Err, and oversized bodies are rejected.
+        let c1 = client().unwrap();
+        let c2 = client().unwrap();
+        assert!(std::ptr::eq(c1, c2));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let first = String::from_utf8_lossy(&req);
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                if path == "/ok" {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"matches\":[]}";
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                } else {
+                    let chunk = "x".repeat(80);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                        chunk.len(),
+                        chunk.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                }
+            }
+        });
+
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ok = c.get(format!("http://{addr}/ok")).send().await.unwrap();
+        assert_eq!(
+            read_body_limited(ok, 100).await.unwrap(),
+            "{\"matches\":[]}"
+        );
+
+        let big = c.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = read_body_limited(big, 100).await.unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
     }
 }

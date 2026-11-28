@@ -171,7 +171,7 @@ fn tectonic_args_for(project: &Project, input_override: Option<&Path>) -> Vec<Os
 /// wrapper path and stem so its outputs can be renamed to match `project.main`.
 fn write_pretex_wrapper(project: &Project) -> Option<(PathBuf, String)> {
     let pre = crate::build::pretex(project);
-    if pre.is_empty() {
+    if pre.is_empty() || crate::build::main_has_tex_active_chars(&project.main) {
         return None;
     }
     let stem = project
@@ -202,6 +202,50 @@ fn cache_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".cache")))
             .map(|d| d.join("tectonic"))
+    }
+}
+
+/// Maximum bytes read per poll while watching `tectonic-output.txt` (1 MiB).
+const WATCH_CHUNK_CAP: u64 = 1 << 20;
+
+/// Reads at most `chunk_cap` (clamped to `log_cap - seen`) newly written bytes from `path`
+/// starting at `seen`, returning `(bytes_up_to_last_newline, next_seen)`. Stops once `seen`
+/// reaches `log_cap` so a runaway build cannot OOM the watcher.
+fn read_watch_chunk(
+    path: &Path,
+    seen: u64,
+    chunk_cap: u64,
+    log_cap: u64,
+) -> Option<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if seen >= log_cap {
+        return None;
+    }
+    let remaining = log_cap.saturating_sub(seen).min(chunk_cap);
+    if remaining == 0 {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    f.seek(SeekFrom::Start(seen)).ok()?;
+    let mut new = Vec::new();
+    f.take(remaining).read_to_end(&mut new).ok()?;
+    if new.is_empty() {
+        return None;
+    }
+    match new.iter().rposition(|b| *b == b'\n') {
+        Some(end) => {
+            new.truncate(end + 1);
+            Some((new, seen.saturating_add(end as u64 + 1)))
+        }
+        // A full chunk with no newline (e.g. runaway output): advance `seen` so we still reach
+        // `log_cap` instead of re-reading the same megabyte on every poll.
+        None if new.len() as u64 >= remaining => {
+            Some((Vec::new(), seen.saturating_add(new.len() as u64)))
+        }
+        None => None,
     }
 }
 
@@ -276,22 +320,27 @@ pub async fn build(
         // Only what was added since the last look, up to its last full line.
         let (mut shown, mut seen) = (0, 0u64);
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let mut new = Vec::new();
-            if let Ok(mut f) = std::fs::File::open(&output_path) {
-                use std::io::{Read, Seek, SeekFrom};
-                let _ = f
-                    .seek(SeekFrom::Start(seen))
-                    .and_then(|_| f.read_to_end(&mut new));
+            if seen >= crate::build::LOG_CAP {
+                std::future::pending::<()>().await;
             }
-            let Some(end) = new.iter().rposition(|b| *b == b'\n') else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let path = output_path.clone();
+            let got = tokio::task::spawn_blocking(move || {
+                read_watch_chunk(&path, seen, WATCH_CHUNK_CAP, crate::build::LOG_CAP)
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((new, next_seen)) = got else {
                 continue;
             };
-            seen += end as u64 + 1;
-            let n = shown + files_fetched(&String::from_utf8_lossy(&new[..=end]));
-            if n != shown {
-                shown = n;
-                on_fetch(n);
+            seen = next_seen;
+            if !new.is_empty() {
+                let n = shown + files_fetched(&String::from_utf8_lossy(&new));
+                if n != shown {
+                    shown = n;
+                    on_fetch(n);
+                }
             }
         }
     };
@@ -981,5 +1030,72 @@ mod tests {
             assert!(matches!(r, Err(InstallError::Checksum)), "{r:?}");
             assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn watch_chunk_is_capped_and_stops_at_log_cap() {
+        // BUG-017: each poll reads at most `chunk_cap`, advances past newline-free runaway output,
+        // and stops once `seen >= log_cap`.
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("tectonic-output.txt");
+        let line = "note: downloading cmr10.tfm\n";
+        let mut content = String::new();
+        for _ in 0..20 {
+            content.push_str(line);
+        }
+        std::fs::write(&log, &content).unwrap();
+
+        let (chunk1, seen1) = read_watch_chunk(&log, 0, 100, 180).unwrap();
+        assert!(chunk1.len() <= 100);
+        assert!(chunk1.ends_with(b"\n"));
+        assert_eq!(files_fetched(&String::from_utf8_lossy(&chunk1)), 3);
+        assert_eq!(seen1, (3 * line.len()) as u64);
+
+        // Next read is bounded by remaining budget (`180 - seen1`).
+        let (chunk2, seen2) = read_watch_chunk(&log, seen1, 100, 180).unwrap();
+        assert!(seen2 <= 180);
+        assert!(!chunk2.is_empty());
+
+        // Reaching log_cap stops all further reads.
+        assert!(read_watch_chunk(&log, 180, 100, 180).is_none());
+        assert!(read_watch_chunk(&log, 500, 100, 180).is_none());
+
+        // Newline-free runaway output still advances `seen` so it reaches `log_cap`.
+        let runaway = d.path().join("runaway.txt");
+        std::fs::write(&runaway, vec![b'x'; 500]).unwrap();
+        let (c, next) = read_watch_chunk(&runaway, 0, 100, 200).unwrap();
+        assert!(c.is_empty());
+        assert_eq!(next, 100);
+        let (c, next) = read_watch_chunk(&runaway, next, 100, 200).unwrap();
+        assert!(c.is_empty());
+        assert_eq!(next, 200);
+        assert!(read_watch_chunk(&runaway, next, 100, 200).is_none());
+    }
+
+    #[test]
+    fn pretex_wrapper_bypasses_tex_active_main_filenames() {
+        // BUG-027: `write_pretex_wrapper` must never interpolate TeX-active chars into `\input{...}`.
+        for name in [
+            "draft} \\typeout{INJECTED} %.tex",
+            "report%1.tex",
+            "a#1.tex",
+            "a~b.tex",
+            "a{b}.tex",
+        ] {
+            let mut p = project();
+            std::fs::create_dir_all(p.outdir_abs()).unwrap();
+            p.main = PathBuf::from(name);
+            p.config.draft = true;
+            assert!(
+                write_pretex_wrapper(&p).is_none(),
+                "expected no pretex wrapper for {name:?}"
+            );
+        }
+
+        // Normal filename still gets a wrapper when draft is on.
+        let mut ok = project();
+        std::fs::create_dir_all(ok.outdir_abs()).unwrap();
+        ok.config.draft = true;
+        assert!(write_pretex_wrapper(&ok).is_some());
     }
 }

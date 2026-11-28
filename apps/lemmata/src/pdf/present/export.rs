@@ -13,6 +13,67 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
 
+/// Target raster scale for exported slides (~160-220 DPI on normal Beamer slides).
+const EXPORT_BASE_SCALE: f32 = 2.2;
+/// Maximum raster width or height in pixels for an exported page.
+const EXPORT_MAX_SIDE: u32 = 2400;
+
+/// Runs a `hayro` operation inside `catch_unwind` so a malformed PDF never crashes the app.
+fn catch_hayro<T>(f: impl FnOnce() -> T, err_msg: impl FnOnce() -> String) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| err_msg())
+}
+
+/// Computes `(x_scale, y_scale)` for rendering a `pw` × `ph` PDF page to pixels:
+/// - up to `EXPORT_BASE_SCALE` (2.2x) on normal slides,
+/// - capped below `1.0` on giant poster/banner pages so neither side exceeds `EXPORT_MAX_SIDE`
+///   (2400 px), avoiding OOM and `u16` pixmap overflow,
+/// - ensures each scaled dimension is `>= 1` px while rejecting zero, negative, NaN, infinite,
+///   or sub-millipoint degenerate dimensions.
+fn export_render_scales(pw: f32, ph: f32) -> Option<(f32, f32)> {
+    if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+        return None;
+    }
+    let max_px = EXPORT_MAX_SIDE as f32;
+    let max_dim = pw.max(ph);
+    let mut scale = EXPORT_BASE_SCALE.min(max_px / max_dim);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    // Guard against IEEE-754 rounding pushing `(dim * scale).ceil()` to `EXPORT_MAX_SIDE + 1`.
+    while (pw * scale).ceil() > max_px || (ph * scale).ceil() > max_px {
+        let next = scale.next_down();
+        if !next.is_finite() || next <= 0.0 {
+            return None;
+        }
+        scale = next;
+    }
+
+    let ensure_min_one_px = |dim: f32, base: f32| -> Option<f32> {
+        let mut s = base;
+        if dim * s < 1.0 {
+            s = 1.0 / dim;
+            if !s.is_finite() || s <= 0.0 || s > 1000.0 {
+                return None;
+            }
+            while dim * s < 1.0 {
+                s = s.next_up();
+                if !s.is_finite() || s > 1000.0 {
+                    return None;
+                }
+            }
+        }
+        let px = ((dim * s).floor() as u32).max(1);
+        if px > EXPORT_MAX_SIDE || px > u16::MAX as u32 {
+            return None;
+        }
+        Some(s)
+    };
+
+    let x_scale = ensure_min_one_px(pw, scale)?;
+    let y_scale = ensure_min_one_px(ph, scale)?;
+    Some((x_scale, y_scale))
+}
+
 /// Exports an annotated PDF from the original PDF bytes, drawn ink strokes, and optional speaker
 /// notes.
 ///
@@ -29,9 +90,15 @@ pub fn export_annotated_pdf(
     include_notes: bool,
     swap_notes_half: bool,
 ) -> Result<Vec<u8>, String> {
-    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
-        .map_err(|_| "Could not read the source PDF for export.".to_owned())?;
-    let pages = pdf.pages();
+    let pdf = catch_hayro(
+        || Pdf::new(Arc::new(pdf_bytes.to_vec())),
+        || "Could not read the source PDF for export.".to_owned(),
+    )?
+    .map_err(|_| "Could not read the source PDF for export.".to_owned())?;
+    let pages = catch_hayro(
+        || pdf.pages(),
+        || "Could not read the source PDF pages for export.".to_owned(),
+    )?;
     if pages.is_empty() {
         return Err("The PDF has no pages to export.".to_owned());
     }
@@ -56,7 +123,8 @@ pub fn export_annotated_pdf(
     let pages_root_id = writer.reserve_id();
 
     let (default_sw, default_sh) = {
-        let (pw, ph) = pages[0].render_dimensions();
+        let (pw, ph) =
+            catch_hayro(|| pages[0].render_dimensions(), String::new).unwrap_or((455.0, 256.0));
         let (sr, _) = regions_swapped(pw, ph, swap_notes_half);
         let (sw, sh, _) = region_size(pw, ph, sr);
         if sw.is_finite() && sh.is_finite() && sw > 1.0 && sh > 1.0 {
@@ -102,32 +170,50 @@ pub fn export_annotated_pdf(
     for (idx, page) in pages.iter().enumerate() {
         let slide_num = idx + 1;
         display_num += 1;
-        let (pw, ph) = page.render_dimensions();
-        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+        let (pw, ph) = catch_hayro(
+            || page.render_dimensions(),
+            || format!("Slide {slide_num} has unreadable PDF dimensions."),
+        )?;
+        let Some((x_scale, y_scale)) = export_render_scales(pw, ph) else {
             return Err(format!("Slide {slide_num} has invalid PDF dimensions."));
-        }
+        };
         let (slide_region, notes_region) = regions_swapped(pw, ph, swap_notes_half);
         let (sw, sh, sx) = region_size(pw, ph, slide_region);
+        if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
+            return Err(format!("Slide {slide_num} has invalid PDF dimensions."));
+        }
 
-        // Render at ~2.2x PDF points (crisp ~160-220 DPI), clamped to keep export fast & compact.
-        let max_dim = pw.max(ph).max(1.0);
-        let scale = (2.2f32).min(2400.0 / max_dim).max(1.0);
+        // Render at ~2.2x PDF points (crisp ~160-220 DPI), scaling below 1.0 on giant poster
+        // pages so pixel dimensions stay within EXPORT_MAX_SIDE × EXPORT_MAX_SIDE.
         let pix_settings = PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
+            x_scale,
+            y_scale,
             bg_color: WHITE,
         };
         let interp = InterpreterSettings::default();
-        let pixmap = render(
-            page,
-            &cache,
-            &interp,
-            &RenderSettings::default(),
-            &pix_settings,
-        );
+        let pixmap = catch_hayro(
+            || {
+                render(
+                    page,
+                    &cache,
+                    &interp,
+                    &RenderSettings::default(),
+                    &pix_settings,
+                )
+            },
+            || format!("Could not render slide {slide_num} for export."),
+        )?;
         let full_w = pixmap.width() as usize;
         let full_h = pixmap.height() as usize;
         let rgba = pixmap.data_as_u8_slice();
+        if full_w == 0
+            || full_h == 0
+            || rgba.len() < full_w.saturating_mul(full_h).saturating_mul(4)
+        {
+            return Err(format!(
+                "Slide {slide_num} rendered with invalid pixel dimensions."
+            ));
+        }
 
         // Crop slide region and JPEG-encode it.
         let (slide_jpeg, slide_px_w, slide_px_h) =
@@ -449,6 +535,9 @@ fn crop_to_jpeg(
     x_frac: f32,
     w_frac: f32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    if full_w == 0 || full_h == 0 || rgba.len() < full_w.saturating_mul(full_h).saturating_mul(4) {
+        return Err("Rendered slide image has invalid dimensions.".to_owned());
+    }
     let x0 = ((x_frac * full_w as f32).round() as usize).min(full_w.saturating_sub(1));
     let crop_w = ((w_frac * full_w as f32).round() as usize)
         .max(1)
@@ -747,5 +836,175 @@ mod tests {
             "truncated handout notes should end with an ellipsis"
         );
         assert!(Pdf::new(Arc::new(out)).is_ok());
+    }
+
+    fn single_page_pdf(width: f32, height: f32) -> Vec<u8> {
+        let mut w = PdfWriter::new();
+        let pages_id = w.reserve_id();
+        let content_id =
+            w.add_stream(format!("q 0.9 0.9 0.9 rg 0 0 {width} {height} re f Q").as_bytes());
+        let page_id = w.add_object(
+            format!(
+                "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {width} {height}] /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        w.set_reserved(
+            pages_id,
+            format!("<< /Type /Pages /Count 1 /Kids [{page_id} 0 R] >>").into_bytes(),
+        );
+        let cat = w.add_object(format!("<< /Type /Catalog /Pages {pages_id} 0 R >>").into_bytes());
+        w.finish(cat)
+    }
+
+    fn extract_jpeg_dimensions(pdf_bytes: &[u8]) -> Option<(u32, u32)> {
+        let text = String::from_utf8_lossy(pdf_bytes);
+        let marker = "/Subtype /Image /Width ";
+        let start = text.find(marker)? + marker.len();
+        let rest = &text[start..];
+        let w_end = rest.find(' ')?;
+        let w: u32 = rest[..w_end].parse().ok()?;
+        let h_prefix = " /Height ";
+        let rest = rest[w_end..].strip_prefix(h_prefix)?;
+        let h_end = rest.find(' ')?;
+        let h: u32 = rest[..h_end].parse().ok()?;
+        Some((w, h))
+    }
+
+    #[test]
+    fn export_scales_down_oversized_poster_pages_and_guards_dimensions() {
+        // Normal slide stays at 2.2x.
+        let (sx, sy) = export_render_scales(362.83, 272.13).expect("normal slide scales");
+        assert!((sx - 2.2).abs() < 1e-5 && (sy - 2.2).abs() < 1e-5);
+
+        // Oversized poster pages scale strictly below 1.0 and stay <= 2400 px on both axes.
+        for (pw, ph) in [(5000.0, 5000.0), (7000.0, 7000.0), (100_000.0, 100_000.0)] {
+            let (sx, sy) = export_render_scales(pw, ph).expect("poster page scales");
+            assert!(sx < 1.0 && sy < 1.0, "expected scale < 1.0 for {pw}x{ph}");
+            assert!(
+                (pw * sx).ceil() <= EXPORT_MAX_SIDE as f32
+                    && (ph * sy).ceil() <= EXPORT_MAX_SIDE as f32,
+                "scaled dimensions for {pw}x{ph} exceeded {EXPORT_MAX_SIDE}: {}x{}",
+                pw * sx,
+                ph * sy
+            );
+            assert!(pw * sx >= 1.0 && ph * sy >= 1.0);
+        }
+
+        // Extreme aspect-ratio banner and sub-point page stay >= 1 px on both axes and <= 2400 px.
+        for (pw, ph) in [(5000.0, 1.0), (0.5, 0.5)] {
+            let (sx, sy) = export_render_scales(pw, ph).expect("extreme page scales");
+            assert!(pw * sx >= 1.0 && ph * sy >= 1.0);
+            assert!((pw * sx).ceil() <= EXPORT_MAX_SIDE as f32);
+            assert!((ph * sy).ceil() <= EXPORT_MAX_SIDE as f32);
+        }
+
+        // Zero, negative, NaN, infinite, and sub-millipoint dimensions are rejected cleanly.
+        for (pw, ph) in [
+            (0.0, 100.0),
+            (100.0, 0.0),
+            (-10.0, 100.0),
+            (f32::NAN, 100.0),
+            (100.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 100.0),
+            (1e-30, 1e-30),
+        ] {
+            assert!(
+                export_render_scales(pw, ph).is_none(),
+                "expected None for invalid dimensions ({pw}, {ph})"
+            );
+        }
+
+        // End-to-end export of a 5000pt x 5000pt poster PDF succeeds, scales below 1.0,
+        // caps embedded JPEG dimensions to <= 2400px, and reloads cleanly in hayro.
+        let poster_pdf = single_page_pdf(5000.0, 5000.0);
+        let exported = export_annotated_pdf(
+            &poster_pdf,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            false,
+            false,
+        )
+        .expect("5000x5000 poster PDF must export cleanly without OOM or panic");
+        let (img_w, img_h) =
+            extract_jpeg_dimensions(&exported).expect("exported PDF must contain slide XObject");
+        assert!(
+            (1..=EXPORT_MAX_SIDE).contains(&img_w) && (1..=EXPORT_MAX_SIDE).contains(&img_h),
+            "poster export image dimensions {img_w}x{img_h} must be within 1..={EXPORT_MAX_SIDE}"
+        );
+        assert!(Pdf::new(Arc::new(exported)).is_ok());
+
+        // Extreme banner (5000pt x 1pt) exports with both JPEG dimensions >= 1 and <= 2400.
+        let banner_pdf = single_page_pdf(5000.0, 1.0);
+        let exported_banner = export_annotated_pdf(
+            &banner_pdf,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            false,
+            false,
+        )
+        .expect("5000x1 banner PDF must export cleanly");
+        let (bw, bh) =
+            extract_jpeg_dimensions(&exported_banner).expect("banner export must have XObject");
+        assert!((1..=EXPORT_MAX_SIDE).contains(&bw) && (1..=EXPORT_MAX_SIDE).contains(&bh));
+    }
+
+    #[test]
+    fn export_catches_panics_and_rejects_corrupt_or_zero_size_pdfs() {
+        let caught: Result<(), String> = catch_hayro(
+            || panic!("simulated hayro panic"),
+            || "caught hayro panic".to_owned(),
+        );
+        assert_eq!(caught.unwrap_err(), "caught hayro panic");
+
+        // Corrupt bytes return a clean Err without panicking.
+        let corrupt = export_annotated_pdf(
+            b"%PDF-1.4\nnot a valid pdf body",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            false,
+            false,
+        );
+        assert!(corrupt.is_err());
+
+        // Zero-dimension MediaBox never panics (hayro either rejects it or falls back to a
+        // default page box, which must export within valid pixel bounds).
+        let zero_pdf = single_page_pdf(0.0, 0.0);
+        if let Ok(out) = export_annotated_pdf(
+            &zero_pdf,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            false,
+            false,
+        ) {
+            let (zw, zh) = extract_jpeg_dimensions(&out).expect("valid JPEG XObject");
+            assert!((1..=EXPORT_MAX_SIDE).contains(&zw) && (1..=EXPORT_MAX_SIDE).contains(&zh));
+            assert!(Pdf::new(Arc::new(out)).is_ok());
+        }
+
+        // Empty-page PDF returns a clean Err.
+        let mut w = PdfWriter::new();
+        let pages_id = w.add_object(b"<< /Type /Pages /Count 0 /Kids [] >>".to_vec());
+        let cat = w.add_object(format!("<< /Type /Catalog /Pages {pages_id} 0 R >>").into_bytes());
+        let empty_pdf = w.finish(cat);
+        assert!(
+            export_annotated_pdf(
+                &empty_pdf,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                false,
+                false,
+            )
+            .is_err()
+        );
+
+        // Zero-sized or truncated raster buffers return Err in crop_to_jpeg without panicking.
+        assert!(crop_to_jpeg(&[], 0, 0, 0.0, 1.0).is_err());
+        assert!(crop_to_jpeg(&[0u8; 4], 2, 2, 0.0, 1.0).is_err());
     }
 }

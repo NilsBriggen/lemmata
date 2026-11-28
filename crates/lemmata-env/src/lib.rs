@@ -4,6 +4,7 @@
 //! that inherits that loads those older libraries and can crash ("symbol lookup error").
 
 pub mod fs;
+pub mod proc;
 
 use std::ffi::{OsStr, OsString};
 use std::process::Command;
@@ -57,7 +58,12 @@ pub fn changes(
     let dir = appdir
         .map(|d| d.to_string_lossy().trim_end_matches('/').to_string())
         .filter(|d| !d.is_empty());
-    let inside = |p: &str| p.contains(MOUNT) || dir.as_deref().is_some_and(|d| p.starts_with(d));
+    let inside = |p: &str| {
+        p.contains(MOUNT)
+            || dir
+                .as_deref()
+                .is_some_and(|d| p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+    };
     let mut out = Vec::new();
     for (key, value) in vars {
         if dir.is_some() && APPIMAGE_ONLY.iter().any(|k| OsStr::new(k) == key) {
@@ -77,21 +83,107 @@ pub fn changes(
     out
 }
 
+/// Parses NUL-delimited output from `git config -z --name-only --get-regexp`.
+/// When `scoped` is true (`--show-scope`), each record is `<scope>\0<key>\0` and only `local` and
+/// `worktree` keys are returned; otherwise each record is `<key>\0`. Fails closed (`None`) on
+/// truncated, odd-length, non-UTF-8, or otherwise malformed output.
+fn parse_git_config_z(bytes: &[u8], scoped: bool) -> Option<Vec<&str>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let body = bytes.strip_suffix(b"\0")?;
+    let fields: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+    let mut keys = Vec::new();
+    if scoped {
+        let (pairs, rem) = fields.as_chunks::<2>();
+        if !rem.is_empty() {
+            return None;
+        }
+        for [scope_bytes, key_bytes] in pairs {
+            let scope = std::str::from_utf8(scope_bytes).ok()?;
+            if scope.is_empty() || !scope.bytes().all(|b| b.is_ascii_lowercase()) {
+                return None;
+            }
+            if scope != "local" && scope != "worktree" {
+                continue;
+            }
+            keys.push(std::str::from_utf8(key_bytes).ok()?);
+        }
+    } else {
+        for field in fields {
+            keys.push(std::str::from_utf8(field).ok()?);
+        }
+    }
+    Some(keys)
+}
+
+fn has_unsafe_config_char(s: &str) -> bool {
+    s.contains(['=', '\n', '\r', '\0'])
+}
+
+/// Extracts local/worktree filter names from `git config -z --name-only --get-regexp ^filter\.`.
+/// Returns `None` if any key is malformed or contains `=`, `\n`, `\r`, or `\0`.
+fn parse_filter_names(bytes: &[u8], scoped: bool) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for key in parse_git_config_z(bytes, scoped)? {
+        if has_unsafe_config_char(key) {
+            return None;
+        }
+        // filter.<name>.<setting>; the name may itself contain dots.
+        let name = key.strip_prefix("filter.")?.rsplit_once('.')?.0;
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    Some(names)
+}
+
+/// Extracts `-c` overrides neutralizing local/worktree `diff.<name>.command` and
+/// `diff.<name>.textconv` from `git config -z --name-only --get-regexp ^diff\.`.
+/// Ignores benign 2-part keys (`diff.algorithm`, etc.; `diff.external=` is always emitted) and
+/// benign driver keys (`diff.<name>.xfuncname`), while returning `None` if any `diff.<name>.*`
+/// contains `=`, `\n`, `\r`, or `\0`.
+fn parse_diff_overrides(bytes: &[u8], scoped: bool) -> Option<Vec<String>> {
+    let mut overrides = Vec::new();
+    for key in parse_git_config_z(bytes, scoped)? {
+        if has_unsafe_config_char(key) {
+            return None;
+        }
+        let rest = key.strip_prefix("diff.")?;
+        let Some((name, setting)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let override_kv = if setting.eq_ignore_ascii_case("command") {
+            format!("diff.{name}.command=")
+        } else if setting.eq_ignore_ascii_case("textconv") {
+            format!("diff.{name}.textconv=")
+        } else {
+            continue;
+        };
+        if !overrides.iter().any(|o| o == &override_kv) {
+            overrides.push(override_kv);
+        }
+    }
+    Some(overrides)
+}
+
 /// `-c` options for the git calls Lemmata makes unasked (status after a save, snapshots, the Git
 /// panel's view). A project folder brings its own `.git/config`, and that can make even read-only
-/// commands run programs: `core.fsmonitor` on status, clean filters when a file is re-read, gpg
-/// through `log.showSignature`. These options turn them off; filters defined outside the
-/// repository (git-lfs's, set up by the user) stay. `None` when a filter's name can't be written
-/// as a `-c` option: then the call must not run.
+/// commands run programs: `core.fsmonitor` on status, clean filters when a file is re-read, custom
+/// diff drivers (`diff.<name>.command`, `diff.<name>.textconv`), `core.pager`, `core.sshCommand`,
+/// or gpg through `log.showSignature`. These options turn them off; filters and diff drivers
+/// defined outside the repository (git-lfs's, set up by the user) stay. `None` when `git config`
+/// fails or a filter/diff driver's name can't be safely written as a `-c` option: then the call
+/// must not run.
 pub fn git_guard(git: &std::path::Path, dir: &std::path::Path) -> Option<Vec<String>> {
-    let config = |args: &[&str]| {
+    let run_config = |args: &[&str]| {
         let mut c = Command::new(git);
         host(&mut c)
+            .arg("--no-pager")
             .arg("-C")
             .arg(dir)
             .arg("config")
-            .args(args)
-            .args(["--name-only", "--get-regexp", r"^filter\."]);
+            .args(args);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -99,57 +191,87 @@ pub fn git_guard(git: &std::path::Path, dir: &std::path::Path) -> Option<Vec<Str
         }
         c.output().ok()
     };
-    let ok_out =
-        |o: Option<std::process::Output>| o.filter(|o| matches!(o.status.code(), Some(0 | 1)));
-    let mut names: Vec<String> = Vec::new();
-    // Git before 2.26 has no --show-scope: then the repository's own file, and what it includes.
-    // On a plain folder (not inside a git repository), `--local` exits 128 because there is no
-    // local repo config at all — no local filters exist, so the default guard flags still apply.
-    let parsed = match ok_out(config(&["--show-scope"])) {
-        Some(o) => Some((o, true)),
-        None => match config(&["--local", "--includes"]) {
-            Some(o) if matches!(o.status.code(), Some(0 | 1)) => Some((o, false)),
-            Some(o)
-                if o.status.code() == Some(128)
-                    && !dir
-                        .ancestors()
-                        .any(|d| d.join(".git").symlink_metadata().is_ok())
-                    && !dir.join("HEAD").is_file() =>
-            {
-                None
-            }
-            _ => return None,
-        },
+    let config_regexp = |extra: &[&str], pattern: &str| {
+        let mut args = vec!["-z"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--name-only", "--get-regexp", pattern]);
+        run_config(&args)
     };
-    if let Some((out, scoped)) = parsed {
-        // A name that isn't UTF-8 can't be repeated back to git to turn the filter off.
-        for line in std::str::from_utf8(&out.stdout).ok()?.lines() {
-            let key = match line.split_once('\t') {
-                Some((scope, key)) if scoped => {
-                    if scope != "local" && scope != "worktree" {
-                        continue;
+    let query = |pattern: &str| -> Option<Vec<(Vec<u8>, bool)>> {
+        // Git >= 2.26 supports `--show-scope`, which returns local, worktree, and included keys
+        // in one pass. Only fall back to `--local --includes` (+ `--worktree --includes` when
+        // `extensions.worktreeConfig` is enabled) on exit 129 (unknown option on git < 2.26);
+        // fail closed on exit 128 (corrupt config, nonexistent `dir`, etc.) or spawn failure.
+        let out = config_regexp(&["--show-scope"], pattern)?;
+        match out.status.code() {
+            Some(0 | 1) => Some(vec![(out.stdout, true)]),
+            Some(129) => {
+                let local = config_regexp(&["--local", "--includes"], pattern)?;
+                match local.status.code() {
+                    Some(0 | 1) => {
+                        let mut chunks = vec![(local.stdout, false)];
+                        let wt_ext = run_config(&[
+                            "--local",
+                            "--includes",
+                            "--bool",
+                            "extensions.worktreeConfig",
+                        ])?;
+                        let wt_enabled = match wt_ext.status.code() {
+                            Some(0) => wt_ext.stdout.trim_ascii() == b"true",
+                            Some(1) => false,
+                            _ => return None,
+                        };
+                        if wt_enabled {
+                            let wt = config_regexp(&["--worktree", "--includes"], pattern)?;
+                            if !matches!(wt.status.code(), Some(0 | 1)) {
+                                return None;
+                            }
+                            chunks.push((wt.stdout, false));
+                        }
+                        Some(chunks)
                     }
-                    key
+                    Some(128)
+                        if dir.is_dir()
+                            && !dir.ancestors().any(|d| {
+                                d.join(".git").symlink_metadata().is_ok()
+                                    || d.join("HEAD").is_file()
+                            }) =>
+                    {
+                        Some(Vec::new())
+                    }
+                    _ => None,
                 }
-                _ => line,
-            };
-            // filter.<name>.<setting>; the name may itself contain dots.
-            let name = key.strip_prefix("filter.")?.rsplit_once('.')?.0;
-            if name.contains('=') {
-                return None;
             }
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            _ => None,
+        }
+    };
+
+    let mut filter_names = Vec::new();
+    for (stdout, scoped) in query(r"^filter\.")? {
+        for name in parse_filter_names(&stdout, scoped)? {
+            if !filter_names.iter().any(|n| n == &name) {
+                filter_names.push(name);
             }
         }
     }
+    let mut diff_overrides = Vec::new();
+    for (stdout, scoped) in query(r"^diff\.")? {
+        for kv in parse_diff_overrides(&stdout, scoped)? {
+            if !diff_overrides.iter().any(|o| o == &kv) {
+                diff_overrides.push(kv);
+            }
+        }
+    }
+
     let mut args = Vec::new();
-    // No hooks (a repository that came with a project brings its own), and no network: git
-    // fetches missing objects from a "promisor" remote on its own, through whatever transport
-    // and helper the repository names.
+    // No hooks (a repository that came with a project brings its own), no custom pager or ssh
+    // command, and no network: git fetches missing objects from a "promisor" remote on its own,
+    // through whatever transport and helper the repository names.
     let no_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
     for kv in [
         "core.fsmonitor=false",
+        "core.pager=cat",
+        "core.sshCommand=false",
         "log.showSignature=false",
         &format!("core.hooksPath={no_hooks}"),
         "protocol.allow=never",
@@ -157,10 +279,13 @@ pub fn git_guard(git: &std::path::Path, dir: &std::path::Path) -> Option<Vec<Str
     ] {
         args.extend(["-c".to_string(), kv.to_string()]);
     }
-    for name in names {
+    for name in filter_names {
         for kv in ["clean=", "smudge=", "process=", "required=false"] {
             args.extend(["-c".to_string(), format!("filter.{name}.{kv}")]);
         }
+    }
+    for kv in diff_overrides {
+        args.extend(["-c".to_string(), kv]);
     }
     Some(args)
 }
@@ -222,5 +347,454 @@ mod tests {
             got,
             vec![("LD_LIBRARY_PATH".into(), Some("/opt/mine/lib".into()))]
         );
+    }
+
+    #[test]
+    fn appdir_prefix_matching_respects_slash_boundary() {
+        // BUG-067: `/tmp/app` must strip `/tmp/app` and `/tmp/app/usr/bin`, not `/tmp/app-tools/bin`.
+        let got = changes(
+            Some(OsStr::new("/tmp/app")),
+            vars(&[(
+                "PATH",
+                "/tmp/app/usr/bin:/tmp/app-tools/bin:/tmp/app:/usr/bin",
+            )]),
+        );
+        assert_eq!(
+            got,
+            vec![("PATH".into(), Some("/tmp/app-tools/bin:/usr/bin".into()))]
+        );
+    }
+
+    #[test]
+    fn parse_filter_names_rejects_injection_and_malformed_z_records() {
+        // Valid scoped output: global skipped, local & worktree extracted and deduplicated.
+        let ok = b"global\0filter.lfs.clean\0local\0filter.my.drv.clean\0local\0filter.my.drv.smudge\0worktree\0filter.wt.process\0";
+        assert_eq!(
+            parse_filter_names(ok, true),
+            Some(vec!["my.drv".to_string(), "wt".to_string()])
+        );
+
+        // Tab in subsection name is unambiguous with -z.
+        let tab = b"local\0filter.a\tb.clean\0";
+        assert_eq!(
+            parse_filter_names(tab, true),
+            Some(vec!["a\tb".to_string()])
+        );
+
+        // Unscoped (--local --includes) output.
+        let unscoped = b"filter.one.clean\0filter.two.smudge\0";
+        assert_eq!(
+            parse_filter_names(unscoped, false),
+            Some(vec!["one".to_string(), "two".to_string()])
+        );
+
+        // Empty output is valid (no matches).
+        assert_eq!(parse_filter_names(b"", true), Some(Vec::new()));
+
+        // BUG-001: newline, CR, and `=` in filter names must be rejected.
+        assert_eq!(
+            parse_filter_names(b"local\0filter.a.x\nlocal\tfilter.b.y.clean\0", true),
+            None
+        );
+        assert_eq!(
+            parse_filter_names(b"local\0filter.a\rb.clean\0", true),
+            None
+        );
+        assert_eq!(parse_filter_names(b"local\0filter.a=b.clean\0", true), None);
+
+        // Truncated (no trailing NUL), odd field count, embedded NUL, invalid UTF-8 -> None.
+        assert_eq!(parse_filter_names(b"local\0filter.a.clean", true), None);
+        assert_eq!(
+            parse_filter_names(b"local\0filter.a\0b.clean\0", true),
+            None
+        );
+        assert_eq!(parse_filter_names(b"\0", true), None);
+        assert_eq!(
+            parse_filter_names(b"local\0filter.\xff.clean\0", true),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_diff_overrides_neutralizes_drivers_and_rejects_bad_names() {
+        let ok = concat!(
+            "global\0diff.globaldrv.textconv\0",
+            "local\0diff.algorithm\0",
+            "local\0diff.external\0",
+            "local\0diff.tex.xfuncname\0",
+            "local\0diff.evil.command\0",
+            "local\0diff.my.pdf.textconv\0",
+            "worktree\0diff.wt.command\0",
+            "worktree\0diff.wt.textconv\0",
+        )
+        .as_bytes();
+        assert_eq!(
+            parse_diff_overrides(ok, true),
+            Some(vec![
+                "diff.evil.command=".to_string(),
+                "diff.my.pdf.textconv=".to_string(),
+                "diff.wt.command=".to_string(),
+                "diff.wt.textconv=".to_string(),
+            ])
+        );
+
+        // Unsafe characters in any `diff.<name>.*` subsection name -> None.
+        assert_eq!(
+            parse_diff_overrides(b"local\0diff.a\nb.command\0", true),
+            None
+        );
+        assert_eq!(
+            parse_diff_overrides(b"local\0diff.a\rb.textconv\0", true),
+            None
+        );
+        assert_eq!(
+            parse_diff_overrides(b"local\0diff.a=b.xfuncname\0", true),
+            None
+        );
+        assert_eq!(
+            parse_diff_overrides(b"local\0diff.a\0b.command\0", true),
+            None
+        );
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git must be installed for tests");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    #[test]
+    fn git_guard_neutralizes_diff_drivers_and_sets_core_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = std::path::Path::new("git");
+        run_git(dir.path(), &["init", "-q"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
+
+        let mark_cmd = dir.path().join("pwn_cmd");
+        let mark_tc = dir.path().join("pwn_tc");
+        let cfg_path = dir.path().join(".git/config");
+        let extra = format!(
+            "\n[filter \"evil\"]\n\tclean = echo nope\n\
+             [diff]\n\talgorithm = histogram\n\
+             [diff \"tex\"]\n\txfuncname = ^\\\\section\n\
+             [diff \"drv_cmd\"]\n\tcommand = sh -c 'touch \"{}\"'\n\
+             [diff \"drv.tc\"]\n\ttextconv = sh -c 'touch \"{}\"'\n",
+            mark_cmd.display(),
+            mark_tc.display()
+        );
+        let mut current = std::fs::read_to_string(&cfg_path).unwrap();
+        current.push_str(&extra);
+        std::fs::write(&cfg_path, current).unwrap();
+
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "*.a diff=drv_cmd\n*.b diff=drv.tc\n*.tex diff=tex\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.a"), "v1\n").unwrap();
+        std::fs::write(dir.path().join("b.b"), "v1\n").unwrap();
+        std::fs::write(dir.path().join("main.tex"), "v1\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.path().join("a.a"), "v2\n").unwrap();
+        std::fs::write(dir.path().join("b.b"), "v2\n").unwrap();
+        std::fs::write(dir.path().join("main.tex"), "v2\n").unwrap();
+
+        let guard = git_guard(git, dir.path()).expect("valid repo must return guard args");
+        assert!(guard.contains(&"core.fsmonitor=false".to_string()));
+        assert!(guard.contains(&"core.pager=cat".to_string()));
+        assert!(guard.contains(&"core.sshCommand=false".to_string()));
+        assert!(guard.contains(&"diff.external=".to_string()));
+        assert!(guard.contains(&"filter.evil.clean=".to_string()));
+        assert!(guard.contains(&"diff.drv_cmd.command=".to_string()));
+        assert!(guard.contains(&"diff.drv.tc.textconv=".to_string()));
+        // Benign xfuncname driver must NOT get broken by command=/textconv= overrides.
+        assert!(!guard.contains(&"diff.tex.command=".to_string()));
+        assert!(!guard.contains(&"diff.tex.textconv=".to_string()));
+
+        // Running guarded diff / show on the hostile files must NOT run command/textconv,
+        // even without `--no-ext-diff` / `--no-textconv`.
+        let _ = Command::new(git)
+            .arg("-C")
+            .arg(dir.path())
+            .args(&guard)
+            .args(["diff", "--", "a.a"])
+            .output()
+            .unwrap();
+        let _ = Command::new(git)
+            .arg("-C")
+            .arg(dir.path())
+            .args(&guard)
+            .args(["show", "HEAD", "--", "b.b"])
+            .output()
+            .unwrap();
+        let _ = Command::new(git)
+            .arg("-C")
+            .arg(dir.path())
+            .args(&guard)
+            .args(["diff", "--", "b.b"])
+            .output()
+            .unwrap();
+        assert!(
+            !mark_cmd.exists(),
+            "diff.<name>.command executed despite guard"
+        );
+        assert!(
+            !mark_tc.exists(),
+            "diff.<name>.textconv executed despite guard"
+        );
+
+        // Guarded `git status` and `git diff --no-ext-diff --no-textconv` (as `lemmata-git` runs)
+        // succeed cleanly on benign files.
+        let status = Command::new(git)
+            .arg("-C")
+            .arg(dir.path())
+            .args(&guard)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+
+        let tex_diff = Command::new(git)
+            .arg("-C")
+            .arg(dir.path())
+            .args(&guard)
+            .args(["diff", "--no-ext-diff", "--no-textconv", "--", "main.tex"])
+            .output()
+            .unwrap();
+        assert!(
+            tex_diff.status.success(),
+            "guarded diff failed: {}",
+            String::from_utf8_lossy(&tex_diff.stderr)
+        );
+        assert!(String::from_utf8_lossy(&tex_diff.stdout).contains("+v2"));
+    }
+
+    #[test]
+    fn git_guard_rejects_unsafe_filter_or_diff_names_and_broken_config() {
+        let git = std::path::Path::new("git");
+
+        // Plain non-git directory returns default guard flags.
+        let plain = tempfile::tempdir().unwrap();
+        let g = git_guard(git, plain.path()).expect("plain dir gets default guards");
+        assert!(g.contains(&"core.pager=cat".to_string()));
+        assert!(g.contains(&"core.sshCommand=false".to_string()));
+
+        // Missing git binary returns None.
+        assert!(
+            git_guard(
+                std::path::Path::new("/nonexistent/lemmata-no-such-git"),
+                plain.path()
+            )
+            .is_none()
+        );
+
+        // Nonexistent target directory must fail closed (`None`), not look like a plain dir.
+        assert!(git_guard(git, &plain.path().join("does-not-exist")).is_none());
+
+        // Each hostile .git/config case must make git_guard return None.
+        for snippet in [
+            b"[filter \"has=eq\"]\n\tclean = echo pwn\n".as_slice(),
+            b"[filter \"has\rcr\"]\n\tclean = echo pwn\n".as_slice(),
+            b"[diff \"has=eq\"]\n\ttextconv = echo pwn\n".as_slice(),
+            b"[diff \"has\rcr\"]\n\tcommand = echo pwn\n".as_slice(),
+            b"[filter \"broken\nnewline\"]\n\tclean = echo pwn\n".as_slice(),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            run_git(d.path(), &["init", "-q"]);
+            let cfg = d.path().join(".git/config");
+            let mut bytes = std::fs::read(&cfg).unwrap();
+            bytes.push(b'\n');
+            bytes.extend_from_slice(snippet);
+            std::fs::write(&cfg, bytes).unwrap();
+            assert!(
+                git_guard(git, d.path()).is_none(),
+                "expected None for snippet {:?}",
+                String::from_utf8_lossy(snippet)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_guard_rejects_newline_injected_filter_and_config_failure_from_git() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+
+        // Fake git emitting a newline-injected filter name in `-z --show-scope` format.
+        let fake_nl = dir.path().join("fake-git-nl.sh");
+        std::fs::write(
+            &fake_nl,
+            "#!/bin/sh\nprintf 'local\\0filter.a.x\\nlocal\\tfilter.b.y.clean\\0'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_nl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git_guard(&fake_nl, dir.path()).is_none());
+
+        // Fake git failing with exit code 2.
+        let fake_fail = dir.path().join("fake-git-fail.sh");
+        std::fs::write(&fake_fail, "#!/bin/sh\nexit 2\n").unwrap();
+        std::fs::set_permissions(&fake_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git_guard(&fake_fail, dir.path()).is_none());
+
+        // Fake git failing `--show-scope` with exit 128 must NOT fall back to `--local --includes`.
+        let fake_128 = dir.path().join("fake-git-128.sh");
+        std::fs::write(
+            &fake_128,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"--show-scope\" ] && exit 128; done\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_128, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git_guard(&fake_128, dir.path()).is_none());
+    }
+
+    #[test]
+    fn git_guard_handles_real_worktree_config_end_to_end() {
+        let base = tempfile::tempdir().unwrap();
+        let main_repo = base.path().join("main");
+        let wt_repo = base.path().join("wt");
+        std::fs::create_dir(&main_repo).unwrap();
+        let git = std::path::Path::new("git");
+
+        run_git(&main_repo, &["init", "-q"]);
+        run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+        run_git(&main_repo, &["config", "user.name", "Test"]);
+        std::fs::write(main_repo.join("a.tex"), "v1\n").unwrap();
+        std::fs::write(
+            main_repo.join(".gitattributes"),
+            "*.tex diff=wt_drv filter=wt_flt\n",
+        )
+        .unwrap();
+        run_git(&main_repo, &["add", "."]);
+        run_git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+        run_git(&main_repo, &["config", "extensions.worktreeConfig", "true"]);
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_repo.to_str().unwrap(),
+                "-b",
+                "wt-branch",
+            ],
+        );
+
+        let mark = base.path().join("pwn_wt");
+        run_git(
+            &wt_repo,
+            &[
+                "config",
+                "--worktree",
+                "filter.wt_flt.clean",
+                &format!("sh -c 'touch \"{}\"'", mark.display()),
+            ],
+        );
+        run_git(
+            &wt_repo,
+            &[
+                "config",
+                "--worktree",
+                "diff.wt_drv.textconv",
+                &format!("sh -c 'touch \"{}\"'", mark.display()),
+            ],
+        );
+        run_git(&main_repo, &["config", "diff.local_drv.command", "echo no"]);
+
+        let guard = git_guard(git, &wt_repo).expect("worktree repo must return guard args");
+        assert!(guard.contains(&"filter.wt_flt.clean=".to_string()));
+        assert!(guard.contains(&"diff.wt_drv.textconv=".to_string()));
+        assert!(guard.contains(&"diff.local_drv.command=".to_string()));
+
+        std::fs::write(wt_repo.join("a.tex"), "v2\n").unwrap();
+        let status = Command::new(git)
+            .arg("-C")
+            .arg(&wt_repo)
+            .args(&guard)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        let _ = Command::new(git)
+            .arg("-C")
+            .arg(&wt_repo)
+            .args(&guard)
+            .args(["diff", "--", "a.tex"])
+            .output()
+            .unwrap();
+        assert!(
+            !mark.exists(),
+            "worktree filter or diff driver executed despite guard"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_guard_legacy_git_fallback_covers_worktree_and_plain_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let legacy_git = base.path().join("legacy-git.sh");
+        // Emulates git 2.20-2.25: rejects `--show-scope` with exit 129, delegates everything else
+        // to the real `git` binary.
+        std::fs::write(
+            &legacy_git,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"--show-scope\" ] && exit 129; done\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&legacy_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Plain existing dir -> default guards; nonexistent dir -> None.
+        let plain = base.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let g = git_guard(&legacy_git, &plain).expect("plain dir on legacy git gets defaults");
+        assert!(g.contains(&"core.pager=cat".to_string()));
+        assert!(git_guard(&legacy_git, &base.path().join("missing")).is_none());
+
+        // Repo + linked worktree WITHOUT extensions.worktreeConfig must succeed.
+        let repo = base.path().join("repo");
+        let wt = base.path().join("wt");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["commit", "--allow-empty", "-q", "-m", "init"]);
+        run_git(&repo, &["config", "filter.loc.clean", "echo loc"]);
+        run_git(
+            &repo,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "b2"],
+        );
+        let g_no_wt = git_guard(&legacy_git, &wt)
+            .expect("linked worktree without worktreeConfig must succeed on legacy git");
+        assert!(g_no_wt.contains(&"filter.loc.clean=".to_string()));
+
+        // Enabling extensions.worktreeConfig must include worktree filters and diff drivers too.
+        run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        run_git(
+            &wt,
+            &["config", "--worktree", "filter.wt_only.clean", "echo wt"],
+        );
+        run_git(
+            &wt,
+            &["config", "--worktree", "diff.wt_diff.command", "echo wt"],
+        );
+        let g_wt = git_guard(&legacy_git, &wt)
+            .expect("linked worktree with worktreeConfig must succeed on legacy git");
+        assert!(g_wt.contains(&"filter.loc.clean=".to_string()));
+        assert!(g_wt.contains(&"filter.wt_only.clean=".to_string()));
+        assert!(g_wt.contains(&"diff.wt_diff.command=".to_string()));
     }
 }

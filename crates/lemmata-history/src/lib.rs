@@ -179,7 +179,77 @@ fn safe_config_text(text: &str) -> String {
     out
 }
 
-type RepoSettings = (Vec<String>, String);
+#[derive(Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    config: Option<(u64, std::time::SystemTime)>,
+    worktree: Option<(u64, std::time::SystemTime)>,
+    common: Option<(u64, std::time::SystemTime)>,
+}
+
+#[derive(Clone)]
+struct RepoSettings {
+    guard: Vec<String>,
+    prefix: String,
+    git_dir: PathBuf,
+    stamp: ConfigStamp,
+}
+
+const MAX_SETTINGS_CACHE: usize = 64;
+
+fn stamp_config_file(path: &Path) -> Option<Option<(u64, std::time::SystemTime)>> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+        Ok(m) => {
+            let bytes = lemmata_env::fs::read_limited(path, 1 << 20).ok()?;
+            if String::from_utf8_lossy(&bytes)
+                .to_ascii_lowercase()
+                .contains("[include")
+            {
+                return None;
+            }
+            Some(Some((m.len(), m.modified().ok()?)))
+        }
+    }
+}
+
+fn common_config_path(git_dir: &Path) -> Option<PathBuf> {
+    let commondir = git_dir.join("commondir");
+    if !commondir.is_file() {
+        return None;
+    }
+    let text = lemmata_env::fs::read_to_string(&commondir).ok()?;
+    let rel = text.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    Some(git_dir.join(rel).join("config"))
+}
+
+fn config_stamp(git_dir: &Path) -> Option<ConfigStamp> {
+    let config = stamp_config_file(&git_dir.join("config"))?;
+    let worktree = stamp_config_file(&git_dir.join("config.worktree"))?;
+    let common = match common_config_path(git_dir) {
+        Some(p) => stamp_config_file(&p)?,
+        None => None,
+    };
+    if config.is_none() && common.is_none() {
+        return None;
+    }
+    Some(ConfigStamp {
+        config,
+        worktree,
+        common,
+    })
+}
+
+pub(crate) fn valid_rev(id: &str) -> Result<&str> {
+    if (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(id)
+    } else {
+        Err(Error::Git(format!("{id} is not a valid snapshot id")))
+    }
+}
 
 pub fn working_status(root: &Path) -> Vec<FileStatus> {
     // Checked without spawning git, since this runs after every save.
@@ -197,11 +267,15 @@ pub fn working_status(root: &Path) -> Vec<FileStatus> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(root)
-        .cloned();
+        .cloned()
+        .filter(|hit| {
+            hit.git_dir.exists() && config_stamp(&hit.git_dir).as_ref() == Some(&hit.stamp)
+        });
     let (guard, prefix) = match cached {
-        Some(settings) => settings,
+        Some(settings) => (settings.guard, settings.prefix),
         None => {
             let Some(guard) = lemmata_env::git_guard(&git, root) else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
                 return Vec::new();
             };
             let run = |args: &[&str]| {
@@ -214,14 +288,33 @@ pub fn working_status(root: &Path) -> Vec<FileStatus> {
                 no_window(&mut c);
                 c.output().ok().filter(|o| o.status.success())
             };
-            let Some(prefix) = run(&["rev-parse", "--show-prefix"]) else {
+            let Some(rev) = run(&["rev-parse", "--show-prefix", "--absolute-git-dir"]) else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
                 return Vec::new();
             };
-            let prefix = String::from_utf8_lossy(&prefix.stdout).trim().to_string();
-            cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(root.to_path_buf(), (guard.clone(), prefix.clone()));
+            let stdout = String::from_utf8_lossy(&rev.stdout);
+            let mut lines = stdout.lines();
+            let prefix = lines.next().unwrap_or_default().trim().to_string();
+            let git_dir = PathBuf::from(lines.next().unwrap_or_default().trim());
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !git_dir.as_os_str().is_empty()
+                && let Some(stamp) = config_stamp(&git_dir)
+            {
+                if map.len() >= MAX_SETTINGS_CACHE && !map.contains_key(root) {
+                    map.clear();
+                }
+                map.insert(
+                    root.to_path_buf(),
+                    RepoSettings {
+                        guard: guard.clone(),
+                        prefix: prefix.clone(),
+                        git_dir,
+                        stamp,
+                    },
+                );
+            } else {
+                map.remove(root);
+            }
             (guard, prefix)
         }
     };
@@ -341,6 +434,8 @@ fn store_is_plain(root: &Path, store: &Path) -> bool {
     let links = [
         root.join(".lemmata"),
         store.to_path_buf(),
+        store.join("HEAD"),
+        store.join("hooks"),
         store.join("config"),
         store.join("info"),
         store.join("info/exclude"),
@@ -417,21 +512,52 @@ impl History {
     pub fn init(root: &Path) -> Result<History> {
         let git = find_git().ok_or(Error::NoGit)?;
         let store = root.join(STORE);
+        let id_path = store.join(ID_FILE);
+        if !store_is_plain(root, &store) {
+            return Err(Error::Foreign);
+        }
+        lemmata_env::fs::may_write(root, false, &store).map_err(|_| Error::Foreign)?;
+        lemmata_env::fs::may_write(root, false, &id_path).map_err(|_| Error::Foreign)?;
         std::fs::create_dir_all(&store)?;
+        if !store_is_plain(root, &store) {
+            return Err(Error::Foreign);
+        }
+        lemmata_env::fs::may_write(root, false, &store).map_err(|_| Error::Foreign)?;
+        let no_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut init = Command::new(&git);
-        init.arg("--git-dir").arg(&store).args(["init", "--quiet"]);
+        init.arg("--git-dir").arg(&store).args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={no_hooks}"),
+            "init",
+            "--quiet",
+        ]);
         no_window(&mut init);
         check(init.output()?)?;
         // The work tree is passed on every call, so a moved project keeps its history.
         let mut unset = Command::new(&git);
-        unset
-            .arg("--git-dir")
-            .arg(&store)
-            .args(["config", "--unset", "core.worktree"]);
+        unset.arg("--git-dir").arg(&store).args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={no_hooks}"),
+            "config",
+            "--unset",
+            "core.worktree",
+        ]);
         no_window(&mut unset);
         let _ = unset.output();
+        if !store_is_plain(root, &store)
+            || id_path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(Error::Foreign);
+        }
+        lemmata_env::fs::may_write(root, false, &id_path).map_err(|_| Error::Foreign)?;
         let id = new_id();
-        std::fs::write(store.join(ID_FILE), &id)?;
+        lemmata_env::fs::write_atomic(&id_path, id.as_bytes())?;
         register(&id);
         History::open(root, false)
     }
@@ -579,6 +705,7 @@ impl History {
 
     /// A file's bytes in a snapshot, or `None` if it didn't exist then.
     fn bytes_at(&self, id: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let id = valid_rev(id)?;
         // `./` is relative to the project folder, which is where `cmd` runs.
         let o = self
             .cmd()
@@ -651,6 +778,7 @@ impl History {
     /// Puts one file back as it was in a snapshot, after snapshotting the
     /// current state so the restore can be undone.
     pub fn restore_file(&self, id: &str, path: &str) -> Result<()> {
+        let id = valid_rev(id)?;
         self.snapshot("Before restoring a file")?;
         self.write_back(path, self.bytes_at(id, path)?)
     }
@@ -659,6 +787,7 @@ impl History {
     /// snapshot are rewritten, files that didn't exist then are removed. The
     /// current state is snapshotted first, so this can be undone.
     pub fn restore_all(&self, id: &str) -> Result<usize> {
+        let id = valid_rev(id)?;
         let before = self.snapshot("Before restoring the project")?.or_else(|| {
             self.run(&["rev-parse", "--verify", SNAPSHOT_REF])
                 .ok()
@@ -717,6 +846,7 @@ impl History {
 
     /// What changed going from snapshot `a` to snapshot `b`.
     pub fn compare(&self, a: &str, b: &str) -> Result<Vec<Change>> {
+        let (a, b) = (valid_rev(a)?, valid_rev(b)?);
         let out = self.run(&[
             // As `list` does: names as they are, from the project folder (not the repository's top).
             "-c",
@@ -750,6 +880,7 @@ impl History {
     /// Gives a snapshot a new label. Snapshots themselves never change; the
     /// label is kept as a git note.
     pub fn relabel(&self, id: &str, label: &str) -> Result<()> {
+        let id = valid_rev(id)?;
         self.run(&[
             "notes",
             "--ref",
@@ -1369,5 +1500,105 @@ mod tests {
         let id = h.snapshot("Automatic snapshot").unwrap().unwrap();
         h.relabel(&id, "Sent to supervisor").unwrap();
         assert_eq!(h.list(5).unwrap()[0].label, "Sent to supervisor");
+    }
+
+    #[test]
+    fn rejects_non_hex_and_option_like_snapshot_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::write(root.join("a.tex"), "1").unwrap();
+        let h = History::init(root).unwrap();
+        let valid = h.snapshot("v1").unwrap().unwrap();
+        let pwn = d.path().join("pwn");
+        let output_flag = format!("--output={}", pwn.display());
+
+        for bad in [
+            output_flag.as_str(),
+            "--force",
+            "-f",
+            "abc",
+            "HEAD",
+            "deadbeef\n--output=/tmp/x",
+            &"a".repeat(65),
+        ] {
+            assert!(h.compare(bad, &valid).is_err(), "compare({bad:?}, valid)");
+            assert!(h.compare(&valid, bad).is_err(), "compare(valid, {bad:?})");
+            assert!(h.file_at(bad, "a.tex").is_err(), "file_at({bad:?})");
+            assert!(
+                h.restore_file(bad, "a.tex").is_err(),
+                "restore_file({bad:?})"
+            );
+            assert!(h.restore_all(bad).is_err(), "restore_all({bad:?})");
+            assert!(h.relabel(bad, "x").is_err(), "relabel({bad:?})");
+            assert!(
+                h.extract_tree(bad, &root.join("out")).is_err(),
+                "extract_tree({bad:?})"
+            );
+        }
+        assert!(!pwn.exists(), "git --output= wrote a file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_refuses_symlinked_store_and_id_file() {
+        // Symlinked .lemmata -> external folder
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join(".lemmata")).unwrap();
+        assert!(matches!(History::init(d.path()), Err(Error::Foreign)));
+        assert!(!outside.path().join("history").exists());
+
+        // Symlinked .lemmata/history/lemmata-store-id -> external file
+        let d2 = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, "original").unwrap();
+        let store = d2.path().join(STORE);
+        fs::create_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(&victim, store.join(ID_FILE)).unwrap();
+        assert!(matches!(History::init(d2.path()), Err(Error::Foreign)));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+        assert!(!store.join("HEAD").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_status_revalidates_config_and_worktree_stamps() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join("main.tex"), "v1").unwrap();
+        // Prime SETTINGS cache before the malicious filter exists.
+        assert!(!working_status(root).is_empty());
+
+        let mark = root.join("filter-ran");
+        let cmd = format!("sh -c 'touch {}'; cat", mark.display());
+        git(root, &["config", "filter.late.clean", &cmd]);
+        git(root, &["config", "filter.late.required", "true"]);
+        fs::write(root.join(".gitattributes"), "*.tex filter=late\n").unwrap();
+        fs::write(root.join("main.tex"), "v2").unwrap();
+
+        assert!(!working_status(root).is_empty());
+        assert!(
+            !mark.exists(),
+            "stale SETTINGS cache allowed .git/config filter to run"
+        );
+
+        // Also verify config.worktree changes invalidate the cache.
+        let mark_wt = root.join("wt-filter-ran");
+        let cmd_wt = format!("sh -c 'touch {}'; cat", mark_wt.display());
+        git(root, &["config", "extensions.worktreeConfig", "true"]);
+        fs::write(
+            root.join(".git/config.worktree"),
+            format!("[filter \"wt\"]\n\tclean = {cmd_wt}\n\trequired = true\n"),
+        )
+        .unwrap();
+        fs::write(root.join(".gitattributes"), "*.tex filter=wt\n").unwrap();
+        fs::write(root.join("main.tex"), "v3").unwrap();
+
+        assert!(!working_status(root).is_empty());
+        assert!(
+            !mark_wt.exists(),
+            "stale SETTINGS cache allowed config.worktree filter to run"
+        );
     }
 }

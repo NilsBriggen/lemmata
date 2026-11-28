@@ -92,7 +92,7 @@ impl Workspace {
     }
 
     /// A screenshot pasted into a .tex file: saved in the project, then inserted as a figure.
-    pub(super) fn paste_image(&mut self, backend: &Backend, path: &str, img: &egui::ColorImage) {
+    pub(crate) fn paste_image(&mut self, backend: &Backend, path: &str, img: &egui::ColorImage) {
         let mut png = Vec::new();
         let rgba: Vec<u8> = img
             .pixels
@@ -117,12 +117,35 @@ impl Workspace {
                     let indent = ws.indent;
                     if let Some(ed) = ws.editors.get_mut(&file) {
                         ed.insert_template(&table::figure_snippet(&rel), indent);
+                        ed.mark_reported();
+                        let delay = ws.buffers.autosave_ms;
+                        ws.buffers.edit(&file, std::time::Instant::now(), delay);
                     }
                     ws.needs_package(b, "graphicx".into());
                 }
                 Err(e) => ws.notice(e, Tone::Error),
             },
         );
+    }
+
+    /// Applies a completed `format_document` result if `path` is still open and unchanged since
+    /// formatting began, immediately marking the buffer dirty even if it is not the active tab.
+    pub(crate) fn apply_formatted(&mut self, path: &str, before: &str, formatted: &str) -> bool {
+        let Some(ed) = self.editors.get_mut(path) else {
+            return false;
+        };
+        // Typing while it ran: the formatted text is out of date.
+        if ed.doc.text() != before {
+            return false;
+        }
+        if formatted != before {
+            ed.doc.replace_all(formatted);
+            crate::editor::view::after_command(ed);
+            ed.mark_reported();
+            let delay = self.buffers.autosave_ms;
+            self.buffers.edit(path, std::time::Instant::now(), delay);
+        }
+        true
     }
 
     /// Format document: latexindent or tex-fmt over the whole file, as one step Undo takes back.
@@ -137,21 +160,12 @@ impl Workspace {
             move |s| s.format_tex(text.clone(), unit).map(|f| (text, f)),
             move |ws, _, r| match r {
                 Ok((before, formatted)) => {
-                    let Some(ed) = ws.editors.get_mut(&path) else {
-                        return;
-                    };
-                    // Typing while it ran: the formatted text is out of date.
-                    if ed.doc.text() != before {
-                        return;
+                    if ws.apply_formatted(&path, &before, &formatted) {
+                        ws.notice(
+                            "Formatted the document. Undo brings the old layout back.",
+                            Tone::Ok,
+                        );
                     }
-                    if formatted != before {
-                        ed.doc.replace_all(&formatted);
-                        crate::editor::view::after_command(ed);
-                    }
-                    ws.notice(
-                        "Formatted the document. Undo brings the old layout back.",
-                        Tone::Ok,
-                    );
                 }
                 Err(e) => ws.notice(e, Tone::Error),
             },
@@ -160,7 +174,7 @@ impl Workspace {
 
     /// Images dropped onto a .tex file: each copied into the project and inserted as a figure
     /// where it was dropped.
-    pub(super) fn drop_figures(
+    pub(crate) fn drop_figures(
         &mut self,
         backend: &Backend,
         path: &str,
@@ -182,6 +196,7 @@ impl Workspace {
                 let indent = ws.indent;
                 // Where the next figure goes: after the one before, not into its caption.
                 let mut next = None;
+                let mut edited = false;
                 for r in results {
                     match r {
                         Ok(rel) => {
@@ -196,11 +211,17 @@ impl Workspace {
                                     );
                                 }
                                 next = Some(insert_figure(ed, &rel, indent));
+                                ed.mark_reported();
+                                edited = true;
                             }
                             ws.needs_package(b, "graphicx".into());
                         }
                         Err(e) => ws.notice(e, Tone::Error),
                     }
+                }
+                if edited {
+                    let delay = ws.buffers.autosave_ms;
+                    ws.buffers.edit(&file, std::time::Instant::now(), delay);
                 }
                 ws.spawn(b, |shell| Msg::Info(shell.project_info_cmd()));
             },
@@ -274,8 +295,16 @@ impl Workspace {
                 let placement = std::mem::take(&mut f.placement);
                 self.figure = None;
                 let indent = self.indent;
-                if let Some(ed) = self.active_editor() {
+                if let Some(active) = self.active.clone()
+                    && let Some(ed) = self.editors.get_mut(&active)
+                {
+                    let before = ed.doc.version;
                     ed.insert_literal_block(&format!("{text}\n"), indent);
+                    if ed.doc.version != before {
+                        ed.mark_reported();
+                        let delay = self.buffers.autosave_ms;
+                        self.buffers.edit(&active, std::time::Instant::now(), delay);
+                    }
                 }
                 self.needs_package(backend, "graphicx".into());
                 if placement.contains('H') {
@@ -340,13 +369,21 @@ impl Workspace {
                 let booktabs = t.booktabs;
                 self.table = None;
                 let indent = self.indent;
-                if let Some(ed) = self.active_editor() {
+                if let Some(active) = self.active.clone()
+                    && let Some(ed) = self.editors.get_mut(&active)
+                {
+                    let before = ed.doc.version;
                     if fields {
                         ed.insert_template(&format!("{text}\n"), indent);
                     } else {
                         ed.insert_literal_block(&format!("{text}\n"), indent);
                     }
                     ed.refocus = true;
+                    if ed.doc.version != before {
+                        ed.mark_reported();
+                        let delay = self.buffers.autosave_ms;
+                        self.buffers.edit(&active, std::time::Instant::now(), delay);
+                    }
                 }
                 if booktabs {
                     self.needs_package(backend, "booktabs".into());

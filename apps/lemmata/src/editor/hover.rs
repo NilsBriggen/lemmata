@@ -265,7 +265,10 @@ pub fn preview_ready(
             let Some(f) = resolve_file(&t.name, &look.files, &["", ".tex"]) else {
                 return true;
             };
-            !matches!(input_preview(ctx, &root.join(&f)), Preview::Loading)
+            !matches!(
+                input_preview(ctx, root, look.trusted, &root.join(&f)),
+                Preview::Loading
+            )
         }
         Kind::Graphic => {
             let Some(f) = resolve_file(&t.name, &look.files, GRAPHIC_EXTS) else {
@@ -275,7 +278,7 @@ pub fn preview_ready(
                 return true;
             }
             !matches!(
-                crate::writing::images::state(ctx, &root.join(&f)),
+                crate::writing::images::state(ctx, root, look.trusted, &root.join(&f)),
                 crate::writing::images::State::Loading
             )
         }
@@ -289,7 +292,7 @@ pub fn preview_ready(
                 && IMAGE_EXT.is_match(&f)
             {
                 return !matches!(
-                    crate::writing::images::state(ctx, &root.join(&f)),
+                    crate::writing::images::state(ctx, root, look.trusted, &root.join(&f)),
                     crate::writing::images::State::Loading
                 );
             }
@@ -393,7 +396,9 @@ pub fn card(
             } else {
                 if FIGURE_ENV.is_match(env) && !l.graphic.is_empty() {
                     match resolve_file(&l.graphic, &look.files, GRAPHIC_EXTS) {
-                        Some(f) if IMAGE_EXT.is_match(&f) => image(ui, p, &root.join(&f)),
+                        Some(f) if IMAGE_EXT.is_match(&f) => {
+                            image(ui, p, root, look.trusted, &root.join(&f))
+                        }
                         f => file_line(ui, &f.unwrap_or_else(|| l.graphic.clone())),
                     }
                 }
@@ -458,10 +463,10 @@ pub fn card(
             );
             if graphic {
                 if IMAGE_EXT.is_match(&f) {
-                    image(ui, p, &root.join(&f));
+                    image(ui, p, root, look.trusted, &root.join(&f));
                 }
             } else {
-                match input_preview(ui.ctx(), &root.join(&f)) {
+                match input_preview(ui.ctx(), root, look.trusted, &root.join(&f)) {
                     Preview::Ready(first) if !first.is_empty() => {
                         ui.label(
                             egui::RichText::new(first)
@@ -497,9 +502,52 @@ thread_local! {
         Default::default();
 }
 
+fn read_input_preview(
+    root: &std::path::Path,
+    trusted: bool,
+    path: &std::path::Path,
+) -> Option<String> {
+    if !lemmata_env::fs::may_read(root, trusted, path) {
+        return None;
+    }
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut head = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut head);
+    let src = match std::str::from_utf8(&head) {
+        Ok(s) => s.to_owned(),
+        Err(e) if e.error_len().is_none() => {
+            // Truncated multi-byte UTF-8 sequence at the 4096-byte boundary.
+            String::from_utf8_lossy(&head[..e.valid_up_to()]).into_owned()
+        }
+        Err(_) => head.into_iter().map(|b| b as char).collect(),
+    };
+    Some(
+        src.replace("\r\n", "\n")
+            .split('\n')
+            .take(8)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// Reads the first 8 lines of an `\input` target off the UI thread (UTF-8 or Latin-1) and caches
-/// the result keyed by modified time.
-fn input_preview(ctx: &egui::Context, path: &std::path::Path) -> Preview {
+/// the result keyed by modified time. Enforces `may_read` before consulting the cache and both
+/// `may_read` and post-open `is_file()` before reading.
+fn input_preview(
+    ctx: &egui::Context,
+    root: &std::path::Path,
+    trusted: bool,
+    path: &std::path::Path,
+) -> Preview {
+    if !lemmata_env::fs::may_read(root, trusted, path) {
+        return Preview::Failed;
+    }
     let meta = std::fs::metadata(path).ok();
     if !meta.as_ref().is_some_and(|m| m.is_file()) {
         return Preview::Failed;
@@ -516,27 +564,9 @@ fn input_preview(ctx: &egui::Context, path: &std::path::Path) -> Preview {
         }
         let slot = cache.entry(path.to_owned()).or_insert_with(|| {
             let cell = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let (c, p, ctx) = (cell.clone(), path.to_owned(), ctx.clone());
+            let (c, r, p, ctx) = (cell.clone(), root.to_owned(), path.to_owned(), ctx.clone());
             std::thread::spawn(move || {
-                // Regular file already checked; read a bounded prefix and decode Latin-1 cleanly.
-                let text = std::fs::File::open(&p).ok().map(|file| {
-                    let mut head = Vec::new();
-                    let _ =
-                        std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut head);
-                    let src = match std::str::from_utf8(&head) {
-                        Ok(s) => s.to_owned(),
-                        Err(e) if e.error_len().is_none() => {
-                            // Truncated multi-byte UTF-8 sequence at the 4096-byte boundary.
-                            String::from_utf8_lossy(&head[..e.valid_up_to()]).into_owned()
-                        }
-                        Err(_) => head.into_iter().map(|b| b as char).collect(),
-                    };
-                    src.replace("\r\n", "\n")
-                        .split('\n')
-                        .take(8)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
+                let text = read_input_preview(&r, trusted, &p);
                 *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
                 ctx.request_repaint();
             });
@@ -558,8 +588,8 @@ fn input_preview(ctx: &egui::Context, path: &std::path::Path) -> Preview {
 }
 
 /// `.cm-hover-img`: at most 240 px, on white, read and decoded off the UI thread.
-fn image(ui: &mut Ui, p: &Palette, path: &std::path::Path) {
-    match crate::writing::images::state(ui.ctx(), path) {
+fn image(ui: &mut Ui, p: &Palette, root: &std::path::Path, trusted: bool, path: &std::path::Path) {
+    match crate::writing::images::state(ui.ctx(), root, trusted, path) {
         crate::writing::images::State::Ready(tex) => {
             let size = tex.size_vec2() / ui.ctx().pixels_per_point();
             let k = (240.0 / size.x).min(240.0 / size.y).min(1.0);
@@ -689,5 +719,66 @@ mod tests {
             math_source("alignat", "{2}a&=b"),
             "\\begin{aligned}a&=b\\end{aligned}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_input_preview_blocks_external_symlinks_fifos_and_cache_after_revocation() {
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("chapters")).unwrap();
+        std::fs::write(outside.path().join("secret.tex"), "SECRET_LINE\n").unwrap();
+        std::fs::write(proj.path().join("chapters/local.tex"), "LOCAL_LINE\n").unwrap();
+        let leak = proj.path().join("chapters/leak.tex");
+        std::os::unix::fs::symlink(outside.path().join("secret.tex"), &leak).unwrap();
+        let fifo = proj.path().join("chapters/pipe.tex");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ctx = egui::Context::default();
+        // Local regular file reads cleanly even when untrusted.
+        assert_eq!(
+            read_input_preview(proj.path(), false, &proj.path().join("chapters/local.tex"))
+                .as_deref(),
+            Some("LOCAL_LINE\n".trim_end_matches('\n'))
+                .map(|s| format!("{s}\n"))
+                .as_deref()
+        );
+        // External symlink and FIFO are blocked when untrusted.
+        assert!(read_input_preview(proj.path(), false, &leak).is_none());
+        assert!(matches!(
+            input_preview(&ctx, proj.path(), false, &leak),
+            Preview::Failed
+        ));
+        assert!(read_input_preview(proj.path(), false, &fifo).is_none());
+        assert!(matches!(
+            input_preview(&ctx, proj.path(), false, &fifo),
+            Preview::Failed
+        ));
+
+        // Trusted: loads and populates `INPUT_CACHE`.
+        let start = std::time::Instant::now();
+        let got = loop {
+            match input_preview(&ctx, proj.path(), true, &leak) {
+                Preview::Ready(s) => break s,
+                Preview::Loading => {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Preview::Failed => panic!("expected trusted external symlink preview to load"),
+            }
+        };
+        assert!(got.contains("SECRET_LINE"), "{got:?}");
+
+        // After trust is revoked, `input_preview` must NOT serve the cached external preview.
+        assert!(matches!(
+            input_preview(&ctx, proj.path(), false, &leak),
+            Preview::Failed
+        ));
     }
 }

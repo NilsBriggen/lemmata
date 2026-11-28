@@ -1984,11 +1984,16 @@ pub fn show(
                         if let Some(shell) = checks.spell.shell.clone() {
                             let (c, w, ctx) = (cell.clone(), word.clone(), ui.ctx().clone());
                             std::thread::spawn(move || {
-                                *c.lock().unwrap() = Some(shell.spell_suggest(w));
+                                let suggestions =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        shell.spell_suggest(w)
+                                    }))
+                                    .unwrap_or_default();
+                                *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(suggestions);
                                 ctx.request_repaint();
                             });
                         } else {
-                            *cell.lock().unwrap() = Some(Vec::new());
+                            *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
                         }
                         SpellMenu {
                             word: word.clone(),
@@ -2424,7 +2429,10 @@ pub fn show(
     }
 
     if let Some(menu) = &ed.spell_menu {
-        let suggestions = menu.suggestions.lock().unwrap().clone();
+        let suggestions = match menu.suggestions.lock() {
+            Ok(g) => g.clone(),
+            Err(e) => e.into_inner().clone().or_else(|| Some(Vec::new())),
+        };
         let (word, from, to) = (menu.word.clone(), menu.from, menu.to);
         let mut close = ui.input(|i| i.key_pressed(Key::Escape));
         let r = egui::Area::new(egui::Id::unique("spell-menu"))
@@ -4646,5 +4654,76 @@ mod tests {
         h.input_mut().events.push(egui::Event::Text("y".into()));
         h.run_steps(2);
         assert_eq!(h.state().doc.text(), r"\frac{x}{y}");
+    }
+
+    #[test]
+    fn poisoned_spell_menu_mutex_recovers_without_panicking() {
+        use egui_kittest::kittest::Queryable;
+
+        // Case 1: poisoned after populating suggestions.
+        let p = theme::LIGHT;
+        let mut checks = crate::writing::Checks::default();
+        let cell = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let c = cell.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = c.lock().unwrap();
+            *guard = Some(vec!["fixed".into()]);
+            panic!("simulated spell_suggest panic while holding lock");
+        })
+        .join();
+        assert!(cell.is_poisoned());
+        let mut ed = Editor::new("mispelled", true);
+        ed.spell_menu = Some(SpellMenu {
+            word: "mispelled".into(),
+            from: 0,
+            to: 9,
+            at: pos2(20.0, 20.0),
+            suggestions: cell,
+        });
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([520.0, 200.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .build_ui_state(
+                move |ui, ed: &mut Editor| {
+                    let rect = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    show(
+                        &mut child,
+                        &p,
+                        ed,
+                        &style(),
+                        egui::Id::unique("ed-poison-spell"),
+                        "Editor",
+                        &Lookups::default(),
+                        &mut checks,
+                    );
+                },
+                ed,
+            );
+        h.run_steps(2);
+        assert!(h.query_by_label("fixed").is_some());
+
+        // Case 2: poisoned while still `None` must fall back to "No suggestions" (not "Finding…").
+        let cell_empty = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let c2 = cell_empty.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = c2.lock().unwrap();
+            panic!("simulated spell_suggest panic before writing");
+        })
+        .join();
+        assert!(cell_empty.is_poisoned());
+        h.state_mut().spell_menu = Some(SpellMenu {
+            word: "mispelled".into(),
+            from: 0,
+            to: 9,
+            at: pos2(20.0, 20.0),
+            suggestions: cell_empty,
+        });
+        h.run_steps(2);
+        assert!(h.query_by_label("No suggestions").is_some());
+        assert!(h.query_by_label("Finding suggestions…").is_none());
     }
 }

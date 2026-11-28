@@ -608,6 +608,8 @@ impl Workspace {
     pub fn set_trusted(&mut self, backend: &Backend, settings: &mut Settings, trusted: bool) {
         settings.set_trust(&self.root, Some(trusted));
         self.trusted = trusted;
+        self.lookups.trusted = trusted;
+        self.lookups.generation += 1;
         // Before any job below starts, so none runs with the old answer.
         backend.shell.set_trusted(trusted);
         let project = self.project;
@@ -711,6 +713,7 @@ impl Workspace {
         files(&self.info.tree, &mut f);
         self.lookups.files = f;
         self.lookups.root = self.info.root.clone();
+        self.lookups.trusted = self.trusted;
         self.lookups.generation += 1;
         if build && !self.pdf_current {
             self.build_soon(false, false);
@@ -944,7 +947,7 @@ impl Workspace {
         self.in_flight.insert(path.into());
         let p = path.to_owned();
         let (root, project) = (self.info.root.clone(), self.project);
-        self.spawn(backend, move |shell| {
+        backend.spawn_project_write(project, p.clone(), move |shell| {
             let result = shell.write_text(&root, p.clone(), text.clone(), expected);
             Msg::FileWritten {
                 project,
@@ -1827,8 +1830,16 @@ impl Workspace {
                 symbols::Picked::Insert(tex, pkg, keep) => {
                     let template = crate::editor::complete::template_of(&tex);
                     let indent = self.indent;
-                    if let Some(ed) = self.active_editor() {
+                    if let Some(active) = self.active.clone()
+                        && let Some(ed) = self.editors.get_mut(&active)
+                    {
+                        let before = ed.doc.version;
                         ed.insert_template(&template, indent);
+                        if ed.doc.version != before {
+                            ed.mark_reported();
+                            self.buffers
+                                .edit(&active, Instant::now(), Self::autosave_ms(settings));
+                        }
                     }
                     if let Some(pkg) = pkg {
                         self.needs_package(backend, pkg.to_owned());
@@ -2564,55 +2575,9 @@ impl Workspace {
     /// Expands `\input{...}` / `\include{...}` recursively (cycle-safe) so Beamer decks split
     /// across multiple `.tex` files still pick up `\note{...}` / `% NOTE:` speaker notes.
     fn gather_tex_sources(&self, root: &std::path::Path, main_rel: &str) -> Option<String> {
-        fn walk(
-            ws: &Workspace,
-            root: &std::path::Path,
-            rel: &str,
-            depth: usize,
-            seen: &mut std::collections::HashSet<String>,
-            out: &mut String,
-        ) {
-            if depth > 12 || !seen.insert(rel.to_owned()) {
-                return;
-            }
-            let Some(src) = ws
-                .editors
-                .get(rel)
-                .map(|e| e.doc.text())
-                .or_else(|| std::fs::read_to_string(root.join(rel)).ok())
-            else {
-                return;
-            };
-            for line in src.lines() {
-                out.push_str(line);
-                out.push('\n');
-                let code = line.split('%').next().unwrap_or("");
-                for cmd in ["\\input{", "\\include{"] {
-                    let mut rest = code;
-                    while let Some(idx) = rest.find(cmd) {
-                        rest = &rest[idx + cmd.len()..];
-                        if let Some(end) = rest.find('}') {
-                            let target = rest[..end].trim();
-                            if !target.is_empty() {
-                                let child = if target.ends_with(".tex") {
-                                    target.to_owned()
-                                } else {
-                                    format!("{target}.tex")
-                                };
-                                walk(ws, root, &child, depth + 1, seen, out);
-                            }
-                            rest = &rest[end + 1..];
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut out = String::new();
-        walk(self, root, main_rel, 0, &mut seen, &mut out);
-        (!out.is_empty()).then_some(out)
+        gather_tex_sources_with(root, self.trusted, main_rel, |rel| {
+            self.editors.get(rel).map(|e| e.doc.text())
+        })
     }
 
     /// Exports the built PDF together with any saved presenter annotations and speaker notes.
@@ -2712,6 +2677,87 @@ impl Workspace {
     }
 }
 
+/// Expands `\input{...}` / `\include{...}` recursively (cycle-safe), reading disk files through
+/// `lemmata_env::fs::read_project_text` so untrusted projects cannot traverse outside `root` or
+/// follow external symlinks (or trigger Windows UNC lookups).
+fn gather_tex_sources_with(
+    root: &std::path::Path,
+    trusted: bool,
+    main_rel: &str,
+    mut open_editor: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    fn walk(
+        root: &std::path::Path,
+        trusted: bool,
+        rel: &str,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        open_editor: &mut impl FnMut(&str) -> Option<String>,
+        out: &mut String,
+    ) {
+        let rel = rel.trim();
+        if rel.is_empty() || depth > 12 || (!trusted && rel.contains('\\')) {
+            return;
+        }
+        let norm: std::path::PathBuf = std::path::Path::new(rel)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        let key = norm
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if !trusted && lemmata_env::fs::inside_rel(&key).is_none() {
+            return;
+        }
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        let Some(src) = open_editor(&key).or_else(|| {
+            lemmata_env::fs::read_project_text(root, trusted, &norm, lemmata_env::fs::TEXT_LIMIT)
+                .ok()
+        }) else {
+            return;
+        };
+        for line in src.lines() {
+            out.push_str(line);
+            out.push('\n');
+            let code = lemmata_project::strip_comment(line);
+            for cmd in ["\\input{", "\\include{"] {
+                let mut rest = code;
+                while let Some(idx) = rest.find(cmd) {
+                    rest = &rest[idx + cmd.len()..];
+                    if let Some(end) = rest.find('}') {
+                        let target = rest[..end].trim();
+                        if !target.is_empty() {
+                            let child = if target.ends_with(".tex") {
+                                target.to_owned()
+                            } else {
+                                format!("{target}.tex")
+                            };
+                            walk(root, trusted, &child, depth + 1, seen, open_editor, out);
+                        }
+                        rest = &rest[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::new();
+    walk(
+        root,
+        trusted,
+        main_rel,
+        0,
+        &mut seen,
+        &mut open_editor,
+        &mut out,
+    );
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2722,6 +2768,38 @@ mod tests {
             4
         );
         assert_eq!(super::count_words("Grüße, \\emph{Welt}!"), 2);
+    }
+
+    #[test]
+    fn gather_tex_sources_blocks_traversal_unc_and_untrusted_symlinks() {
+        // BUG-014: untrusted gather_tex_sources must reject absolute paths, `..`, Windows UNC,
+        // and external symlinks while still expanding valid relative children and open editors.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("proj");
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        let secret = d.path().join("secret.tex");
+        std::fs::write(&secret, "% NOTE: TOP SECRET\n").unwrap();
+        std::fs::write(root.join("chapters/ok.tex"), "% NOTE: OK NOTE\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, root.join("chapters/leak.tex")).unwrap();
+
+        let abs_secret = secret.to_string_lossy().replace('\\', "/");
+        let main = format!(
+            "\\documentclass{{beamer}}\n\\begin{{document}}\n\\input{{./chapters/ok}}\n\\input{{chapters/leak}}\n\\input{{../secret}}\n\\input{{{abs_secret}}}\n\\input{{\\\\attacker.example\\share\\s}}\n\\end{{document}}\n"
+        );
+        std::fs::write(root.join("main.tex"), &main).unwrap();
+
+        let gathered = super::gather_tex_sources_with(&root, false, "main.tex", |_| None).unwrap();
+        assert!(gathered.contains("OK NOTE"), "{gathered}");
+        assert!(!gathered.contains("TOP SECRET"), "{gathered}");
+
+        // Open editor buffers are preferred for safe relative paths.
+        let with_ed = super::gather_tex_sources_with(&root, false, "main.tex", |rel| {
+            (rel == "chapters/ok.tex").then(|| "% NOTE: UNSAVED EDIT\n".into())
+        })
+        .unwrap();
+        assert!(with_ed.contains("UNSAVED EDIT"), "{with_ed}");
+        assert!(!with_ed.contains("TOP SECRET"), "{with_ed}");
     }
 }
 

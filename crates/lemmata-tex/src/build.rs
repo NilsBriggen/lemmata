@@ -101,7 +101,7 @@ pub fn latexmk_args(project: &Project, miktex: bool) -> Vec<OsString> {
         args.push(format!("{flag}={bin} --enable-installer %O %S").into());
     }
     let pretex = pretex(project);
-    if !pretex.is_empty() {
+    if !pretex.is_empty() && !main_has_tex_active_chars(&project.main) {
         args.push(format!("-usepretex={pretex}").into());
     }
     // A project's latexmkrc is a Perl program: only a trusted project's runs. The user's own
@@ -466,12 +466,29 @@ pub(crate) fn restrict(project: &Project) -> Option<Project> {
     })
 }
 
-/// Refuses a project whose main file name holds control characters, or whose build folder (or a
-/// folder on the way to it) is a link out of the project: the build would write where the link points.
+/// Whether `main` contains characters TeX interprets inside `\input{...}` (`{`, `}`, `%`, `#`,
+/// `~`, or `\`), which could inject TeX code or break `\input{<main>}` under `draft`/`include_only`.
+pub(crate) fn main_has_tex_active_chars(main: &Path) -> bool {
+    main.components().any(|c| match c {
+        std::path::Component::Normal(s) => s
+            .to_string_lossy()
+            .contains(['{', '}', '%', '#', '~', '\\']),
+        _ => false,
+    })
+}
+
+/// Refuses a project whose main file name holds control characters (or TeX-active characters when
+/// `draft`/`include_only` injects a `pretex` wrapper), or whose build folder (or a folder on the
+/// way to it) is invalid or links out of the project: the build would write where the link points.
 pub(crate) fn refuse_unsafe(project: &Project) -> Result<(), Error> {
     if project.main.to_string_lossy().chars().any(char::is_control) {
         return Err(Error::Refused(
             "The main file's name holds control characters. Rename it to build the project.".into(),
+        ));
+    }
+    if !pretex(project).is_empty() && main_has_tex_active_chars(&project.main) {
+        return Err(Error::Refused(
+            "The main file's name contains TeX-active characters ({, }, %, #, ~, or \\), which cannot be used with Fast (draft) mode or chapter filtering (\\includeonly). Rename the file, or turn off Fast mode and chapter filtering.".into(),
         ));
     }
     if outdir_leaves_project(project) {
@@ -484,6 +501,9 @@ pub(crate) fn refuse_unsafe(project: &Project) -> Result<(), Error> {
 }
 
 pub(crate) fn outdir_leaves_project(project: &Project) -> bool {
+    if !lemmata_project::valid_outdir(&project.config.outdir) {
+        return true;
+    }
     let Ok(root) = lemmata_project::canonical(&project.root) else {
         return true;
     };
@@ -1136,7 +1156,7 @@ pub(crate) fn pass_args(
     args.push(format!("-output-directory={outdir}"));
     let main = main_arg(&project.main).to_string_lossy().replace('\\', "/");
     let pretex = pretex(project);
-    if pretex.is_empty() {
+    if pretex.is_empty() || main_has_tex_active_chars(&project.main) {
         args.push(main);
     } else {
         // Code before the file: its name is the job's, or the outputs would be texput.*.
@@ -3571,5 +3591,98 @@ mod tests {
             "{:?}",
             out.diagnostics
         );
+    }
+
+    #[test]
+    fn refuse_unsafe_and_pretex_reject_tex_active_main_filenames() {
+        // BUG-027: TeX-active chars (`{`, `}`, `%`, `#`, `~`, `\`) in `project.main` must be
+        // refused when `draft` or `include_only` is active, and bypassed in `pass_args`/`latexmk_args`.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let base = Project::open(d.path()).unwrap();
+
+        let mut bad_names = vec![
+            "draft} \\typeout{INJECTED} %.tex",
+            "report%1.tex",
+            "a{b}.tex",
+            "a}b.tex",
+            "a#1.tex",
+            "a~1.tex",
+        ];
+        #[cfg(not(windows))]
+        bad_names.push(r"a\b.tex");
+
+        for name in bad_names {
+            let mut p = base.clone();
+            p.main = PathBuf::from(name);
+
+            // Without draft/include_only, pretex is empty so `refuse_unsafe` allows it.
+            assert!(refuse_unsafe(&p).is_ok(), "non-pretex {name:?}");
+
+            // With draft enabled, `refuse_unsafe` rejects it with a clear diagnostic.
+            p.config.draft = true;
+            let err = refuse_unsafe(&p).unwrap_err();
+            assert!(matches!(err, Error::Refused(_)), "{name:?}: {err}");
+            assert!(
+                !pass_args(&p, ".lemmata/build", None, false)
+                    .iter()
+                    .any(|a| a.contains("\\input{")),
+                "pass_args must bypass pretex wrapper for {name:?}"
+            );
+            assert!(
+                !latexmk_args(&p, false)
+                    .iter()
+                    .any(|a| a.to_string_lossy().starts_with("-usepretex")),
+                "latexmk_args must bypass -usepretex for {name:?}"
+            );
+
+            // Same for `include_only`.
+            p.config.draft = false;
+            p.config.include_only = vec!["chapters/a".into()];
+            assert!(
+                matches!(refuse_unsafe(&p), Err(Error::Refused(_))),
+                "include_only {name:?}"
+            );
+        }
+
+        // Normal subdir main file with draft/include_only still works.
+        let mut ok = base;
+        ok.main = PathBuf::from("chapters").join("main.tex");
+        ok.config.draft = true;
+        assert!(refuse_unsafe(&ok).is_ok());
+        assert!(
+            pass_args(&ok, ".lemmata/build", None, false)
+                .iter()
+                .any(|a| a.contains("\\input{chapters/main.tex}"))
+        );
+    }
+
+    #[test]
+    fn outdir_leaves_project_rejects_traversal_through_missing_prefix() {
+        // BUG-100: `missing/../../outside` must be rejected even though `missing` does not exist.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let base = Project::open(d.path()).unwrap();
+
+        for bad in [
+            "missing/../../outside",
+            "../outside",
+            "..",
+            ".",
+            "./",
+            "/tmp/outside",
+            "a/../b",
+        ] {
+            let mut p = base.clone();
+            p.config.outdir = bad.into();
+            assert!(
+                outdir_leaves_project(&p),
+                "expected outdir_leaves_project({bad:?}) == true"
+            );
+            assert!(
+                matches!(refuse_unsafe(&p), Err(Error::Refused(_))),
+                "expected refuse_unsafe to reject {bad:?}"
+            );
+        }
     }
 }

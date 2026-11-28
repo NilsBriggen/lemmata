@@ -140,13 +140,21 @@ pub struct Library {
 
 /// Every entry of `files` with its line, fields and duplicate groups.
 /// `cited` is the project's cited keys (see `cited_keys`).
-pub fn library(root: &Path, files: &[String], cited: &[String]) -> Library {
+/// When `!trusted`, files that escape `root` (including external symlinks) are skipped.
+pub fn library(root: &Path, trusted: bool, files: &[String], cited: &[String]) -> Library {
     let cited_set: HashSet<&str> = cited.iter().map(String::as_str).collect();
     let mut entries = Vec::new();
+    let mut kept_files = Vec::new();
     for file in files {
-        let Ok(src) = lemmata_env::fs::read_text(root.join(file)) else {
+        let Ok(src) = lemmata_env::fs::read_project_text(
+            root,
+            trusted,
+            Path::new(file),
+            lemmata_env::fs::TEXT_LIMIT,
+        ) else {
             continue;
         };
+        kept_files.push(file.clone());
         for (span, parsed) in parse_spans(&src) {
             let fields: BTreeMap<String, String> = parsed
                 .as_ref()
@@ -174,7 +182,7 @@ pub fn library(root: &Path, files: &[String], cited: &[String]) -> Library {
         .collect();
     let duplicates = duplicates(&entries);
     Library {
-        files: files.to_vec(),
+        files: kept_files,
         entries,
         duplicates,
         missing,
@@ -448,7 +456,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let src = "@string{jfm={J. Fluid Mech.}}\n@article{ok, title={A Long Enough Title}, author={Doe, Jane}, doi={10.1/x}, journal=jfm}\n@article{bad, journal=undefined_name}\n";
         std::fs::write(d.path().join("r.bib"), src).unwrap();
-        let lib = library(d.path(), &["r.bib".to_string()], &[]);
+        let lib = library(d.path(), false, &["r.bib".to_string()], &[]);
         let ok = &lib.entries[0];
         assert_eq!(ok.entry.title, "A Long Enough Title");
         assert_eq!(ok.fields["journal"], "J. Fluid Mech.");
@@ -464,7 +472,7 @@ mod tests {
             "@article{s17, doi={https://doi.org/10.48550/arXiv.1707.06347}}\n",
         )
         .unwrap();
-        let lib = library(d.path(), &["r.bib".to_string()], &[]);
+        let lib = library(d.path(), false, &["r.bib".to_string()], &[]);
         let doi = crate::to_doi("arXiv:1707.06347").unwrap();
         assert_eq!(lib.with_doi(&doi).unwrap().entry.key, "s17");
         assert!(lib.with_doi("10.1/other").is_none());
@@ -496,7 +504,7 @@ mod tests {
         .unwrap();
         let files = vec!["one.bib".to_string(), "two.bib".to_string()];
         let cited = vec!["a".to_string(), "ghost".to_string()];
-        let lib = library(d.path(), &files, &cited);
+        let lib = library(d.path(), false, &files, &cited);
         assert_eq!(lib.entries.len(), 5);
         assert_eq!(lib.missing, ["ghost"]);
         let kinds: Vec<_> = lib

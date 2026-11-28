@@ -14,6 +14,7 @@ use std::time::Duration;
 // shortcut: the repository's final home (its own organization) isn't decided; change it here when it moves.
 const BASE: &str = "https://raw.githubusercontent.com/NilsBriggen/lemmata-templates/main/";
 const MAX_FILE: u64 = 5 * 1024 * 1024;
+const MAX_INDEX_BYTES: usize = 10 * 1024 * 1024;
 const META: &str = "template.toml";
 const PREVIEW: &str = "preview.png";
 
@@ -192,18 +193,49 @@ fn remove_unlisted(root: &Path, dir: &Path, keep: &HashSet<PathBuf>) -> std::io:
     Ok(())
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+/// Shared HTTP client for template refreshes, reusing `crate::http_client`.
+/// Caches only `Ok(reqwest::Client)` so a transient build error is never latched.
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = crate::http_client(Duration::from_secs(120))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>, String> {
     let offline = |e: reqwest::Error| {
         format!("Couldn't reach the template collection ({e}). Check your internet connection.")
     };
-    let res = client.get(url).send().await.map_err(offline)?;
+    let too_large = || {
+        format!(
+            "A file from the template collection exceeded {} MB, so it was discarded.",
+            (limit >> 20).max(1)
+        )
+    };
+    let mut res = client.get(url).send().await.map_err(offline)?;
     if !res.status().is_success() {
         return Err(format!(
             "The template collection answered {}.",
             res.status()
         ));
     }
-    Ok(res.bytes().await.map_err(offline)?.to_vec())
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let cap = res
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit).min(64 * 1024));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = res.chunk().await.map_err(offline)? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn commit(staging: &Path, cache: &Path, entries: &[Entry]) -> std::io::Result<()> {
@@ -282,7 +314,7 @@ async fn download(
             staging.join(&id).join(&path),
         );
         running.spawn(async move {
-            let bytes = fetch(&client, &url).await?;
+            let bytes = fetch(&client, &url, MAX_FILE as usize).await?;
             if bytes.len() as u64 != size || sha256(&bytes) != hash {
                 return Err(format!(
                     "A file of the {id} template didn't match the template list, so it wasn't kept. Try again later."
@@ -317,13 +349,13 @@ pub async fn refresh(cache: &Path) -> Result<usize, String> {
     // One refresh at a time: a second would remove the first one's staging folder.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
-    let client = crate::http_client(Duration::from_secs(120))?;
+    let client = client()?;
     // Debug builds can point elsewhere (a local copy of the repository) to test changes before they're published.
     #[cfg(debug_assertions)]
     let base = std::env::var("LEMMATA_TEMPLATES_URL").unwrap_or_else(|_| BASE.to_string());
     #[cfg(not(debug_assertions))]
     let base = BASE.to_string();
-    let entries = parse(&fetch(&client, &format!("{base}index.json")).await?)?;
+    let entries = parse(&fetch(client, &format!("{base}index.json"), MAX_INDEX_BYTES).await?)?;
     std::fs::create_dir_all(cache).map_err(|e| format!("Couldn't save the templates: {e}"))?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let staging = cache.join(format!(
@@ -331,7 +363,7 @@ pub async fn refresh(cache: &Path) -> Result<usize, String> {
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let result = download(&client, &base, &entries, cache, &staging).await;
+    let result = download(client, &base, &entries, cache, &staging).await;
     if result.is_ok() || !staging.join(".backup").exists() {
         let _ = std::fs::remove_dir_all(staging);
     }
@@ -526,5 +558,48 @@ mod tests {
             meta.contains("name = \"IEEE\"") && meta.contains("category = \"Papers\""),
             "{meta}"
         );
+    }
+
+    #[tokio::test]
+    async fn client_is_cached_and_fetch_enforces_streaming_cap() {
+        // BUG-099: client is cached once and oversized responses are aborted while streaming.
+        let c1 = client().unwrap();
+        let c2 = client().unwrap();
+        assert!(std::ptr::eq(c1, c2));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let first = String::from_utf8_lossy(&req);
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                if path == "/ok" {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                } else {
+                    let chunk = "z".repeat(80);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                        chunk.len(),
+                        chunk.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                }
+            }
+        });
+
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            fetch(&c, &format!("http://{addr}/ok"), 100).await.unwrap(),
+            b"abc"
+        );
+        let err = fetch(&c, &format!("http://{addr}/big"), 100)
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
     }
 }

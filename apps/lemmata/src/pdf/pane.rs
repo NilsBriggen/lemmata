@@ -57,8 +57,8 @@ pub enum Action {
     /// Opens the log through the backend; answered with `set_log`.
     ReadLog,
     OpenTerminal(String),
-    /// Runs the install command a problem shows, in a terminal.
-    OpenCommand(String),
+    /// Runs an allowlisted helper tool install command in a terminal.
+    InstallTool(lemmata_shell::ToolInstall),
 }
 
 #[derive(Clone, Copy, PartialEq)]

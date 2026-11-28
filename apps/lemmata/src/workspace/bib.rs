@@ -1150,9 +1150,18 @@ impl Workspace {
         self.spawn(backend, |shell| Msg::Info(shell.project_info_cmd()));
     }
 
-    fn insert_citation(&mut self, keys: &[String]) {
-        if let Some(ed) = self.active_editor() {
+    pub(crate) fn insert_citation(&mut self, keys: &[String]) {
+        let Some(active) = self.active.clone() else {
+            return;
+        };
+        if let Some(ed) = self.editors.get_mut(&active) {
+            let before = ed.doc.version;
             ed.insert_citation(keys);
+            if ed.doc.version != before {
+                ed.mark_reported();
+                let delay = self.buffers.autosave_ms;
+                self.buffers.edit(&active, std::time::Instant::now(), delay);
+            }
         }
     }
 

@@ -213,12 +213,8 @@ fn export_bytes(p: &Project, rel: &str) -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     };
     let path = p.root.join(&rel);
-    if !p.trusted {
-        let inside = crate::canonical(&path)
-            .is_ok_and(|real| crate::canonical(&p.root).is_ok_and(|root| real.starts_with(root)));
-        if !inside {
-            return Ok(None);
-        }
+    if !lemmata_env::fs::may_read(&p.root, p.trusted, &path) {
+        return Ok(None);
     }
     lemmata_env::fs::read(path)
         .map(Some)
@@ -229,44 +225,34 @@ fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn zip_writer(dest: &Path) -> Result<zip::ZipWriter<std::fs::File>, String> {
-    Ok(zip::ZipWriter::new(
-        std::fs::File::create(dest).map_err(io)?,
-    ))
-}
-
 pub struct Destination {
     pub path: PathBuf,
-    pub tmp: PathBuf,
+    staged: lemmata_env::fs::Staged,
 }
 
 impl Destination {
-    pub fn new(path: &Path) -> Self {
-        let name = path
-            .file_name()
-            .map_or_else(|| "export".into(), |n| n.to_string_lossy().into_owned());
-        let tmp = path.with_file_name(format!(".{name}.lemmata-tmp"));
-        Self {
-            path: path.to_path_buf(),
-            tmp,
-        }
+    pub fn create(path: &Path) -> Result<(Self, std::fs::File), String> {
+        let (staged, file) = lemmata_env::fs::stage_file(path).map_err(io)?;
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                staged,
+            },
+            file,
+        ))
+    }
+
+    pub fn temp_path(&self) -> &Path {
+        self.staged.temp_path()
     }
 
     pub fn finish(self) -> Result<(), String> {
-        std::fs::rename(&self.tmp, &self.path).map_err(io)
-    }
-}
-
-impl Drop for Destination {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.tmp);
+        self.staged.commit().map(|_| ()).map_err(io)
     }
 }
 
 pub fn atomic_copy(source: &Path, dest: &Path) -> Result<(), String> {
-    let destination = Destination::new(dest);
-    lemmata_env::fs::copy(source, &destination.tmp).map_err(io)?;
-    destination.finish()
+    lemmata_env::fs::copy_atomic(source, dest).map_err(io)
 }
 
 /// When `path` was last written.
@@ -318,8 +304,8 @@ fn add(
 /// backup or to share it. With `with_pdf`, the latest PDF is added too.
 /// Returns the number of files written.
 pub fn zip_project(p: &Project, dest: &Path, with_pdf: bool) -> Result<usize, String> {
-    let destination = Destination::new(dest);
-    let mut zip = zip_writer(&destination.tmp)?;
+    let (destination, file) = Destination::create(dest)?;
+    let mut zip = zip::ZipWriter::new(file);
     let dest_rel = destination
         .path
         .strip_prefix(&p.root)
@@ -343,15 +329,20 @@ pub fn zip_project(p: &Project, dest: &Path, with_pdf: bool) -> Result<usize, St
         add(&mut zip, &rel, &bytes, mtime(&p.root.join(&rel)))?;
         count += 1;
     }
-    if with_pdf && let Ok(pdf) = lemmata_env::fs::read(p.pdf_path()) {
-        let name = p
-            .pdf_path()
+    let pdf_path = p.pdf_path();
+    if with_pdf
+        && lemmata_env::fs::may_read(&p.root, p.trusted, &pdf_path)
+        && let Ok(pdf) = lemmata_env::fs::read(&pdf_path)
+    {
+        let name = pdf_path
             .file_name()
             .map_or("main.pdf".into(), |n| n.to_string_lossy().into_owned());
-        add(&mut zip, name, &pdf, mtime(&p.pdf_path()))?;
+        add(&mut zip, name, &pdf, mtime(&pdf_path))?;
         count += 1;
     }
-    zip.finish().map_err(io)?;
+    let file = zip.finish().map_err(io)?;
+    file.sync_all().map_err(io)?;
+    drop(file);
     destination.finish()?;
     Ok(count)
 }
@@ -725,7 +716,12 @@ fn used_files_without_fls(p: &Project) -> BTreeSet<PathBuf> {
         if all.contains(&rel) {
             out.insert(rel.clone());
         }
-        let Ok(text) = lemmata_env::fs::read_text(p.root.join(&rel)) else {
+        let Ok(text) = lemmata_env::fs::read_project_text(
+            &p.root,
+            p.trusted,
+            &rel,
+            lemmata_env::fs::TEXT_LIMIT,
+        ) else {
             continue;
         };
         let mut scanner = crate::CodeScanner::default();
@@ -845,20 +841,31 @@ pub fn zip_arxiv(p: &Project, dest: &Path, strip: bool, flatten: bool) -> Result
         .unwrap_or("main")
         .to_string();
     let outdir = p.outdir_abs();
-    let files = match lemmata_env::fs::read_to_string(outdir.join(format!("{stem}.fls"))) {
-        Ok(fls) => used_files(&fls, &p.root, p.config.outdir.trim_start_matches("./")),
-        Err(_) if p.config.engine == crate::Engine::Tectonic && p.pdf_path().is_file() => {
+    let fls_path = outdir.join(format!("{stem}.fls"));
+    let fls_text = lemmata_env::fs::may_read(&p.root, p.trusted, &fls_path)
+        .then(|| lemmata_env::fs::read_to_string(&fls_path).ok())
+        .flatten();
+    let pdf_path = p.pdf_path();
+    let files = match fls_text {
+        Some(fls) => used_files(&fls, &p.root, p.config.outdir.trim_start_matches("./")),
+        None if p.config.engine == crate::Engine::Tectonic
+            && lemmata_env::fs::may_read(&p.root, p.trusted, &pdf_path)
+            && pdf_path.is_file() =>
+        {
             // Tectonic writes no .fls recorder file; trace the project's inputs from main.
             used_files_without_fls(p)
         }
-        Err(_) => {
+        None => {
             return Err(
                 "Build the project once before exporting, so Lemmata knows which files it uses."
                     .to_string(),
             );
         }
     };
-    let bbl = lemmata_env::fs::read(outdir.join(format!("{stem}.bbl"))).ok();
+    let bbl_path = outdir.join(format!("{stem}.bbl"));
+    let bbl = lemmata_env::fs::may_read(&p.root, p.trusted, &bbl_path)
+        .then(|| lemmata_env::fs::read(&bbl_path).ok())
+        .flatten();
     let flat = if flatten {
         // A file that isn't UTF-8 (latin1) stays out of the merge, with its \input, as it is.
         let read = |rel: &Path| {
@@ -875,8 +882,8 @@ pub fn zip_arxiv(p: &Project, dest: &Path, strip: bool, flatten: bool) -> Result
         None
     };
 
-    let destination = Destination::new(dest);
-    let mut zip = zip_writer(&destination.tmp)?;
+    let (destination, file) = Destination::create(dest)?;
+    let mut zip = zip::ZipWriter::new(file);
     let mut count = 0;
     for rel in &files {
         if flat.as_ref().is_some_and(|f| f.inlined.contains(rel)) {
@@ -913,15 +920,12 @@ pub fn zip_arxiv(p: &Project, dest: &Path, strip: bool, flatten: bool) -> Result
         } else {
             format!("{main_dir}/{stem}.bbl")
         };
-        add(
-            &mut zip,
-            name,
-            &bbl,
-            mtime(&outdir.join(format!("{stem}.bbl"))),
-        )?;
+        add(&mut zip, name, &bbl, mtime(&bbl_path))?;
         count += 1;
     }
-    zip.finish().map_err(io)?;
+    let file = zip.finish().map_err(io)?;
+    file.sync_all().map_err(io)?;
+    drop(file);
     destination.finish()?;
     Ok(count)
 }
@@ -1365,5 +1369,111 @@ mod tests {
         let f = run(&[("main.tex", "\\printbibliography\n")], Some("bbl")).unwrap();
         assert_eq!(f.text, format!("{BIBLATEX_NOTE}\n\\printbibliography\n"));
         assert!(!f.bbl_used);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_and_exports_ignore_planted_temp_symlinks() {
+        // BUG-008: planted `.name.lemmata-tmp -> victim` symlinks must never be overwritten, and
+        // unfinished Destinations must clean up their unique temp file while committed ones don't
+        // unlink anything after finish.
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let zip_dest = d.path().join("paper.zip");
+        let pdf_src = d.path().join("built.pdf");
+        let pdf_dest = d.path().join("paper.pdf");
+        std::fs::write(&pdf_src, b"%PDF-1.7").unwrap();
+        std::os::unix::fs::symlink(&victim, d.path().join(".paper.zip.lemmata-tmp")).unwrap();
+        std::os::unix::fs::symlink(&victim, d.path().join(".paper.pdf.lemmata-tmp")).unwrap();
+
+        let p = Project::open(d.path()).unwrap();
+        zip_project(&p, &zip_dest, false).unwrap();
+        atomic_copy(&pdf_src, &pdf_dest).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&pdf_dest).unwrap(), b"%PDF-1.7");
+        assert!(zip_dest.is_file());
+
+        // Dropped unfinished Destination cleans up its unique temp file.
+        let abort_dest = d.path().join("aborted.zip");
+        let (dest, mut file) = Destination::create(&abort_dest).unwrap();
+        let tmp = dest.temp_path().to_path_buf();
+        assert!(tmp.is_file());
+        assert_ne!(tmp, d.path().join(".aborted.zip.lemmata-tmp"));
+        file.write_all(b"partial").unwrap();
+        drop(file);
+        drop(dest);
+        assert!(!tmp.exists());
+        assert!(!abort_dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_zip_project_and_arxiv_do_not_exfiltrate_symlinked_pdf_or_bbl() {
+        // BUG-010: symlinks at `main.pdf` or `main.bbl` pointing outside the project must not be
+        // bundled into exports when `!p.trusted`.
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("id_ed25519");
+        std::fs::write(&secret, b"PRIVATE-KEY-SECRET").unwrap();
+
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        std::fs::write(p.outdir_abs().join("main.fls"), "INPUT main.tex\n").unwrap();
+        std::os::unix::fs::symlink(&secret, p.pdf_path()).unwrap();
+        std::os::unix::fs::symlink(&secret, p.outdir_abs().join("main.bbl")).unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let proj_zip = out.path().join("proj.zip");
+        zip_project(&p, &proj_zip, true).unwrap();
+        let proj_names: Vec<String> = zip::ZipArchive::new(std::fs::File::open(&proj_zip).unwrap())
+            .unwrap()
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(
+            !proj_names.iter().any(|n| n == "main.pdf"),
+            "{proj_names:?}"
+        );
+
+        let arxiv_zip = out.path().join("arxiv.zip");
+        zip_arxiv(&p, &arxiv_zip, false, false).unwrap();
+        let arxiv_names: Vec<String> =
+            zip::ZipArchive::new(std::fs::File::open(&arxiv_zip).unwrap())
+                .unwrap()
+                .file_names()
+                .map(|n| n.unwrap().into_owned())
+                .collect();
+        assert!(
+            !arxiv_names.iter().any(|n| n == "main.bbl"),
+            "{arxiv_names:?}"
+        );
+
+        // When trusted, both are included as expected.
+        p.trusted = true;
+        let proj_zip_t = out.path().join("proj-trusted.zip");
+        zip_project(&p, &proj_zip_t, true).unwrap();
+        let proj_names_t: Vec<String> =
+            zip::ZipArchive::new(std::fs::File::open(&proj_zip_t).unwrap())
+                .unwrap()
+                .file_names()
+                .map(|n| n.unwrap().into_owned())
+                .collect();
+        assert!(proj_names_t.iter().any(|n| n == "main.pdf"));
+
+        let arxiv_zip_t = out.path().join("arxiv-trusted.zip");
+        zip_arxiv(&p, &arxiv_zip_t, false, false).unwrap();
+        let arxiv_names_t: Vec<String> =
+            zip::ZipArchive::new(std::fs::File::open(&arxiv_zip_t).unwrap())
+                .unwrap()
+                .file_names()
+                .map(|n| n.unwrap().into_owned())
+                .collect();
+        assert!(arxiv_names_t.iter().any(|n| n == "main.bbl"));
     }
 }

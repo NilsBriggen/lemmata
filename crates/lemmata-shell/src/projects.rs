@@ -90,7 +90,7 @@ pub fn ensure_example(templates: &Path, dir: &Path) -> Result<PathBuf, String> {
     if dir.join("main.tex").is_file() {
         return Ok(dir.to_path_buf());
     }
-    copy_dir(&templates.join(EXAMPLE), dir)
+    crate::files::copy_dir(&templates.join(EXAMPLE), dir)
         .map_err(|e| format!("Could not create the example: {e}"))?;
     let _ = fs::remove_file(dir.join(META));
     Ok(dir.to_path_buf())
@@ -242,7 +242,8 @@ fn create_from_template_with(
     }
     fs::create_dir(&staging).map_err(|e| format!("Could not create the project: {e}"))?;
     let result = (|| {
-        copy_dir(&source, &staging).map_err(|e| format!("Could not create the project: {e}"))?;
+        crate::files::copy_dir(&source, &staging)
+            .map_err(|e| format!("Could not create the project: {e}"))?;
         let _ = fs::remove_file(staging.join(META));
         if !id.starts_with(USER_PREFIX) {
             let _ = fs::remove_file(staging.join(PREVIEW));
@@ -293,6 +294,7 @@ pub fn save_as_template(
     user: &Path,
     project_root: &Path,
     outdir: &str,
+    trusted: bool,
     name: &str,
     description: &str,
 ) -> Result<String, String> {
@@ -308,33 +310,81 @@ pub fn save_as_template(
     }
     let dest = user.join(&folder);
     let result = (|| -> io::Result<()> {
-        fn walk(entries: &[lemmata_project::Entry], root: &Path, dest: &Path) -> io::Result<()> {
+        fn walk(
+            entries: &[lemmata_project::Entry],
+            root: &Path,
+            dest: &Path,
+            trusted: bool,
+            depth: usize,
+            visited: &mut std::collections::HashSet<PathBuf>,
+        ) -> io::Result<()> {
+            if depth > crate::files::MAX_COPY_DEPTH {
+                return Err(io::Error::other("directory nesting exceeds maximum depth"));
+            }
             for e in entries {
+                let src = root.join(&e.path);
                 let target = dest.join(&e.path);
-                let linked = root
-                    .join(&e.path)
+                if !lemmata_env::fs::may_read(root, trusted, &src) {
+                    continue;
+                }
+                let linked = src
                     .symlink_metadata()
                     .is_ok_and(|m| m.file_type().is_symlink());
                 if e.is_dir && linked {
-                    // The tree doesn't go into a linked folder; the template gets its files.
-                    copy_dir(&root.join(&e.path), &target)?;
+                    let real = fs::canonicalize(&src).ok();
+                    if let Some(ref r) = real
+                        && !visited.insert(r.clone())
+                    {
+                        continue;
+                    }
+                    // The tree doesn't go into a linked folder; copy its files with cycle,
+                    // containment, and depth guards.
+                    let res = crate::files::copy_dir_bounded(
+                        &src,
+                        &target,
+                        Some(root),
+                        trusted,
+                        depth + 1,
+                        visited,
+                    );
+                    if let Some(r) = real {
+                        visited.remove(&r);
+                    }
+                    res?;
                 } else if e.is_dir {
+                    let real = fs::canonicalize(&src).ok();
+                    if let Some(ref r) = real
+                        && !visited.insert(r.clone())
+                    {
+                        continue;
+                    }
                     fs::create_dir_all(&target)?;
-                    walk(&e.children, root, dest)?;
+                    let res = walk(&e.children, root, dest, trusted, depth + 1, visited);
+                    if let Some(r) = real {
+                        visited.remove(&r);
+                    }
+                    res?;
                 } else {
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    lemmata_env::fs::copy(root.join(&e.path), target)?;
+                    lemmata_env::fs::copy(&src, &target)?;
                 }
             }
             Ok(())
+        }
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(real) = fs::canonicalize(project_root) {
+            visited.insert(real);
         }
         fs::create_dir_all(&dest)?;
         walk(
             &lemmata_project::tree(project_root, outdir),
             project_root,
             &dest,
+            trusted,
+            0,
+            &mut visited,
         )?;
         let meta = TemplateMeta {
             name: name.to_string(),
@@ -365,20 +415,6 @@ pub fn delete_user_template(user: &Path, id: &str) -> Result<(), String> {
         return Err("That template no longer exists.".into());
     }
     fs::remove_dir_all(dir).map_err(|e| format!("Could not delete the template: {e}"))
-}
-
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &dest)?;
-        } else {
-            lemmata_env::fs::copy(entry.path(), dest)?;
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -893,24 +929,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_template_gets_the_files_of_a_linked_folder() {
+    fn a_template_gets_the_files_of_a_linked_folder_only_when_trusted() {
         let d = tempfile::tempdir().unwrap();
-        let (user, proj, shared) = (
+        let (user, proj, shared, nested) = (
             d.path().join("user"),
             d.path().join("p"),
             d.path().join("shared"),
+            d.path().join("nested"),
         );
         fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&nested).unwrap();
         fs::write(shared.join("logo.pdf"), "pdf").unwrap();
+        fs::write(nested.join("extra.pdf"), "extra").unwrap();
+        // Nested symlinked dir inside `shared` must not break copying.
+        std::os::unix::fs::symlink(&nested, shared.join("sub")).unwrap();
         fs::create_dir_all(&proj).unwrap();
         fs::write(proj.join("main.tex"), "\\documentclass{article}").unwrap();
         std::os::unix::fs::symlink(&shared, proj.join("figures")).unwrap();
-        let id = save_as_template(&user, &proj, ".lemmata/build", "With logo", "").unwrap();
+        // External symlinked file as well.
+        let secret = d.path().join("secret.tex");
+        fs::write(&secret, "top-secret").unwrap();
+        std::os::unix::fs::symlink(&secret, proj.join("leak.tex")).unwrap();
+
+        // Untrusted: external linked folder and file are skipped.
+        let untrusted_id =
+            save_as_template(&user, &proj, ".lemmata/build", false, "Untrusted", "").unwrap();
+        let untrusted_dir = user.join(untrusted_id.trim_start_matches("user:"));
+        assert!(untrusted_dir.join("main.tex").is_file());
+        assert!(!untrusted_dir.join("figures").exists());
+        assert!(!untrusted_dir.join("leak.tex").exists());
+
+        // Trusted: linked folder is copied, and nested symlinked subdir does not error.
+        let id = save_as_template(&user, &proj, ".lemmata/build", true, "With logo", "").unwrap();
         let folder = user.join(id.trim_start_matches("user:"));
         assert_eq!(
             fs::read_to_string(folder.join("figures/logo.pdf")).unwrap(),
             "pdf"
         );
+        assert!(!folder.join("figures/sub").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_template_breaks_symlink_cycles_and_caps_depth() {
+        let d = tempfile::tempdir().unwrap();
+        let (user, proj) = (d.path().join("user"), d.path().join("p"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("main.tex"), "\\documentclass{article}").unwrap();
+        // Self-cycle symlink pointing back to the project root.
+        std::os::unix::fs::symlink(&proj, proj.join("loop")).unwrap();
+        let id = save_as_template(&user, &proj, ".lemmata/build", true, "No Loop", "").unwrap();
+        let folder = user.join(id.trim_start_matches("user:"));
+        assert!(folder.join("main.tex").is_file());
+        assert!(!folder.join("loop").exists());
+
+        // Nesting beyond MAX_COPY_DEPTH (32) returns an error and cleans up the partial template.
+        let deep_proj = d.path().join("deep");
+        let mut cur = deep_proj.clone();
+        for i in 0..=35 {
+            cur = cur.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(deep_proj.join("main.tex"), "\\documentclass{article}").unwrap();
+        fs::write(cur.join("leaf.tex"), "x").unwrap();
+        let err = save_as_template(&user, &deep_proj, ".lemmata/build", true, "Too Deep", "")
+            .unwrap_err();
+        assert!(err.contains("depth"), "{err}");
+        assert!(!user.join("too-deep").exists());
     }
 
     #[test]
@@ -928,14 +1013,15 @@ mod tests {
         fs::write(proj.join("chapters/one.tex"), "x").unwrap();
         fs::write(proj.join(".lemmata/build/main.pdf"), "pdf").unwrap();
 
-        let id = save_as_template(&user, &proj, ".lemmata/build", "My Thesis!", "Mine").unwrap();
+        let id =
+            save_as_template(&user, &proj, ".lemmata/build", false, "My Thesis!", "Mine").unwrap();
         assert_eq!(id, "user:my-thesis");
         // A second save with the same name doesn't overwrite.
         assert_eq!(
-            save_as_template(&user, &proj, ".lemmata/build", "My Thesis!", "").unwrap(),
+            save_as_template(&user, &proj, ".lemmata/build", false, "My Thesis!", "").unwrap(),
             "user:my-thesis-2"
         );
-        assert!(save_as_template(&user, &proj, ".lemmata/build", "  ", "").is_err());
+        assert!(save_as_template(&user, &proj, ".lemmata/build", false, "  ", "").is_err());
 
         let listed = list_all(&bundled, &none, &user);
         assert_eq!(listed.len(), 2);

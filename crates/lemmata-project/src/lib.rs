@@ -172,8 +172,18 @@ pub fn valid_outdir(outdir: &str) -> bool {
 /// Does `s` hold a character that `sh` or `cmd.exe` acts on? latexmk puts the main file and the
 /// build folder into shell command lines, so such names are built without it.
 pub fn shell_unsafe(s: &str) -> bool {
-    s.chars()
-        .any(|c| c.is_control() || "`$\"';&|<>()*?!%^".contains(c))
+    shell_unsafe_for(s, cfg!(windows))
+}
+
+fn shell_unsafe_for(s: &str, windows: bool) -> bool {
+    let bad_backslash = if windows {
+        s.ends_with('\\')
+    } else {
+        s.contains('\\')
+    };
+    bad_backslash
+        || s.chars()
+            .any(|c| c.is_control() || "`$\"';&|<>()*?!%^#[]{}~".contains(c))
 }
 
 /// Can opening or building this project run programs of its own? A `latexmkrc` anywhere in it
@@ -185,8 +195,11 @@ pub fn runs_programs(root: &Path, config: &Config) -> bool {
         };
         read.flatten().any(|e| {
             let name = e.file_name();
+            let name_str = name.to_string_lossy();
             let path = e.path();
-            if name == "latexmkrc" || name == ".latexmkrc" {
+            if name_str.eq_ignore_ascii_case("latexmkrc")
+                || name_str.eq_ignore_ascii_case(".latexmkrc")
+            {
                 return true;
             }
             // Not into links (they may loop), git's folders or the build output.
@@ -668,11 +681,27 @@ pub struct Analysis {
 pub type Sources = std::collections::HashMap<PathBuf, String>;
 
 pub fn analyze(project: &Project, entries: &[Entry]) -> Analysis {
-    analyze_with(project, entries, |path| lemmata_env::fs::read_text(path))
+    analyze_with(project, entries, |path| {
+        let rel = path.strip_prefix(&project.root).unwrap_or(path);
+        lemmata_env::fs::read_project_text(
+            &project.root,
+            project.trusted,
+            rel,
+            lemmata_env::fs::TEXT_LIMIT,
+        )
+    })
 }
 
 pub fn source_snapshot(project: &Project, entries: &[Entry]) -> Sources {
-    source_snapshot_with(project, entries, |path| lemmata_env::fs::read_text(path))
+    source_snapshot_with(project, entries, |path| {
+        let rel = path.strip_prefix(&project.root).unwrap_or(path);
+        lemmata_env::fs::read_project_text(
+            &project.root,
+            project.trusted,
+            rel,
+            lemmata_env::fs::TEXT_LIMIT,
+        )
+    })
 }
 
 pub fn source_snapshot_with(
@@ -682,25 +711,37 @@ pub fn source_snapshot_with(
 ) -> Sources {
     fn collect(
         root: &Path,
+        trusted: bool,
         entries: &[Entry],
         read: &mut impl FnMut(&Path) -> std::io::Result<String>,
         sources: &mut Sources,
     ) {
         for entry in entries {
             if entry.is_dir {
-                collect(root, &entry.children, read, sources);
+                collect(root, trusted, &entry.children, read, sources);
             } else if Path::new(&entry.path)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("sty"))
-                && let Ok(text) = read(&root.join(&entry.path))
             {
-                sources.insert(PathBuf::from(&entry.path), text);
+                let full = root.join(&entry.path);
+                if !lemmata_env::fs::may_read(root, trusted, &full) {
+                    continue;
+                }
+                if let Ok(text) = read(&full) {
+                    sources.insert(PathBuf::from(&entry.path), text);
+                }
             }
         }
     }
     let mut sources = Sources::new();
-    collect(&project.root, entries, &mut read, &mut sources);
+    collect(
+        &project.root,
+        project.trusted,
+        entries,
+        &mut read,
+        &mut sources,
+    );
     sources
 }
 
@@ -912,7 +953,11 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Whether the project has this file (as read for the analysis, or on disk).
     fn has(&self, root: &Path, rel: &Path) -> bool {
-        self.sources.is_some_and(|s| s.contains_key(rel)) || root.join(rel).is_file()
+        if self.sources.is_some_and(|s| s.contains_key(rel)) {
+            return true;
+        }
+        let full = root.join(rel);
+        lemmata_env::fs::may_read(root, self.trusted, &full) && full.is_file()
     }
 
     fn count(&mut self, line: &str) {
@@ -932,9 +977,14 @@ impl Walk<'_> {
             .sources
             .and_then(|sources| sources.get(rel).map(std::borrow::Cow::Borrowed))
             .or_else(|| {
-                lemmata_env::fs::read_text(root.join(rel))
-                    .ok()
-                    .map(std::borrow::Cow::Owned)
+                lemmata_env::fs::read_project_text(
+                    root,
+                    self.trusted,
+                    rel,
+                    lemmata_env::fs::TEXT_LIMIT,
+                )
+                .ok()
+                .map(std::borrow::Cow::Owned)
             });
         let Some(text) = text else { return };
         let file = rel.to_string_lossy().replace('\\', "/");
@@ -985,6 +1035,10 @@ impl Walk<'_> {
                     words: 0,
                 });
             } else if let Some(target) = include_target(&name, after) {
+                let target = target.trim();
+                if target.is_empty() || (!self.trusted && target.contains('\\')) {
+                    continue;
+                }
                 // `\subimport` paths start in the including file's folder, the others in the main's.
                 let base = if name == "subimport" {
                     Path::new(file)
@@ -995,10 +1049,19 @@ impl Walk<'_> {
                     self.top.clone()
                 };
                 let mut child: PathBuf = base
-                    .join(target.trim())
+                    .join(target)
                     .components()
                     .filter(|c| !matches!(c, std::path::Component::CurDir))
                     .collect();
+                // `/` again: on Windows the parts were joined with `\`, which inside_rel refuses.
+                // Check lexical containment before probing the disk so Windows UNC paths never
+                // trigger an outbound SMB lookup.
+                let rel = child
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                if !self.trusted && lemmata_env::fs::inside_rel(&rel).is_none() {
+                    continue;
+                }
                 // LaTeX tries name.tex first, so `sec2.1` is sec2.1.tex.
                 let mut with_tex = child.clone().into_os_string();
                 with_tex.push(".tex");
@@ -1007,13 +1070,6 @@ impl Walk<'_> {
                     child = with_tex;
                 } else if child.extension().is_none() {
                     child.set_extension("tex");
-                }
-                // `/` again: on Windows the parts were joined with `\`, which inside_rel refuses.
-                let rel = child
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/");
-                if !self.trusted && lemmata_env::fs::inside_rel(&rel).is_none() {
-                    continue;
                 }
                 // This line's own text counts before the first included file's.
                 if !counted {
@@ -1913,5 +1969,117 @@ mod tests {
         );
         assert_eq!(analysis.outline.headings.len(), 2);
         assert_eq!(analysis.labels.len(), 2);
+    }
+
+    #[test]
+    fn shell_unsafe_catches_extended_metacharacters() {
+        // BUG-031: `#`, `[`, `]`, `{`, `}`, `~` are always rejected; `\` is rejected anywhere on
+        // Unix and rejected when trailing on Windows while normal Windows path separators pass.
+        for bad in [
+            "a#b.tex",
+            "a[0].tex",
+            "a]b.tex",
+            "{a,b}.tex",
+            "a}b.tex",
+            "~user/main.tex",
+            "trailing\\",
+        ] {
+            assert!(shell_unsafe(bad), "expected shell_unsafe({bad:?}) == true");
+            assert!(shell_unsafe_for(bad, false));
+            assert!(shell_unsafe_for(bad, true));
+        }
+        // Internal backslashes: rejected on Unix, allowed as path separators on Windows.
+        for win_path in [r"a\b.tex", r"chapters\main.tex", r".lemmata\build"] {
+            assert!(shell_unsafe_for(win_path, false), "unix: {win_path:?}");
+            assert!(!shell_unsafe_for(win_path, true), "windows: {win_path:?}");
+            assert_eq!(shell_unsafe(win_path), !cfg!(windows));
+        }
+    }
+
+    #[test]
+    fn runs_programs_detects_case_insensitive_latexmkrc() {
+        // BUG-013: mixed/upper case Latexmkrc / .LATEXMKRC must trigger runs_programs.
+        let config = Config::default();
+        for name in ["Latexmkrc", "LATEXMKRC", ".Latexmkrc", ".LATEXMKRC"] {
+            let d = tempfile::tempdir().unwrap();
+            write(d.path(), "main.tex", "\\documentclass{article}");
+            write(d.path(), name, "# perl\n");
+            assert!(
+                runs_programs(d.path(), &config),
+                "root {name} must be detected"
+            );
+
+            let sub = tempfile::tempdir().unwrap();
+            write(sub.path(), "main.tex", "\\documentclass{article}");
+            write(sub.path(), &format!("chapters/{name}"), "# perl\n");
+            assert!(
+                runs_programs(sub.path(), &config),
+                "nested {name} must be detected"
+            );
+
+            // Still ignored inside build outdir.
+            let out = tempfile::tempdir().unwrap();
+            write(out.path(), "main.tex", "\\documentclass{article}");
+            write(out.path(), &format!(".lemmata/build/{name}"), "# perl\n");
+            assert!(
+                !runs_programs(out.path(), &config),
+                "outdir {name} must be ignored"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_outline_and_source_snapshot_reject_external_symlinks_and_unc() {
+        // BUG-012: symlinks pointing outside the project and Windows UNC targets must not be read
+        // when `project.trusted == false`.
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "secret.tex", "\\section{Secret}\n");
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\section{Local}\n\\input{chapters/leak}\n\\input{\\\\attacker.example\\share\\x}\n\\end{document}\n",
+        );
+        fs::create_dir_all(d.path().join("chapters")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.tex"),
+            d.path().join("chapters/leak.tex"),
+        )
+        .unwrap();
+
+        let mut p = Project::open(d.path()).unwrap();
+        let entries = tree(&p.root, &p.config.outdir);
+
+        // Untrusted: symlink is omitted from source_snapshot, source_snapshot_with, outline, and analyze.
+        let snap = source_snapshot(&p, &entries);
+        assert!(!snap.contains_key(Path::new("chapters/leak.tex")));
+        let mut read_paths = Vec::new();
+        let snap_custom = source_snapshot_with(&p, &entries, |path| {
+            read_paths.push(path.to_path_buf());
+            fs::read_to_string(path)
+        });
+        assert!(!snap_custom.contains_key(Path::new("chapters/leak.tex")));
+        assert!(
+            !read_paths.iter().any(|r| r.ends_with("leak.tex")),
+            "custom reader must not even be invoked for untrusted external symlink"
+        );
+        let titles: Vec<_> = outline(&p).headings.into_iter().map(|h| h.title).collect();
+        assert_eq!(titles, ["Local"]);
+        let analysis = analyze(&p, &entries);
+        let a_titles: Vec<_> = analysis
+            .outline
+            .headings
+            .into_iter()
+            .map(|h| h.title)
+            .collect();
+        assert_eq!(a_titles, ["Local"]);
+
+        // Trusted: external symlink is allowed.
+        p.trusted = true;
+        let snap_trusted = source_snapshot(&p, &entries);
+        assert!(snap_trusted.contains_key(Path::new("chapters/leak.tex")));
+        let titles_trusted: Vec<_> = outline(&p).headings.into_iter().map(|h| h.title).collect();
+        assert_eq!(titles_trusted, ["Local", "Secret"]);
     }
 }

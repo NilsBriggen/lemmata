@@ -1848,9 +1848,18 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
 /// Runs a command on the open file's editor with its indentation, and shows the result.
 fn with_editor(ws: &mut Workspace, f: impl FnOnce(&mut view::Editor, Indent)) {
     let indent = ws.indent;
-    if let Some(ed) = ws.active_editor() {
+    let Some(active) = ws.active.clone() else {
+        return;
+    };
+    if let Some(ed) = ws.editors.get_mut(&active) {
+        let before = ed.doc.version;
         f(ed, indent);
         view::after_command(ed);
+        if ed.doc.version != before {
+            ed.mark_reported();
+            let delay = ws.buffers.autosave_ms;
+            ws.buffers.edit(&active, std::time::Instant::now(), delay);
+        }
     }
 }
 
@@ -2526,16 +2535,7 @@ pub fn menus(
                         *action = Some(Action::Settings);
                     }
                     8 => {
-                        fn dirs(
-                            list: &[lemmata_project::Entry],
-                            out: &mut std::collections::HashSet<String>,
-                        ) {
-                            for e in list.iter().filter(|e| e.is_dir) {
-                                out.insert(e.path.clone());
-                                dirs(&e.children, out);
-                            }
-                        }
-                        dirs(&ws.info.tree, &mut ws.collapsed);
+                        super::files::all_dir_paths(&ws.info.tree, &mut ws.collapsed);
                         ws.menu = None;
                     }
                     9 => {
@@ -2591,12 +2591,10 @@ pub fn menus(
         Menu::Tree(entry, at) => ws.tree_menu(ctx, p, backend, settings, entry, at),
         Menu::Tab(path, anchor) => {
             let pinned = ws.pinned.contains(&path);
-            let i = ws.tabs.iter().position(|t| *t == path).unwrap_or(0);
             let has_unpinned_others = ws.tabs.iter().any(|t| *t != path && !ws.pinned.contains(t));
-            let has_unpinned_right = ws
-                .tabs
-                .get(i + 1..)
-                .is_some_and(|s| s.iter().any(|t| !ws.pinned.contains(t)));
+            let has_unpinned_right = tabs_to_the_right(&ws.tabs, &path)
+                .iter()
+                .any(|t| !ws.pinned.contains(t));
             let has_unpinned_any = ws.tabs.iter().any(|t| !ws.pinned.contains(t));
             let reopen = ws
                 .closed
@@ -2635,7 +2633,7 @@ pub fn menus(
                             ws,
                             ws.tabs.iter().filter(|t| **t != path).cloned().collect(),
                         ),
-                        4 => unpinned(ws, ws.tabs[i + 1..].to_vec()),
+                        4 => unpinned(ws, tabs_to_the_right(&ws.tabs, &path).to_vec()),
                         5 => unpinned(ws, ws.tabs.clone()),
                         7 => {
                             ws.reopen_closed(backend);
@@ -2689,5 +2687,35 @@ fn heading(e: &mut view::Editor, name: &str, indent: Indent) {
         e.insert_template(&format!("\\{name}{{${{}}}}"), indent);
     } else {
         cmd::toggle_wrap(d, name);
+    }
+}
+
+/// Tabs to the right of `path`, or empty if `path` is missing or last (BUG-021).
+fn tabs_to_the_right<'a>(tabs: &'a [String], path: &str) -> &'a [String] {
+    tabs.iter()
+        .position(|t| t == path)
+        .and_then(|i| i.checked_add(1))
+        .and_then(|next| tabs.get(next..))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tabs_to_the_right;
+
+    #[test]
+    fn tabs_to_the_right_handles_empty_missing_and_boundary_tabs() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(tabs_to_the_right(&[], "main.tex").is_empty());
+        assert!(tabs_to_the_right(&s(&["a.tex", "b.tex"]), "gone.tex").is_empty());
+        assert!(tabs_to_the_right(&s(&["a.tex", "b.tex"]), "b.tex").is_empty());
+        assert_eq!(
+            tabs_to_the_right(&s(&["a.tex", "b.tex", "c.tex"]), "a.tex"),
+            &s(&["b.tex", "c.tex"])[..]
+        );
+        assert_eq!(
+            tabs_to_the_right(&s(&["a.tex", "b.tex", "c.tex"]), "b.tex"),
+            &s(&["c.tex"])[..]
+        );
     }
 }

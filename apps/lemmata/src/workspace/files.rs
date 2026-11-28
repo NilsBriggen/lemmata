@@ -107,6 +107,14 @@ fn range(rows: &[String], a: &str, b: &str) -> Vec<String> {
     }
 }
 
+/// Collects every directory path in `entries` (recursively) into `out`.
+pub fn all_dir_paths(entries: &[Entry], out: &mut std::collections::HashSet<String>) {
+    for e in entries.iter().filter(|e| e.is_dir) {
+        out.insert(e.path.clone());
+        all_dir_paths(&e.children, out);
+    }
+}
+
 /// Remaps a path after `from` was renamed or moved to `to`.
 pub fn remap(p: &str, from: &str, to: &str) -> String {
     if p == from {
@@ -1292,15 +1300,7 @@ impl Workspace {
                 }
             }
             12 => self.trash(backend, settings, picked),
-            13 => {
-                fn dirs(entries: &[Entry], out: &mut std::collections::HashSet<String>) {
-                    for e in entries.iter().filter(|e| e.is_dir) {
-                        out.insert(e.path.clone());
-                        dirs(&e.children, out);
-                    }
-                }
-                dirs(&self.info.tree, &mut self.collapsed);
-            }
+            13 => all_dir_paths(&self.info.tree, &mut self.collapsed),
             14 => self.collapsed.clear(),
             15 => self.show_unused(backend),
             16 => self.undo_files(backend, settings),
@@ -1894,5 +1894,40 @@ mod tests {
         assert!(!can_move(&s(&["a/x.tex"]), "a"), "already there");
         assert!(!can_move(&s(&["a"]), "a/b"), "into itself");
         assert!(can_move(&s(&["a", "b/c.tex"]), "b/d"));
+    }
+
+    #[test]
+    fn all_dir_paths_collects_nested_directories_only() {
+        let entry = |path: &str, is_dir: bool, children: Vec<Entry>| Entry {
+            name: base_name(path).to_owned(),
+            path: path.to_owned(),
+            is_dir,
+            size: 0,
+            modified: 0,
+            children,
+        };
+        let tree = vec![
+            entry("main.tex", false, vec![]),
+            entry(
+                "chapters",
+                true,
+                vec![
+                    entry("chapters/intro.tex", false, vec![]),
+                    entry(
+                        "chapters/figs",
+                        true,
+                        vec![entry("chapters/figs/plot.png", false, vec![])],
+                    ),
+                ],
+            ),
+            entry("appendix", true, vec![]),
+        ];
+        let mut out = std::collections::HashSet::new();
+        all_dir_paths(&tree, &mut out);
+        let expected: std::collections::HashSet<String> = ["chapters", "chapters/figs", "appendix"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(out, expected);
     }
 }
