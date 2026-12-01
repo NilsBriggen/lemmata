@@ -44,6 +44,8 @@ packager_formats=$(echo "$formats" | tr ',' '\n' | grep -vx rpm | paste -sd, -)
 # On macOS CI runners, Spotlight/diskimages-helper can transiently cause `hdiutil: Resource busy`,
 # so retry packaging up to 3 times before failing.
 for attempt in 1 2 3; do
+  # cargo-packager saves cached AppRun-* binaries as 0744, which newer appimagetool rejects (needs >= 0755).
+  chmod -R a+rX "${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage" 2>/dev/null || true
   if APPIMAGE_EXTRACT_AND_RUN=1 cargo packager -p lemmata-app --release --formats "$packager_formats"; then
     break
   fi
