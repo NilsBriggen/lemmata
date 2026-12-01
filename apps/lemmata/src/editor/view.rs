@@ -245,7 +245,11 @@ pub struct Editor {
     /// Which build's problems these are.
     pub problems_gen: u64,
     /// The last maths preview that rendered, keyed strictly by `(span.from, span.display)` (`WR-3`).
-    last_math: Option<(usize, bool, crate::writing::render::Math)>,
+    last_math: Option<(usize, bool, usize, crate::writing::render::Math)>,
+    /// The maths block (its `from`) whose preview is on screen, for Escape to hide it.
+    math_shown: Option<usize>,
+    /// The block Escape hid the preview of, until the caret leaves it.
+    math_hidden: Option<usize>,
     /// Incremental multi-edit-safe prose scanner start states (`WR-9`).
     prose: super::state_cache::LineStateCache<lemmata_project::prose::State>,
     /// Bounded 512-line cache of misspelled spans `(col_from, col_to, normalized_word)` keyed by
@@ -354,6 +358,8 @@ impl Editor {
             problems: Vec::new(),
             problems_gen: u64::MAX,
             last_math: None,
+            math_shown: None,
+            math_hidden: None,
             hover: None,
             comments: Vec::new(),
             comments_key: (u64::MAX, u64::MAX),
@@ -2233,8 +2239,16 @@ pub fn show(
                     crate::writing::math::preview_math_at(&ed.doc, sel_from, sel_to),
                 );
             }
-            if let Some(span) = ed.math_cache.3.clone() {
-                let (primary_tex, fallback_tex) = span.render_input();
+            let block = ed.math_cache.3.as_ref().map(|s| s.from);
+            if ed.math_hidden.is_some() && ed.math_hidden != block {
+                ed.math_hidden = None;
+            }
+            if let Some(span) = ed.math_cache.3.clone().filter(|s| ed.math_hidden != Some(s.from)) {
+                let row = preview_row(&span).cloned();
+                let (primary_tex, fallback_tex) = match &row {
+                    Some(r) => (r.tex.as_str(), None),
+                    None => span.render_input(),
+                };
                 if !primary_tex.trim().is_empty()
                     || fallback_tex.is_some_and(|f| !f.trim().is_empty())
                 {
@@ -2251,6 +2265,14 @@ pub fn show(
                                 screen(text_x, tops[start_line]).x + col_pos(l, col, cw, tab).0.x
                             })
                             .unwrap_or_else(|| screen(text_x, 0.0).x);
+                        // A one-row preview sits at the caret's line, so it covers neither
+                        // that line nor half the block.
+                        let (start_line, end_line) = if row.is_some() {
+                            let n = ed.doc.line_of(sel_from.min(ed.doc.len()));
+                            (n, n)
+                        } else {
+                            (start_line, end_line)
+                        };
                         let top_y = screen(0.0, tops[start_line])
                             .y
                             .clamp(visible.top(), visible.bottom());
@@ -2268,6 +2290,7 @@ pub fn show(
                         })
                     };
                     if let Some((anchor_x, top_y, bot_y)) = anchor {
+                        ed.math_shown = Some(span.from);
                         math_preview(
                             ui,
                             p,
@@ -4476,6 +4499,10 @@ fn key_press(
             ed.end_snippet();
             true
         }
+        Key::Escape if ed.math_shown.is_some() => {
+            ed.math_hidden = ed.math_shown.take();
+            true
+        }
         Key::Escape => {
             if ed.search.is_some() {
                 ed.search = None;
@@ -4601,6 +4628,14 @@ fn skip_folds(ed: &mut Editor, forward: bool) {
     ed.doc.selection = Selection::normalized(ranges, ed.doc.selection.main);
 }
 
+/// Blocks with more rows than this preview only the caret's row.
+const PREVIEW_ROWS: usize = 4;
+
+/// The row a tall block previews instead of the whole block.
+fn preview_row(span: &crate::writing::math::Span) -> Option<&crate::writing::math::Row> {
+    span.row.as_ref().filter(|r| r.count > PREVIEW_ROWS)
+}
+
 /// `.cm-math-preview`: the formula above or below its anchor (`WR-2`, `WR-3`); on an error,
 /// shows the last good render ONLY for the same `(span.from, span.display)` faded with the
 /// prelude-adjusted error message underneath.
@@ -4618,7 +4653,12 @@ fn math_preview(
 ) {
     use crate::writing::render;
     let size = font_size * 1.1 * 1.21;
-    let (primary_tex, fallback_tex) = span.render_input();
+    let row = preview_row(span);
+    let (primary_tex, fallback_tex) = match row {
+        Some(r) => (r.tex.as_str(), None),
+        None => span.render_input(),
+    };
+    let row_key = row.map_or(0, |r| r.index);
     let result = render::render_live(
         ui.ctx(),
         primary_tex,
@@ -4628,20 +4668,20 @@ fn math_preview(
         p.ink,
     );
     if let Ok(m) = &result {
-        ed.last_math = Some((span.from, span.display, m.clone()));
+        ed.last_math = Some((span.from, span.display, row_key, m.clone()));
     }
     let fit = |sz: Vec2| render::fit_preview(sz, visible.size());
     let prev = ed
         .last_math
         .as_ref()
-        .filter(|(from, disp, _)| *from == span.from && *disp == span.display)
-        .map(|(_, _, m)| m);
+        .filter(|(from, disp, r, _)| *from == span.from && *disp == span.display && *r == row_key)
+        .map(|(_, _, _, m)| m);
     // Above the block/line, or below it when there is no room (strictSide: false).
     let preview_h = match &result {
         Ok(m) => fit(m.size).y,
         Err(_) => prev.map_or(60.0, |m| fit(m.size).y + 20.0),
     };
-    let h = preview_h + 22.0;
+    let h = preview_h + 22.0 + if row.is_some() { 18.0 } else { 0.0 };
     let above = top_y - 4.0 - h >= visible.top();
     let (pivot, pos) = if above {
         (
@@ -4666,6 +4706,13 @@ fn math_preview(
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_max_width(ui.ctx().content_rect().width() * 0.7);
+                    if let Some(r) = row {
+                        ui.label(
+                            egui::RichText::new(format!("Row {} of {}", r.index, r.count))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                    }
                     match &result {
                         Ok(m) => {
                             ui.image((m.texture.id(), fit(m.size)));
@@ -5921,7 +5968,7 @@ mod tests {
             .state()
             .last_math
             .as_ref()
-            .is_none_or(|(_, _, m)| m.size.x < 80.0)
+            .is_none_or(|(_, _, _, m)| m.size.x < 80.0)
         {
             assert!(start.elapsed() < std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -7225,6 +7272,42 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_align_previews_one_row_and_escape_hides_it_for_that_block() {
+        let src = "\\begin{align*}\n  a &= 1 \\\\\n  b &= 2 \\\\\n  c &= 3 \\\\\n  d &= x^2 \\\\\n  e &= 5 \\\\\n  f &= 6\n\\end{align*}\nAfter $y$ text\n";
+        let in_d = src.find("x^2").unwrap();
+        let mut h = editor_harness_with_lookups(src, in_d, Lookups::default());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().last_math.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out rendering the row"
+            );
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Only row 4 of 6 is rendered: one row is far shorter than six.
+        let (_, _, row, m) = h.state().last_math.clone().unwrap();
+        assert_eq!(row, 4);
+        assert!(m.size.y < 60.0, "one row, not the block: {:?}", m.size);
+        assert_eq!(h.state().math_shown, Some(0));
+
+        // Escape hides it, and it stays hidden while the caret moves inside the block.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().math_hidden, Some(0));
+        assert_eq!(h.state().math_shown, None);
+        h.state_mut().doc.selection = Selection::cursor(src.find("e &=").unwrap());
+        h.run_steps(2);
+        assert_eq!(h.state().math_shown, None, "still hidden in the same block");
+
+        // Leaving the block brings the preview back for the next formula.
+        h.state_mut().doc.selection = Selection::cursor(src.find("$y").unwrap() + 1);
+        h.run_steps(2);
+        assert_eq!(h.state().math_hidden, None);
+        assert!(h.state().math_shown.is_some());
+    }
+
+    #[test]
     fn wr3_last_math_keying_stationary_display_anchor_and_selection_reveal() {
         // 1. Strict `(span.from, span.display)` keying: two inline formulas on the same line
         // carry distinct `from` offsets so `last_math` from the first cannot match the second.
@@ -7239,7 +7322,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
-            h.state().last_math.as_ref().map(|(f, d, _)| (*f, *d)),
+            h.state().last_math.as_ref().map(|(f, d, _, _)| (*f, *d)),
             Some((0, false))
         );
         // Move into second formula on the same line (starts at char 10).
@@ -7249,7 +7332,7 @@ mod tests {
         assert_eq!(second_span.from, 10);
         assert!(!second_span.display);
         assert_ne!(
-            h.state().last_math.as_ref().map(|(f, d, _)| (*f, *d)),
+            h.state().last_math.as_ref().map(|(f, d, _, _)| (*f, *d)),
             Some((second_span.from, second_span.display)),
             "stale last_math from formula 1 must not match formula 2 on the same line"
         );

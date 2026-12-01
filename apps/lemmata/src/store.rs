@@ -70,6 +70,9 @@ pub struct Settings {
     pub autocomplete: bool,
     pub env_sync: bool,
     pub folding: bool,
+    /// The rendered preview above maths while the caret is in it.
+    #[serde(default = "yes")]
+    pub math_preview: bool,
     pub word_wrap: bool,
     /// One indentation level: 2, 4 or 8 spaces, or "tab".
     pub indent: Value,
@@ -137,6 +140,10 @@ fn default_tool_sidebar_width() -> f64 {
     312.0
 }
 
+fn yes() -> bool {
+    true
+}
+
 fn default_side_panel() -> String {
     "files".into()
 }
@@ -153,6 +160,7 @@ impl Default for Settings {
             autocomplete: true,
             env_sync: true,
             folding: true,
+            math_preview: true,
             word_wrap: true,
             indent: Value::from(4),
             font_family: "plex".into(),

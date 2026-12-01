@@ -443,6 +443,132 @@ pub struct Span {
     /// to `tex` inside a single worker job (`WR-2`).
     pub raw_tex: Option<String>,
     pub display: bool,
+    /// The caret's row of a multi-row environment (`align`, `gather`, …), for previewing a tall
+    /// block one row at a time.
+    pub row: Option<Row>,
+}
+
+/// One row of a multi-row maths environment, ready to render on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Empty when the caret is in an `\intertext{…}` line, which has no maths to show.
+    pub tex: String,
+    /// 1-based.
+    pub index: usize,
+    pub count: usize,
+}
+
+/// Environments whose rows split at `\\`. `alignat` is left out: its column count argument
+/// can't be repeated per row.
+const ROW_ENVS: &[&str] = &[
+    "align",
+    "align*",
+    "flalign",
+    "flalign*",
+    "gather",
+    "gather*",
+    "eqnarray",
+    "eqnarray*",
+    "multline",
+    "multline*",
+];
+
+/// The top-level rows of an environment body as byte ranges: split at `\\` (with its `*` and
+/// `[length]`) and around `\intertext{…}` / `\shortintertext{…}`, but never inside braces, a
+/// nested environment or a `%` comment.
+fn rows(body: &str) -> Vec<std::ops::Range<usize>> {
+    let b = body.as_bytes();
+    let (mut out, mut start, mut depth, mut env, mut i) = (Vec::new(), 0, 0i32, 0i32, 0);
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                i = body[i..].find('\n').map_or(b.len(), |n| i + n);
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'\\' if b.get(i + 1) == Some(&b'\\') => {
+                if depth == 0 && env == 0 {
+                    out.push(start..i);
+                    let mut j = skip_ws(body, i + 2);
+                    if b.get(j) == Some(&b'*') {
+                        j = skip_ws(body, j + 1);
+                    }
+                    if let Some((_, after)) = bracketed(body, j) {
+                        j = after;
+                    }
+                    start = j;
+                    i = j;
+                    continue;
+                }
+                i += 2;
+                continue;
+            }
+            b'\\' => {
+                if let Some((cmd, end)) = read_control_word(body, i) {
+                    match cmd {
+                        "\\begin" => env += 1,
+                        "\\end" => env -= 1,
+                        "\\intertext" | "\\shortintertext" if depth == 0 && env == 0 => {
+                            if let Some((_, after)) = braced(body, skip_ws(body, end)) {
+                                // Right after a `\\` there is no row before the text.
+                                if !body[start..i].trim().is_empty() {
+                                    out.push(start..i);
+                                }
+                                out.push(i..after);
+                                start = after;
+                                i = after;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(start..b.len());
+    // A trailing `\\` leaves an empty last row; empty rows elsewhere still count, as LaTeX's do.
+    if out.len() > 1 && body[out[out.len() - 1].clone()].trim().is_empty() {
+        out.pop();
+    }
+    out
+}
+
+/// The caret's row (`caret` is a byte offset into `body`) when `ctx` is a multi-row environment
+/// with more than one row.
+fn row_at(body: &str, caret: usize, ctx: &Context) -> Option<Row> {
+    ctx.env
+        .as_deref()
+        .filter(|e| ctx.open == "begin" && ROW_ENVS.contains(e))?;
+    let all = rows(body);
+    if all.len() < 2 {
+        return None;
+    }
+    let index = all
+        .iter()
+        .position(|r| caret <= r.end)
+        .unwrap_or(all.len() - 1);
+    let raw = &body[all[index].clone()];
+    let text_only = matches!(
+        read_control_word(raw.trim_start(), 0),
+        Some(("\\intertext" | "\\shortintertext", _))
+    );
+    Some(Row {
+        tex: if text_only || raw.trim().is_empty() {
+            String::new()
+        } else {
+            finalize_math(raw, ctx)
+        },
+        index: index + 1,
+        count: all.len(),
+    })
 }
 
 impl Span {
@@ -590,6 +716,13 @@ pub fn strip_math_directives(tex: &str) -> String {
                     "\\label" | "\\intertext" | "\\shortintertext" => {
                         let after_ws = skip_ws(tex, cmd_end);
                         if let Some((_, after_arg)) = braced(tex, after_ws) {
+                            // `\intertext` ends a row: without the break its neighbours merge.
+                            if cmd != "\\label" {
+                                let so_far = out.trim_end();
+                                if !so_far.is_empty() && !so_far.ends_with("\\\\") {
+                                    out.push_str("\\\\");
+                                }
+                            }
                             i = after_arg;
                             continue;
                         }
@@ -975,7 +1108,9 @@ pub fn math_at(d: &Doc, pos: usize) -> Option<Span> {
     let stop = content_to.max(ctx.content_from);
     let before = d.slice(ctx.content_from, pos.min(stop));
     let after = d.slice(pos.min(stop), stop);
-    let raw_final = finalize_math(&(before.clone() + &after), &ctx);
+    let body = before.clone() + &after;
+    let row = row_at(&body, before.len(), &ctx);
+    let raw_final = finalize_math(&body, &ctx);
     // A command still being typed (`\al|`) shouldn't flash an error, yet a user macro (`\R|`)
     // shouldn't be stripped either (`WR-2`): keep the trimmed version in `tex` and the untrimmed
     // version in `raw_tex` so `render_live` tries `raw_tex` first and falls back to `tex` inside
@@ -996,6 +1131,7 @@ pub fn math_at(d: &Doc, pos: usize) -> Option<Span> {
         tex,
         raw_tex,
         display: ctx.kind != Kind::Inline,
+        row,
     })
 }
 
@@ -2076,6 +2212,63 @@ mod tests {
         let m = math_at(&d, p).expect("outer pmatrix after inner pmatrix");
         assert_eq!(m.from, 0);
         assert_eq!(m.to, d.len());
+    }
+
+    #[test]
+    fn intertext_keeps_the_row_break_it_stands_for() {
+        // The rows around an \intertext without their own \\ used to merge ("= 8e = 3").
+        let s = strip_math_directives("n &= 8\n\\intertext{Choose $e$:}\ne &= 3");
+        assert_eq!(s.matches(r"\\").count(), 1, "{s}");
+        assert!(s.find(r"\\").unwrap() < s.find("e &=").unwrap(), "{s}");
+        // A row that already ends in \\ gets no second, empty one.
+        let s = strip_math_directives("a \\\\ \\intertext{x} b");
+        assert_eq!(s.matches(r"\\").count(), 1, "{s}");
+        // Nothing to break before at the very start.
+        assert!(!strip_math_directives("\\intertext{x} b").contains(r"\\"));
+    }
+
+    #[test]
+    fn a_tall_align_previews_the_caret_row() {
+        let src = "\\begin{align*}\n  p &= 3 \\\\\n  n &= 15 \\\\\n  \\intertext{Then}\n  C_i &= M_i^e| \\bmod n \\\\[2pt]\n  C_1 &= 1\n\\end{align*}";
+        let (d, p) = at(src);
+        let row = math_at(&d, p).and_then(|s| s.row).expect("a row");
+        assert_eq!((row.index, row.count), (4, 5));
+        assert!(row.tex.contains("C_i"), "{}", row.tex);
+        assert!(
+            !row.tex.contains("C_1") && !row.tex.contains("n &= 15"),
+            "{}",
+            row.tex
+        );
+        // The spacing after \\ belongs to no row.
+        let (d, p) = at(&src
+            .replace("M_i^e|", "M_i^e")
+            .replace("C_1 &= 1", "C_1 &= |1"));
+        let row = math_at(&d, p).and_then(|s| s.row).unwrap();
+        assert_eq!(row.index, 5);
+        assert!(!row.tex.contains("[2pt]"), "{}", row.tex);
+        // In the \intertext line there is no maths to show: it counts as text.
+        let (d, p) = at(&src.replace("M_i^e|", "M_i^e").replace("{Then}", "{Th|en}"));
+        assert!(
+            math_at(&d, p)
+                .and_then(|s| s.row)
+                .is_none_or(|r| r.tex.is_empty())
+        );
+    }
+
+    #[test]
+    fn rows_ignore_breaks_inside_nested_environments_and_single_row_maths() {
+        let (d, p) =
+            at("\\begin{align}a &= \\begin{cases} 1 \\\\ 2 \\end{cases} \\\\ b &= |3\\end{align}");
+        let row = math_at(&d, p).and_then(|s| s.row).unwrap();
+        assert_eq!((row.index, row.count), (2, 2));
+        let (d, p) = at("\\begin{equation} a \\\\ b| \\end{equation}");
+        assert_eq!(math_at(&d, p).and_then(|s| s.row), None);
+        let (d, p) = at("\\begin{align} a &= |b \\\\ \\end{align}");
+        assert_eq!(
+            math_at(&d, p).and_then(|s| s.row),
+            None,
+            "a trailing \\\\ is no second row"
+        );
     }
 
     #[test]

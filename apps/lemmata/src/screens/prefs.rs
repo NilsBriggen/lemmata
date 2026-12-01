@@ -1151,6 +1151,17 @@ fn show_app_section(
                 "Code folding for sections and environments",
                 false,
             );
+            changed |= setting_switch(
+                ui,
+                p,
+                "Maths preview",
+                Some(
+                    "Shows maths rendered while the cursor is in it. Esc hides it for that formula.",
+                ),
+                &mut s.math_preview,
+                "Maths preview",
+                false,
+            );
             let mut indent = match &s.indent {
                 serde_json::Value::String(t) if t == "tab" => "tab".to_owned(),
                 v => v

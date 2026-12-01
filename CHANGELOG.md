@@ -2,6 +2,15 @@
 
 All notable changes to Lemmata.
 
+## Unreleased
+
+### Changed
+- **Maths preview stays out of the way in long blocks:** in an `align`, `gather` or similar block with more than four rows, the preview shows only the row the cursor is on ("Row 4 of 26") and sits at that line, instead of rendering the whole block over half the editor.
+- **Esc hides the maths preview** until the cursor leaves that formula. Preferences → Editing → **Maths preview** turns it off completely.
+
+### Fixed
+- **`\intertext` in the maths preview:** the rows around an `\intertext{…}` no longer run together ("= 8e = 3").
+
 ## 4.3.0 (2026-11-28)
 
 A comprehensive stability, performance, and workflow release delivering Overleaf-parity collaboration and publishing tools, smarter LaTeX editor intelligence, stronger build and SyncTeX reliability, faster navigation and PDF reading, hardened untrusted-project sandboxing, and over 200 bug fixes across every crate.

@@ -4029,7 +4029,7 @@ pub fn editor_style(ctx: &egui::Context, s: &Settings, focus: bool) -> view::Sty
         folding: s.folding,
         env_sync: s.env_sync,
         autocomplete: s.autocomplete,
-        math_preview: true,
+        math_preview: s.math_preview,
         focus,
         line_numbers: s.line_numbers,
     }
