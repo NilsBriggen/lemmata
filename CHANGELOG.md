@@ -2,6 +2,20 @@
 
 All notable changes to Lemmata.
 
+## 4.5.0 (2026-12-01)
+
+An optional, off-by-default AI assistant that works with both direct API models and your own local CLI subscriptions (Claude Code, Gemini CLI, Codex, OpenCode), plus a faster release pipeline.
+
+### Added
+- **Optional AI assistant (off by default):** Enable it in Preferences → AI. When disabled, no AI icons, shortcuts, error actions, or background servers appear. Projects can also opt out locally in Project Settings or across collaborators via `[ai] disabled = true` in `lemmata.toml`.
+- **Direct APIs and local CLI harnesses:** Connect Anthropic, OpenAI, OpenAI-compatible endpoints (Ollama, LM Studio, vLLM, OpenRouter), Google Gemini, native Claude Code (`stream-json`), or any ACP-compatible harness (Gemini CLI, Codex, OpenCode). API keys are stored in the OS keychain.
+- **Workspace integration & live hunk review:** Open the AI panel from the left rail, press `Mod+K` to attach the current selection, click **Fix with AI** on build diagnostics, or type `@` in the composer to attach files, outline sections, or rendered PDF pages (PNGs for vision models). Edits apply directly to live editor buffers with green diff shading, per-hunk **Keep / Reject** controls, a docked changed-files tray, and per-turn **Checkpoint** restore.
+- **Trust & safety boundaries:** Restricted projects lock AI to read-only **Ask** mode with Direct APIs only (blocking local harnesses, mutations, and `AGENTS.md`/`CLAUDE.md`). Destructive or build-influencing actions (deleting files, writing `lemmata.toml`/`latexmkrc`/`.git/**`, Git commits, History snapshots, and opt-in shell commands) require explicit inline approval.
+- **External MCP bridge (`lemmata mcp`):** Opt-in stdio bridge in `lemmata-cli` that lets external terminal agents connect to a running Lemmata window over an authenticated loopback MCP server with the same trust and live-buffer boundaries.
+
+### Changed
+- **Faster release builds:** Switched release builds to ThinLTO, deduplicated Windows/CLI jobs during release runs, added MiKTeX/Tectonic/CLI cache warming, and removed redundant DMG re-compression passes.
+
 ## 4.4.0 (2026-12-01)
 
 Cite sources that have no DOI, get a working bibliography with your first citation, and a maths preview that stays out of the way.
