@@ -101,11 +101,30 @@ pub struct Prefs {
     pub ai_harnesses: Option<Vec<lemmata_ai::DetectedHarness>>,
     /// Per-profile transient API key input buffer (never persisted to settings.json).
     pub ai_key_inputs: std::collections::HashMap<String, String>,
+    /// Per-profile dynamically discovered models (`list_models`).
+    pub ai_models: std::collections::HashMap<String, AiModelState>,
+    /// Profiles whose `Advanced` settings section is currently expanded.
+    pub ai_advanced_open: std::collections::HashSet<String>,
+    /// Profiles where the user selected `"Custom model ID…"` in the model dropdown.
+    pub ai_custom_model: std::collections::HashSet<String>,
+    ai_model_tx: std::sync::mpsc::Sender<AiModelFetchMsg>,
+    ai_model_rx: std::sync::mpsc::Receiver<AiModelFetchMsg>,
     pub ai_status_note: Option<String>,
+}
+
+type AiModelFetchMsg = (String, String, Result<Vec<lemmata_ai::ModelInfo>, String>);
+
+#[derive(Clone, Debug, Default)]
+pub struct AiModelState {
+    pub loading: bool,
+    pub fetched_sig: Option<String>,
+    pub models: Vec<lemmata_ai::ModelInfo>,
+    pub error: Option<String>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
+        let (ai_model_tx, ai_model_rx) = std::sync::mpsc::channel();
         Self {
             scope: Scope::App,
             app_section: AppSection::Appearance,
@@ -130,9 +149,45 @@ impl Default for Prefs {
             grammar_url_dirty: false,
             ai_harnesses: None,
             ai_key_inputs: Default::default(),
+            ai_models: Default::default(),
+            ai_advanced_open: Default::default(),
+            ai_custom_model: Default::default(),
+            ai_model_tx,
+            ai_model_rx,
             ai_status_note: None,
         }
     }
+}
+
+fn spawn_ai_model_fetch(
+    st: &mut Prefs,
+    ctx: &egui::Context,
+    prof: &lemmata_ai::AiProfile,
+    sig: String,
+    api_key: Option<String>,
+) {
+    let entry = st.ai_models.entry(prof.id.clone()).or_default();
+    if entry.loading {
+        return;
+    }
+    entry.loading = true;
+    entry.error = None;
+    let tx = st.ai_model_tx.clone();
+    let profile = prof.clone();
+    let id = prof.id.clone();
+    let wake = ctx.clone();
+    std::thread::spawn(move || {
+        let res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| {
+                rt.block_on(lemmata_ai::list_models(&profile, api_key.as_deref()))
+                    .map_err(|e| e.to_string())
+            });
+        let _ = tx.send((id, sig, res));
+        wake.request_repaint();
+    });
 }
 
 impl Prefs {
@@ -1661,157 +1716,587 @@ fn show_app_section(
                 ui.add_space(6.0);
 
                 let store = crate::workspace::ai::secret_store();
+
+                // Drain completed background model-discovery fetches.
+                while let Ok((prof_id, sig, res)) = st.ai_model_rx.try_recv() {
+                    let entry = st.ai_models.entry(prof_id.clone()).or_default();
+                    entry.loading = false;
+                    entry.fetched_sig = Some(sig);
+                    match res {
+                        Ok(models) => {
+                            if let Some(pr) = s.ai.profiles.iter_mut().find(|p| p.id == prof_id)
+                                && pr.model.trim().is_empty()
+                                && let Some(first) = models.first()
+                            {
+                                pr.model = first.id.clone();
+                                changed = true;
+                            }
+                            entry.models = models;
+                            entry.error = None;
+                        }
+                        Err(err) => {
+                            entry.error = Some(err);
+                        }
+                    }
+                }
+
                 let mut remove_idx: Option<usize> = None;
+                let mut pending_fetches: Vec<(lemmata_ai::AiProfile, String, Option<String>)> =
+                    Vec::new();
                 for (i, prof) in s.ai.profiles.iter_mut().enumerate() {
                     let is_active = s.ai.active_profile.as_deref() == Some(&prof.id);
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if is_active { p.accent } else { p.border },
-                        ))
-                        .corner_radius(theme::R_MD)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut prof.name)
-                                            .desired_width(140.0),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label(
-                                    RichText::new(prof.kind.label()).size(11.5).color(p.muted),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
+                    let key_pair = store.get(&prof.id, prof.env_var.as_deref());
+                    let key_status = key_pair.as_ref().map(|(_, st)| *st);
+                    let resolved_key = key_pair.map(|(k, _)| k);
+                    let sig = format!(
+                        "{:?}|{}|{}|{}",
+                        prof.kind,
+                        prof.base_url.as_deref().unwrap_or(""),
+                        prof.binary.as_deref().unwrap_or(""),
+                        key_status.is_some()
+                    );
+
+                    #[cfg(not(test))]
+                    {
+                        let should_auto_fetch = match prof.kind {
+                            lemmata_ai::ProviderKind::Anthropic
+                            | lemmata_ai::ProviderKind::OpenAi
+                            | lemmata_ai::ProviderKind::Gemini => key_status.is_some(),
+                            lemmata_ai::ProviderKind::OpenAiCompatible => true,
+                            lemmata_ai::ProviderKind::ClaudeCode => key_status.is_some(),
+                            lemmata_ai::ProviderKind::Acp => {
+                                let bin = prof.binary.as_deref().unwrap_or("gemini");
+                                harnesses
+                                    .iter()
+                                    .any(|h| h.binary == bin && h.path.is_some())
+                            }
+                        };
+                        let m_entry = st.ai_models.entry(prof.id.clone()).or_default();
+                        if should_auto_fetch
+                            && !m_entry.loading
+                            && m_entry.fetched_sig.as_deref() != Some(sig.as_str())
+                        {
+                            pending_fetches.push((prof.clone(), sig.clone(), resolved_key.clone()));
+                        }
+                    }
+
+                    let prof_id = prof.id.clone();
+                    ui.push_id(prof_id, |ui| {
+                        egui::Frame::new()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_active { p.accent } else { p.border },
+                            ))
+                            .corner_radius(theme::R_MD)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                let card_w = ui.available_width();
+                                ui.set_width(card_w);
+                                ui.spacing_mut().item_spacing.y = 8.0;
+
+                                let label_w = 64.0;
+                                let field_lbl = |ui: &mut Ui, text: &str| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(label_w, 32.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(text).size(12.0).color(p.muted),
+                                            );
+                                        },
+                                    );
+                                };
+
+                                // Row 1: profile name, kind badge, Active / Set active + Remove.
+                                ui.allocate_ui_with_layout(
+                                    vec2(card_w, 32.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        if Button::new("Remove")
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if ui
+                                            .allocate_ui(vec2(156.0, 32.0), |ui| {
+                                                let r = widgets::text_input(
+                                                    ui,
+                                                    p,
+                                                    &mut prof.name,
+                                                    "Profile name",
+                                                    false,
+                                                );
+                                                ui.ctx().accesskit_node_builder(r.id, |n| {
+                                                    n.set_label("Profile name")
+                                                });
+                                                r
+                                            })
+                                            .inner
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(prof.kind.label())
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if Button::new("Remove")
+                                                    .kind(Kind::Ghost)
+                                                    .size(Size::Sm)
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(i);
+                                                }
+                                                if !is_active
+                                                    && Button::new("Set active")
+                                                        .kind(Kind::Ghost)
+                                                        .size(Size::Sm)
+                                                        .show(ui, p)
+                                                        .clicked()
+                                                {
+                                                    s.ai.active_profile = Some(prof.id.clone());
+                                                    changed = true;
+                                                } else if is_active {
+                                                    ui.label(
+                                                        RichText::new("Active")
+                                                            .size(11.5)
+                                                            .color(p.accent_text),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+
+                                // Row 2: dynamic Model dropdown + Refresh button.
+                                let m_state =
+                                    st.ai_models.get(&prof.id).cloned().unwrap_or_default();
+                                let mut merged = lemmata_ai::immediate_models(prof.kind);
+                                for m in &m_state.models {
+                                    if !merged.iter().any(|e| e.id == m.id) {
+                                        merged.push(m.clone());
+                                    }
+                                }
+
+                                let custom_mode = st.ai_custom_model.contains(&prof.id);
+                                let mut opts_owned: Vec<(String, String)> = Vec::new();
+                                if merged.is_empty() && prof.model.trim().is_empty() {
+                                    let placeholder = if m_state.loading {
+                                        "Loading available models…"
+                                    } else if prof.kind.needs_api_key() && key_status.is_none() {
+                                        "Save API key below to load models"
+                                    } else {
+                                        "Click refresh to load available models"
+                                    };
+                                    opts_owned.push((String::new(), placeholder.to_owned()));
+                                } else if !prof.model.trim().is_empty()
+                                    && !custom_mode
+                                    && !merged.iter().any(|m| m.id == prof.model)
+                                {
+                                    opts_owned.push((prof.model.clone(), prof.model.clone()));
+                                }
+                                for m in &merged {
+                                    opts_owned.push((m.id.clone(), m.label.clone()));
+                                }
+                                opts_owned.push((
+                                    "__custom__".into(),
+                                    "Custom model ID…".into(),
+                                ));
+
+                                let mut sel_val = if custom_mode {
+                                    "__custom__".to_owned()
+                                } else {
+                                    prof.model.clone()
+                                };
+                                let opt_refs: Vec<(&str, &str)> = opts_owned
+                                    .iter()
+                                    .map(|(v, l)| (v.as_str(), l.as_str()))
+                                    .collect();
+
+                                ui.allocate_ui_with_layout(
+                                    vec2(card_w, 32.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        field_lbl(ui, "Model");
+                                        let select_w = (ui.available_width() - 34.0).max(120.0);
+                                        let select_changed = ui
+                                            .allocate_ui(vec2(select_w, 32.0), |ui| {
+                                                widgets::select(
+                                                    ui,
+                                                    p,
+                                                    "Model",
+                                                    &mut sel_val,
+                                                    &opt_refs,
+                                                )
+                                            })
+                                            .inner;
+                                        if select_changed {
+                                            if sel_val == "__custom__" {
+                                                st.ai_custom_model.insert(prof.id.clone());
+                                            } else {
+                                                st.ai_custom_model.remove(&prof.id);
+                                                prof.model = sel_val;
+                                                changed = true;
+                                            }
+                                        }
+                                        let refresh_tip = if m_state.loading {
+                                            "Refreshing models…"
+                                        } else {
+                                            "Refresh available models"
+                                        };
+                                        if Button::icon(icons::REFRESH_CW, "Refresh models")
                                             .kind(Kind::Ghost)
                                             .size(Size::Sm)
-                                            .show(ui, p)
+                                            .icon_size(14.0)
+                                            .enabled(!m_state.loading)
+                                            .show_icon(ui, p)
+                                            .on_hover_text(refresh_tip)
                                             .clicked()
                                         {
-                                            remove_idx = Some(i);
-                                        }
-                                        if !is_active
-                                            && Button::new("Set active")
-                                                .kind(Kind::Ghost)
-                                                .size(Size::Sm)
-                                                .show(ui, p)
-                                                .clicked()
-                                        {
-                                            s.ai.active_profile = Some(prof.id.clone());
-                                            changed = true;
-                                        } else if is_active {
-                                            ui.label(
-                                                RichText::new("Active")
-                                                    .size(11.5)
-                                                    .color(p.accent_text),
-                                            );
+                                            pending_fetches.push((
+                                                prof.clone(),
+                                                sig.clone(),
+                                                resolved_key.clone(),
+                                            ));
                                         }
                                     },
                                 );
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Model").size(12.0).color(p.muted));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut prof.model)
-                                            .desired_width(180.0),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                if prof.kind.is_local_harness() {
-                                    ui.label(RichText::new("Binary").size(12.0).color(p.muted));
-                                    let mut bin = prof.binary.clone().unwrap_or_default();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut bin)
-                                                .desired_width(120.0),
-                                        )
-                                        .changed()
-                                    {
-                                        prof.binary = if bin.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(bin)
-                                        };
-                                        changed = true;
-                                    }
-                                } else {
-                                    ui.label(RichText::new("Base URL").size(12.0).color(p.muted));
-                                    let mut url = prof.base_url.clone().unwrap_or_default();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut url)
-                                                .desired_width(210.0),
-                                        )
-                                        .changed()
-                                    {
-                                        prof.base_url = if url.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(url)
-                                        };
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            if !prof.kind.is_local_harness() {
-                                ui.add_space(4.0);
-                                let key_buf = st.ai_key_inputs.entry(prof.id.clone()).or_default();
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("API key").size(12.0).color(p.muted));
-                                    ui.add(
-                                        egui::TextEdit::singleline(key_buf)
-                                            .password(true)
-                                            .hint_text("Stored in OS keychain")
-                                            .desired_width(180.0),
+
+                                if st.ai_custom_model.contains(&prof.id) {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(card_w, 32.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            field_lbl(ui, "Model ID");
+                                            let w = ui.available_width().max(100.0);
+                                            if ui
+                                                .allocate_ui(vec2(w, 32.0), |ui| {
+                                                    let r = widgets::text_input(
+                                                        ui,
+                                                        p,
+                                                        &mut prof.model,
+                                                        "Enter exact model ID…",
+                                                        true,
+                                                    );
+                                                    ui.ctx().accesskit_node_builder(r.id, |n| {
+                                                        n.set_label("Custom model ID")
+                                                    });
+                                                    r
+                                                })
+                                                .inner
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        },
                                     );
-                                    if Button::new("Save key")
-                                        .kind(Kind::Ghost)
-                                        .size(Size::Sm)
-                                        .enabled(!key_buf.trim().is_empty())
-                                        .show(ui, p)
-                                        .clicked()
-                                        && let Ok(where_stored) = store.set(&prof.id, key_buf)
-                                    {
-                                        st.ai_status_note = Some(format!(
-                                            "Saved API key for {} ({where_stored:?}).",
-                                            prof.name
-                                        ));
-                                        key_buf.clear();
+                                }
+
+                                if let Some(err) = &m_state.error {
+                                    ui.label(RichText::new(err).size(11.0).color(p.warn));
+                                }
+
+                                // Row 3 (primary setup only): API key for cloud APIs, or Server URL for local Ollama.
+                                if prof.kind.needs_api_key() {
+                                    let key_buf =
+                                        st.ai_key_inputs.entry(prof.id.clone()).or_default();
+                                    ui.allocate_ui_with_layout(
+                                        vec2(card_w, 32.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            field_lbl(ui, "API key");
+                                            let btn_reserve =
+                                                if key_status.is_some() { 148.0 } else { 84.0 };
+                                            let w = (ui.available_width() - btn_reserve).max(100.0);
+                                            ui.allocate_ui(vec2(w, 32.0), |ui| {
+                                                let r = widgets::password_input(
+                                                    ui,
+                                                    p,
+                                                    key_buf,
+                                                    "Stored in OS keychain",
+                                                );
+                                                ui.ctx().accesskit_node_builder(r.id, |n| {
+                                                    n.set_label("API key")
+                                                });
+                                            });
+                                            if Button::new("Save key")
+                                                .kind(Kind::Ghost)
+                                                .size(Size::Sm)
+                                                .enabled(!key_buf.trim().is_empty())
+                                                .show(ui, p)
+                                                .clicked()
+                                                && let Ok(where_stored) =
+                                                    store.set(&prof.id, key_buf)
+                                            {
+                                                let saved_key = key_buf.trim().to_owned();
+                                                st.ai_status_note = Some(format!(
+                                                    "Saved API key for {} ({where_stored:?}).",
+                                                    prof.name
+                                                ));
+                                                key_buf.clear();
+                                                if let Some(m) = st.ai_models.get_mut(&prof.id) {
+                                                    m.fetched_sig = None;
+                                                }
+                                                pending_fetches.push((
+                                                    prof.clone(),
+                                                    format!("{sig}|saved"),
+                                                    Some(saved_key),
+                                                ));
+                                            }
+                                            if let Some(where_stored) = key_status {
+                                                ui.label(
+                                                    RichText::new(format!("{where_stored:?}"))
+                                                        .size(11.0)
+                                                        .color(p.ok),
+                                                );
+                                            }
+                                        },
+                                    );
+                                } else if prof.kind == lemmata_ai::ProviderKind::OpenAiCompatible {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(card_w, 32.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            field_lbl(ui, "Server");
+                                            let mut url =
+                                                prof.base_url.clone().unwrap_or_default();
+                                            let w = ui.available_width().max(100.0);
+                                            if ui
+                                                .allocate_ui(vec2(w, 32.0), |ui| {
+                                                    let r = widgets::text_input(
+                                                        ui,
+                                                        p,
+                                                        &mut url,
+                                                        "http://localhost:11434/v1",
+                                                        true,
+                                                    );
+                                                    ui.ctx().accesskit_node_builder(r.id, |n| {
+                                                        n.set_label("Server URL")
+                                                    });
+                                                    r
+                                                })
+                                                .inner
+                                                .changed()
+                                            {
+                                                prof.base_url = if url.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(url)
+                                                };
+                                                changed = true;
+                                            }
+                                        },
+                                    );
+                                }
+
+                                // Collapsible Advanced disclosure for low-level overrides (binary path, CLI args,
+                                // custom proxy Base URL, optional local-server token, shell permission).
+                                let adv_open = st.ai_advanced_open.contains(&prof.id);
+                                let adv_icon = if adv_open {
+                                    icons::CHEVRON_DOWN
+                                } else {
+                                    icons::CHEVRON_RIGHT
+                                };
+                                let adv_resp = Button::new("Advanced")
+                                    .with_icon(adv_icon)
+                                    .icon_size(13.0)
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .show(ui, p);
+                                if adv_resp.clicked() {
+                                    if adv_open {
+                                        st.ai_advanced_open.remove(&prof.id);
+                                    } else {
+                                        st.ai_advanced_open.insert(prof.id.clone());
                                     }
-                                    if let Some(where_stored) =
-                                        store.status(&prof.id, prof.env_var.as_deref())
+                                }
+
+                                if st.ai_advanced_open.contains(&prof.id) {
+                                    if prof.kind.is_local_harness() {
+                                        ui.allocate_ui_with_layout(
+                                            vec2(card_w, 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                field_lbl(ui, "Binary");
+                                                let mut bin =
+                                                    prof.binary.clone().unwrap_or_default();
+                                                let default_bin =
+                                                    prof.kind.default_binary().unwrap_or("claude");
+                                                let w = ui.available_width().max(100.0);
+                                                if ui
+                                                    .allocate_ui(vec2(w, 32.0), |ui| {
+                                                        let r = widgets::text_input(
+                                                            ui,
+                                                            p,
+                                                            &mut bin,
+                                                            default_bin,
+                                                            true,
+                                                        );
+                                                        ui.ctx().accesskit_node_builder(
+                                                            r.id,
+                                                            |n| n.set_label("Binary"),
+                                                        );
+                                                        r
+                                                    })
+                                                    .inner
+                                                    .changed()
+                                                {
+                                                    prof.binary = if bin.trim().is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(bin)
+                                                    };
+                                                    changed = true;
+                                                }
+                                            },
+                                        );
+                                        if prof.kind == lemmata_ai::ProviderKind::Acp {
+                                            ui.allocate_ui_with_layout(
+                                                vec2(card_w, 32.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    field_lbl(ui, "CLI args");
+                                                    let mut joined = prof.args.join(" ");
+                                                    let w = ui.available_width().max(100.0);
+                                                    if ui
+                                                        .allocate_ui(vec2(w, 32.0), |ui| {
+                                                            let r = widgets::text_input(
+                                                                ui,
+                                                                p,
+                                                                &mut joined,
+                                                                "--experimental-acp",
+                                                                true,
+                                                            );
+                                                            ui.ctx().accesskit_node_builder(
+                                                                r.id,
+                                                                |n| n.set_label("CLI arguments"),
+                                                            );
+                                                            r
+                                                        })
+                                                        .inner
+                                                        .changed()
+                                                    {
+                                                        prof.args = joined
+                                                            .split_whitespace()
+                                                            .map(str::to_owned)
+                                                            .collect();
+                                                        changed = true;
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    } else if prof.kind
+                                        != lemmata_ai::ProviderKind::OpenAiCompatible
                                     {
-                                        ui.label(
-                                            RichText::new(format!("{where_stored:?}"))
-                                                .size(11.0)
-                                                .color(p.ok),
+                                        ui.allocate_ui_with_layout(
+                                            vec2(card_w, 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                field_lbl(ui, "Base URL");
+                                                let mut url =
+                                                    prof.base_url.clone().unwrap_or_default();
+                                                let w = ui.available_width().max(100.0);
+                                                if ui
+                                                    .allocate_ui(vec2(w, 32.0), |ui| {
+                                                        let r = widgets::text_input(
+                                                            ui, p, &mut url, "https://…", true,
+                                                        );
+                                                        ui.ctx().accesskit_node_builder(
+                                                            r.id,
+                                                            |n| n.set_label("Base URL"),
+                                                        );
+                                                        r
+                                                    })
+                                                    .inner
+                                                    .changed()
+                                                {
+                                                    prof.base_url = if url.trim().is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(url)
+                                                    };
+                                                    changed = true;
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        let key_buf = st
+                                            .ai_key_inputs
+                                            .entry(prof.id.clone())
+                                            .or_default();
+                                        ui.allocate_ui_with_layout(
+                                            vec2(card_w, 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                field_lbl(ui, "API key");
+                                                let w = (ui.available_width() - 84.0).max(100.0);
+                                                ui.allocate_ui(vec2(w, 32.0), |ui| {
+                                                    let r = widgets::password_input(
+                                                        ui,
+                                                        p,
+                                                        key_buf,
+                                                        "Optional bearer token",
+                                                    );
+                                                    ui.ctx().accesskit_node_builder(r.id, |n| {
+                                                        n.set_label("API key")
+                                                    });
+                                                });
+                                                if Button::new("Save key")
+                                                    .kind(Kind::Ghost)
+                                                    .size(Size::Sm)
+                                                    .enabled(!key_buf.trim().is_empty())
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                    && let Ok(where_stored) =
+                                                        store.set(&prof.id, key_buf)
+                                                {
+                                                    st.ai_status_note = Some(format!(
+                                                        "Saved API key for {} ({where_stored:?}).",
+                                                        prof.name
+                                                    ));
+                                                    key_buf.clear();
+                                                }
+                                            },
                                         );
                                     }
-                                });
-                            }
-                            ui.add_space(4.0);
-                            if ui
-                                .checkbox(
-                                    &mut prof.allow_shell,
-                                    "Allow approval-gated shell commands in trusted projects",
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if widgets::switch(
+                                            ui,
+                                            p,
+                                            &mut prof.allow_shell,
+                                            "Allow approval-gated shell commands in trusted projects",
+                                        )
+                                        .clicked()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(
+                                                "Allow approval-gated shell commands in trusted projects",
+                                            )
+                                            .size(12.5)
+                                            .color(p.ink),
+                                        );
+                                    });
+                                }
+                            });
+                    });
                     ui.add_space(6.0);
+                }
+                for (prof, sig, key) in pending_fetches {
+                    spawn_ai_model_fetch(st, ui.ctx(), &prof, sig, key);
                 }
                 if let Some(idx) = remove_idx {
                     let removed = s.ai.profiles.remove(idx);
@@ -2392,5 +2877,143 @@ mod tests {
             bb_trigger_id, second_trigger_id,
             "deleting an earlier snippet must not shift widget IDs onto the next row"
         );
+    }
+
+    #[test]
+    fn ai_profile_inputs_render_cleanly() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let p = theme::LIGHT;
+        struct AiState {
+            prefs: Prefs,
+            settings: Settings,
+        }
+        let mut settings = Settings::default();
+        settings.ai.enabled = true;
+        let mut claude =
+            lemmata_ai::AiProfile::preset("claude-1", lemmata_ai::ProviderKind::ClaudeCode);
+        claude.name = "Claude Code".into();
+        let mut anthropic =
+            lemmata_ai::AiProfile::preset("anth-2", lemmata_ai::ProviderKind::Anthropic);
+        anthropic.model = "claude-sonnet-live".into();
+        settings.ai.profiles = vec![claude, anthropic];
+        settings.ai.active_profile = Some("claude-1".into());
+        let mut prefs = Prefs {
+            app_section: AppSection::Ai,
+            ..Prefs::default()
+        };
+        prefs.ai_models.insert(
+            "anth-2".into(),
+            AiModelState {
+                loading: false,
+                fetched_sig: Some("cached".into()),
+                models: vec![
+                    lemmata_ai::ModelInfo::new(
+                        "claude-sonnet-live",
+                        "Claude Sonnet Live (claude-sonnet-live)",
+                    ),
+                    lemmata_ai::ModelInfo::new(
+                        "claude-opus-live",
+                        "Claude Opus Live (claude-opus-live)",
+                    ),
+                ],
+                error: None,
+            },
+        );
+        let state = AiState { prefs, settings };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([780.0, 920.0])
+            .with_context_setup(move |ctx| {
+                theme::install_fonts(ctx);
+                theme::apply(ctx, &p);
+            })
+            .wgpu()
+            .build_ui_state(
+                move |ui, s: &mut AiState| {
+                    let _ = show(
+                        ui.ctx(),
+                        &p,
+                        &mut s.prefs,
+                        &mut s.settings,
+                        None,
+                        false,
+                        None,
+                    );
+                },
+                state,
+            );
+        h.run_steps(3);
+        let first_input = |h: &egui_kittest::Harness<'_, AiState>, label: &str| {
+            h.query_all_by_label(label)
+                .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+                .unwrap_or_else(|| panic!("no TextInput labeled {label}"))
+                .rect()
+        };
+        let first_label = |h: &egui_kittest::Harness<'_, AiState>, label: &str| {
+            h.query_all_by_label(label)
+                .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
+                .unwrap_or_else(|| panic!("no Label labeled {label}"))
+                .rect()
+        };
+        let name_box = first_input(&h, "Profile name");
+        let model_lbl = first_label(&h, "Model");
+        let model_select = h
+            .query_all_by_label("Model")
+            .find(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+            .expect("Model dropdown must exist")
+            .rect();
+        assert!((name_box.height() - 32.0).abs() <= 1.0, "{name_box:?}");
+        assert!(
+            (model_select.height() - 32.0).abs() <= 1.0,
+            "{model_select:?}"
+        );
+        assert!(
+            (model_lbl.center().y - model_select.center().y).abs() <= 2.0,
+            "Model label ({model_lbl:?}) must be vertically centered with Model select ({model_select:?})"
+        );
+        // By default, low-level Binary and Base URL fields are tucked away under `Advanced`.
+        assert_eq!(
+            h.query_all_by_label("Binary").count(),
+            0,
+            "Binary override must be hidden until Advanced is opened"
+        );
+        assert_eq!(
+            h.query_all_by_label("Base URL").count(),
+            0,
+            "Base URL override must be hidden until Advanced is opened"
+        );
+
+        if let Ok(dir) = std::env::var("LEMMATA_AI_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let img = h.render().unwrap();
+            img.save(std::path::Path::new(&dir).join("ai-prefs-collapsed.png"))
+                .unwrap();
+        }
+
+        // Expand `Advanced` via click on card 1, and also open card 2 to verify Base URL bounds.
+        h.query_all_by_label("Advanced").next().unwrap().click();
+        h.run_steps(2);
+        assert!(h.state().prefs.ai_advanced_open.contains("claude-1"));
+        h.state_mut().prefs.ai_advanced_open.insert("anth-2".into());
+        h.run_steps(2);
+        h.query_all_by_label("Base URL")
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+            .unwrap()
+            .scroll_to_me();
+        h.run_steps(2);
+
+        let bin_box = first_input(&h, "Binary");
+        let url_box = first_input(&h, "Base URL");
+        assert!((bin_box.height() - 32.0).abs() <= 1.0, "{bin_box:?}");
+        assert!(
+            url_box.right() <= 760.0,
+            "API Base URL input must stay inside the Settings dialog, got {url_box:?}"
+        );
+
+        if let Ok(dir) = std::env::var("LEMMATA_AI_PREVIEW_DIR") {
+            let img = h.render().unwrap();
+            img.save(std::path::Path::new(&dir).join("ai-prefs-expanded.png"))
+                .unwrap();
+        }
     }
 }

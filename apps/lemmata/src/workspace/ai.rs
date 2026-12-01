@@ -8,10 +8,10 @@ use crate::backend::{Backend, Msg};
 use crate::icons;
 use crate::panels::hunks::{self, Hunk};
 use crate::store::{Dirs, Settings};
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 use crate::widgets::{Button, Kind, Size};
 use eframe::egui::{
-    self, CornerRadius, FontId, Margin, RichText, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, CornerRadius, FontId, Margin, Rect, RichText, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -1442,7 +1442,9 @@ impl Workspace {
             if Button::icon(icons::X, "Close AI panel")
                 .kind(Kind::Ghost)
                 .size(Size::Sm)
-                .show(acts, p)
+                .icon_size(14.0)
+                .show_icon(acts, p)
+                .on_hover_text("Close AI panel")
                 .clicked()
             {
                 close_clicked = true;
@@ -1450,7 +1452,10 @@ impl Workspace {
             if Button::icon(icons::HISTORY, "Thread history")
                 .kind(Kind::Ghost)
                 .size(Size::Sm)
-                .show(acts, p)
+                .icon_size(14.0)
+                .on(self.ai.history_open)
+                .show_icon(acts, p)
+                .on_hover_text("Thread history")
                 .clicked()
             {
                 toggle_history = true;
@@ -1458,7 +1463,9 @@ impl Workspace {
             if Button::icon(icons::PLUS, "New thread")
                 .kind(Kind::Ghost)
                 .size(Size::Sm)
-                .show(acts, p)
+                .icon_size(14.0)
+                .show_icon(acts, p)
+                .on_hover_text("New thread")
                 .clicked()
             {
                 new_thread_clicked = true;
@@ -1476,13 +1483,13 @@ impl Workspace {
             self.ai.history_open = !self.ai.history_open;
         }
 
-        let mut body = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(body_rect.shrink2(vec2(8.0, 4.0)))
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        );
-
+        let inner = body_rect.shrink2(vec2(10.0, 6.0));
         if self.info.config.ai.disabled {
+            let mut body = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
             body.add_space(16.0);
             body.label(
                 RichText::new(
@@ -1494,13 +1501,20 @@ impl Workspace {
             return settings_changed;
         }
 
+        let mut top_y = inner.top();
         if self.ai.history_open {
+            let mut hist_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
             egui::Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(6))
-                .show(&mut body, |ui| {
+                .corner_radius(CornerRadius::same(theme::R_MD))
+                .inner_margin(Margin::same(8))
+                .show(&mut hist_ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(RichText::new("Recent threads").size(11.5).color(p.muted));
                     ui.add_space(4.0);
                     let mut pick = None;
@@ -1518,21 +1532,27 @@ impl Workspace {
                         self.ai.history_open = false;
                     }
                 });
-            body.add_space(6.0);
+            top_y = hist_ui.min_rect().bottom() + 8.0;
         }
 
-        let changed_count = self.ai.pending_edits.len();
-        let tray_h = if changed_count > 0 {
-            if self.ai.changed_tray_open {
-                40.0 + (changed_count.min(4) as f32) * 22.0
-            } else {
-                30.0
-            }
-        } else {
-            0.0
-        };
-        let composer_h = 132.0;
-        let thread_h = (body.available_height() - tray_h - composer_h - 10.0).max(80.0);
+        // Bottom-anchored dock: thread fills everything above, and the optional changed-files tray,
+        // @-mention picker, attach menu, and composer card sit flush against the bottom edge.
+        let dock_h_id = ui.make_persistent_id("ai_dock_height");
+        let last_dock_h = ui
+            .data(|d| d.get_temp::<f32>(dock_h_id))
+            .unwrap_or(148.0)
+            .clamp(110.0, (inner.height() - 60.0).max(110.0));
+
+        let thread_bottom = (inner.bottom() - last_dock_h - 8.0).max(top_y + 40.0);
+        let thread_rect = Rect::from_min_max(
+            pos2(inner.left(), top_y),
+            pos2(inner.right(), thread_bottom),
+        );
+        let mut thread_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(thread_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
 
         let mut restore_cp: Option<Checkpoint> = None;
         let mut starter_prompt: Option<&'static str> = None;
@@ -1541,12 +1561,13 @@ impl Workspace {
 
         egui::ScrollArea::vertical()
             .id_salt("ai_thread_scroll")
-            .max_height(thread_h)
+            .auto_shrink([false, false])
+            .max_height(thread_rect.height())
             .stick_to_bottom(true)
-            .show(&mut body, |ui| {
+            .show(&mut thread_ui, |ui| {
                 let is_empty = self.ai.current_thread().messages.is_empty();
                 if is_empty {
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.label(
                         RichText::new(
                             "Ask about your manuscript, fix build errors, or edit LaTeX.",
@@ -1554,8 +1575,9 @@ impl Workspace {
                         .size(12.5)
                         .color(p.muted),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         for label in ["Fix build errors", "Review this section", "Find a citation"]
                         {
                             if Button::new(label)
@@ -1597,18 +1619,27 @@ impl Workspace {
                                         ToolCallStatus::Done => p.ok,
                                         ToolCallStatus::Error | ToolCallStatus::Denied => p.error,
                                     };
-                                    let prefix = if expanded { "▾ " } else { "▸ " };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!("{prefix}{}", tc.summary))
-                                                    .size(11.5)
-                                                    .color(tone),
+                                    let chev_icon = if expanded {
+                                        icons::CHEVRON_DOWN
+                                    } else {
+                                        icons::CHEVRON_RIGHT
+                                    };
+                                    let clicked = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            icons::show(ui, chev_icon, 12.0, tone);
+                                            ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(&tc.summary)
+                                                        .size(11.5)
+                                                        .color(tone),
+                                                )
+                                                .frame(false),
                                             )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
+                                            .clicked()
+                                        })
+                                        .inner;
+                                    if clicked {
                                         if expanded {
                                             self.ai.expanded_tools.remove(&tc.id);
                                         } else {
@@ -1749,337 +1780,209 @@ impl Workspace {
                 }
             });
 
-        if let Some(cp) = restore_cp {
-            self.ai_restore_checkpoint(&cp, backend);
-        }
-        if let Some(code) = insert_snippet
-            && let Some(path) = self.active.clone()
-        {
-            let indent = self.indent;
-            if let Some(ed) = self.editors.get_mut(&path) {
-                ed.insert_literal_block(&code, indent);
-                self.buffers
-                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
-            }
-        }
-        if open_first_changed && let Some(first) = self.ai.pending_edits.keys().next().cloned() {
-            self.goto(backend, &first, 1);
-        }
-        if let Some(st) = starter_prompt {
-            self.ai.composer = st.into();
-            self.ai_start_turn(backend, settings);
-        }
+        let mut send_now = false;
+        let mut stop_now = false;
+        let mut keep_all = false;
+        let mut revert_all = false;
+        let mut jump_file: Option<String> = None;
 
+        let dock_top = (inner.bottom() - last_dock_h).max(top_y + 48.0);
+        let dock_rect = Rect::from_min_max(pos2(inner.left(), dock_top), inner.max);
+        let mut dock_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(dock_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        dock_ui.spacing_mut().item_spacing.y = 6.0;
+
+        // Changed-files review tray directly above the composer.
         if !self.ai.pending_edits.is_empty() {
-            body.add_space(4.0);
-            let mut keep_all = false;
-            let mut revert_all = false;
-            let mut jump_file: Option<String> = None;
-
             egui::Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(&mut body, |ui| {
-                    ui.horizontal(|ui| {
-                        let chev = if self.ai.changed_tray_open {
-                            "▾"
-                        } else {
-                            "▸"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!(
-                                        "{chev} {} file(s) changed",
-                                        self.ai.pending_edits.len()
-                                    ))
-                                    .size(11.5)
-                                    .color(p.ink),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.ai.changed_tray_open = !self.ai.changed_tray_open;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if Button::new("Revert all")
-                                .kind(Kind::Ghost)
-                                .size(Size::Sm)
-                                .show(ui, p)
-                                .clicked()
-                            {
-                                revert_all = true;
-                            }
-                            if Button::new("Keep all")
-                                .kind(Kind::Primary)
-                                .size(Size::Sm)
-                                .show(ui, p)
-                                .clicked()
-                            {
-                                keep_all = true;
-                            }
-                        });
-                    });
-                    if self.ai.changed_tray_open {
-                        ui.add_space(3.0);
-                        for (path, base) in &self.ai.pending_edits {
-                            let cur = self
-                                .editors
-                                .get(path)
-                                .map(|e| e.doc.text())
-                                .unwrap_or_default();
-                            let hs = hunks::compute(base, &cur);
-                            let added: usize = hs.iter().map(|h| h.new_text.lines().count()).sum();
-                            let removed: usize =
-                                hs.iter().map(|h| h.old_text.lines().count()).sum();
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(path).size(11.5).color(p.ink),
-                                        )
-                                        .frame(false),
+                .corner_radius(CornerRadius::same(theme::R_MD))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(&mut dock_ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let chev_icon = if self.ai.changed_tray_open {
+                                icons::CHEVRON_DOWN
+                            } else {
+                                icons::CHEVRON_RIGHT
+                            };
+                            icons::show(ui, chev_icon, 13.0, p.muted);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "{} file(s) changed",
+                                            self.ai.pending_edits.len()
+                                        ))
+                                        .size(11.5)
+                                        .color(p.ink),
                                     )
-                                    .clicked()
-                                {
-                                    jump_file = Some(path.clone());
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("-{removed}"))
-                                                .size(11.0)
-                                                .color(p.error),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("+{added}"))
-                                                .size(11.0)
-                                                .color(p.ok),
-                                        );
-                                    },
-                                );
-                            });
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.ai.changed_tray_open = !self.ai.changed_tray_open;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if Button::new("Revert all")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        revert_all = true;
+                                    }
+                                    if Button::new("Keep all")
+                                        .kind(Kind::Primary)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        keep_all = true;
+                                    }
+                                },
+                            );
+                        });
+                        if self.ai.changed_tray_open {
+                            ui.add_space(4.0);
+                            for (path, base) in &self.ai.pending_edits {
+                                let cur = self
+                                    .editors
+                                    .get(path)
+                                    .map(|e| e.doc.text())
+                                    .unwrap_or_default();
+                                let hs = hunks::compute(base, &cur);
+                                let added: usize =
+                                    hs.iter().map(|h| h.new_text.lines().count()).sum();
+                                let removed: usize =
+                                    hs.iter().map(|h| h.old_text.lines().count()).sum();
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(path).size(11.5).color(p.ink),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        jump_file = Some(path.clone());
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("-{removed}"))
+                                                    .size(11.0)
+                                                    .color(p.error),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("+{added}"))
+                                                    .size(11.0)
+                                                    .color(p.ok),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
                         }
-                    }
+                    });
                 });
+        }
 
-            if keep_all {
-                self.ai_keep_all();
-            } else if revert_all {
-                self.ai_revert_all(backend);
-            } else if let Some(path) = jump_file {
-                self.goto(backend, &path, 1);
+        // Inline @-mention picker docked directly above the composer when typing `@...`.
+        if let Some((prefix_start, query)) = trailing_mention(&self.ai.composer) {
+            let q = query.to_lowercase();
+            let mut paths = Vec::new();
+            collect_tree_paths(&self.info.tree, &mut paths);
+            let mut picked: Option<Attachment> = None;
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border_strong))
+                .corner_radius(CornerRadius::same(theme::R_MD))
+                .inner_margin(Margin::same(6))
+                .show(&mut dock_ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        if "page".contains(&q) {
+                            let cur_page = self.pane.view.current_page.max(1);
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!("@page (PDF page {cur_page})"))
+                                        .size(11.5),
+                                )
+                                .clicked()
+                            {
+                                let png = backend
+                                    .shell
+                                    .read_pdf()
+                                    .ok()
+                                    .and_then(|b| render_pdf_bytes_page(b, cur_page).ok());
+                                picked = Some(Attachment::PdfPage {
+                                    page: cur_page,
+                                    png_base64: png,
+                                });
+                            }
+                        }
+                        for fp in paths
+                            .iter()
+                            .filter(|fp| q.is_empty() || fp.to_lowercase().contains(&q))
+                            .take(5)
+                        {
+                            if ui
+                                .selectable_label(false, RichText::new(fp).size(11.5))
+                                .clicked()
+                            {
+                                picked = Some(Attachment::File { path: fp.clone() });
+                            }
+                        }
+                        for h in self
+                            .headings
+                            .iter()
+                            .filter(|h| q.is_empty() || h.title.to_lowercase().contains(&q))
+                            .take(3)
+                        {
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!("§ {}", h.title)).size(11.5),
+                                )
+                                .clicked()
+                            {
+                                picked = Some(Attachment::Section {
+                                    file: h.file.clone(),
+                                    title: h.title.clone(),
+                                    line: h.line as usize,
+                                });
+                            }
+                        }
+                    });
+                });
+            if let Some(att) = picked {
+                self.ai.composer.truncate(prefix_start);
+                self.ai.attachments.push(att);
             }
         }
 
-        body.add_space(4.0);
-        let mut send_now = false;
-        let mut stop_now = false;
-
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(8))
-            .show(&mut body, |ui| {
-                let mut remove_att: Option<usize> = None;
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(active) = &self.active {
-                        let base = active.rsplit(['/', '\\']).next().unwrap_or(active);
-                        chip_badge(ui, p, base);
-                    }
-                    for (i, att) in self.ai.attachments.iter().enumerate() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("{} ×", att.chip_label()))
-                                        .size(11.0)
-                                        .color(p.accent_text),
-                                )
-                                .fill(p.accent_soft)
-                                .corner_radius(CornerRadius::same(4)),
-                            )
-                            .clicked()
-                        {
-                            remove_att = Some(i);
-                        }
-                    }
-                });
-                if let Some(i) = remove_att {
-                    self.ai.attachments.remove(i);
-                }
-
-                ui.add_space(4.0);
-
-                let edit = egui::TextEdit::multiline(&mut self.ai.composer)
-                    .hint_text("Ask or edit… (@ for files, sections, pages)")
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .frame(egui::Frame::NONE)
-                    .font(FontId::proportional(12.5));
-                let resp = ui.add(edit);
-                if self.ai.focus_composer {
-                    resp.request_focus();
-                    self.ai.focus_composer = false;
-                }
-                if resp.has_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
-                {
-                    self.ai.composer = self.ai.composer.trim_end_matches('\n').to_owned();
-                    send_now = true;
-                }
-
-                // Inline @-mention picker when the last whitespace-separated token starts with '@'
-                if let Some((prefix_start, query)) = trailing_mention(&self.ai.composer) {
-                    let q = query.to_lowercase();
-                    let mut paths = Vec::new();
-                    collect_tree_paths(&self.info.tree, &mut paths);
-                    let mut picked: Option<Attachment> = None;
-                    egui::Frame::new()
-                        .fill(p.surface_3)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::same(4))
-                        .show(ui, |ui| {
-                            if "page".contains(&q) {
-                                let cur_page = self.pane.view.current_page.max(1);
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(format!("@page (PDF page {cur_page})"))
-                                            .size(11.5),
-                                    )
-                                    .clicked()
-                                {
-                                    let png = backend
-                                        .shell
-                                        .read_pdf()
-                                        .ok()
-                                        .and_then(|b| render_pdf_bytes_page(b, cur_page).ok());
-                                    picked = Some(Attachment::PdfPage {
-                                        page: cur_page,
-                                        png_base64: png,
-                                    });
-                                }
-                            }
-                            for fp in paths
-                                .iter()
-                                .filter(|fp| q.is_empty() || fp.to_lowercase().contains(&q))
-                                .take(5)
-                            {
-                                if ui
-                                    .selectable_label(false, RichText::new(fp).size(11.5))
-                                    .clicked()
-                                {
-                                    picked = Some(Attachment::File { path: fp.clone() });
-                                }
-                            }
-                            for h in self
-                                .headings
-                                .iter()
-                                .filter(|h| q.is_empty() || h.title.to_lowercase().contains(&q))
-                                .take(3)
-                            {
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(format!("§ {}", h.title)).size(11.5),
-                                    )
-                                    .clicked()
-                                {
-                                    picked = Some(Attachment::Section {
-                                        file: h.file.clone(),
-                                        title: h.title.clone(),
-                                        line: h.line as usize,
-                                    });
-                                }
-                            }
-                        });
-                    if let Some(att) = picked {
-                        self.ai.composer.truncate(prefix_start);
-                        self.ai.attachments.push(att);
-                    }
-                }
-
-                ui.add_space(4.0);
-
-                ui.horizontal(|ui| {
-                    if Button::icon(icons::PLUS, "Attach current PDF page or errors")
-                        .kind(Kind::Ghost)
-                        .size(Size::Sm)
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        self.ai.attach_menu_open = !self.ai.attach_menu_open;
-                    }
-
-                    let ask_active = self.ai.mode == ComposerMode::Ask || !self.trusted;
-                    if ui
-                        .selectable_label(ask_active, RichText::new("Ask").size(11.5))
-                        .clicked()
-                    {
-                        self.ai.mode = ComposerMode::Ask;
-                    }
-                    let agent_btn = ui.add_enabled(
-                        self.trusted,
-                        egui::Button::selectable(!ask_active, RichText::new("Agent").size(11.5)),
-                    );
-                    if !self.trusted {
-                        agent_btn.on_disabled_hover_text(
-                            "Restricted project: trust this folder to use Agent edits or local harnesses.",
-                        );
-                    } else if agent_btn.clicked() {
-                        self.ai.mode = ComposerMode::Agent;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.ai.streaming {
-                            if Button::new("Stop")
-                                .kind(Kind::Ghost)
-                                .size(Size::Sm)
-                                .show(ui, p)
-                                .clicked()
-                            {
-                                stop_now = true;
-                            }
-                        } else if Button::new("Send")
-                            .kind(Kind::Primary)
-                            .size(Size::Sm)
-                            .enabled(!self.ai.composer.trim().is_empty())
-                            .show(ui, p)
-                            .clicked()
-                        {
-                            send_now = true;
-                        }
-
-                        let active_label = settings
-                            .ai
-                            .active()
-                            .map(|pr| pr.name.as_str())
-                            .unwrap_or("No profile");
-                        egui::ComboBox::from_id_salt("ai_profile_pick")
-                            .width(108.0)
-                            .selected_text(RichText::new(active_label).size(11.0))
-                            .show_ui(ui, |ui| {
-                                for prof in &settings.ai.profiles {
-                                    let selected =
-                                        settings.ai.active_profile.as_deref() == Some(&prof.id);
-                                    if ui.selectable_label(selected, &prof.name).clicked() {
-                                        settings.ai.active_profile = Some(prof.id.clone());
-                                        settings_changed = true;
-                                    }
-                                }
-                            });
-                    });
-                });
-
-                if self.ai.attach_menu_open {
-                    ui.add_space(4.0);
+        // Optional attach popover directly above the composer.
+        if self.ai.attach_menu_open {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(theme::R_MD))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(&mut dock_ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         if Button::new("Attach PDF page")
                             .kind(Kind::Ghost)
                             .size(Size::Sm)
@@ -2115,8 +2018,168 @@ impl Workspace {
                             self.ai.attach_menu_open = false;
                         }
                     });
-                }
+                });
+        }
+
+        let composer_id = dock_ui.make_persistent_id("ai_composer_input");
+        let composer_focused = dock_ui.ctx().memory(|m| m.has_focus(composer_id));
+        let composer_stroke = if composer_focused {
+            p.accent
+        } else {
+            p.border_strong
+        };
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, composer_stroke))
+            .corner_radius(CornerRadius::same(theme::R_MD))
+            .inner_margin(Margin::same(10))
+            .show(&mut dock_ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    // Context row: active file chip on the left, compact `+` attach icon on the right.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(active) = &self.active {
+                            let base = active.rsplit(['/', '\\']).next().unwrap_or(active);
+                            chip_badge(ui, p, base);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Button::icon(icons::PLUS, "Attach PDF page or build errors")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .icon_size(14.0)
+                                .on(self.ai.attach_menu_open)
+                                .show_icon(ui, p)
+                                .on_hover_text("Attach PDF page or build errors")
+                                .clicked()
+                            {
+                                self.ai.attach_menu_open = !self.ai.attach_menu_open;
+                            }
+                        });
+                    });
+
+                    if !self.ai.attachments.is_empty() {
+                        let mut remove_att: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for (i, att) in self.ai.attachments.iter().enumerate() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{} ×", att.chip_label()))
+                                                .size(11.0)
+                                                .color(p.accent_text),
+                                        )
+                                        .fill(p.accent_soft)
+                                        .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .clicked()
+                                {
+                                    remove_att = Some(i);
+                                }
+                            }
+                        });
+                        if let Some(i) = remove_att {
+                            self.ai.attachments.remove(i);
+                        }
+                    }
+
+                    let edit = egui::TextEdit::multiline(&mut self.ai.composer)
+                        .id(composer_id)
+                        .hint_text(
+                            RichText::new("Ask or edit… (@ for files, sections, pages)")
+                                .color(p.faint),
+                        )
+                        .text_color(p.ink)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::proportional(13.0));
+                    let resp = ui.add(edit);
+                    if self.ai.focus_composer {
+                        resp.request_focus();
+                        self.ai.focus_composer = false;
+                    }
+                    if resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                    {
+                        self.ai.composer = self.ai.composer.trim_end_matches('\n').to_owned();
+                        send_now = true;
+                    }
+
+                    // Footer row: exact pixel budget across [Ask|Agent] [Profile ▾] [Send] — all 26 px tall.
+                    let row_w = ui.available_width();
+                    let mode_w = 88.0;
+                    let send_w = 54.0;
+                    let gap = 6.0;
+                    let combo_w = (row_w - mode_w - send_w - gap * 2.0).max(60.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        compact_mode_toggle(ui, p, &mut self.ai.mode, self.trusted, mode_w);
+                        if compact_profile_select(ui, p, settings, combo_w) {
+                            settings_changed = true;
+                        }
+                        if self.ai.streaming {
+                            if Button::new("Stop")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .min_width(send_w)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                stop_now = true;
+                            }
+                        } else if Button::new("Send")
+                            .kind(Kind::Primary)
+                            .size(Size::Sm)
+                            .min_width(send_w)
+                            .enabled(!self.ai.composer.trim().is_empty())
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            send_now = true;
+                        }
+                    });
+                });
             });
+
+        let actual_dock_h = dock_ui.min_rect().height();
+        if (actual_dock_h - last_dock_h).abs() > 0.5 && actual_dock_h > 40.0 {
+            ui.data_mut(|d| d.insert_temp(dock_h_id, actual_dock_h));
+            ui.ctx().request_repaint();
+        }
+
+        if keep_all {
+            self.ai_keep_all();
+        } else if revert_all {
+            self.ai_revert_all(backend);
+        } else if let Some(path) = jump_file {
+            self.goto(backend, &path, 1);
+        }
+
+        if let Some(cp) = restore_cp {
+            self.ai_restore_checkpoint(&cp, backend);
+        }
+        if let Some(code) = insert_snippet
+            && let Some(path) = self.active.clone()
+        {
+            let indent = self.indent;
+            if let Some(ed) = self.editors.get_mut(&path) {
+                ed.insert_literal_block(&code, indent);
+                self.buffers
+                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
+            }
+        }
+        if open_first_changed && let Some(first) = self.ai.pending_edits.keys().next().cloned() {
+            self.goto(backend, &first, 1);
+        }
+        if let Some(st) = starter_prompt {
+            self.ai.composer = st.into();
+            self.ai_start_turn(backend, settings);
+        }
 
         if stop_now {
             self.ai.cancel_stream();
@@ -2126,6 +2189,128 @@ impl Workspace {
 
         settings_changed
     }
+}
+
+/// Compact 26 px tall `Ask | Agent` segmented pill sized to `total_w`.
+fn compact_mode_toggle(
+    ui: &mut Ui,
+    p: &Palette,
+    mode: &mut ComposerMode,
+    trusted: bool,
+    total_w: f32,
+) {
+    let ask_active = *mode == ComposerMode::Ask || !trusted;
+    let (track, _) = ui.allocate_exact_size(vec2(total_w, 26.0), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(track, CornerRadius::same(theme::R), p.surface_3);
+
+    let inner_h = 22.0;
+    let pad = 2.0;
+    let ask_w = ((total_w - pad * 3.0) * 0.44).round();
+    let agent_w = total_w - pad * 3.0 - ask_w;
+    let ask_rect = Rect::from_min_size(
+        pos2(track.left() + pad, track.top() + pad),
+        vec2(ask_w, inner_h),
+    );
+    let agent_rect = Rect::from_min_size(
+        pos2(ask_rect.right() + pad, track.top() + pad),
+        vec2(agent_w, inner_h),
+    );
+
+    let font = FontId::new(11.5, theme::font::sans_500());
+    let draw_tab = |rect: Rect, label: &str, active: bool, enabled: bool| -> egui::Response {
+        let id = ui.scope_id().with(("ai_mode_tab", label));
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let resp = ui.interact(rect, id, sense);
+        if active {
+            painter.rect(
+                rect,
+                CornerRadius::same(theme::R.saturating_sub(2)),
+                p.surface,
+                Stroke::new(1.0, p.card_hairline),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if !enabled {
+            p.faint
+        } else if active || resp.hovered() {
+            p.ink
+        } else {
+            p.muted
+        };
+        let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), color);
+        let pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, galley, color);
+        resp
+    };
+
+    if draw_tab(ask_rect, "Ask", ask_active, true).clicked() {
+        *mode = ComposerMode::Ask;
+    }
+    let agent_resp = draw_tab(agent_rect, "Agent", !ask_active, trusted);
+    if !trusted {
+        agent_resp.on_hover_text(
+            "Restricted project: trust this folder to use Agent edits or local harnesses.",
+        );
+    } else if agent_resp.clicked() {
+        *mode = ComposerMode::Agent;
+    }
+}
+
+/// Compact 26 px tall profile dropdown styled to match `widgets::select`, eliding long names.
+fn compact_profile_select(ui: &mut Ui, p: &Palette, settings: &mut Settings, width: f32) -> bool {
+    let mut changed = false;
+    let active_label = settings
+        .ai
+        .active()
+        .map(|pr| pr.name.as_str())
+        .unwrap_or("No profile")
+        .to_owned();
+    ui.allocate_ui(vec2(width, 26.0), |ui| {
+        ui.spacing_mut().interact_size.y = 26.0;
+        ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+        let w = &mut ui.visuals_mut().widgets;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.weak_bg_fill = p.surface;
+            state.bg_fill = p.surface;
+            state.expansion = 0.0;
+            state.corner_radius = CornerRadius::same(theme::R);
+        }
+        w.inactive.bg_stroke = Stroke::new(1.0, p.border_strong);
+        w.hovered.bg_stroke = Stroke::new(1.0, p.faint);
+        w.active.bg_stroke = Stroke::new(1.0, p.accent);
+        w.open.bg_stroke = Stroke::new(1.0, p.accent);
+        let ink = p.ink;
+        egui::ComboBox::from_id_salt("ai_profile_pick")
+            .width(width)
+            .truncate()
+            .icon(move |ui, rect, _, _| {
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(rect.center(), vec2(14.0, 14.0)),
+                    icons::CHEVRON_DOWN,
+                    ink,
+                )
+            })
+            .selected_text(RichText::new(&active_label).size(11.5).color(p.ink))
+            .show_ui(ui, |ui| {
+                for prof in &settings.ai.profiles {
+                    let selected = settings.ai.active_profile.as_deref() == Some(&prof.id);
+                    if ui.selectable_label(selected, &prof.name).clicked() {
+                        settings.ai.active_profile = Some(prof.id.clone());
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
 }
 
 fn chip_badge(ui: &mut Ui, p: &Palette, text: &str) {

@@ -73,12 +73,9 @@ impl ProviderKind {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Anthropic => "claude-sonnet-4-6",
-            Self::OpenAi => "gpt-5",
-            Self::OpenAiCompatible => "qwen2.5:14b",
-            Self::Gemini => "gemini-2.5-pro",
-            Self::ClaudeCode => "default",
-            Self::Acp => "default",
+            Self::ClaudeCode | Self::Acp => "default",
+            // API models are fetched live from each provider's `/models` endpoint at runtime.
+            Self::Anthropic | Self::OpenAi | Self::OpenAiCompatible | Self::Gemini => "",
         }
     }
 

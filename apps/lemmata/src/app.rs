@@ -7369,4 +7369,54 @@ engine = "xelatex"
             "switching projects must flush unsaved edits in the outgoing project"
         );
     }
+
+    #[test]
+    fn ai_panel_header_and_composer_never_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut h, _project) = minimal_project(tmp.path(), true, "");
+        {
+            let a = h.state_mut();
+            a.settings.ai.enabled = true;
+            let mut claude =
+                lemmata_ai::AiProfile::preset("claude-1", lemmata_ai::ProviderKind::ClaudeCode);
+            claude.name = "Claude Code".into();
+            a.settings.ai.profiles = vec![claude];
+            a.settings.ai.active_profile = Some("claude-1".into());
+            a.settings.sidebar_open = true;
+            if let Some(ws) = a.project.as_mut() {
+                ws.side_panel = crate::workspace::panels::SidePanel::Ai;
+            }
+        }
+        h.run_steps(3);
+
+        let new_btn = h.get_by_label("New thread").rect();
+        let hist_btn = h.get_by_label("Thread history").rect();
+        let close_btn = h.get_by_label("Close AI panel").rect();
+        assert!(
+            new_btn.width() <= 30.0 && hist_btn.width() <= 30.0 && close_btn.width() <= 30.0,
+            "header actions must be compact icon buttons: new={new_btn:?} hist={hist_btn:?} close={close_btn:?}"
+        );
+        assert!(
+            new_btn.right() <= hist_btn.left() && hist_btn.right() <= close_btn.left(),
+            "header actions must not overlap: new={new_btn:?} hist={hist_btn:?} close={close_btn:?}"
+        );
+
+        let attach_btn = h.get_by_label("Attach PDF page or build errors").rect();
+        assert!(
+            attach_btn.width() <= 30.0,
+            "attach button must be a compact icon button, got {attach_btn:?}"
+        );
+        let send_btn = h.get_by_label("Send").rect();
+        assert!(
+            send_btn.bottom() > 700.0,
+            "composer must stay anchored near the bottom of the sidebar, got {send_btn:?}"
+        );
+
+        if let Ok(dir) = std::env::var("LEMMATA_AI_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let img = h.render().unwrap();
+            img.save(std::path::Path::new(&dir).join("ai-panel.png"))
+                .unwrap();
+        }
+    }
 }

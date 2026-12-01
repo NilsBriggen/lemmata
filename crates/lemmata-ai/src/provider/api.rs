@@ -26,13 +26,20 @@ fn http_client() -> Result<reqwest::Client> {
 }
 
 pub async fn run_api_turn(
-    req: TurnRequest,
+    mut req: TurnRequest,
     bridge: Arc<dyn ToolBridge>,
     tx: UnboundedSender<StreamEvent>,
     cancel: watch::Receiver<bool>,
 ) -> Result<()> {
     if req.profile.kind.needs_api_key() && req.api_key.as_deref().unwrap_or("").is_empty() {
         return Err(Error::MissingKey(req.profile.name.clone()));
+    }
+    if req.profile.model.trim().is_empty() || req.profile.model == "default" {
+        let models = super::models::list_models(&req.profile, req.api_key.as_deref()).await?;
+        let first = models.into_iter().next().ok_or_else(|| {
+            Error::Provider(format!("No models returned by {}", req.profile.name))
+        })?;
+        req.profile.model = first.id;
     }
     let client = http_client()?;
     let system = build_system_prompt(&req);

@@ -993,6 +993,7 @@ pub fn select(
         }
         let ink = p.ink;
         let r = egui::ComboBox::from_id_salt(name)
+            .truncate()
             .icon(move |ui, rect, _, _| {
                 icons::paint(
                     ui.painter(),
@@ -1306,6 +1307,22 @@ pub fn radial_glow(
 
 /// `.input`: 32 px tall, 10 px padding, `--border-strong`, accent border and a soft glow on focus.
 pub fn text_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, mono: bool) -> Response {
+    text_input_inner(ui, p, text, hint, mono, false)
+}
+
+/// Password-masked `.input` matching [`text_input`].
+pub fn password_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> Response {
+    text_input_inner(ui, p, text, hint, true, true)
+}
+
+fn text_input_inner(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &mut String,
+    hint: &str,
+    mono: bool,
+    password: bool,
+) -> Response {
     let font = if mono {
         FontId::monospace(12.5)
     } else {
@@ -1314,6 +1331,7 @@ pub fn text_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, mono:
     // The fill goes under the text, so its slot is taken before the text is drawn.
     let fill_slot = ui.painter().add(egui::Shape::Noop);
     let out = egui::TextEdit::singleline(text)
+        .password(password)
         .hint_text(egui::RichText::new(hint).font(font.clone()).color(p.faint))
         .font(font)
         .text_color(p.ink)

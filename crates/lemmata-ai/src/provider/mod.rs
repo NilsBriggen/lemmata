@@ -3,6 +3,9 @@
 pub mod acp;
 pub mod api;
 pub mod claude;
+pub mod models;
+
+pub use models::{ModelInfo, immediate_models, list_models};
 
 use crate::config::{ComposerMode, ProviderKind, effective_mode};
 use crate::tools::{ToolBridge, ToolPolicy, policy_for};

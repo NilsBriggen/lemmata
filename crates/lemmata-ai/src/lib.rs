@@ -18,7 +18,9 @@ pub use config::{
     AiProfile, AiSettings, ComposerMode, DisableReason, ProviderKind, effective_mode,
 };
 pub use mcp::{McpHandle, RuntimeDescriptor};
-pub use provider::{DetectedHarness, detect_harnesses, run_turn};
+pub use provider::{
+    DetectedHarness, ModelInfo, detect_harnesses, immediate_models, list_models, run_turn,
+};
 pub use secrets::{SecretStorage, SecretStore};
 pub use sessions::{SessionStore, read_project_instructions};
 pub use tools::{ToolBridge, ToolPolicy, ToolSpec, all_tools, policy_for};

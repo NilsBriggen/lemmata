@@ -116,6 +116,34 @@ pub async fn run_acp_turn(
         .to_owned();
     let _ = tx.send(StreamEvent::HarnessSessionId(session_id.clone()));
 
+    let mut next_id = 3u64;
+    if !req.profile.model.trim().is_empty() && req.profile.model != "default" {
+        send_rpc(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": next_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": session_id,
+                    "modelId": req.profile.model
+                }
+            }),
+        )
+        .await?;
+        let _ = read_until_id(
+            &mut lines,
+            &mut stdin,
+            &bridge,
+            &req,
+            &tx,
+            &mut cancel,
+            next_id,
+        )
+        .await;
+        next_id += 1;
+    }
+
     // 3. session/prompt
     let system = build_system_prompt(&req);
     let att_text = format_attachments_text(&req.attachments);
@@ -124,7 +152,7 @@ pub async fn run_acp_turn(
         &mut stdin,
         json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": next_id,
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
@@ -134,8 +162,16 @@ pub async fn run_acp_turn(
     )
     .await?;
 
-    let prompt_res =
-        read_until_id(&mut lines, &mut stdin, &bridge, &req, &tx, &mut cancel, 3).await;
+    let prompt_res = read_until_id(
+        &mut lines,
+        &mut stdin,
+        &bridge,
+        &req,
+        &tx,
+        &mut cancel,
+        next_id,
+    )
+    .await;
     let _ = child.kill().await;
     let _ = child.wait().await;
     prompt_res.map(|_| ())
