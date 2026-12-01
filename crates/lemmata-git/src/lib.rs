@@ -1729,6 +1729,7 @@ mod security_tests {
         assert!(raw_git(d.path(), &["config", "user.name", "Test"]).ok);
         assert!(raw_git(d.path(), &["config", "user.email", "t@example.com"]).ok);
         assert!(raw_git(d.path(), &["config", "commit.gpgsign", "false"]).ok);
+        assert!(raw_git(d.path(), &["config", "core.autocrlf", "false"]).ok);
         std::fs::write(d.path().join("a.tex"), "hello\n").unwrap();
         assert!(raw_git(d.path(), &["add", "a.tex"]).ok);
         assert!(raw_git(d.path(), &["commit", "-q", "-m", "init"]).ok);
@@ -1805,7 +1806,10 @@ mod security_tests {
             Overview::Repo(s) => *s,
             other => panic!("expected repo overview, got {other:?}"),
         };
-        assert!(!st.dirty());
+        assert!(
+            !st.dirty(),
+            "expected clean worktree after stash_push, got {st:?}"
+        );
         assert!(st.untracked.is_empty());
 
         stash_pop(root).unwrap();

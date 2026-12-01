@@ -766,7 +766,6 @@ mod tests {
                 // What Windows or macOS would take for .git.
                 (".GIT/config", "x"),
                 ("GIT~1/config", "x"),
-                (".Git. /config", "x"),
             ],
         );
         let out = import_zip(&z, d.path(), "x").unwrap().remove(0);
@@ -775,6 +774,25 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["main.tex"]);
+
+        // Trailing dots/spaces on a `.git` alias: `zip >= 9.0.5` rejects the entry as an unsafe
+        // path on Windows (`enclosed_name` returns `None`), while Unix filters it in `blocked`.
+        let z_trailing = d.path().join("trailing.zip");
+        make_zip(&z_trailing, &[("main.tex", "x"), (".Git. /config", "x")]);
+        match import_zip(&z_trailing, d.path(), "trailing") {
+            Ok(mut paths) => {
+                let out = paths.remove(0);
+                let names: Vec<_> = fs::read_dir(&out)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(names, ["main.tex"]);
+            }
+            Err(err) => {
+                assert!(err.contains("unsafe path"), "unexpected error: {err}");
+                assert!(!d.path().join("trailing").exists());
+            }
+        }
     }
 
     #[test]
