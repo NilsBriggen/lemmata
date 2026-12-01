@@ -31,6 +31,8 @@ pub struct Problems {
     asked: Option<u64>,
     /// Diagnostic card index + timestamp for per-card `"Copied"` feedback (`BUG-179`).
     copied: Option<(usize, Instant)>,
+    /// Mirrored from `Workspace::ai_enabled(settings)`; hides all AI actions when false.
+    pub ai_enabled: bool,
 }
 
 /// The file as written in the log, without a leading `./`.
@@ -731,6 +733,19 @@ impl Problems {
                             });
                         }
                     }
+                }
+                if self.ai_enabled {
+                    ui.add_space(4.0);
+                    indent(ui, &mut |ui| {
+                        if Button::new("Fix with AI")
+                            .kind(crate::widgets::Kind::Ghost)
+                            .size(Size::Sm)
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            out.push(Action::FixWithAi(d.clone()));
+                        }
+                    });
                 }
             });
     }

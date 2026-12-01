@@ -317,6 +317,18 @@ impl Backend {
         self.runtime.as_ref().expect("the runtime lives until drop")
     }
 
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.rt().handle().clone()
+    }
+
+    pub fn egui_ctx(&self) -> egui::Context {
+        self.ctx.clone()
+    }
+
+    pub fn apply_sender(&self) -> Sender<Msg> {
+        self.tx.clone()
+    }
+
     pub fn spawn(&self, job: impl FnOnce(&Shell) -> Msg + Send + 'static) {
         let (shell, tx, ctx) = (self.shell.clone(), self.tx.clone(), self.ctx.clone());
         self.rt().spawn_blocking(move || {

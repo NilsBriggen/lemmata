@@ -1284,6 +1284,10 @@ impl Workspace {
                         self.set_config(backend, settings, |c| c.shell_escape = true);
                     }
                 }
+                PaneAction::FixWithAi(diag) => {
+                    self.ai_fix_diagnostic(&diag, backend, settings);
+                    settings_changed = true;
+                }
                 PaneAction::Export => self.export(backend, settings, Save::Pdf),
                 PaneAction::OpenExternally => {
                     self.spawn(backend, |shell| Msg::Done(shell.open_pdf_externally()));

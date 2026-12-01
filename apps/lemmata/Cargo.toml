@@ -33,6 +33,7 @@ lemmata-spell.workspace = true
 lemmata-git.workspace = true
 lemmata-history.workspace = true
 lemmata-synctex.workspace = true
+lemmata-ai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64 = "0.23"

@@ -27,16 +27,18 @@ pub enum AppSection {
     Language,
     Files,
     Tex,
+    Ai,
     Updates,
 }
 
 impl AppSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Editing,
         Self::Language,
         Self::Files,
         Self::Tex,
+        Self::Ai,
         Self::Updates,
     ];
 
@@ -47,6 +49,7 @@ impl AppSection {
             Self::Language => "Language",
             Self::Files => "Files",
             Self::Tex => "TeX",
+            Self::Ai => "AI",
             Self::Updates => "Updates",
         }
     }
@@ -58,6 +61,7 @@ impl AppSection {
             Self::Language => icons::SPARKLES,
             Self::Files => icons::FILES,
             Self::Tex => icons::SIGMA,
+            Self::Ai => icons::SPARKLES,
             Self::Updates => icons::DOWNLOAD,
         }
     }
@@ -93,6 +97,11 @@ pub struct Prefs {
     pub checking_updates: bool,
     pub update_message: Option<String>,
     grammar_url_dirty: bool,
+    /// Cached local AI CLI harness detection (`claude`, `gemini`, `codex`, `opencode`).
+    pub ai_harnesses: Option<Vec<lemmata_ai::DetectedHarness>>,
+    /// Per-profile transient API key input buffer (never persisted to settings.json).
+    pub ai_key_inputs: std::collections::HashMap<String, String>,
+    pub ai_status_note: Option<String>,
 }
 
 impl Default for Prefs {
@@ -119,6 +128,9 @@ impl Default for Prefs {
             checking_updates: false,
             update_message: None,
             grammar_url_dirty: false,
+            ai_harnesses: None,
+            ai_key_inputs: Default::default(),
+            ai_status_note: None,
         }
     }
 }
@@ -153,6 +165,7 @@ impl Prefs {
 /// Per-project context passed when a workspace is open.
 pub struct ProjectCtx<'a> {
     pub name: &'a str,
+    pub trust_key: &'a str,
     pub settings: Option<&'a mut ProjectSettings>,
     pub candidates: &'a [String],
     pub trusted: bool,
@@ -772,13 +785,37 @@ pub fn show(
                                 ProjectSection::Build => {
                                     project_settings::show_build_section(ui, p, ps, pr.candidates)
                                 }
-                                ProjectSection::Trust => project_settings::show_trust_section(
-                                    ui,
-                                    p,
-                                    ps,
-                                    pr.trusted,
-                                    pr.was_shell_escape,
-                                ),
+                                ProjectSection::Trust => {
+                                    project_settings::show_trust_section(
+                                        ui,
+                                        p,
+                                        ps,
+                                        pr.trusted,
+                                        pr.was_shell_escape,
+                                    );
+                                    if !pr.trust_key.is_empty() {
+                                        ui.add_space(10.0);
+                                        let mut local_off = s
+                                            .ai
+                                            .disabled_projects
+                                            .iter()
+                                            .any(|k| k == pr.trust_key);
+                                        if setting_switch(
+                                            ui,
+                                            p,
+                                            "Disable AI on this computer",
+                                            Some("Machine-local override stored in settings.json; does not modify lemmata.toml."),
+                                            &mut local_off,
+                                            "Disable AI on this computer",
+                                            false,
+                                        ) {
+                                            s.ai.set_project_disabled(pr.trust_key, local_off);
+                                            if out.is_none() {
+                                                out = Some(Out::Changed);
+                                            }
+                                        }
+                                    }
+                                }
                             });
                         }
                     }
@@ -1505,6 +1542,260 @@ fn show_app_section(
                     *out = Some(Out::ChooseTex);
                 }
             });
+        }
+
+        AppSection::Ai => {
+            changed |= setting_switch(
+                ui,
+                p,
+                "Enable AI assistant",
+                Some("Off by default. When disabled, all AI panels, shortcuts, and network calls are hidden."),
+                &mut s.ai.enabled,
+                "Enable AI assistant",
+                false,
+            );
+            if s.ai.enabled {
+                changed |= setting_switch(
+                    ui,
+                    p,
+                    "External MCP bridge (lemmata mcp)",
+                    Some("Let terminal agents (Claude Code, Codex, Gemini CLI) connect to this live window via `lemmata mcp` using a 0600 token file."),
+                    &mut s.ai.external_mcp,
+                    "External MCP bridge",
+                    false,
+                );
+                if s.ai.external_mcp {
+                    changed |= setting_switch(
+                        ui,
+                        p,
+                        "Allow gated tools over external MCP",
+                        Some("Expose file delete, lemmata.toml edits, Git commits, and shell tools to external MCP (each still requires in-app approval)."),
+                        &mut s.ai.external_mcp_allow_gated,
+                        "Allow gated tools over external MCP",
+                        false,
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Local CLI harnesses")
+                        .font(FontId::new(13.0, theme::font::sans_600()))
+                        .color(p.ink),
+                );
+                ui.label(
+                    RichText::new("Use your existing Claude Code, Gemini CLI, Codex, or OpenCode subscription without an API key.")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                ui.add_space(6.0);
+                let harnesses = st
+                    .ai_harnesses
+                    .get_or_insert_with(lemmata_ai::detect_harnesses)
+                    .clone();
+                ui.horizontal_wrapped(|ui| {
+                    for h in &harnesses {
+                        let found = h.path.is_some();
+                        let lbl = if found {
+                            format!("+ {} (found)", h.label)
+                        } else {
+                            format!("{} (not on PATH)", h.label)
+                        };
+                        if Button::new(&lbl)
+                            .kind(Kind::Ghost)
+                            .size(Size::Sm)
+                            .enabled(found)
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            let id = format!("{}-{}", h.id, s.ai.profiles.len() + 1);
+                            let mut prof = lemmata_ai::AiProfile::preset(id.clone(), h.kind);
+                            prof.name = h.label.into();
+                            prof.binary = Some(h.binary.into());
+                            prof.args = h.default_args.iter().map(|a| (*a).into()).collect();
+                            s.ai.profiles.push(prof);
+                            if s.ai.active_profile.is_none() {
+                                s.ai.active_profile = Some(id);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Provider profiles")
+                            .font(FontId::new(13.0, theme::font::sans_600()))
+                            .color(p.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (lbl, kind) in [
+                            ("+ Gemini", lemmata_ai::ProviderKind::Gemini),
+                            ("+ Ollama", lemmata_ai::ProviderKind::OpenAiCompatible),
+                            ("+ OpenAI", lemmata_ai::ProviderKind::OpenAi),
+                            ("+ Anthropic", lemmata_ai::ProviderKind::Anthropic),
+                        ] {
+                            if Button::new(&lbl)
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                let id = format!("prof-{}", s.ai.profiles.len() + 1);
+                                s.ai.profiles
+                                    .push(lemmata_ai::AiProfile::preset(id.clone(), kind));
+                                if s.ai.active_profile.is_none() {
+                                    s.ai.active_profile = Some(id);
+                                }
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                let store = crate::workspace::ai::secret_store();
+                let mut remove_idx: Option<usize> = None;
+                for (i, prof) in s.ai.profiles.iter_mut().enumerate() {
+                    let is_active = s.ai.active_profile.as_deref() == Some(&prof.id);
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, if is_active { p.accent } else { p.border }))
+                        .corner_radius(theme::R_MD)
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut prof.name).desired_width(140.0))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(prof.kind.label())
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if Button::new("Remove")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                    if !is_active
+                                        && Button::new("Set active")
+                                            .kind(Kind::Ghost)
+                                            .size(Size::Sm)
+                                            .show(ui, p)
+                                            .clicked()
+                                    {
+                                        s.ai.active_profile = Some(prof.id.clone());
+                                        changed = true;
+                                    } else if is_active {
+                                        ui.label(
+                                            RichText::new("Active")
+                                                .size(11.5)
+                                                .color(p.accent_text),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Model").size(12.0).color(p.muted));
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut prof.model).desired_width(180.0))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if prof.kind.is_local_harness() {
+                                    ui.label(RichText::new("Binary").size(12.0).color(p.muted));
+                                    let mut bin = prof.binary.clone().unwrap_or_default();
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut bin).desired_width(120.0))
+                                        .changed()
+                                    {
+                                        prof.binary = if bin.trim().is_empty() { None } else { Some(bin) };
+                                        changed = true;
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Base URL").size(12.0).color(p.muted));
+                                    let mut url = prof.base_url.clone().unwrap_or_default();
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut url).desired_width(210.0))
+                                        .changed()
+                                    {
+                                        prof.base_url = if url.trim().is_empty() { None } else { Some(url) };
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            if !prof.kind.is_local_harness() {
+                                ui.add_space(4.0);
+                                let key_buf = st.ai_key_inputs.entry(prof.id.clone()).or_default();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("API key").size(12.0).color(p.muted));
+                                    ui.add(
+                                        egui::TextEdit::singleline(key_buf)
+                                            .password(true)
+                                            .hint_text("Stored in OS keychain")
+                                            .desired_width(180.0),
+                                    );
+                                    if Button::new("Save key")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .enabled(!key_buf.trim().is_empty())
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        if let Ok(where_stored) = store.set(&prof.id, key_buf) {
+                                            st.ai_status_note = Some(format!(
+                                                "Saved API key for {} ({where_stored:?}).",
+                                                prof.name
+                                            ));
+                                            key_buf.clear();
+                                        }
+                                    }
+                                    if let Some(where_stored) =
+                                        store.status(&prof.id, prof.env_var.as_deref())
+                                    {
+                                        ui.label(
+                                            RichText::new(format!("{where_stored:?}"))
+                                                .size(11.0)
+                                                .color(p.ok),
+                                        );
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .checkbox(
+                                    &mut prof.allow_shell,
+                                    "Allow approval-gated shell commands in trusted projects",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+                if let Some(idx) = remove_idx {
+                    let removed = s.ai.profiles.remove(idx);
+                    store.delete(&removed.id);
+                    if s.ai.active_profile.as_deref() == Some(&removed.id) {
+                        s.ai.active_profile = s.ai.profiles.first().map(|p| p.id.clone());
+                    }
+                    changed = true;
+                }
+                if let Some(note) = &st.ai_status_note {
+                    ui.label(RichText::new(note).size(12.0).color(p.muted));
+                }
+            }
         }
 
         AppSection::Updates => {

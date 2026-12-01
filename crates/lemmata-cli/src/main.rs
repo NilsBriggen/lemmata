@@ -3,6 +3,7 @@
 mod bib;
 mod export;
 mod lint;
+mod mcp;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -222,6 +223,12 @@ enum Cmd {
         #[command(subcommand)]
         action: GitCmd,
     },
+    /// Connect an external terminal agent over stdio to a live Lemmata window's MCP bridge.
+    Mcp {
+        /// Project folder (default: current directory).
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Check the TeX installation.
     Doctor,
 }
@@ -288,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
     TRUST.store(cli.trust, std::sync::atomic::Ordering::Relaxed);
     let ok = match cli.command {
         Cmd::Doctor => return doctor(),
+        Cmd::Mcp { dir } => return mcp::run(&dir).await,
         Cmd::Build {
             dir,
             target,

@@ -176,6 +176,27 @@ pub fn rail(
         }
     }
 
+    // Optional AI rail button: completely hidden unless enabled in Preferences and allowed for this project.
+    if ws.ai_enabled(settings) {
+        let ai_badge = (!ws.ai.pending_edits.is_empty())
+            .then_some((ws.ai.pending_edits.len(), ChipTone::Accent));
+        if widgets::rail_button(
+            &mut top,
+            p,
+            icons::SPARKLES,
+            "AI",
+            open && ws.side_panel == SidePanel::Ai,
+            true,
+            ai_badge,
+        )
+        .on_hover_text("AI assistant (Mod+K)")
+        .clicked()
+            && ws.toggle_side(SidePanel::Ai, backend, settings)
+        {
+            action = Some(Action::Settings);
+        }
+    }
+
     // Bottom pinned utilities: Notifications bell, All projects, Settings/Preferences.
     let bot_rect = Rect::from_min_max(
         pos2(rect.left(), rect.bottom() - 126.0),

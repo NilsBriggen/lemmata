@@ -65,6 +65,8 @@ pub enum Action {
     SwitchEngine(String),
     /// Request enabling shell escape (`BD-8` 1-click fix; untrusted projects open trust settings).
     EnableShellEscape,
+    /// Open the AI sidebar with this diagnostic attached (only shown when AI is enabled).
+    FixWithAi(lemmata_log::Diagnostic),
     Export,
     OpenExternally,
     Present,

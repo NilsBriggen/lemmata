@@ -290,6 +290,8 @@ pub struct Editor {
     pub conflict_operation: Option<String>,
     /// Cached Git conflict scan result keyed by `doc.version` (`OV-4`).
     conflicts: (u64, crate::panels::conflicts::ScanResult),
+    /// 0-based line indices touched by unreviewed AI edits (empty when no AI edits are pending).
+    pub ai_diff_lines: std::collections::HashSet<usize>,
     /// True when the last conflict scan saw any marker line (`<<<<<<<`/`|||||||`/`=======`/`>>>>>>>`),
     /// allowing `sync_line_caches` to skip whole-file rescans in O(1) on marker-free edits.
     conflicts_has_marker: bool,
@@ -379,6 +381,7 @@ impl Editor {
             grammar_marks: (((u64::MAX, 0, 0), u64::MAX), Vec::new()),
             conflict_operation: None,
             conflicts: (u64::MAX, Default::default()),
+            ai_diff_lines: std::collections::HashSet::new(),
             conflicts_has_marker: false,
             tops_conflict_lines: Vec::new(),
             nav_journal: Vec::new(),
@@ -1762,6 +1765,17 @@ pub fn show(
                 let full_row =
                     Rect::from_min_max(pos2(gutter.left(), line_rect.top()), line_rect.max);
                 painter.rect_filled(full_row, 0, p.line_hl);
+            }
+            // Subtle green tint + gutter accent bar for unreviewed AI edit lines.
+            if !ed.ai_diff_lines.is_empty() && ed.ai_diff_lines.contains(&n) {
+                let full_row =
+                    Rect::from_min_max(pos2(gutter.left(), line_rect.top()), line_rect.max);
+                painter.rect_filled(full_row, 0, Palette::mix(p.ok, 14.0));
+                let mark = Rect::from_min_max(
+                    pos2(gutter.left(), line_rect.top()),
+                    pos2(gutter.left() + 3.0, line_rect.bottom()),
+                );
+                painter.rect_filled(mark, 0, p.ok);
             }
             // Subtle conflict-block line shading (`OV-4`).
             if !ed.conflicts.1.blocks.is_empty()

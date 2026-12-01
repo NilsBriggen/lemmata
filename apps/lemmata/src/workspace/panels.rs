@@ -24,6 +24,7 @@ pub enum SidePanel {
     History,
     Comments,
     Todos,
+    Ai,
 }
 
 impl SidePanel {
@@ -37,6 +38,7 @@ impl SidePanel {
             Self::History => "history",
             Self::Comments => "comments",
             Self::Todos => "todos",
+            Self::Ai => "ai",
         }
     }
 
@@ -49,6 +51,7 @@ impl SidePanel {
             "history" => Self::History,
             "comments" => Self::Comments,
             "todos" => Self::Todos,
+            "ai" => Self::Ai,
             _ => Self::Files,
         }
     }
@@ -312,7 +315,11 @@ impl Workspace {
                     s.focus();
                 }
             }
-            SidePanel::Files | SidePanel::Outline | SidePanel::Problems | SidePanel::Comments => {}
+            SidePanel::Files
+            | SidePanel::Outline
+            | SidePanel::Problems
+            | SidePanel::Comments
+            | SidePanel::Ai => {}
         }
         true
     }
@@ -365,6 +372,7 @@ impl Workspace {
                 self.todos_panel(ui, p, backend);
                 false
             }
+            SidePanel::Ai => self.ai_panel(ui, p, backend, settings),
         }
     }
 

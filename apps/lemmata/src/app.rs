@@ -1127,6 +1127,7 @@ impl App {
             (Some(ws), Some((name, candidates, trusted, was_shell_escape))) => {
                 Some(prefs::ProjectCtx {
                     name,
+                    trust_key: &ws.ai.trust_key,
                     settings: ws.project_settings.as_mut(),
                     candidates,
                     trusted: *trusted,

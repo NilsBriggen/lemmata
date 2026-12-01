@@ -104,6 +104,21 @@ pub struct Target {
     pub engine: Option<Engine>,
 }
 
+/// Optional repository-level AI lock in `lemmata.toml` (`[ai] disabled = true`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProjectConfig {
+    /// When true, Lemmata disables AI for this repository regardless of user preferences.
+    #[serde(skip_serializing_if = "is_false")]
+    pub disabled: bool,
+}
+
+impl AiProjectConfig {
+    pub fn is_default(&self) -> bool {
+        !self.disabled
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -148,6 +163,9 @@ pub struct Config {
     /// Empty builds everything.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_only: Vec<String>,
+    /// Optional repository-level AI lock (`[ai] disabled = true`).
+    #[serde(default, skip_serializing_if = "AiProjectConfig::is_default")]
+    pub ai: AiProjectConfig,
 }
 
 impl Config {
@@ -260,6 +278,7 @@ impl Default for Config {
             targets: Vec::new(),
             fast_preamble: true,
             include_only: Vec::new(),
+            ai: AiProjectConfig::default(),
         }
     }
 }
@@ -414,6 +433,7 @@ const CONFIG_KEYS: &[&str] = &[
     "targets",
     "fast_preamble",
     "include_only",
+    "ai",
 ];
 
 /// A crash mid-write must not leave a half-written file: see `lemmata_env::fs::write_atomic`.

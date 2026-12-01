@@ -1,0 +1,26 @@
+[package]
+name = "lemmata-ai"
+description = "Optional AI integration for Lemmata: direct APIs, local CLI harnesses (Claude Code, ACP), and loopback MCP bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lemmata-env.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+thiserror.workspace = true
+which.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "gzip", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

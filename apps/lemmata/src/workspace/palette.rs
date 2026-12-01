@@ -152,6 +152,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("bib-manager", "Bibliography manager…", ""),
     ("git", "Git", ""),
     ("todos", "TODOs", ""),
+    ("ai-open", "Open AI assistant", ""),
+    ("ai-ask", "Ask or edit selection with AI", ""),
     ("format", "Format document", ""),
     ("reindent", "Reindent lines", "reindent"),
     ("align-table", "Align Table Columns", ""),
@@ -564,6 +566,7 @@ impl Palette {
                 "history" | "snapshot" => icons::HISTORY,
                 "comments" | "comment" => icons::MESSAGE_SQUARE,
                 "todos" => icons::CIRCLE_CHECK,
+                "ai-open" | "ai-ask" => icons::SPARKLES,
                 "cite" | "bib-manager" | "zotero-cite" | "zotero-sync" => icons::BOOK_OPEN,
                 "symbols" => icons::SIGMA,
                 "present" | "present-console" => icons::PRESENTATION,
@@ -988,8 +991,10 @@ impl Workspace {
                 let is_tex = self.active.as_deref().is_some_and(|a| {
                     self.editors.contains_key(a) && a.to_ascii_lowercase().ends_with(".tex")
                 });
+                let ai_on = self.ai_enabled(settings);
                 COMMANDS
                     .iter()
+                    .filter(|c| !matches!(c.0, "ai-open" | "ai-ask") || ai_on)
                     .filter(|c| {
                         has_file
                             || !(EDITOR.contains(&c.0)
@@ -1258,6 +1263,17 @@ impl Workspace {
             "bib-manager" => self.open_bib_manager(backend, settings),
             "git" => panel(self, SidePanel::Git, settings),
             "todos" => panel(self, SidePanel::Todos, settings),
+            "ai-open" => {
+                if self.ai_enabled(settings) {
+                    panel(self, SidePanel::Ai, settings);
+                }
+            }
+            "ai-ask" => {
+                if self.ai_enabled(settings) {
+                    self.ai_attach_selection_and_open(backend, settings);
+                    return Some(Action::Settings);
+                }
+            }
             "format" => self.format_document(backend),
             "reindent" => {
                 let indent = self.indent;

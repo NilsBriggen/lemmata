@@ -2,6 +2,7 @@
 //! and their editors, saving with conflict checks, outside changes, the session, and the layout
 //! of toolbar, sidebar, code column and PDF pane.
 
+pub mod ai;
 mod bib;
 pub mod buffers;
 mod build;
@@ -543,6 +544,8 @@ pub struct Workspace {
     pub(super) recent_commands: VecDeque<String>,
     /// Messages to texlab go through one task, so they arrive in the order they were made.
     lsp_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Optional AI assistant state (dormant unless enabled in settings and allowed for this project).
+    pub ai: ai::AiState,
 }
 
 /// Live preamble macro sync debounce after a `.tex`/`.sty` edit (`WR-1`).
@@ -731,6 +734,7 @@ impl Workspace {
             recent_files: VecDeque::new(),
             recent_commands: VecDeque::new(),
             lsp_tx: None,
+            ai: ai::AiState::new(dirs, &root_for_lsp),
         };
         // Where you left off, or the main file.
         let (tabs, active) = match saved {
@@ -2798,6 +2802,12 @@ impl Workspace {
         }
         let ctx = ui.ctx().clone();
         self.poll_build(&ctx, backend);
+        self.poll_ai();
+        self.sync_ai_mcp(backend, settings);
+        self.pane.problems.ai_enabled = self.ai_enabled(settings);
+        if self.side_panel == panels::SidePanel::Ai && !self.ai_enabled(settings) {
+            self.side_panel = panels::SidePanel::Files;
+        }
 
         // Restore persisted sidebar panel on first frame.
         if !self.side_panel_loaded {
@@ -2823,6 +2833,12 @@ impl Workspace {
 
         // The app's own keys come before the editor's; an open dialog or menu keeps them.
         if !self.modal_open() && !self.app_modal_open && self.menu.is_none() {
+            if self.ai_enabled(settings)
+                && ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::K))
+            {
+                self.ai_attach_selection_and_open(backend, settings);
+                action = Some(Action::Settings);
+            }
             self.tree_keys(&ctx, backend, settings);
             self.shortcuts(&ctx, backend, settings, &mut action);
         }
@@ -2886,7 +2902,9 @@ impl Workspace {
         let side_max_w = 480.0_f32
             .min((panes.width() - 360.0).max(side_min_w))
             .min((panes.width() * 0.45).max(side_min_w));
-        let raw_side_w = if wide_side {
+        let raw_side_w = if self.side_panel == panels::SidePanel::Ai {
+            settings.ai.sidebar_width as f32
+        } else if wide_side {
             settings.tool_sidebar_width as f32
         } else {
             settings.sidebar_width as f32
@@ -2994,7 +3012,9 @@ impl Workspace {
                 "Resize the file panel",
             ) {
                 widgets::SplitterChange::Reset => {
-                    if wide_side {
+                    if self.side_panel == panels::SidePanel::Ai {
+                        settings.ai.sidebar_width = Settings::default().ai.sidebar_width;
+                    } else if wide_side {
                         settings.tool_sidebar_width = Settings::default().tool_sidebar_width;
                     } else {
                         settings.sidebar_width = Settings::default().sidebar_width;
@@ -3002,7 +3022,9 @@ impl Workspace {
                     action = Some(Action::Settings);
                 }
                 widgets::SplitterChange::Dragged(w) => {
-                    if wide_side {
+                    if self.side_panel == panels::SidePanel::Ai {
+                        settings.ai.sidebar_width = w as f64;
+                    } else if wide_side {
                         settings.tool_sidebar_width = w as f64;
                     } else {
                         settings.sidebar_width = w as f64;
@@ -3227,6 +3249,100 @@ impl Workspace {
                 self.open_cite(backend, None);
             }
             y = bar.bottom();
+        }
+        // In-editor AI hunk review bar + line diff shading when the active file has unreviewed AI edits.
+        if let Some(active_path) = self.active.clone() {
+            let hunks = self.ai_hunks_for(&active_path);
+            if let Some(ed) = self.editors.get_mut(&active_path) {
+                ed.ai_diff_lines.clear();
+                for h in &hunks {
+                    let count = h.new_text.lines().count().max(1);
+                    let start0 = h.line.saturating_sub(1);
+                    for l in start0..start0 + count {
+                        ed.ai_diff_lines.insert(l);
+                    }
+                }
+            }
+            if !hunks.is_empty() {
+                let first = hunks[0].clone();
+                let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 32.0));
+                ui.painter().rect_filled(r, 0, p.accent_soft);
+                ui.painter()
+                    .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
+                let mut bar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(r.shrink2(vec2(10.0, 0.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                bar_ui.label(
+                    egui::RichText::new(format!(
+                        "AI edit · {} hunk(s) · line {}",
+                        hunks.len(),
+                        first.line
+                    ))
+                    .size(12.0)
+                    .color(p.accent_text),
+                );
+                let mut do_jump = false;
+                let mut do_keep = false;
+                let mut do_reject = false;
+                let mut do_keep_all = false;
+                let mut do_revert_all = false;
+                bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Button::new("Revert all")
+                        .kind(Kind::Ghost)
+                        .size(widgets::Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        do_revert_all = true;
+                    }
+                    if Button::new("Keep all")
+                        .kind(Kind::Ghost)
+                        .size(widgets::Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        do_keep_all = true;
+                    }
+                    if Button::new("Reject hunk")
+                        .kind(Kind::Ghost)
+                        .size(widgets::Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        do_reject = true;
+                    }
+                    if Button::new("Keep hunk")
+                        .kind(Kind::Primary)
+                        .size(widgets::Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        do_keep = true;
+                    }
+                    if Button::new("Jump")
+                        .kind(Kind::Ghost)
+                        .size(widgets::Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        do_jump = true;
+                    }
+                });
+                if do_jump {
+                    self.goto(backend, &active_path, first.line);
+                } else if do_keep {
+                    self.ai_keep_hunk(&active_path, &first.key);
+                } else if do_reject {
+                    self.ai_reject_hunk(&active_path, &first.key, backend);
+                } else if do_keep_all {
+                    self.ai_keep_all();
+                } else if do_revert_all {
+                    self.ai_revert_all(backend);
+                }
+                y = r.bottom();
+            }
         }
         if let Some(e) = self.open_error.clone() {
             // .err-bar

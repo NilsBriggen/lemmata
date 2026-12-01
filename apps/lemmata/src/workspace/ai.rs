@@ -1,0 +1,2248 @@
+//! Integrated AI sidebar panel, workspace tool bridge, live-buffer hunk review,
+//! and embedded loopback MCP lifecycle.
+//!
+//! Completely dormant when `Settings::ai.enabled == false` or disabled for the project.
+
+use super::{Tone, Workspace, panels};
+use crate::backend::{Backend, Msg};
+use crate::icons;
+use crate::panels::hunks::{self, Hunk};
+use crate::store::{Dirs, Settings};
+use crate::theme::Palette;
+use crate::widgets::{Button, Kind, Size};
+use eframe::egui::{
+    self, CornerRadius, FontId, Margin, RichText, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::Pdf;
+use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use lemmata_ai::mcp::McpPolicy;
+use lemmata_ai::tools::{BoxFuture, ToolBridge, ToolOutput};
+use lemmata_ai::{
+    ApprovalDecision, ApprovalRequest, Attachment, Checkpoint, ComposerMode, McpHandle, Message,
+    Role, SecretStore, SessionStore, StreamEvent, Thread, ToolCallStatus, TurnRequest,
+    effective_mode,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// Process-wide OS keychain + session-memory secret store shared between Prefs and Workspace.
+pub fn secret_store() -> Arc<SecretStore> {
+    static STORE: OnceLock<Arc<SecretStore>> = OnceLock::new();
+    STORE.get_or_init(|| Arc::new(SecretStore::new())).clone()
+}
+
+pub struct PendingApproval {
+    pub req: ApprovalRequest,
+    pub responder: Option<oneshot::Sender<ApprovalDecision>>,
+}
+
+pub struct AiState {
+    pub threads: Vec<Thread>,
+    pub active: usize,
+    pub history_open: bool,
+    pub composer: String,
+    pub focus_composer: bool,
+    pub attachments: Vec<Attachment>,
+    pub mode: ComposerMode,
+    pub streaming: bool,
+    pub stream_rx: Option<mpsc::UnboundedReceiver<StreamEvent>>,
+    pub cancel_tx: Option<watch::Sender<bool>>,
+    pub approvals: Vec<PendingApproval>,
+    /// Unreviewed AI edits: relative file path -> pre-edit baseline text for live hunk review.
+    pub pending_edits: BTreeMap<String, String>,
+    /// Pre-turn baseline captured before the first edit in the current turn (`None` = newly created).
+    pub turn_checkpoint: BTreeMap<String, Option<String>>,
+    pub changed_tray_open: bool,
+    pub expanded_tools: HashSet<String>,
+    pub attach_menu_open: bool,
+    pub mcp: Option<McpHandle>,
+    pub mcp_external_published: bool,
+    /// Shared trust flag read dynamically by `WorkspaceToolBridge` so revoking trust takes effect immediately.
+    pub bridge_trusted: Arc<AtomicBool>,
+    pub sessions: SessionStore,
+    pub app_cache_dir: PathBuf,
+    pub trust_key: String,
+}
+
+impl AiState {
+    pub fn new(dirs: &Dirs, project_root: &str) -> Self {
+        let trust_key = crate::store::trust_key(project_root);
+        let sessions = SessionStore::for_project(&dirs.data, &trust_key);
+        let mut threads = sessions.list();
+        if threads.is_empty() {
+            threads.push(Thread::new(new_id("t"), now_unix()));
+        }
+        Self {
+            threads,
+            active: 0,
+            history_open: false,
+            composer: String::new(),
+            focus_composer: false,
+            attachments: Vec::new(),
+            mode: ComposerMode::Agent,
+            streaming: false,
+            stream_rx: None,
+            cancel_tx: None,
+            approvals: Vec::new(),
+            pending_edits: BTreeMap::new(),
+            turn_checkpoint: BTreeMap::new(),
+            changed_tray_open: true,
+            expanded_tools: HashSet::new(),
+            attach_menu_open: false,
+            mcp: None,
+            mcp_external_published: false,
+            bridge_trusted: Arc::new(AtomicBool::new(false)),
+            sessions,
+            app_cache_dir: dirs.cache.clone(),
+            trust_key,
+        }
+    }
+
+    pub fn current_thread(&self) -> &Thread {
+        &self.threads[self.active.min(self.threads.len().saturating_sub(1))]
+    }
+
+    pub fn current_thread_mut(&mut self) -> &mut Thread {
+        let idx = self.active.min(self.threads.len().saturating_sub(1));
+        &mut self.threads[idx]
+    }
+
+    pub fn new_thread(&mut self) {
+        self.cancel_stream();
+        let t = Thread::new(new_id("t"), now_unix());
+        self.threads.insert(0, t);
+        self.active = 0;
+        self.attachments.clear();
+        self.history_open = false;
+    }
+
+    pub fn cancel_stream(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.streaming = false;
+        self.stream_rx = None;
+        for mut a in self.approvals.drain(..) {
+            if let Some(r) = a.responder.take() {
+                let _ = r.send(ApprovalDecision::Deny);
+            }
+        }
+    }
+
+    pub fn save_current(&self) {
+        let t = self.current_thread();
+        if !t.messages.is_empty() {
+            let _ = self.sessions.save(t);
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn new_id(prefix: &str) -> String {
+    let mut buf = [0u8; 6];
+    let _ = getrandom::fill(&mut buf);
+    format!(
+        "{prefix}_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]
+    )
+}
+
+fn collect_tree_paths(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
+    for e in entries {
+        if e.is_dir {
+            collect_tree_paths(&e.children, out);
+        } else {
+            out.push(e.path.clone());
+        }
+    }
+}
+
+fn render_pdf_bytes_page(bytes: Vec<u8>, page_1based: usize) -> Result<String, String> {
+    let pdf = Pdf::new(Arc::new(bytes)).map_err(|_| "Could not parse compiled PDF.".to_owned())?;
+    let idx = page_1based.saturating_sub(1);
+    let page = pdf
+        .pages()
+        .get(idx)
+        .ok_or_else(|| format!("Page {page_1based} out of range."))?;
+    let cache = RenderCache::new();
+    let pix = PixmapSettings {
+        x_scale: 1.5,
+        y_scale: 1.5,
+        ..Default::default()
+    };
+    let pixmap = render(
+        page,
+        &cache,
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &pix,
+    );
+    let png = pixmap
+        .into_png()
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    use base64::Engine as _;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+/// Bridges async `lemmata_ai::ToolBridge` calls into the UI thread's live `Workspace`.
+struct WorkspaceToolBridge {
+    project_gen: u64,
+    project_root: PathBuf,
+    trusted: Arc<AtomicBool>,
+    apply_tx: std::sync::mpsc::Sender<Msg>,
+    egui_ctx: egui::Context,
+    shell: Arc<lemmata_shell::Shell>,
+}
+
+impl WorkspaceToolBridge {
+    fn run_on_ui<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Workspace, &Backend) -> T + Send + 'static,
+    ) -> BoxFuture<'_, Result<T, String>> {
+        let (tx, rx) = oneshot::channel();
+        let job: crate::backend::Job = Box::new(move |ws, backend| {
+            let _ = tx.send(f(ws, backend));
+        });
+        let _ = self.apply_tx.send(Msg::Apply(self.project_gen, job));
+        self.egui_ctx.request_repaint();
+        Box::pin(async move {
+            rx.await
+                .map_err(|_| "Workspace closed before tool completed.".to_owned())
+        })
+    }
+}
+
+impl ToolBridge for WorkspaceToolBridge {
+    fn execute(&self, name: &str, args: Value) -> BoxFuture<'_, ToolOutput> {
+        let name = name.to_owned();
+        let root = self.project_root.clone();
+        let trusted = self.trusted.load(Ordering::Relaxed);
+        let shell = self.shell.clone();
+
+        Box::pin(async move {
+            match name.as_str() {
+                "read_file" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let start = args
+                        .get("start_line")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    let end = args
+                        .get("end_line")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    let res = self
+                        .run_on_ui(move |ws, _| ws.ai_read_live_or_disk(&path))
+                        .await;
+                    match res {
+                        Ok(Ok(text)) => ToolOutput::ok(slice_lines(&text, start, end)),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "list_files" => match self
+                    .run_on_ui(|ws, _| {
+                        let mut paths = Vec::new();
+                        collect_tree_paths(&ws.info.tree, &mut paths);
+                        paths
+                    })
+                    .await
+                {
+                    Ok(list) => ToolOutput::ok(list.join("\n")),
+                    Err(e) => ToolOutput::err(e),
+                },
+                "search_project" => {
+                    let query = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let case_sens = args
+                        .get("case_sensitive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    match self
+                        .run_on_ui(move |ws, _| ws.ai_search_text(&query, case_sens))
+                        .await
+                    {
+                        Ok(hits) => ToolOutput::ok(hits),
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "get_outline" => match self
+                    .run_on_ui(|ws, _| {
+                        ws.headings
+                            .iter()
+                            .map(|h| format!("{}:{}  {}", h.file, h.line, h.title))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .await
+                {
+                    Ok(s) if s.is_empty() => ToolOutput::ok("(no outline headings)"),
+                    Ok(s) => ToolOutput::ok(s),
+                    Err(e) => ToolOutput::err(e),
+                },
+                "get_diagnostics" => match self
+                    .run_on_ui(|ws, _| {
+                        let diags = &ws.build.diagnostics;
+                        if diags.is_empty() {
+                            return "No build errors or warnings.".to_owned();
+                        }
+                        diags
+                            .iter()
+                            .take(40)
+                            .map(|d| {
+                                let loc = match (&d.file, d.line) {
+                                    (Some(f), Some(l)) => format!("{f}:{l}"),
+                                    (Some(f), None) => f.clone(),
+                                    _ => "project".into(),
+                                };
+                                format!("[{:?}] {loc}: {}", d.severity, d.message)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .await
+                {
+                    Ok(s) => ToolOutput::ok(s),
+                    Err(e) => ToolOutput::err(e),
+                },
+                "get_raw_log" => {
+                    let max_lines = args
+                        .get("max_lines")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(150) as usize;
+                    let res = tokio::task::spawn_blocking(move || shell.read_log())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok());
+                    match res {
+                        Some(log) => {
+                            let lines: Vec<&str> = log.lines().collect();
+                            let start = lines.len().saturating_sub(max_lines);
+                            ToolOutput::ok(lines[start..].join("\n"))
+                        }
+                        None => ToolOutput::err("No build log available yet."),
+                    }
+                }
+                "render_pdf_page" => {
+                    let page = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    let res = tokio::task::spawn_blocking(move || {
+                        let bytes = shell.read_pdf()?;
+                        render_pdf_bytes_page(bytes, page)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(b64)) => ToolOutput::ok_with_image(
+                            format!("Rendered PDF page {page} as PNG."),
+                            b64,
+                        ),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "synctex_lookup" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let res = tokio::task::spawn_blocking(move || {
+                        shell.synctex_forward(path, line, 1)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(boxes)) if !boxes.is_empty() => {
+                            let pages: Vec<String> = boxes
+                                .iter()
+                                .take(5)
+                                .map(|b| format!("page {}", b.page))
+                                .collect();
+                            ToolOutput::ok(format!("SyncTeX matches: {}", pages.join(", ")))
+                        }
+                        Ok(Ok(_)) => ToolOutput::ok("No SyncTeX boxes found for that line."),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "search_bib" => {
+                    let q = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let res = tokio::task::spawn_blocking(move || shell.bib_entries()).await;
+                    match res {
+                        Ok(Ok(bib)) => {
+                            let hits: Vec<String> = bib
+                                .entries
+                                .iter()
+                                .filter(|e| {
+                                    e.key.to_lowercase().contains(&q)
+                                        || e.title.to_lowercase().contains(&q)
+                                        || e.authors.to_lowercase().contains(&q)
+                                })
+                                .take(20)
+                                .map(|e| format!("@{} - {} ({})", e.key, e.title, e.year))
+                                .collect();
+                            if hits.is_empty() {
+                                ToolOutput::ok("No matching bibliography entries.")
+                            } else {
+                                ToolOutput::ok(hits.join("\n"))
+                            }
+                        }
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "lookup_citation" => {
+                    let q = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some(doi) = lemmata_bib::to_doi(&q) {
+                        match lemmata_bib::fetch_bibtex(&doi).await {
+                            Ok(bib) => ToolOutput::ok(bib),
+                            Err(e) => ToolOutput::err(e.to_string()),
+                        }
+                    } else {
+                        ToolOutput::err(
+                            "Pass a DOI or arXiv ID (e.g. 10.48550/arXiv.1706.03762) to fetch BibTeX.",
+                        )
+                    }
+                }
+                "get_git_status" => {
+                    if !trusted {
+                        return ToolOutput::err("Git is disabled in restricted projects.");
+                    }
+                    let res = tokio::task::spawn_blocking(move || shell.git_status()).await;
+                    match res {
+                        Ok(Ok(st)) => ToolOutput::ok(format!("{st:?}")),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "get_git_diff" => {
+                    if !trusted {
+                        return ToolOutput::err("Git is disabled in restricted projects.");
+                    }
+                    let path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut cmd = std::process::Command::new("git");
+                        lemmata_env::host(&mut cmd);
+                        cmd.current_dir(&root).arg("diff");
+                        if let Some(p) = path {
+                            cmd.arg("--").arg(p);
+                        }
+                        cmd.output()
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(out)) => {
+                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                            if text.is_empty() {
+                                ToolOutput::ok("No unstaged Git diff.")
+                            } else {
+                                ToolOutput::ok(text.chars().take(12_000).collect::<String>())
+                            }
+                        }
+                        _ => ToolOutput::err("Could not run git diff."),
+                    }
+                }
+                "list_comments" => match self
+                    .run_on_ui(|ws, _| {
+                        if ws.comments.threads.is_empty() {
+                            return "No review comments.".into();
+                        }
+                        ws.comments
+                            .threads
+                            .iter()
+                            .map(|t| {
+                                let status = if t.resolved { "resolved" } else { "open" };
+                                format!(
+                                    "[{}] {}:{} ({}): {}",
+                                    status, t.file, t.line, t.id, t.body
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .await
+                {
+                    Ok(s) => ToolOutput::ok(s),
+                    Err(e) => ToolOutput::err(e),
+                },
+                "edit_file" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let old_text = args
+                        .get("old_text")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let new_text = args
+                        .get("new_text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    match self
+                        .run_on_ui(move |ws, backend| {
+                            ws.ai_apply_file_edit(&path, old_text.as_deref(), &new_text, backend)
+                        })
+                        .await
+                    {
+                        Ok(Ok(msg)) => ToolOutput::ok(msg),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "create_file" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let content = args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    match self
+                        .run_on_ui(move |ws, backend| ws.ai_create_file(&path, &content, backend))
+                        .await
+                    {
+                        Ok(Ok(msg)) => ToolOutput::ok(msg),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "build_project" => {
+                    let _ = self
+                        .run_on_ui(|ws, backend| {
+                            ws.ai_flush_dirty_to_disk(backend);
+                        })
+                        .await;
+                    match shell.build(true).await {
+                        Ok(outcome) => {
+                            let mut lines = vec![format!(
+                                "Build {:?} ({} diagnostics)",
+                                outcome.status,
+                                outcome.diagnostics.len()
+                            )];
+                            for d in outcome.diagnostics.iter().take(25) {
+                                lines.push(format!("[{:?}] {}", d.severity, d.message));
+                            }
+                            ToolOutput::ok(lines.join("\n"))
+                        }
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "insert_citation" => {
+                    let bibtex = args
+                        .get("bibtex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let bib_file = args
+                        .get("bib_file")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("refs.bib")
+                        .to_owned();
+                    let res = tokio::task::spawn_blocking(move || {
+                        shell.bib_add_bibtex(bibtex, bib_file)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(added)) => {
+                            let keys: Vec<String> = added.into_iter().map(|a| a.key).collect();
+                            ToolOutput::ok(format!("Added citation key(s): {}", keys.join(", ")))
+                        }
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "add_package" => {
+                    let pkg = args
+                        .get("package")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let res = tokio::task::spawn_blocking(move || shell.add_package(pkg)).await;
+                    match res {
+                        Ok(Ok(())) => ToolOutput::ok("Added \\usepackage to preamble."),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "navigate" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let line = args.get("line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let _ = self
+                        .run_on_ui(move |ws, backend| {
+                            ws.goto(backend, &path, line.unwrap_or(1));
+                        })
+                        .await;
+                    ToolOutput::ok("Navigated editor.")
+                }
+                "add_comment" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    let text = args
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    match self
+                        .run_on_ui(move |ws, backend| {
+                            ws.ai_add_review_comment(&path, line, &text, backend)
+                        })
+                        .await
+                    {
+                        Ok(Ok(msg)) => ToolOutput::ok(msg),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "delete_file" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let res = tokio::task::spawn_blocking(move || shell.trash_path(path)).await;
+                    match res {
+                        Ok(Ok(())) => ToolOutput::ok("Moved file to project trash."),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "edit_project_config" => match self
+                    .run_on_ui(move |ws, backend| ws.ai_update_project_config(&args, backend))
+                    .await
+                {
+                    Ok(Ok(msg)) => ToolOutput::ok(msg),
+                    Ok(Err(e)) => ToolOutput::err(e),
+                    Err(e) => ToolOutput::err(e),
+                },
+                "create_snapshot" => {
+                    let label = args
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("AI snapshot")
+                        .to_owned();
+                    let res =
+                        tokio::task::spawn_blocking(move || shell.history_snapshot(label)).await;
+                    match res {
+                        Ok(Ok(_)) => ToolOutput::ok("Created History snapshot."),
+                        Ok(Err(e)) => ToolOutput::err(e),
+                        Err(e) => ToolOutput::err(e.to_string()),
+                    }
+                }
+                "git_commit" => {
+                    let message = args
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("AI edits")
+                        .to_owned();
+                    if let Err(e) = shell.git_stage_all().await {
+                        return ToolOutput::err(e);
+                    }
+                    match shell.git_commit(message).await {
+                        Ok(()) => ToolOutput::ok("Created Git commit."),
+                        Err(e) => ToolOutput::err(e),
+                    }
+                }
+                "run_shell" => {
+                    if !trusted {
+                        return ToolOutput::err("Shell commands are blocked in restricted projects.");
+                    }
+                    let command = args
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut cmd = if cfg!(windows) {
+                            let mut c = std::process::Command::new("cmd");
+                            c.args(["/C", &command]);
+                            c
+                        } else {
+                            let mut c = std::process::Command::new("sh");
+                            c.args(["-c", &command]);
+                            c
+                        };
+                        lemmata_env::host(&mut cmd);
+                        lemmata_env::proc::isolate(&mut cmd);
+                        cmd.current_dir(&root).output()
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(out)) => {
+                            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            if !err.is_empty() {
+                                s.push_str("\n[stderr]\n");
+                                s.push_str(&err);
+                            }
+                            if out.status.success() {
+                                ToolOutput::ok(s.chars().take(12_000).collect::<String>())
+                            } else {
+                                ToolOutput::err(format!(
+                                    "Exit {}: {}",
+                                    out.status,
+                                    s.chars().take(4_000).collect::<String>()
+                                ))
+                            }
+                        }
+                        _ => ToolOutput::err("Failed to execute shell command."),
+                    }
+                }
+                other => ToolOutput::err(format!("Unknown tool: {other}")),
+            }
+        })
+    }
+
+    fn request_approval(&self, req: ApprovalRequest) -> BoxFuture<'_, ApprovalDecision> {
+        let (tx, rx) = oneshot::channel();
+        let job: crate::backend::Job = Box::new(move |ws, _backend| {
+            ws.ai.approvals.push(PendingApproval {
+                req,
+                responder: Some(tx),
+            });
+        });
+        let _ = self.apply_tx.send(Msg::Apply(self.project_gen, job));
+        self.egui_ctx.request_repaint();
+        Box::pin(async move { rx.await.unwrap_or(ApprovalDecision::Deny) })
+    }
+}
+
+fn slice_lines(text: &str, start: Option<usize>, end: Option<usize>) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if start.is_none() && end.is_none() {
+        return text.chars().take(32_000).collect();
+    }
+    let s = start.unwrap_or(1).saturating_sub(1).min(lines.len());
+    let e = end.unwrap_or(lines.len()).min(lines.len()).max(s);
+    lines[s..e]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}: {l}", s + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl Workspace {
+    /// Returns true when AI is active for this project (master switch on, not disabled locally or in `lemmata.toml`).
+    pub fn ai_enabled(&self, settings: &Settings) -> bool {
+        settings
+            .ai
+            .is_enabled_for(&self.ai.trust_key, self.info.config.ai.disabled)
+    }
+
+    /// Ensures the loopback MCP server is running when AI is enabled and synced with current policy.
+    pub fn sync_ai_mcp(&mut self, backend: &Backend, settings: &Settings) {
+        self.ai
+            .bridge_trusted
+            .store(self.trusted, Ordering::Relaxed);
+        let enabled = self.ai_enabled(settings);
+        if !enabled {
+            self.ai.mcp = None;
+            self.ai.mcp_external_published = false;
+            return;
+        }
+        let allow_shell = settings.ai.active().is_some_and(|p| p.allow_shell);
+        let (eff_mode, _) = effective_mode(self.ai.mode, self.trusted, None);
+        let policy = McpPolicy {
+            enabled,
+            mode: eff_mode,
+            trusted: self.trusted,
+            allow_shell,
+            allow_gated: settings.ai.external_mcp_allow_gated || self.ai.streaming,
+        };
+        if let Some(handle) = &mut self.ai.mcp {
+            handle.update_policy(policy);
+            if settings.ai.external_mcp != self.ai.mcp_external_published {
+                handle.set_external_published(
+                    &self.ai.app_cache_dir,
+                    &self.info.root,
+                    settings.ai.external_mcp,
+                );
+                self.ai.mcp_external_published = settings.ai.external_mcp;
+            }
+            return;
+        }
+        let bridge = Arc::new(WorkspaceToolBridge {
+            project_gen: backend.project(),
+            project_root: self.info.root.clone(),
+            trusted: self.ai.bridge_trusted.clone(),
+            apply_tx: backend.apply_sender(),
+            egui_ctx: backend.egui_ctx(),
+            shell: backend.shell.clone(),
+        });
+        let cache = self.ai.app_cache_dir.clone();
+        let root = self.info.root.clone();
+        let publish = settings.ai.external_mcp;
+        if let Ok(mut handle) = backend
+            .runtime_handle()
+            .block_on(McpHandle::start(bridge, policy))
+        {
+            if publish {
+                handle.set_external_published(&cache, &root, true);
+            }
+            self.ai.mcp_external_published = publish;
+            self.ai.mcp = Some(handle);
+        }
+    }
+
+    /// Drains streaming events from an active AI turn on every UI frame.
+    pub fn poll_ai(&mut self) {
+        let mut finished = false;
+        let mut events = Vec::new();
+        if let Some(rx) = &mut self.ai.stream_rx {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, StreamEvent::Done) {
+                    finished = true;
+                }
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                StreamEvent::TextDelta(t) => {
+                    if let Some(m) = self.ai.current_thread_mut().messages.last_mut()
+                        && m.role == Role::Assistant
+                    {
+                        m.text.push_str(&t);
+                    }
+                }
+                StreamEvent::ThinkingDelta(t) => {
+                    if let Some(m) = self.ai.current_thread_mut().messages.last_mut()
+                        && m.role == Role::Assistant
+                    {
+                        m.thinking.push_str(&t);
+                    }
+                }
+                StreamEvent::ToolStarted(entry) => {
+                    if let Some(m) = self.ai.current_thread_mut().messages.last_mut()
+                        && m.role == Role::Assistant
+                    {
+                        m.tool_calls.push(entry);
+                    }
+                }
+                StreamEvent::ToolFinished {
+                    id,
+                    status,
+                    output_preview,
+                } => {
+                    if let Some(m) = self.ai.current_thread_mut().messages.last_mut()
+                        && let Some(tc) = m.tool_calls.iter_mut().find(|c| c.id == id)
+                    {
+                        tc.status = status;
+                        tc.output_preview = output_preview;
+                    }
+                }
+                StreamEvent::HarnessSessionId(sid) => {
+                    self.ai.current_thread_mut().harness_session_id = Some(sid);
+                }
+                StreamEvent::Error(e) => {
+                    if let Some(m) = self.ai.current_thread_mut().messages.last_mut()
+                        && m.role == Role::Assistant
+                    {
+                        m.error = Some(e);
+                    }
+                }
+                StreamEvent::Done => {}
+            }
+        }
+        if finished {
+            self.ai.streaming = false;
+            self.ai.stream_rx = None;
+            self.ai.cancel_tx = None;
+            let cp = std::mem::take(&mut self.ai.turn_checkpoint);
+            if !cp.is_empty()
+                && let Some(m) = self.ai.current_thread_mut().messages.last_mut()
+                && m.role == Role::Assistant
+            {
+                m.checkpoint = Some(Checkpoint {
+                    id: new_id("cp"),
+                    label: format!("{} file(s) changed", cp.len()),
+                    files: cp,
+                });
+            }
+            self.ai.current_thread_mut().updated_unix_secs = now_unix();
+            self.ai.save_current();
+        }
+    }
+
+    /// Opens the AI sidebar with the current editor selection attached (`Mod-k`).
+    pub fn ai_attach_selection_and_open(&mut self, backend: &Backend, settings: &mut Settings) {
+        if !self.ai_enabled(settings) {
+            return;
+        }
+        if let Some(path) = self.active.clone()
+            && let Some(ed) = self.editors.get(&path)
+        {
+            let sel = ed.doc.selection.main();
+            if sel.from() != sel.to() {
+                let start_line = ed.doc.rope.char_to_line(sel.from()) + 1;
+                let end_line = ed.doc.rope.char_to_line(sel.to()) + 1;
+                let text = ed.doc.slice(sel.from(), sel.to());
+                self.ai.attachments.push(Attachment::Selection {
+                    path,
+                    start_line,
+                    end_line,
+                    text,
+                });
+            } else {
+                self.ai.attachments.push(Attachment::File { path });
+            }
+        }
+        self.open_side(panels::SidePanel::Ai, backend, settings);
+        self.ai.focus_composer = true;
+    }
+
+    /// Opens the AI sidebar with a build diagnostic pre-attached ("Fix with AI").
+    pub fn ai_fix_diagnostic(
+        &mut self,
+        diag: &lemmata_log::Diagnostic,
+        backend: &Backend,
+        settings: &mut Settings,
+    ) {
+        if !self.ai_enabled(settings) {
+            return;
+        }
+        self.ai.attachments.push(Attachment::Diagnostic {
+            file: diag.file.clone(),
+            line: diag.line,
+            severity: format!("{:?}", diag.severity),
+            message: diag.message.clone(),
+        });
+        if self.ai.composer.trim().is_empty() {
+            self.ai.composer = "Explain and fix this LaTeX build issue.".into();
+        }
+        self.open_side(panels::SidePanel::Ai, backend, settings);
+        self.ai.focus_composer = true;
+    }
+
+    fn ai_read_live_or_disk(&self, path: &str) -> Result<String, String> {
+        if lemmata_env::fs::inside_rel(path).is_none() {
+            return Err(format!("Path `{path}` escapes project root."));
+        }
+        if let Some(ed) = self.editors.get(path) {
+            return Ok(ed.doc.text());
+        }
+        // Always enforce containment under project_root for AI reads, even in trusted projects.
+        lemmata_env::fs::read_project_text(
+            &self.info.root,
+            false,
+            std::path::Path::new(path),
+            2 * 1024 * 1024,
+        )
+        .map_err(|e| format!("Could not read `{path}`: {e}"))
+    }
+
+    fn ai_search_text(&self, query: &str, case_sensitive: bool) -> String {
+        if query.is_empty() {
+            return "Empty query.".into();
+        }
+        let needle = if case_sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        };
+        let mut paths = Vec::new();
+        collect_tree_paths(&self.info.tree, &mut paths);
+        let mut out = Vec::new();
+        for p in paths {
+            if out.len() >= 60 {
+                break;
+            }
+            let Ok(text) = self.ai_read_live_or_disk(&p) else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                let hay = if case_sensitive {
+                    line.to_owned()
+                } else {
+                    line.to_lowercase()
+                };
+                if hay.contains(&needle) {
+                    out.push(format!("{p}:{}: {}", idx + 1, line.trim()));
+                    if out.len() >= 60 {
+                        break;
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            "No matches found.".into()
+        } else {
+            out.join("\n")
+        }
+    }
+
+    fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) {
+        let dirty = self.buffers.unsaved();
+        for p in dirty {
+            self.ai_write_buffer_to_disk(&p, backend);
+        }
+    }
+
+    fn ai_write_buffer_to_disk(&mut self, path: &str, backend: &Backend) {
+        if let Some(ed) = self.editors.get(path) {
+            let text = ed.doc.text();
+            let full = self.info.root.join(path);
+            if lemmata_env::fs::write_atomic(&full, text.as_bytes()).is_ok() {
+                self.buffers.loaded(path, &text);
+                self.buffers.dirty.remove(path);
+                let _ = backend;
+            }
+        }
+    }
+
+    fn ai_apply_file_edit(
+        &mut self,
+        path: &str,
+        old_text: Option<&str>,
+        new_text: &str,
+        backend: &Backend,
+    ) -> Result<String, String> {
+        if lemmata_env::fs::inside_rel(path).is_none() {
+            return Err(format!("Path `{path}` escapes project root."));
+        }
+        let current = self.ai_read_live_or_disk(path)?;
+        let updated = match old_text {
+            Some(old) if !old.is_empty() => {
+                if !current.contains(old) {
+                    return Err(format!(
+                        "Could not find exact `old_text` in `{path}`. Read the file first."
+                    ));
+                }
+                current.replacen(old, new_text, 1)
+            }
+            _ => new_text.to_owned(),
+        };
+
+        self.ai
+            .turn_checkpoint
+            .entry(path.to_owned())
+            .or_insert_with(|| Some(current.clone()));
+        self.ai
+            .pending_edits
+            .entry(path.to_owned())
+            .or_insert_with(|| current.clone());
+
+        if !self.editors.contains_key(path) {
+            self.editors.insert(
+                path.to_owned(),
+                crate::editor::view::Editor::new(&current, true),
+            );
+            self.buffers.loaded(path, &current);
+        }
+        if let Some(ed) = self.editors.get_mut(path) {
+            ed.doc.replace_all(&updated);
+        }
+        if !self.tabs.iter().any(|t| t == path) {
+            self.tabs.push(path.to_owned());
+        }
+        self.buffers
+            .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
+        self.ai_write_buffer_to_disk(path, backend);
+        Ok(format!("Updated `{path}` in live editor buffer."))
+    }
+
+    fn ai_create_file(
+        &mut self,
+        path: &str,
+        content: &str,
+        backend: &Backend,
+    ) -> Result<String, String> {
+        if lemmata_env::fs::inside_rel(path).is_none() {
+            return Err(format!("Path `{path}` escapes project root."));
+        }
+        let full = self.info.root.join(path);
+        if full.exists() {
+            return Err(format!(
+                "`{path}` already exists; use edit_file to modify existing files."
+            ));
+        }
+        self.ai
+            .turn_checkpoint
+            .entry(path.to_owned())
+            .or_insert(None);
+        self.ai
+            .pending_edits
+            .entry(path.to_owned())
+            .or_insert_with(String::new);
+        if let Some(parent) = full.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        lemmata_env::fs::write_atomic(&full, content.as_bytes())
+            .map_err(|e| format!("Could not write `{path}`: {e}"))?;
+        self.editors.insert(
+            path.to_owned(),
+            crate::editor::view::Editor::new(content, true),
+        );
+        self.buffers.loaded(path, content);
+        if !self.tabs.iter().any(|t| t == path) {
+            self.tabs.push(path.to_owned());
+        }
+        self.active = Some(path.to_owned());
+        self.spawn(backend, |s| Msg::Info(s.project_info_cmd()));
+        Ok(format!("Created `{path}`."))
+    }
+
+    fn ai_add_review_comment(
+        &mut self,
+        path: &str,
+        line: usize,
+        text: &str,
+        backend: &Backend,
+    ) -> Result<String, String> {
+        let thread = crate::panels::review::Thread {
+            id: new_id("c"),
+            file: path.to_owned(),
+            line,
+            quote: String::new(),
+            body: text.to_owned(),
+            author: Some("AI".into()),
+            created: now_unix() as f64 * 1000.0,
+            replies: Vec::new(),
+            resolved: false,
+        };
+        self.comments.threads.push(thread.clone());
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
+        Self::job(
+            backend,
+            move |_| {
+                let _ = crate::panels::review::save_thread(&root, trusted, &thread);
+            },
+            |_, _, _| {},
+        );
+        Ok(format!("Added review comment at {path}:{line}."))
+    }
+
+    fn ai_update_project_config(
+        &mut self,
+        args: &Value,
+        backend: &Backend,
+    ) -> Result<String, String> {
+        let engine = args
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let draft = args.get("draft").and_then(|v| v.as_bool());
+        let spellcheck = args
+            .get("spellcheck")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let include_only: Option<Vec<String>> = args
+            .get("include_only")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            });
+        self.update_config(backend, move |cfg| {
+            if let Some(e) = engine.as_deref() {
+                cfg.engine = match e {
+                    "xelatex" => lemmata_project::Engine::Xelatex,
+                    "lualatex" => lemmata_project::Engine::Lualatex,
+                    "tectonic" => lemmata_project::Engine::Tectonic,
+                    _ => lemmata_project::Engine::Pdflatex,
+                };
+            }
+            if let Some(d) = draft {
+                cfg.draft = d;
+            }
+            if let Some(sp) = spellcheck {
+                cfg.spellcheck = Some(sp);
+            }
+            if let Some(inc) = include_only {
+                cfg.include_only = inc;
+            }
+        });
+        Ok("Updated lemmata.toml.".into())
+    }
+
+    // ── Live-buffer hunk review (reusing panels/hunks.rs) ──────────────────
+
+    pub fn ai_hunks_for(&self, path: &str) -> Vec<Hunk> {
+        let Some(base) = self.ai.pending_edits.get(path) else {
+            return Vec::new();
+        };
+        let Some(ed) = self.editors.get(path) else {
+            return Vec::new();
+        };
+        let current = ed.doc.text();
+        hunks::compute(base, &current)
+    }
+
+    pub fn ai_keep_hunk(&mut self, path: &str, key: &str) {
+        let Some(base) = self.ai.pending_edits.get(path).cloned() else {
+            return;
+        };
+        let Some(ed) = self.editors.get(path) else {
+            return;
+        };
+        let current = ed.doc.text();
+        let list = hunks::compute(&base, &current);
+        if let Some(h) = list.iter().find(|h| h.key == key) {
+            let mut next_base = String::with_capacity(base.len() + h.new_text.len());
+            next_base.push_str(&base[..h.old_from]);
+            next_base.push_str(&h.new_text);
+            next_base.push_str(&base[h.old_to..]);
+            if next_base == current {
+                self.ai.pending_edits.remove(path);
+            } else {
+                self.ai.pending_edits.insert(path.to_owned(), next_base);
+            }
+        }
+    }
+
+    pub fn ai_reject_hunk(&mut self, path: &str, key: &str, backend: &Backend) {
+        let Some(base) = self.ai.pending_edits.get(path).cloned() else {
+            return;
+        };
+        let Some(ed) = self.editors.get_mut(path) else {
+            return;
+        };
+        let current = ed.doc.text();
+        let list = hunks::compute(&base, &current);
+        if let Some(h) = list.iter().find(|h| h.key == key)
+            && let Ok(restored) = hunks::try_reject(&current, std::slice::from_ref(h))
+        {
+            ed.doc.replace_all(&restored);
+            if restored == base {
+                self.ai.pending_edits.remove(path);
+            }
+            self.buffers
+                .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
+            self.ai_write_buffer_to_disk(path, backend);
+        }
+    }
+
+    pub fn ai_keep_all(&mut self) {
+        self.ai.pending_edits.clear();
+    }
+
+    pub fn ai_revert_all(&mut self, backend: &Backend) {
+        let edits = std::mem::take(&mut self.ai.pending_edits);
+        for (path, orig) in edits {
+            if let Some(ed) = self.editors.get_mut(&path) {
+                ed.doc.replace_all(&orig);
+                self.buffers
+                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
+                self.ai_write_buffer_to_disk(&path, backend);
+            }
+        }
+    }
+
+    pub fn ai_restore_checkpoint(&mut self, cp: &Checkpoint, backend: &Backend) {
+        for (path, orig) in &cp.files {
+            match orig {
+                Some(text) => {
+                    if let Some(ed) = self.editors.get_mut(path) {
+                        ed.doc.replace_all(text);
+                        self.buffers
+                            .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
+                        self.ai_write_buffer_to_disk(path, backend);
+                    } else {
+                        let full = self.info.root.join(path);
+                        let _ = lemmata_env::fs::write_atomic(&full, text.as_bytes());
+                    }
+                    self.ai.pending_edits.remove(path);
+                }
+                None => {
+                    let full = self.info.root.join(path);
+                    let _ = std::fs::remove_file(full);
+                    self.ai.pending_edits.remove(path);
+                }
+            }
+        }
+        self.notice("Restored files from AI checkpoint.", Tone::Info);
+    }
+
+    fn ai_start_turn(&mut self, backend: &Backend, settings: &Settings) {
+        let prompt = self.ai.composer.trim().to_owned();
+        if prompt.is_empty() || self.ai.streaming {
+            return;
+        }
+        let Some(profile) = settings.ai.active().cloned() else {
+            self.notice(
+                "Add an AI provider profile in Preferences -> AI first.",
+                Tone::Error,
+            );
+            return;
+        };
+        let (eff_mode, block_msg) = effective_mode(self.ai.mode, self.trusted, Some(profile.kind));
+        if !self.trusted && profile.kind.is_local_harness() {
+            self.notice(
+                block_msg.unwrap_or("Local harnesses require a trusted project."),
+                Tone::Error,
+            );
+            return;
+        }
+
+        self.sync_ai_mcp(backend, settings);
+
+        let attachments = std::mem::take(&mut self.ai.attachments);
+        self.ai.composer.clear();
+        self.ai.turn_checkpoint.clear();
+
+        let history = self.ai.current_thread().messages.clone();
+        let harness_session_id = self.ai.current_thread().harness_session_id.clone();
+
+        {
+            let t = self.ai.current_thread_mut();
+            if t.messages.is_empty() {
+                t.title = prompt.chars().take(48).collect();
+            }
+            t.messages
+                .push(Message::user(prompt.clone(), attachments.clone()));
+            t.messages.push(Message::assistant());
+            t.updated_unix_secs = now_unix();
+        }
+
+        let api_key = secret_store()
+            .get(&profile.id, profile.env_var.as_deref())
+            .map(|(k, _)| k);
+
+        let active_cursor = self.active.as_deref().and_then(|p| {
+            self.editors
+                .get(p)
+                .map(|ed| ed.doc.rope.char_to_line(ed.doc.selection.main().head) + 1)
+        });
+        let build_status = if self.build.building {
+            "Building".to_owned()
+        } else if let Some(out) = &self.build.outcome {
+            format!("{:?}", out.status)
+        } else {
+            "Not built yet".to_owned()
+        };
+        let auto_context = lemmata_ai::types::AutoContext {
+            project_name: self.info.name.clone(),
+            main_file: Some(self.info.main.clone()),
+            active_file: self.active.clone(),
+            cursor_line: active_cursor,
+            open_tabs: self.tabs.clone(),
+            outline_summary: self
+                .headings
+                .iter()
+                .map(|h| format!("{} ({}:{})", h.title, h.file, h.line))
+                .collect(),
+            build_status,
+            error_count: self.build.errors(),
+            warning_count: self.build.warnings(),
+            project_instructions: lemmata_ai::read_project_instructions(
+                &self.info.root,
+                self.trusted,
+            ),
+        };
+
+        let (mcp_url, mcp_token) = self
+            .ai
+            .mcp
+            .as_ref()
+            .map(|m| (Some(m.url.clone()), Some(m.token.clone())))
+            .unwrap_or((None, None));
+
+        let req = TurnRequest {
+            profile,
+            api_key,
+            mode: eff_mode,
+            trusted: self.trusted,
+            project_root: self.info.root.clone(),
+            auto_context,
+            history,
+            user_prompt: prompt,
+            attachments,
+            harness_session_id,
+            mcp_url,
+            mcp_token,
+        };
+
+        let bridge = Arc::new(WorkspaceToolBridge {
+            project_gen: backend.project(),
+            project_root: self.info.root.clone(),
+            trusted: self.ai.bridge_trusted.clone(),
+            apply_tx: backend.apply_sender(),
+            egui_ctx: backend.egui_ctx(),
+            shell: backend.shell.clone(),
+        });
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.ai.stream_rx = Some(rx);
+        self.ai.cancel_tx = Some(cancel_tx);
+        self.ai.streaming = true;
+
+        let wake_ctx = backend.egui_ctx();
+        let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel();
+        let rt = backend.runtime_handle();
+        rt.spawn(async move {
+            while let Some(ev) = fwd_rx.recv().await {
+                let _ = tx.send(ev);
+                wake_ctx.request_repaint();
+            }
+        });
+        rt.spawn(async move {
+            let _ = lemmata_ai::run_turn(req, bridge, fwd_tx, cancel_rx).await;
+        });
+    }
+
+    // ── Sidebar UI ─────────────────────────────────────────────────────────
+
+    pub fn ai_panel(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        backend: &Backend,
+        settings: &mut Settings,
+    ) -> bool {
+        let mut settings_changed = false;
+        let mut close_clicked = false;
+        let mut new_thread_clicked = false;
+        let mut toggle_history = false;
+
+        let body_rect = panels::side_head(ui, p, "AI", |acts| {
+            if Button::icon(icons::X, "Close AI panel")
+                .kind(Kind::Ghost)
+                .size(Size::Sm)
+                .show(acts, p)
+                .clicked()
+            {
+                close_clicked = true;
+            }
+            if Button::icon(icons::HISTORY, "Thread history")
+                .kind(Kind::Ghost)
+                .size(Size::Sm)
+                .show(acts, p)
+                .clicked()
+            {
+                toggle_history = true;
+            }
+            if Button::icon(icons::PLUS, "New thread")
+                .kind(Kind::Ghost)
+                .size(Size::Sm)
+                .show(acts, p)
+                .clicked()
+            {
+                new_thread_clicked = true;
+            }
+        });
+
+        if close_clicked {
+            settings.sidebar_open = false;
+            return true;
+        }
+        if new_thread_clicked {
+            self.ai.new_thread();
+        }
+        if toggle_history {
+            self.ai.history_open = !self.ai.history_open;
+        }
+
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect.shrink2(vec2(8.0, 4.0)))
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+
+        if self.info.config.ai.disabled {
+            body.add_space(16.0);
+            body.label(
+                RichText::new("AI is disabled for this project in lemmata.toml ([ai] disabled = true).")
+                    .size(12.5)
+                    .color(p.muted),
+            );
+            return settings_changed;
+        }
+
+        if self.ai.history_open {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(6))
+                .show(&mut body, |ui| {
+                    ui.label(RichText::new("Recent threads").size(11.5).color(p.muted));
+                    ui.add_space(4.0);
+                    let mut pick = None;
+                    for (i, t) in self.ai.threads.iter().enumerate() {
+                        let sel = i == self.ai.active;
+                        if ui
+                            .selectable_label(sel, RichText::new(&t.title).size(12.0))
+                            .clicked()
+                        {
+                            pick = Some(i);
+                        }
+                    }
+                    if let Some(i) = pick {
+                        self.ai.active = i;
+                        self.ai.history_open = false;
+                    }
+                });
+            body.add_space(6.0);
+        }
+
+        let changed_count = self.ai.pending_edits.len();
+        let tray_h = if changed_count > 0 {
+            if self.ai.changed_tray_open {
+                40.0 + (changed_count.min(4) as f32) * 22.0
+            } else {
+                30.0
+            }
+        } else {
+            0.0
+        };
+        let composer_h = 132.0;
+        let thread_h = (body.available_height() - tray_h - composer_h - 10.0).max(80.0);
+
+        let mut restore_cp: Option<Checkpoint> = None;
+        let mut starter_prompt: Option<&'static str> = None;
+        let mut open_first_changed = false;
+        let mut insert_snippet: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("ai_thread_scroll")
+            .max_height(thread_h)
+            .stick_to_bottom(true)
+            .show(&mut body, |ui| {
+                let is_empty = self.ai.current_thread().messages.is_empty();
+                if is_empty {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Ask about your manuscript, fix build errors, or edit LaTeX.")
+                            .size(12.5)
+                            .color(p.muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for label in ["Fix build errors", "Review this section", "Find a citation"]
+                        {
+                            if Button::new(label)
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                starter_prompt = Some(label);
+                            }
+                        }
+                    });
+                } else {
+                    let msgs = self.ai.current_thread().messages.clone();
+                    for msg in &msgs {
+                        match msg.role {
+                            Role::User => {
+                                egui::Frame::new()
+                                    .fill(p.surface_3)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        if !msg.attachments.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for att in &msg.attachments {
+                                                    chip_badge(ui, p, &att.chip_label());
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                        ui.label(RichText::new(&msg.text).size(12.5).color(p.ink));
+                                    });
+                            }
+                            Role::Assistant => {
+                                for tc in &msg.tool_calls {
+                                    let expanded = self.ai.expanded_tools.contains(&tc.id);
+                                    let tone = match tc.status {
+                                        ToolCallStatus::Running => p.accent,
+                                        ToolCallStatus::Done => p.ok,
+                                        ToolCallStatus::Error | ToolCallStatus::Denied => p.error,
+                                    };
+                                    let prefix = if expanded { "▾ " } else { "▸ " };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{prefix}{}", tc.summary))
+                                                    .size(11.5)
+                                                    .color(tone),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        if expanded {
+                                            self.ai.expanded_tools.remove(&tc.id);
+                                        } else {
+                                            self.ai.expanded_tools.insert(tc.id.clone());
+                                        }
+                                    }
+                                    if expanded && !tc.output_preview.is_empty() {
+                                        egui::Frame::new()
+                                            .fill(p.surface)
+                                            .stroke(Stroke::new(1.0, p.border))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&tc.output_preview)
+                                                        .font(FontId::monospace(11.0))
+                                                        .color(p.muted),
+                                                );
+                                            });
+                                    }
+                                }
+                                if !msg.text.is_empty() {
+                                    ui.add_space(2.0);
+                                    if let Some(code) = render_assistant_markdown(ui, p, &msg.text) {
+                                        insert_snippet = Some(code);
+                                    }
+                                }
+                                if let Some(err) = &msg.error {
+                                    ui.add_space(4.0);
+                                    egui::Frame::new()
+                                        .fill(p.error_soft)
+                                        .stroke(Stroke::new(1.0, p.error))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(err).size(12.0).color(p.error));
+                                        });
+                                }
+                                if let Some(cp) = &msg.checkpoint {
+                                    ui.add_space(4.0);
+                                    egui::Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Checkpoint · {}",
+                                                        cp.label
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(p.muted),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if Button::new("Restore")
+                                                            .kind(Kind::Ghost)
+                                                            .size(Size::Sm)
+                                                            .show(ui, p)
+                                                            .clicked()
+                                                        {
+                                                            restore_cp = Some(cp.clone());
+                                                        }
+                                                        if Button::new("View changes")
+                                                            .kind(Kind::Ghost)
+                                                            .size(Size::Sm)
+                                                            .show(ui, p)
+                                                            .clicked()
+                                                        {
+                                                            open_first_changed = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                }
+
+                let mut decided: Vec<(usize, ApprovalDecision)> = Vec::new();
+                for (i, appr) in self.ai.approvals.iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.warn))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&appr.req.summary)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            if !appr.req.detail.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(&appr.req.detail)
+                                        .font(FontId::monospace(11.0))
+                                        .color(p.muted),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if Button::new("Allow")
+                                    .kind(Kind::Primary)
+                                    .size(Size::Sm)
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    decided.push((i, ApprovalDecision::Allow));
+                                }
+                                if Button::new("Deny")
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    decided.push((i, ApprovalDecision::Deny));
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+                for (idx, dec) in decided.into_iter().rev() {
+                    let mut item = self.ai.approvals.remove(idx);
+                    if let Some(r) = item.responder.take() {
+                        let _ = r.send(dec);
+                    }
+                }
+            });
+
+        if let Some(cp) = restore_cp {
+            self.ai_restore_checkpoint(&cp, backend);
+        }
+        if let Some(code) = insert_snippet
+            && let Some(path) = self.active.clone()
+        {
+            let indent = self.indent;
+            if let Some(ed) = self.editors.get_mut(&path) {
+                ed.insert_literal_block(&code, indent);
+                self.buffers
+                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
+            }
+        }
+        if open_first_changed
+            && let Some(first) = self.ai.pending_edits.keys().next().cloned()
+        {
+            self.goto(backend, &first, 1);
+        }
+        if let Some(st) = starter_prompt {
+            self.ai.composer = st.into();
+            self.ai_start_turn(backend, settings);
+        }
+
+        if !self.ai.pending_edits.is_empty() {
+            body.add_space(4.0);
+            let mut keep_all = false;
+            let mut revert_all = false;
+            let mut jump_file: Option<String> = None;
+
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(&mut body, |ui| {
+                    ui.horizontal(|ui| {
+                        let chev = if self.ai.changed_tray_open { "▾" } else { "▸" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{chev} {} file(s) changed",
+                                        self.ai.pending_edits.len()
+                                    ))
+                                    .size(11.5)
+                                    .color(p.ink),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.ai.changed_tray_open = !self.ai.changed_tray_open;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Button::new("Revert all")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                revert_all = true;
+                            }
+                            if Button::new("Keep all")
+                                .kind(Kind::Primary)
+                                .size(Size::Sm)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                keep_all = true;
+                            }
+                        });
+                    });
+                    if self.ai.changed_tray_open {
+                        ui.add_space(3.0);
+                        for (path, base) in &self.ai.pending_edits {
+                            let cur = self
+                                .editors
+                                .get(path)
+                                .map(|e| e.doc.text())
+                                .unwrap_or_default();
+                            let hs = hunks::compute(base, &cur);
+                            let added: usize = hs.iter().map(|h| h.new_text.lines().count()).sum();
+                            let removed: usize =
+                                hs.iter().map(|h| h.old_text.lines().count()).sum();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(path).size(11.5).color(p.ink),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    jump_file = Some(path.clone());
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("-{removed}"))
+                                                .size(11.0)
+                                                .color(p.error),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("+{added}"))
+                                                .size(11.0)
+                                                .color(p.ok),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    }
+                });
+
+            if keep_all {
+                self.ai_keep_all();
+            } else if revert_all {
+                self.ai_revert_all(backend);
+            } else if let Some(path) = jump_file {
+                self.goto(backend, &path, 1);
+            }
+        }
+
+        body.add_space(4.0);
+        let mut send_now = false;
+        let mut stop_now = false;
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(&mut body, |ui| {
+                let mut remove_att: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(active) = &self.active {
+                        let base = active.rsplit(['/', '\\']).next().unwrap_or(active);
+                        chip_badge(ui, p, base);
+                    }
+                    for (i, att) in self.ai.attachments.iter().enumerate() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{} ×", att.chip_label()))
+                                        .size(11.0)
+                                        .color(p.accent_text),
+                                )
+                                .fill(p.accent_soft)
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            remove_att = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = remove_att {
+                    self.ai.attachments.remove(i);
+                }
+
+                ui.add_space(4.0);
+
+                let edit = egui::TextEdit::multiline(&mut self.ai.composer)
+                    .hint_text("Ask or edit… (@ for files, sections, pages)")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .frame(egui::Frame::NONE)
+                    .font(FontId::proportional(12.5));
+                let resp = ui.add(edit);
+                if self.ai.focus_composer {
+                    resp.request_focus();
+                    self.ai.focus_composer = false;
+                }
+                if resp.has_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                {
+                    self.ai.composer = self.ai.composer.trim_end_matches('\n').to_owned();
+                    send_now = true;
+                }
+
+                // Inline @-mention picker when the last whitespace-separated token starts with '@'
+                if let Some((prefix_start, query)) = trailing_mention(&self.ai.composer) {
+                    let q = query.to_lowercase();
+                    let mut paths = Vec::new();
+                    collect_tree_paths(&self.info.tree, &mut paths);
+                    let mut picked: Option<Attachment> = None;
+                    egui::Frame::new()
+                        .fill(p.surface_3)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::same(4))
+                        .show(ui, |ui| {
+                            if "page".contains(&q) {
+                                let cur_page = self.pane.view.current_page.max(1);
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!("@page (PDF page {cur_page})"))
+                                            .size(11.5),
+                                    )
+                                    .clicked()
+                                {
+                                    let png = backend
+                                        .shell
+                                        .read_pdf()
+                                        .ok()
+                                        .and_then(|b| render_pdf_bytes_page(b, cur_page).ok());
+                                    picked = Some(Attachment::PdfPage {
+                                        page: cur_page,
+                                        png_base64: png,
+                                    });
+                                }
+                            }
+                            for fp in paths
+                                .iter()
+                                .filter(|fp| q.is_empty() || fp.to_lowercase().contains(&q))
+                                .take(5)
+                            {
+                                if ui
+                                    .selectable_label(false, RichText::new(fp).size(11.5))
+                                    .clicked()
+                                {
+                                    picked = Some(Attachment::File { path: fp.clone() });
+                                }
+                            }
+                            for h in self
+                                .headings
+                                .iter()
+                                .filter(|h| q.is_empty() || h.title.to_lowercase().contains(&q))
+                                .take(3)
+                            {
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!("§ {}", h.title)).size(11.5),
+                                    )
+                                    .clicked()
+                                {
+                                    picked = Some(Attachment::Section {
+                                        file: h.file.clone(),
+                                        title: h.title.clone(),
+                                        line: h.line as usize,
+                                    });
+                                }
+                            }
+                        });
+                    if let Some(att) = picked {
+                        self.ai.composer.truncate(prefix_start);
+                        self.ai.attachments.push(att);
+                    }
+                }
+
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if Button::icon(icons::PLUS, "Attach current PDF page or errors")
+                        .kind(Kind::Ghost)
+                        .size(Size::Sm)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        self.ai.attach_menu_open = !self.ai.attach_menu_open;
+                    }
+
+                    let ask_active = self.ai.mode == ComposerMode::Ask || !self.trusted;
+                    if ui
+                        .selectable_label(ask_active, RichText::new("Ask").size(11.5))
+                        .clicked()
+                    {
+                        self.ai.mode = ComposerMode::Ask;
+                    }
+                    let agent_btn = ui.add_enabled(
+                        self.trusted,
+                        egui::Button::selectable(!ask_active, RichText::new("Agent").size(11.5)),
+                    );
+                    if !self.trusted {
+                        agent_btn.on_disabled_hover_text(
+                            "Restricted project: trust this folder to use Agent edits or local harnesses.",
+                        );
+                    } else if agent_btn.clicked() {
+                        self.ai.mode = ComposerMode::Agent;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.ai.streaming {
+                            if Button::new("Stop")
+                                .kind(Kind::Ghost)
+                                .size(Size::Sm)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                stop_now = true;
+                            }
+                        } else if Button::new("Send")
+                            .kind(Kind::Primary)
+                            .size(Size::Sm)
+                            .enabled(!self.ai.composer.trim().is_empty())
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            send_now = true;
+                        }
+
+                        let active_label = settings
+                            .ai
+                            .active()
+                            .map(|pr| pr.name.as_str())
+                            .unwrap_or("No profile");
+                        egui::ComboBox::from_id_salt("ai_profile_pick")
+                            .width(108.0)
+                            .selected_text(RichText::new(active_label).size(11.0))
+                            .show_ui(ui, |ui| {
+                                for prof in &settings.ai.profiles {
+                                    let selected =
+                                        settings.ai.active_profile.as_deref() == Some(&prof.id);
+                                    if ui.selectable_label(selected, &prof.name).clicked() {
+                                        settings.ai.active_profile = Some(prof.id.clone());
+                                        settings_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+
+                if self.ai.attach_menu_open {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if Button::new("Attach PDF page")
+                            .kind(Kind::Ghost)
+                            .size(Size::Sm)
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            let page = self.pane.view.current_page.max(1);
+                            let png = backend
+                                .shell
+                                .read_pdf()
+                                .ok()
+                                .and_then(|bytes| render_pdf_bytes_page(bytes, page).ok());
+                            self.ai.attachments.push(Attachment::PdfPage {
+                                page,
+                                png_base64: png,
+                            });
+                            self.ai.attach_menu_open = false;
+                        }
+                        if Button::new("Attach build errors")
+                            .kind(Kind::Ghost)
+                            .size(Size::Sm)
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            for d in self.build.diagnostics.iter().take(5) {
+                                self.ai.attachments.push(Attachment::Diagnostic {
+                                    file: d.file.clone(),
+                                    line: d.line,
+                                    severity: format!("{:?}", d.severity),
+                                    message: d.message.clone(),
+                                });
+                            }
+                            self.ai.attach_menu_open = false;
+                        }
+                    });
+                }
+            });
+
+        if stop_now {
+            self.ai.cancel_stream();
+        } else if send_now {
+            self.ai_start_turn(backend, settings);
+        }
+
+        settings_changed
+    }
+}
+
+fn chip_badge(ui: &mut Ui, p: &Palette, text: &str) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), p.muted);
+    let size = galley.size() + vec2(10.0, 4.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), p.surface_3);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(pos2(rect.left() + 5.0, rect.top() + 2.0), galley, p.muted);
+}
+
+fn trailing_mention(s: &str) -> Option<(usize, &str)> {
+    let start = s
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let tok = &s[start..];
+    tok.strip_prefix('@').map(|q| (start, q))
+}
+
+/// Renders assistant markdown with headings, bullet items, and fenced code blocks
+/// (with Copy and Insert at cursor buttons). Returns code to insert if the user clicked Insert.
+fn render_assistant_markdown(ui: &mut Ui, p: &Palette, text: &str) -> Option<String> {
+    let mut to_insert: Option<String> = None;
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut code_buf = String::new();
+
+    for line in text.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("```") {
+            if in_code {
+                let snippet = code_buf.trim_end_matches('\n').to_owned();
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let lbl = if code_lang.is_empty() {
+                                "code"
+                            } else {
+                                code_lang.as_str()
+                            };
+                            ui.label(RichText::new(lbl).size(10.5).color(p.muted));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if Button::new("Insert")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        to_insert = Some(snippet.clone());
+                                    }
+                                    if Button::new("Copy")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(snippet.clone());
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&snippet)
+                                .font(FontId::monospace(11.5))
+                                .color(p.ink),
+                        );
+                    });
+                ui.add_space(4.0);
+                code_buf.clear();
+                code_lang.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+                code_lang = rest.trim().to_owned();
+            }
+            continue;
+        }
+        if in_code {
+            code_buf.push_str(line);
+            code_buf.push('\n');
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            ui.add_space(2.0);
+            ui.label(RichText::new(h).size(13.0).strong().color(p.ink));
+        } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))
+        {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new("•").size(12.5).color(p.muted));
+                ui.label(RichText::new(item).size(12.5).color(p.ink));
+            });
+        } else if !trimmed.is_empty() {
+            ui.label(RichText::new(line).size(12.5).color(p.ink));
+        } else {
+            ui.add_space(3.0);
+        }
+    }
+    if in_code && !code_buf.is_empty() {
+        ui.label(
+            RichText::new(code_buf.trim_end())
+                .font(FontId::monospace(11.5))
+                .color(p.ink),
+        );
+    }
+    to_insert
+}

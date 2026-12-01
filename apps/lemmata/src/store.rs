@@ -134,6 +134,9 @@ pub struct Settings {
     pub line_numbers: bool,
     /// The whole window's zoom (Ctrl+plus, Ctrl+minus, Ctrl+0).
     pub ui_zoom: f64,
+    /// Optional AI integration settings (off by default: zero UI footprint until enabled).
+    #[serde(default)]
+    pub ai: lemmata_ai::AiSettings,
 }
 
 fn default_tool_sidebar_width() -> f64 {
@@ -194,6 +197,7 @@ impl Default for Settings {
             reduce_motion: false,
             line_numbers: true,
             ui_zoom: 1.0,
+            ai: lemmata_ai::AiSettings::default(),
         }
     }
 }
