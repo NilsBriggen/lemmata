@@ -79,7 +79,8 @@ pub async fn run_acp_turn(
     )
     .await?;
 
-    let _init_resp = read_until_id(&mut lines, &mut stdin, &bridge, &req, &tx, &mut cancel, 1).await?;
+    let _init_resp =
+        read_until_id(&mut lines, &mut stdin, &bridge, &req, &tx, &mut cancel, 1).await?;
 
     // 2. session/new (attaching Lemmata's authenticated loopback HTTP MCP server)
     let mut mcp_servers = Vec::new();
@@ -118,10 +119,7 @@ pub async fn run_acp_turn(
     // 3. session/prompt
     let system = build_system_prompt(&req);
     let att_text = format_attachments_text(&req.attachments);
-    let prompt_text = format!(
-        "{system}\n\n{att_text}\n{}",
-        req.user_prompt
-    );
+    let prompt_text = format!("{system}\n\n{att_text}\n{}", req.user_prompt);
     send_rpc(
         &mut stdin,
         json!({

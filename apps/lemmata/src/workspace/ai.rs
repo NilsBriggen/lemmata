@@ -364,10 +364,9 @@ impl ToolBridge for WorkspaceToolBridge {
                         .unwrap_or("")
                         .to_owned();
                     let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                    let res = tokio::task::spawn_blocking(move || {
-                        shell.synctex_forward(path, line, 1)
-                    })
-                    .await;
+                    let res =
+                        tokio::task::spawn_blocking(move || shell.synctex_forward(path, line, 1))
+                            .await;
                     match res {
                         Ok(Ok(boxes)) if !boxes.is_empty() => {
                             let pages: Vec<String> = boxes
@@ -477,10 +476,7 @@ impl ToolBridge for WorkspaceToolBridge {
                             .iter()
                             .map(|t| {
                                 let status = if t.resolved { "resolved" } else { "open" };
-                                format!(
-                                    "[{}] {}:{} ({}): {}",
-                                    status, t.file, t.line, t.id, t.body
-                                )
+                                format!("[{}] {}:{} ({}): {}", status, t.file, t.line, t.id, t.body)
                             })
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -568,10 +564,9 @@ impl ToolBridge for WorkspaceToolBridge {
                         .and_then(|v| v.as_str())
                         .unwrap_or("refs.bib")
                         .to_owned();
-                    let res = tokio::task::spawn_blocking(move || {
-                        shell.bib_add_bibtex(bibtex, bib_file)
-                    })
-                    .await;
+                    let res =
+                        tokio::task::spawn_blocking(move || shell.bib_add_bibtex(bibtex, bib_file))
+                            .await;
                     match res {
                         Ok(Ok(added)) => {
                             let keys: Vec<String> = added.into_iter().map(|a| a.key).collect();
@@ -600,7 +595,10 @@ impl ToolBridge for WorkspaceToolBridge {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_owned();
-                    let line = args.get("line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let line = args
+                        .get("line")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
                     let _ = self
                         .run_on_ui(move |ws, backend| {
                             ws.goto(backend, &path, line.unwrap_or(1));
@@ -682,7 +680,9 @@ impl ToolBridge for WorkspaceToolBridge {
                 }
                 "run_shell" => {
                     if !trusted {
-                        return ToolOutput::err("Shell commands are blocked in restricted projects.");
+                        return ToolOutput::err(
+                            "Shell commands are blocked in restricted projects.",
+                        );
                     }
                     let command = args
                         .get("command")
@@ -1101,10 +1101,7 @@ impl Workspace {
             .turn_checkpoint
             .entry(path.to_owned())
             .or_insert(None);
-        self.ai
-            .pending_edits
-            .entry(path.to_owned())
-            .or_insert_with(String::new);
+        self.ai.pending_edits.entry(path.to_owned()).or_default();
         if let Some(parent) = full.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1277,8 +1274,11 @@ impl Workspace {
                 Some(text) => {
                     if let Some(ed) = self.editors.get_mut(path) {
                         ed.doc.replace_all(text);
-                        self.buffers
-                            .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
+                        self.buffers.edit(
+                            path,
+                            std::time::Instant::now(),
+                            self.buffers.autosave_ms,
+                        );
                         self.ai_write_buffer_to_disk(path, backend);
                     } else {
                         let full = self.info.root.join(path);
@@ -1485,9 +1485,11 @@ impl Workspace {
         if self.info.config.ai.disabled {
             body.add_space(16.0);
             body.label(
-                RichText::new("AI is disabled for this project in lemmata.toml ([ai] disabled = true).")
-                    .size(12.5)
-                    .color(p.muted),
+                RichText::new(
+                    "AI is disabled for this project in lemmata.toml ([ai] disabled = true).",
+                )
+                .size(12.5)
+                .color(p.muted),
             );
             return settings_changed;
         }
@@ -1546,9 +1548,11 @@ impl Workspace {
                 if is_empty {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new("Ask about your manuscript, fix build errors, or edit LaTeX.")
-                            .size(12.5)
-                            .color(p.muted),
+                        RichText::new(
+                            "Ask about your manuscript, fix build errors, or edit LaTeX.",
+                        )
+                        .size(12.5)
+                        .color(p.muted),
                     );
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1628,7 +1632,8 @@ impl Workspace {
                                 }
                                 if !msg.text.is_empty() {
                                     ui.add_space(2.0);
-                                    if let Some(code) = render_assistant_markdown(ui, p, &msg.text) {
+                                    if let Some(code) = render_assistant_markdown(ui, p, &msg.text)
+                                    {
                                         insert_snippet = Some(code);
                                     }
                                 }
@@ -1757,9 +1762,7 @@ impl Workspace {
                     .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
             }
         }
-        if open_first_changed
-            && let Some(first) = self.ai.pending_edits.keys().next().cloned()
-        {
+        if open_first_changed && let Some(first) = self.ai.pending_edits.keys().next().cloned() {
             self.goto(backend, &first, 1);
         }
         if let Some(st) = starter_prompt {
@@ -1780,7 +1783,11 @@ impl Workspace {
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(&mut body, |ui| {
                     ui.horizontal(|ui| {
-                        let chev = if self.ai.changed_tray_open { "▾" } else { "▸" };
+                        let chev = if self.ai.changed_tray_open {
+                            "▾"
+                        } else {
+                            "▸"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
@@ -2225,7 +2232,9 @@ fn render_assistant_markdown(ui: &mut Ui, p: &Palette, text: &str) -> Option<Str
         {
             ui.add_space(2.0);
             ui.label(RichText::new(h).size(13.0).strong().color(p.ink));
-        } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
         {
             ui.horizontal_top(|ui| {
                 ui.label(RichText::new("•").size(12.5).color(p.muted));

@@ -6,9 +6,7 @@
 use super::{build_system_prompt, execute_with_policy, format_attachments_text, summarize_tool};
 use crate::config::ProviderKind;
 use crate::tools::{ToolBridge, ToolSpec, tools_for};
-use crate::types::{
-    Attachment, Role, StreamEvent, ToolCallEntry, ToolCallStatus, TurnRequest,
-};
+use crate::types::{Attachment, Role, StreamEvent, ToolCallEntry, ToolCallStatus, TurnRequest};
 use crate::{Error, Result};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -264,7 +262,8 @@ async fn run_anthropic_loop(
                 status: ToolCallStatus::Running,
             }));
 
-            let (output, denied) = if name == "build_project" && build_calls >= MAX_BUILD_CALLS_PER_TURN
+            let (output, denied) = if name == "build_project"
+                && build_calls >= MAX_BUILD_CALLS_PER_TURN
             {
                 (
                     crate::tools::ToolOutput::err(
@@ -540,7 +539,8 @@ async fn run_openai_loop(
                 status: ToolCallStatus::Running,
             }));
 
-            let (output, denied) = if name == "build_project" && build_calls >= MAX_BUILD_CALLS_PER_TURN
+            let (output, denied) = if name == "build_project"
+                && build_calls >= MAX_BUILD_CALLS_PER_TURN
             {
                 (
                     crate::tools::ToolOutput::err(
@@ -759,7 +759,8 @@ async fn run_gemini_loop(
                 status: ToolCallStatus::Running,
             }));
 
-            let (output, denied) = if name == "build_project" && build_calls >= MAX_BUILD_CALLS_PER_TURN
+            let (output, denied) = if name == "build_project"
+                && build_calls >= MAX_BUILD_CALLS_PER_TURN
             {
                 (
                     crate::tools::ToolOutput::err(

@@ -43,3 +43,4 @@ jobs:
         with:
           shared-key: release-${{ matrix.target }}
       - run: cargo build --locked --release -p lemmata-app --target ${{ matrix.target }}
+      - run: cargo build --locked --profile release-cli -p lemmata-cli --target ${{ matrix.target }}

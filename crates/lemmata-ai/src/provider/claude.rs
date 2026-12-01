@@ -137,9 +137,7 @@ pub async fn run_claude_turn(
         && let Ok(st) = status
         && !st.success()
     {
-        return Err(Error::Harness(format!(
-            "`{bin}` exited with status {st}"
-        )));
+        return Err(Error::Harness(format!("`{bin}` exited with status {st}")));
     }
     result
 }
@@ -168,7 +166,11 @@ fn handle_claude_event(ev: &Value, tx: &UnboundedSender<StreamEvent>) {
                             }
                         }
                         Some("tool_use") => {
-                            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            let id = b
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned();
                             let name = b
                                 .get("name")
                                 .and_then(|v| v.as_str())
@@ -177,7 +179,7 @@ fn handle_claude_event(ev: &Value, tx: &UnboundedSender<StreamEvent>) {
                             let input = b.get("input").cloned().unwrap_or(Value::Null);
                             let _ = tx.send(StreamEvent::ToolStarted(ToolCallEntry {
                                 id,
-                                summary: format!("{name}"),
+                                summary: name.clone(),
                                 name,
                                 args_preview: input.to_string(),
                                 output_preview: String::new(),
@@ -222,7 +224,10 @@ fn handle_claude_event(ev: &Value, tx: &UnboundedSender<StreamEvent>) {
             }
         }
         Some("result") => {
-            if ev.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+            if ev
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 && let Some(msg) = ev.get("result").and_then(|v| v.as_str())
             {
                 let _ = tx.send(StreamEvent::Error(msg.to_owned()));

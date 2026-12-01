@@ -69,7 +69,12 @@ fn find_descriptor(project_dir: &Path) -> anyhow::Result<RuntimeDescriptor> {
 async fn post_mcp(desc: &RuntimeDescriptor, body: &str) -> anyhow::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", desc.port))
         .await
-        .with_context(|| format!("Could not connect to Lemmata MCP on 127.0.0.1:{}", desc.port))?;
+        .with_context(|| {
+            format!(
+                "Could not connect to Lemmata MCP on 127.0.0.1:{}",
+                desc.port
+            )
+        })?;
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         desc.port,

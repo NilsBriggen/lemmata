@@ -1549,7 +1549,9 @@ fn show_app_section(
                 ui,
                 p,
                 "Enable AI assistant",
-                Some("Off by default. When disabled, all AI panels, shortcuts, and network calls are hidden."),
+                Some(
+                    "Off by default. When disabled, all AI panels, shortcuts, and network calls are hidden.",
+                ),
                 &mut s.ai.enabled,
                 "Enable AI assistant",
                 false,
@@ -1559,7 +1561,9 @@ fn show_app_section(
                     ui,
                     p,
                     "External MCP bridge (lemmata mcp)",
-                    Some("Let terminal agents (Claude Code, Codex, Gemini CLI) connect to this live window via `lemmata mcp` using a 0600 token file."),
+                    Some(
+                        "Let terminal agents (Claude Code, Codex, Gemini CLI) connect to this live window via `lemmata mcp` using a 0600 token file.",
+                    ),
                     &mut s.ai.external_mcp,
                     "External MCP bridge",
                     false,
@@ -1569,7 +1573,9 @@ fn show_app_section(
                         ui,
                         p,
                         "Allow gated tools over external MCP",
-                        Some("Expose file delete, lemmata.toml edits, Git commits, and shell tools to external MCP (each still requires in-app approval)."),
+                        Some(
+                            "Expose file delete, lemmata.toml edits, Git commits, and shell tools to external MCP (each still requires in-app approval).",
+                        ),
                         &mut s.ai.external_mcp_allow_gated,
                         "Allow gated tools over external MCP",
                         false,
@@ -1635,7 +1641,7 @@ fn show_app_section(
                             ("+ OpenAI", lemmata_ai::ProviderKind::OpenAi),
                             ("+ Anthropic", lemmata_ai::ProviderKind::Anthropic),
                         ] {
-                            if Button::new(&lbl)
+                            if Button::new(lbl)
                                 .kind(Kind::Ghost)
                                 .size(Size::Sm)
                                 .show(ui, p)
@@ -1660,54 +1666,64 @@ fn show_app_section(
                     let is_active = s.ai.active_profile.as_deref() == Some(&prof.id);
                     egui::Frame::new()
                         .fill(p.surface)
-                        .stroke(Stroke::new(1.0, if is_active { p.accent } else { p.border }))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_active { p.accent } else { p.border },
+                        ))
                         .corner_radius(theme::R_MD)
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add(egui::TextEdit::singleline(&mut prof.name).desired_width(140.0))
+                                    .add(
+                                        egui::TextEdit::singleline(&mut prof.name)
+                                            .desired_width(140.0),
+                                    )
                                     .changed()
                                 {
                                     changed = true;
                                 }
                                 ui.label(
-                                    RichText::new(prof.kind.label())
-                                        .size(11.5)
-                                        .color(p.muted),
+                                    RichText::new(prof.kind.label()).size(11.5).color(p.muted),
                                 );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if Button::new("Remove")
-                                        .kind(Kind::Ghost)
-                                        .size(Size::Sm)
-                                        .show(ui, p)
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(i);
-                                    }
-                                    if !is_active
-                                        && Button::new("Set active")
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if Button::new("Remove")
                                             .kind(Kind::Ghost)
                                             .size(Size::Sm)
                                             .show(ui, p)
                                             .clicked()
-                                    {
-                                        s.ai.active_profile = Some(prof.id.clone());
-                                        changed = true;
-                                    } else if is_active {
-                                        ui.label(
-                                            RichText::new("Active")
-                                                .size(11.5)
-                                                .color(p.accent_text),
-                                        );
-                                    }
-                                });
+                                        {
+                                            remove_idx = Some(i);
+                                        }
+                                        if !is_active
+                                            && Button::new("Set active")
+                                                .kind(Kind::Ghost)
+                                                .size(Size::Sm)
+                                                .show(ui, p)
+                                                .clicked()
+                                        {
+                                            s.ai.active_profile = Some(prof.id.clone());
+                                            changed = true;
+                                        } else if is_active {
+                                            ui.label(
+                                                RichText::new("Active")
+                                                    .size(11.5)
+                                                    .color(p.accent_text),
+                                            );
+                                        }
+                                    },
+                                );
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Model").size(12.0).color(p.muted));
                                 if ui
-                                    .add(egui::TextEdit::singleline(&mut prof.model).desired_width(180.0))
+                                    .add(
+                                        egui::TextEdit::singleline(&mut prof.model)
+                                            .desired_width(180.0),
+                                    )
                                     .changed()
                                 {
                                     changed = true;
@@ -1716,20 +1732,34 @@ fn show_app_section(
                                     ui.label(RichText::new("Binary").size(12.0).color(p.muted));
                                     let mut bin = prof.binary.clone().unwrap_or_default();
                                     if ui
-                                        .add(egui::TextEdit::singleline(&mut bin).desired_width(120.0))
+                                        .add(
+                                            egui::TextEdit::singleline(&mut bin)
+                                                .desired_width(120.0),
+                                        )
                                         .changed()
                                     {
-                                        prof.binary = if bin.trim().is_empty() { None } else { Some(bin) };
+                                        prof.binary = if bin.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(bin)
+                                        };
                                         changed = true;
                                     }
                                 } else {
                                     ui.label(RichText::new("Base URL").size(12.0).color(p.muted));
                                     let mut url = prof.base_url.clone().unwrap_or_default();
                                     if ui
-                                        .add(egui::TextEdit::singleline(&mut url).desired_width(210.0))
+                                        .add(
+                                            egui::TextEdit::singleline(&mut url)
+                                                .desired_width(210.0),
+                                        )
                                         .changed()
                                     {
-                                        prof.base_url = if url.trim().is_empty() { None } else { Some(url) };
+                                        prof.base_url = if url.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(url)
+                                        };
                                         changed = true;
                                     }
                                 }
@@ -1751,14 +1781,13 @@ fn show_app_section(
                                         .enabled(!key_buf.trim().is_empty())
                                         .show(ui, p)
                                         .clicked()
+                                        && let Ok(where_stored) = store.set(&prof.id, key_buf)
                                     {
-                                        if let Ok(where_stored) = store.set(&prof.id, key_buf) {
-                                            st.ai_status_note = Some(format!(
-                                                "Saved API key for {} ({where_stored:?}).",
-                                                prof.name
-                                            ));
-                                            key_buf.clear();
-                                        }
+                                        st.ai_status_note = Some(format!(
+                                            "Saved API key for {} ({where_stored:?}).",
+                                            prof.name
+                                        ));
+                                        key_buf.clear();
                                     }
                                     if let Some(where_stored) =
                                         store.status(&prof.id, prof.env_var.as_deref())

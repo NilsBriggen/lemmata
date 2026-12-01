@@ -105,29 +105,14 @@ pub fn is_sensitive_write_path(rel_path: &str) -> bool {
 
 pub fn policy_for(name: &str) -> ToolPolicy {
     match name {
-        "read_file"
-        | "list_files"
-        | "search_project"
-        | "get_outline"
-        | "get_diagnostics"
-        | "get_raw_log"
-        | "render_pdf_page"
-        | "synctex_lookup"
-        | "search_bib"
-        | "lookup_citation"
-        | "get_git_status"
-        | "get_git_diff"
-        | "list_comments" => ToolPolicy::ReadOnly,
+        "read_file" | "list_files" | "search_project" | "get_outline" | "get_diagnostics"
+        | "get_raw_log" | "render_pdf_page" | "synctex_lookup" | "search_bib"
+        | "lookup_citation" | "get_git_status" | "get_git_diff" | "list_comments" => {
+            ToolPolicy::ReadOnly
+        }
 
-        "edit_file"
-        | "create_file"
-        | "build_project"
-        | "insert_citation"
-        | "add_package"
-        | "navigate"
-        | "add_comment"
-        | "reply_comment"
-        | "resolve_comment" => ToolPolicy::AgentAuto,
+        "edit_file" | "create_file" | "build_project" | "insert_citation" | "add_package"
+        | "navigate" | "add_comment" | "reply_comment" | "resolve_comment" => ToolPolicy::AgentAuto,
 
         "delete_file" => ToolPolicy::ApprovalGated(ApprovalRisk::Delete),
         "edit_project_config" => ToolPolicy::ApprovalGated(ApprovalRisk::Config),
@@ -474,7 +459,12 @@ mod tests {
         ] {
             assert!(is_sensitive_write_path(p), "expected sensitive: {p}");
         }
-        for safe in ["main.tex", "chapters/method.tex", "refs.bib", "figures/plot.tex"] {
+        for safe in [
+            "main.tex",
+            "chapters/method.tex",
+            "refs.bib",
+            "figures/plot.tex",
+        ] {
             assert!(!is_sensitive_write_path(safe), "expected safe: {safe}");
         }
     }

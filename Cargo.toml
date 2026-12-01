@@ -36,8 +36,8 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+# ThinLTO parallelizes codegen + LTO across cores (~2-3x faster CI releases with near-identical binary size).
+lto = "thin"
 # Unwinding, so a PDF that panics the renderer (apps/lemmata/src/pdf/engine.rs) is caught, not fatal.
 panic = "unwind"
 strip = true

@@ -159,7 +159,9 @@ pub fn format_attachments_text(attachments: &[Attachment]) -> String {
                 out.push_str(&format!("[Diagnostic ({severity}) at {loc}]: {message}\n"));
             }
             Attachment::Section { file, title, line } => {
-                out.push_str(&format!("[Attached section: \"{title}\" in {file}:{line}]\n"));
+                out.push_str(&format!(
+                    "[Attached section: \"{title}\" in {file}:{line}]\n"
+                ));
             }
             Attachment::PdfPage { page, .. } => {
                 out.push_str(&format!("[Attached rendered PDF page {page}]\n"));

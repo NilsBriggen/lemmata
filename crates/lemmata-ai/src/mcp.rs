@@ -52,10 +52,7 @@ pub struct McpHandle {
 
 impl McpHandle {
     /// Starts the loopback MCP server on an ephemeral port.
-    pub async fn start(
-        bridge: Arc<dyn ToolBridge>,
-        initial_policy: McpPolicy,
-    ) -> Result<Self> {
+    pub async fn start(bridge: Arc<dyn ToolBridge>, initial_policy: McpPolicy) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|e| Error::Mcp(format!("Failed to bind loopback MCP server: {e}")))?;
@@ -108,12 +105,7 @@ impl McpHandle {
 
     /// Advertises this live server for `lemmata mcp` CLI discovery (0600 file in cache dir),
     /// or removes the descriptor when `publish == false`.
-    pub fn set_external_published(
-        &mut self,
-        cache_dir: &Path,
-        project_root: &Path,
-        publish: bool,
-    ) {
+    pub fn set_external_published(&mut self, cache_dir: &Path, project_root: &Path, publish: bool) {
         if !publish {
             if let Some(p) = self.descriptor_path.take() {
                 let _ = std::fs::remove_file(p);
@@ -124,7 +116,8 @@ impl McpHandle {
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
-        let canonical = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let canonical =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         let desc = RuntimeDescriptor {
             pid: std::process::id(),
             project_root: canonical.to_string_lossy().into_owned(),
@@ -239,16 +232,13 @@ async fn handle_connection(
         .await;
     };
 
-    let policy = policy_lock
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or(McpPolicy {
-            enabled: false,
-            mode: ComposerMode::Ask,
-            trusted: false,
-            allow_shell: false,
-            allow_gated: false,
-        });
+    let policy = policy_lock.read().map(|g| g.clone()).unwrap_or(McpPolicy {
+        enabled: false,
+        mode: ComposerMode::Ask,
+        trusted: false,
+        allow_shell: false,
+        allow_gated: false,
+    });
 
     let resp = dispatch_rpc(rpc, bridge.as_ref(), &policy).await;
     let payload = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
@@ -449,7 +439,8 @@ mod tests {
         let client = reqwest::Client::new();
 
         // Missing token -> 401
-        let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let body =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
         let unauth = client
             .post(&handle.url)
             .header("content-type", "application/json")

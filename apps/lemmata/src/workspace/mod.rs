@@ -2834,7 +2834,9 @@ impl Workspace {
         // The app's own keys come before the editor's; an open dialog or menu keeps them.
         if !self.modal_open() && !self.app_modal_open && self.menu.is_none() {
             if self.ai_enabled(settings)
-                && ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::K))
+                && ctx.input(|i| {
+                    i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::K)
+                })
             {
                 self.ai_attach_selection_and_open(backend, settings);
                 action = Some(Action::Settings);

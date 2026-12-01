@@ -38,7 +38,7 @@ impl SessionStore {
                 threads.push(t);
             }
         }
-        threads.sort_by(|a, b| b.updated_unix_secs.cmp(&a.updated_unix_secs));
+        threads.sort_by_key(|a| std::cmp::Reverse(a.updated_unix_secs));
         threads.truncate(MAX_THREADS_PER_PROJECT);
         threads
     }
@@ -79,8 +79,7 @@ pub fn read_project_instructions(project_root: &Path, trusted: bool) -> Option<S
             trusted,
             Path::new(name),
             MAX_INSTRUCTION_BYTES,
-        )
-        {
+        ) {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 parts.push(format!("### {name}\n{trimmed}"));

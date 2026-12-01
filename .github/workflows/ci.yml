@@ -79,8 +79,9 @@ jobs:
             apps/lemmata/tests/snapshots/*.new.png
             apps/lemmata/tests/snapshots/*.diff.png
           if-no-files-found: ignore
-      # The release's packaging, run here so it is tested on every push.
+      # The release's packaging, run on pushes/PRs; skipped when called from release.yml since its `cli` job builds all targets.
       - name: Package the command-line tool
+        if: ${{ github.event_name != 'workflow_call' }}
         shell: bash
         run: scripts/package-cli.sh ci ${{ matrix.cli }} ${{ matrix.target }}
 
@@ -112,6 +113,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache Tectonic bundles
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/Tectonic
+            ~/Library/Caches/Tectonic
+            ~/AppData/Local/Tectonic
+          key: tectonic-bundles-${{ runner.os }}-${{ hashFiles('crates/lemmata-tex/src/tectonic.rs') }}
+          restore-keys: tectonic-bundles-${{ runner.os }}-
       # One thread: the tests share Tectonic's package cache.
       - name: Tectonic installs and builds
         timeout-minutes: 20

@@ -274,13 +274,17 @@ pub fn effective_mode(
         if provider.is_some_and(ProviderKind::is_local_harness) {
             return (
                 ComposerMode::Ask,
-                Some("Local harnesses are disabled in restricted projects. Trust this project or pick a direct API profile."),
+                Some(
+                    "Local harnesses are disabled in restricted projects. Trust this project or pick a direct API profile.",
+                ),
             );
         }
         if requested == ComposerMode::Agent {
             return (
                 ComposerMode::Ask,
-                Some("Restricted project: AI is locked to read-only Ask mode until you trust this folder."),
+                Some(
+                    "Restricted project: AI is locked to read-only Ask mode until you trust this folder.",
+                ),
             );
         }
     }
@@ -303,8 +307,10 @@ mod tests {
 
     #[test]
     fn toml_lock_overrides_enabled() {
-        let mut s = AiSettings::default();
-        s.enabled = true;
+        let s = AiSettings {
+            enabled: true,
+            ..Default::default()
+        };
         assert_eq!(
             s.disabled_reason("/proj", true),
             Some(DisableReason::ProjectConfigDisabled)
@@ -314,8 +320,10 @@ mod tests {
 
     #[test]
     fn machine_local_disable_works() {
-        let mut s = AiSettings::default();
-        s.enabled = true;
+        let mut s = AiSettings {
+            enabled: true,
+            ..Default::default()
+        };
         s.set_project_disabled("/proj", true);
         assert_eq!(
             s.disabled_reason("/proj", false),

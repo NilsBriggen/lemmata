@@ -40,9 +40,9 @@ cp LICENSE "$out/"
 
 cd dist
 if [[ $target == *windows* ]]; then
-  7z a -mx=9 -bso0 "$name.zip" "$name"
+  7z a -mx=6 -bso0 "$name.zip" "$name"
 else
-  GZIP=-9 tar czf "$name.tar.gz" "$name"
+  GZIP=-6 tar czf "$name.tar.gz" "$name"
 fi
 rm -rf "$name"
 ls -l "$name".*

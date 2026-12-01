@@ -61,7 +61,7 @@ for deb in "$out"/*.deb; do
   [[ -e $deb ]] || continue
   tmp=$(mktemp -d)
   dpkg-deb -R "$deb" "$tmp/pkg"
-  dpkg-deb -Zxz -z9 --root-owner-group -b "$tmp/pkg" "$deb" >/dev/null
+  dpkg-deb -Zxz -z6 --root-owner-group -b "$tmp/pkg" "$deb" >/dev/null
   rm -rf "$tmp"
 done
 
@@ -83,22 +83,24 @@ if [[ ,$formats, == *,app,* ]]; then
       thin="$tmp/$(basename "$app")/Contents/MacOS/lemmata-app"
       cp "target/$arch-apple-darwin/release/lemmata-app" "$thin"
       codesign --force --sign - "$thin"
-      GZIP=-9 tar -czf "$out/Lemmata.$arch.app.tar.gz" -C "$tmp" "$(basename "$app")"
+      GZIP=-6 tar -czf "$out/Lemmata.$arch.app.tar.gz" -C "$tmp" "$(basename "$app")"
       if [[ ,$formats, == *,dmg,* ]]; then
         ln -s /Applications "$tmp/Applications"
-        hdiutil create -fs HFS+ -format UDZO -volname Lemmata -srcfolder "$tmp" \
+        # Create directly as ULMO (LZMA, macOS 10.15+) instead of UDZO followed by a second convert pass.
+        hdiutil create -fs HFS+ -format ULMO -volname Lemmata -srcfolder "$tmp" \
           -ov "$out/Lemmata.$arch.dmg" >/dev/null
       fi
       rm -rf "$tmp"
     done
   else
-    GZIP=-9 tar -czf "$out/Lemmata.app.tar.gz" -C "$(dirname "$app")" "$(basename "$app")"
+    GZIP=-6 tar -czf "$out/Lemmata.app.tar.gz" -C "$(dirname "$app")" "$(basename "$app")"
   fi
 fi
 
-# create-dmg writes zlib (UDZO); LZMA (ULMO, macOS 10.15+, the minimum already) is smaller.
+# cargo-packager's universal DMG is zlib (UDZO); convert only that one to ULMO (per-arch DMGs are already ULMO).
 for dmg in "$out"/*.dmg; do
   [[ -e $dmg ]] || continue
+  [[ $dmg == *.aarch64.dmg || $dmg == *.x86_64.dmg ]] && continue
   hdiutil convert "$dmg" -format ULMO -o "$dmg.ulmo.dmg" >/dev/null
   mv "$dmg.ulmo.dmg" "$dmg"
 done

@@ -30,14 +30,22 @@ jobs:
     # The version bump on main changes nothing the tests cover; its code was tested on the commit
     # before. A release tag (release.yml calls this) points at that commit too, and must run.
     if: ${{ !(github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'chore(release)')) }}
-    runs-on: windows-2022
+    # Match ci.yml's Windows runner so rust-cache is shared instead of cold-building.
+    runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
+      - name: Cache MiKTeX basic package repository
+        id: miktex-repo-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\miktex-repository
+          key: miktex-basic-repo-v1
       # Not cached: the install writes to Program Files, ProgramData and the registry, so restoring only
-      # the install dir would give a broken MiKTeX. The install is also not the slow part worth risking that for.
+      # the install dir would give a broken MiKTeX. Caching the downloaded package repository avoids
+      # re-downloading ~200 MB from CTAN mirrors on every release.
       # MiKTeX's own setup with a fixed CTAN mirror, not Chocolatey's package: left to choose a mirror, MiKTeX
       # asks api2.miktex.org, which has timed out from GitHub's runners since 2026-10-21.
       - name: Install MiKTeX
@@ -61,11 +69,14 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP\miktexsetup.zip" "$env:RUNNER_TEMP\miktexsetup"
           $exe = "$env:RUNNER_TEMP\miktexsetup\miktexsetup_standalone.exe"
           $local = "$env:RUNNER_TEMP\miktex-repository"
-          # Mirrors time out now and then: the next one is tried.
-          foreach ($m in $mirrors) {
-            $repo = "$m/systems/win32/miktex/tm/packages/"
-            & $exe --verbose "--remote-package-repository=$repo" "--local-package-repository=$local" --package-set=basic download
-            if ($LASTEXITCODE -eq 0) { break }
+          $repo = "$($mirrors[0])/systems/win32/miktex/tm/packages/"
+          if (-not (Test-Path "$local\miktex-zzdb1-*.tar.lzma")) {
+            # Mirrors time out now and then: the next one is tried.
+            foreach ($m in $mirrors) {
+              $repo = "$m/systems/win32/miktex/tm/packages/"
+              & $exe --verbose "--remote-package-repository=$repo" "--local-package-repository=$local" --package-set=basic download
+              if ($LASTEXITCODE -eq 0) { break }
+            }
           }
           & $exe --verbose "--local-package-repository=$local" --package-set=basic --shared=yes "--common-install=C:\Program Files\MiKTeX" install
           $bin = "C:\Program Files\MiKTeX\miktex\bin\x64"
@@ -92,10 +103,10 @@ jobs:
         run: |
           git config --global user.name "Lemmata CI"
           git config --global user.email "ci@lemmata.invalid"
-      # Pure unit & UI tests run in parallel first (no MiKTeX builds); app integration tests and
-      # multi-step scenarios run 1-by-1 so concurrent MiKTeX processes never contend on shared
-      # user FNDB/package locks on Windows and a hang clearly names the culprit in the log.
+      # Pure unit & UI tests run in parallel first (no MiKTeX builds); skipped when called from
+      # release.yml since ci.yml's Windows job already runs every unit/UI test on the same commit.
       - name: Run unit and UI tests
+        if: ${{ github.event_name != 'workflow_call' }}
         timeout-minutes: 15
         run: |
           cargo test --locked -p lemmata-app -- --skip app::tests:: --skip app::scenarios:: --test-threads=4
