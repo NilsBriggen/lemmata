@@ -10,6 +10,31 @@ use std::path::{Path, PathBuf};
 pub struct Bibliography {
     pub files: Vec<String>,
     pub entries: Vec<Entry>,
+    /// What adding the first reference would add to the main file (LaTeX lines); empty when
+    /// the document already prints a bibliography.
+    pub setup: Vec<String>,
+    /// Whether new entries should be written for biblatex (else classic BibTeX).
+    pub biblatex: bool,
+    /// The main file, relative to the project, for applying the setup to an open buffer.
+    pub main: String,
+}
+
+/// The bibliography tool for a document that doesn't show one yet: the project's choice, and
+/// biblatex under "Auto" unless the engine is Tectonic, which can't run Biber.
+pub fn prefers_biblatex(p: &lemmata_project::Project) -> bool {
+    use lemmata_project::{Bib, Engine};
+    match p.config.bib {
+        _ if p.config.engine == Engine::Tectonic => false,
+        Bib::Biber => true,
+        Bib::Bibtex => false,
+        Bib::Auto => true,
+    }
+}
+
+#[derive(Serialize)]
+pub struct SetupDone {
+    pub main: String,
+    pub added: Vec<String>,
 }
 
 impl Shell {
@@ -17,7 +42,86 @@ impl Shell {
         let p = project(self)?;
         let files = lemmata_bib::bib_files(&p);
         let entries = lemmata_bib::entries(&p.root, p.trusted, &files);
-        Ok(Bibliography { files, entries })
+        let main_abs = p.main_abs();
+        let main = rel_string(main_abs.strip_prefix(&p.root).unwrap_or(&main_abs));
+        let bib = files.first().cloned().unwrap_or_else(|| "refs.bib".into());
+        let plan = lemmata_env::fs::read_text(&main_abs)
+            .ok()
+            .and_then(|t| lemmata_bib::manual::setup(&t, &bib, prefers_biblatex(&p), false));
+        let biblatex = match &plan {
+            Some(s) => s.biblatex,
+            None => lemmata_project::detect_bib_style(&p) == lemmata_project::BibStyle::Biblatex,
+        };
+        Ok(Bibliography {
+            files,
+            entries,
+            setup: plan.map(|s| s.added).unwrap_or_default(),
+            biblatex,
+            main,
+        })
+    }
+
+    /// Gives the main file on disk what it needs to print a bibliography from `bib_file` (see
+    /// [`lemmata_bib::manual::setup`]). For a main file open in an editor, the app applies the
+    /// same edit to the buffer instead. `None` when nothing was missing.
+    pub fn bib_setup(&self, bib_file: String, needs_url: bool) -> CmdResult<Option<SetupDone>> {
+        let p = project(self)?;
+        let main = p.main_abs();
+        let text = lemmata_env::fs::read_text(&main).map_err(crate::err)?;
+        let Some(s) = lemmata_bib::manual::setup(&text, &bib_file, prefers_biblatex(&p), needs_url)
+        else {
+            return Ok(None);
+        };
+        writable(&p, &main)?;
+        let bytes = lemmata_env::fs::encode_like_disk(&main, &s.text).map_err(crate::err)?;
+        lemmata_bib::manage::write_atomic(&main, bytes).map_err(crate::err)?;
+        Ok(Some(SetupDone {
+            main: rel_string(main.strip_prefix(&p.root).unwrap_or(&main)),
+            added: s.added,
+        }))
+    }
+
+    /// Appends a hand-made entry exactly as written (`text`, built with `key`), under `key` or,
+    /// when that's taken, the next free one.
+    pub fn bib_add_manual(&self, text: String, key: String, file: String) -> CmdResult<Added> {
+        let p = project(self)?;
+        let norm_file = normalize_bib_rel(&file)?;
+        if !lemmata_bib::manage::valid_key(&key) {
+            return Err("A key can't hold spaces, commas, braces, quotes or # % ~.".into());
+        }
+        let taken: Vec<String> =
+            lemmata_bib::manage::library(&p.root, p.trusted, &lemmata_bib::bib_files(&p), &[])
+                .entries
+                .into_iter()
+                .map(|e| e.entry.key)
+                .collect();
+        let free = lemmata_bib::manage::free_key(&key, &taken);
+        let text = text.replacen(&format!("{{{key},"), &format!("{{{free},"), 1);
+        lemmata_bib::parse_bib(&text)
+            .map_err(|e| format!("The entry couldn't be read back: {e}"))?;
+        append_and_record(self, &p, &p.root.join(&norm_file), &text)?;
+        Ok(Added {
+            key: free,
+            file: norm_file,
+        })
+    }
+
+    /// The repository's CITATION.cff, if it has one. Goes online only on the user's click.
+    pub async fn bib_cff(
+        &self,
+        repo: String,
+        git_ref: String,
+    ) -> CmdResult<Option<lemmata_bib::manual::Cff>> {
+        lemmata_bib::manual::fetch_cff(&repo, &git_ref)
+            .await
+            .map_err(crate::err)
+    }
+
+    /// A web page's title and author. Goes online only on the user's click.
+    pub async fn bib_page(&self, url: String) -> CmdResult<(String, String)> {
+        lemmata_bib::manual::fetch_page(&url)
+            .await
+            .map_err(crate::err)
     }
 }
 
@@ -1012,5 +1116,98 @@ mod phase4_tests {
             "stale sync must never write into previous project"
         );
         assert!(!proj_b.join(ZOTERO_BIB).exists());
+    }
+}
+
+#[cfg(test)]
+mod first_citation_tests {
+    use super::*;
+
+    fn opened(main: &str) -> (tempfile::TempDir, std::path::PathBuf, Shell) {
+        let d = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), main).unwrap();
+        let dirs = crate::Dirs {
+            resources: d.path().into(),
+            data: d.path().into(),
+            cache: d.path().into(),
+            home: None,
+        };
+        let shell = Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), true)
+            .unwrap();
+        (d, root, shell)
+    }
+
+    #[test]
+    fn a_manual_entry_and_the_first_setup_give_a_working_bibliography() {
+        let (_d, root, shell) = opened(
+            "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nx\n\\end{document}\n",
+        );
+        // No bibliography yet: the plan says what setting up would add, for biblatex.
+        let before = shell.bib_entries().unwrap();
+        assert!(before.files.is_empty() && before.biblatex);
+        assert_eq!(before.setup.len(), 3, "{:?}", before.setup);
+        assert_eq!(before.main, "main.tex");
+
+        let m = lemmata_bib::manual::Manual {
+            authors: "anthropics".into(),
+            title: "formal-math".into(),
+            year: "2026".into(),
+            url: "https://github.com/anthropics/formal-math".into(),
+            ..Default::default()
+        };
+        let text = lemmata_bib::manual::entry(&m, "anthropics2026formal", true);
+        let a = shell
+            .bib_add_manual(
+                text.clone(),
+                "anthropics2026formal".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert_eq!(a.key, "anthropics2026formal");
+        let bib = std::fs::read_to_string(root.join("refs.bib")).unwrap();
+        assert!(
+            bib.starts_with("@software{anthropics2026formal,"),
+            "kept as written: {bib}"
+        );
+
+        let done = shell.bib_setup("refs.bib".into(), false).unwrap().unwrap();
+        assert_eq!(done.main, "main.tex");
+        let main = std::fs::read_to_string(root.join("main.tex")).unwrap();
+        assert!(
+            main.contains("\\addbibresource{refs.bib}") && main.contains("\\printbibliography")
+        );
+        // Now the document declares refs.bib: its entry is found and nothing is left to set up.
+        let after = shell.bib_entries().unwrap();
+        assert_eq!(after.files, ["refs.bib"]);
+        assert_eq!(after.entries.len(), 1);
+        assert!(after.setup.is_empty());
+        assert!(shell.bib_setup("refs.bib".into(), false).unwrap().is_none());
+
+        // The same key again gets the next free one, and a bad key is refused.
+        let b = shell
+            .bib_add_manual(text, "anthropics2026formal".into(), "refs.bib".into())
+            .unwrap();
+        assert_ne!(b.key, "anthropics2026formal");
+        assert!(
+            shell
+                .bib_add_manual("@misc{a b,}".into(), "a b".into(), "refs.bib".into())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tectonic_projects_are_set_up_for_bibtex() {
+        let (_d, root, shell) =
+            opened("\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n");
+        std::fs::write(root.join("lemmata.toml"), "engine = \"tectonic\"\n").unwrap();
+        shell
+            .open_project(2, root.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let plan = shell.bib_entries().unwrap();
+        assert!(!plan.biblatex, "{:?}", plan.setup);
+        assert!(plan.setup.iter().any(|l| l == "\\bibliography{refs}"));
     }
 }

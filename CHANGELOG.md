@@ -4,6 +4,10 @@ All notable changes to Lemmata.
 
 ## Unreleased
 
+### Added
+- **Cite sources without a DOI:** Insert citation → **Manual entry…** adds a website, software or repository, report, book, article, thesis or dataset. Pick the type and only its fields show. Pasting a link fills in what it says: for GitHub, the owner, repository, folder, and a commit or branch. **Read CITATION.cff from github.com** or **Read the title from …** fill in the rest, and go online only on that click. The entry follows the project's tool (`@software`, `@online` with `urldate` for biblatex; `@misc` with `\url` for BibTeX), is shown before it's added, gets a readable key, and is cited at the cursor.
+- **The first citation sets up the bibliography:** in a project without one, adding the first reference (by hand, by DOI or arXiv ID, or pasted BibTeX) also creates `refs.bib` and adds what the document needs to main.tex: `biblatex` with `\addbibresource` and `\printbibliography`, or `\bibliographystyle` and `\bibliography` for BibTeX, plus `csquotes` or `url` where needed. The dialog lists exactly what it will add, and it can be unticked.
+
 ### Changed
 - **Maths preview stays out of the way in long blocks:** in an `align`, `gather` or similar block with more than four rows, the preview shows only the row the cursor is on ("Row 4 of 26") and sits at that line, instead of rendering the whole block over half the editor.
 - **Esc hides the maths preview** until the cursor leaves that formula. Preferences → Editing → **Maths preview** turns it off completely.

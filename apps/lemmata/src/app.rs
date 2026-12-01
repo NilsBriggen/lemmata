@@ -2404,11 +2404,21 @@ pub(crate) mod tests {
         tmp: &std::path::Path,
         settings: Settings,
     ) -> Option<(Harness<'static, App>, std::path::PathBuf)> {
+        in_article_edited(tmp, settings, |_| {})
+    }
+
+    /// The article fixture, changed by `edit` before the app opens it.
+    pub(crate) fn in_article_edited(
+        tmp: &std::path::Path,
+        settings: Settings,
+        edit: impl FnOnce(&std::path::Path),
+    ) -> Option<(Harness<'static, App>, std::path::PathBuf)> {
         let project = tmp.join("rl-thesis");
         copy_dir(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/article"),
             &project,
         );
+        edit(&project);
         let project = lemmata_project::canonical(&project).unwrap();
         let d = dirs(tmp);
         let mut recents = Recents::default();
@@ -3194,6 +3204,104 @@ pub(crate) mod tests {
         });
         h.run_steps(2);
         snap(&mut h, "history-light");
+    }
+
+    #[test]
+    fn a_manual_entry_is_the_first_citation_and_sets_up_the_bibliography() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The article without its bibliography: no biblatex, no refs.bib.
+        let Some((mut h, project)) = in_article_edited(tmp.path(), Settings::default(), |p| {
+            let main = std::fs::read_to_string(p.join("main.tex")).unwrap();
+            let main: String = main
+                .lines()
+                .filter(|l| {
+                    !l.contains("biblatex")
+                        && !l.contains("bibresource")
+                        && !l.contains("printbibliography")
+                })
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(p.join("main.tex"), main).unwrap();
+            std::fs::remove_file(p.join("refs.bib")).unwrap();
+        }) else {
+            return;
+        };
+        h.get_by_label("Text of main.tex").click();
+        h.run_steps(2);
+        {
+            let ed = h
+                .state_mut()
+                .project
+                .as_mut()
+                .unwrap()
+                .editors
+                .get_mut("main.tex")
+                .unwrap();
+            let n = (0..ed.doc.line_count())
+                .find(|&n| ed.doc.line(n).starts_with("\\maketitle"))
+                .unwrap();
+            ed.doc.selection = crate::editor::buffer::Selection::cursor(ed.doc.line_end(n));
+        }
+        h.get_by_label("Cite").click();
+        let banner =
+            "This project has no bibliography yet. Adding a reference also sets it up in main.tex:";
+        wait_for(&mut h, "the setup banner", |h| {
+            h.query_by_label(banner).is_some()
+        });
+        h.get_by_label("Manual entry…").click();
+        h.run_steps(2);
+        h.get_by_label("Link to the source").click();
+        h.get_by_label("Link to the source")
+            .type_text("https://github.com/anthropics/formal-math/tree/main/lattices");
+        h.run_steps(3);
+        let key = {
+            let f = h
+                .state()
+                .project
+                .as_ref()
+                .unwrap()
+                .cite
+                .as_ref()
+                .unwrap()
+                .manual
+                .as_ref()
+                .unwrap();
+            assert_eq!(f.m.authors, "anthropics", "the owner, from the link");
+            assert_eq!(f.m.title, "formal-math: lattices");
+            assert_eq!(f.m.note, "Branch main");
+            assert!(
+                f.key.starts_with("anthropics") && f.key.ends_with("formal"),
+                "{}",
+                f.key
+            );
+            f.key.clone()
+        };
+        // The dialog grows to the taller form over a few frames: click once it stands still.
+        h.run_steps(20);
+        snap(&mut h, "cite-manual-light");
+        h.get_by_label("Add and cite").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Add and cite").click();
+        wait_for(&mut h, "the reference to go in", |h| {
+            h.state().project.as_ref().unwrap().cite.is_none()
+        });
+        let bib = std::fs::read_to_string(project.join("refs.bib")).unwrap();
+        assert!(bib.starts_with(&format!("@software{{{key},")), "{bib}");
+        let text = h.state().project.as_ref().unwrap().editors["main.tex"]
+            .doc
+            .text();
+        assert!(
+            text.contains(&format!("\\maketitle\\cite{{{key}}}")),
+            "{text}"
+        );
+        assert!(
+            text.contains("\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\\printbibliography\n\\end{document}"),
+            "{text}"
+        );
     }
 
     #[test]

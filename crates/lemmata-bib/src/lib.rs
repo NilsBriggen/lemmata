@@ -2,6 +2,7 @@
 //! the citation picker, and adding a reference by DOI or arXiv ID.
 
 pub mod manage;
+pub mod manual;
 pub mod search;
 pub mod zotero;
 

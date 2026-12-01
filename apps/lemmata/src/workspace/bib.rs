@@ -165,6 +165,77 @@ pub struct CitePicker {
     found: std::cell::RefCell<Option<(String, Vec<usize>)>>,
     /// Cached count of BibTeX entries parsed from `query` (`BUG-161`).
     pasted: PastedCountCache,
+    /// What adding the first reference adds to the main file; empty once it prints a bibliography.
+    pub(super) setup: Vec<String>,
+    /// The user unticked "Set it up".
+    pub(super) skip_setup: bool,
+    /// New entries are written for biblatex (else classic BibTeX).
+    pub(super) biblatex: bool,
+    /// The main file, relative to the project.
+    pub(super) main: String,
+    /// The hand-made entry form, while it's open.
+    pub(crate) manual: Option<ManualForm>,
+}
+
+/// "Manual entry": a reference without a DOI or arXiv ID, typed in.
+#[derive(Default)]
+pub(crate) struct ManualForm {
+    pub(crate) m: lemmata_bib::manual::Manual,
+    pub(crate) key: String,
+    /// The key was typed, so it no longer follows the fields.
+    key_edited: bool,
+    /// The link the fields were last filled from, and what it filled in.
+    url_seen: String,
+    filled: lemmata_bib::manual::Prefill,
+    pub(super) fetching: bool,
+    /// Whether it worked, and what to say.
+    pub(super) msg: Option<(bool, String)>,
+    pub(super) adding: bool,
+}
+
+impl ManualForm {
+    /// Fills the fields a new link can tell about, without overwriting what was typed.
+    fn follow_url(&mut self) {
+        if self.m.url == self.url_seen {
+            return;
+        }
+        self.url_seen = self.m.url.clone();
+        let new = lemmata_bib::manual::prefill_from_url(&self.m.url).unwrap_or_default();
+        let old = std::mem::replace(&mut self.filled, new.clone());
+        for (field, was, now) in [
+            (&mut self.m.authors, &old.authors, &new.authors),
+            (&mut self.m.title, &old.title, &new.title),
+            (&mut self.m.version, &old.version, &new.version),
+            (&mut self.m.note, &old.note, &new.note),
+        ] {
+            if field.is_empty() || field == was {
+                *field = now.clone();
+            }
+        }
+        if new.github.is_some() && self.m.source != lemmata_bib::manual::Source::Software {
+            self.m.source = lemmata_bib::manual::Source::Software;
+        }
+        if !self.m.url.trim().is_empty() && self.m.accessed.is_empty() {
+            self.m.accessed = chrono::Local::now().format("%Y-%m-%d").to_string();
+        }
+        if self.m.year.is_empty() && new.github.is_some() {
+            self.m.year = chrono::Local::now().format("%Y").to_string();
+        }
+    }
+
+    /// Takes what a CITATION.cff or a page said, over the guesses from the link.
+    pub(super) fn take(&mut self, title: &str, authors: &str, version: &str, year: &str) {
+        for (field, v) in [
+            (&mut self.m.title, title),
+            (&mut self.m.authors, authors),
+            (&mut self.m.version, version),
+            (&mut self.m.year, year),
+        ] {
+            if !v.trim().is_empty() {
+                *field = v.trim().to_owned();
+            }
+        }
+    }
 }
 
 /// The most rows the picker draws; the rest are reached by searching.
@@ -172,6 +243,11 @@ const SHOWN: usize = 200;
 
 enum Cite {
     Insert(Vec<String>),
+    AddManual,
+    /// Ask GitHub for the repository's CITATION.cff: `(owner/repo, ref)`.
+    FetchCff(String, String),
+    /// Read a web page's title and author.
+    FetchPage(String),
     AddBibtex,
     SearchOnline,
     AddHit(String),
@@ -185,6 +261,11 @@ enum Cite {
 }
 
 impl CitePicker {
+    /// `(main file, biblatex)` when adding a reference should also set up the bibliography.
+    fn plan(&self) -> Option<(String, bool)> {
+        (!self.setup.is_empty() && !self.skip_setup).then(|| (self.main.clone(), self.biblatex))
+    }
+
     fn results(&self) -> Vec<&Entry> {
         let mut found = self.found.borrow_mut();
         if found.as_ref().is_none_or(|(q, _)| *q != self.query) {
@@ -218,11 +299,16 @@ impl CitePicker {
         linked: Option<&ZoteroLink>,
     ) -> (bool, Option<Cite>) {
         let mut out = None;
+        let manual = self.manual.is_some();
         let r = widgets::modal_placed(
             ctx,
             p,
             "Insert citation",
-            Some("Search your bibliography by author, title, year or key."),
+            Some(if manual {
+                "Add a source that has no DOI or arXiv ID."
+            } else {
+                "Search your bibliography by author, title, year or key."
+            }),
             700.0,
             true,
             |ui| self.body(ui, p, linked, &mut out),
@@ -239,6 +325,10 @@ impl CitePicker {
         out: &mut Option<Cite>,
     ) {
         ui.spacing_mut().item_spacing.y = 10.0;
+        if self.manual.is_some() {
+            self.manual_form(ui, p, out);
+            return;
+        }
         let zotero_avail = self.zotero.filter(|z| *z != Status::Unavailable);
         if zotero_avail.is_some() || linked.is_some() {
             self.zotero_bar(ui, p, zotero_avail, linked, out);
@@ -944,11 +1034,282 @@ impl CitePicker {
             ui.label(RichText::new(text).color(if *ok { p.ok } else { p.error }));
         }
         ui.label(
-            RichText::new("Looks the reference up on doi.org. This is the only time Lemmata goes online for references.")
+            RichText::new("Looks the reference up on doi.org. Lemmata goes online for references only when you click.")
                 .size(11.0)
                 .color(p.muted),
         );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("No DOI? A website, repository, report or dataset:")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            if Button::icon(icons::SQUARE_PEN, "Manual entry…")
+                .size(Size::Sm)
+                .kind(Kind::Ghost)
+                .show(ui, p)
+                .clicked()
+            {
+                self.manual = Some(ManualForm::default());
+            }
+        });
+        self.setup_banner(ui, p);
     }
+
+    /// "This project has no bibliography yet": what adding the first reference also does.
+    fn setup_banner(&mut self, ui: &mut Ui, p: &Palette) {
+        if self.setup.is_empty() {
+            return;
+        }
+        egui::Frame::new()
+            .fill(p.accent_soft)
+            .corner_radius(theme::R_LG)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let mut on = !self.skip_setup;
+                widgets::checkbox(
+                    ui,
+                    p,
+                    &mut on,
+                    &format!(
+                        "This project has no bibliography yet. Adding a reference also sets it up in {}:",
+                        self.main
+                    ),
+                );
+                self.skip_setup = !on;
+                for line in &self.setup {
+                    ui.label(
+                        RichText::new(line.replace('\n', " "))
+                            .font(FontId::monospace(12.0))
+                            .color(if on { p.ink_2 } else { p.muted }),
+                    );
+                }
+                if !self.files.iter().any(|f| f == &self.add_file) && self.files.is_empty() {
+                    ui.label(
+                        RichText::new(format!("and creates {}.", self.add_file))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                }
+            });
+    }
+
+    fn manual_form(&mut self, ui: &mut Ui, p: &Palette, out: &mut Option<Cite>) {
+        use lemmata_bib::manual::{Field, Source};
+        let biblatex = self.biblatex;
+        let files = if self.files.is_empty() {
+            vec!["refs.bib".to_owned()]
+        } else {
+            self.files.clone()
+        };
+        let Some(f) = &mut self.manual else { return };
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let w = ui.available_width();
+        let half = (w - 12.0) / 2.0;
+        let mut source = f.m.source.label().to_owned();
+        let opts: Vec<(&str, &str)> = Source::ALL.iter().map(|s| (s.label(), s.label())).collect();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui(vec2(half, 56.0), |ui| {
+                widgets::field(ui, p, "Source type", |ui| {
+                    widgets::select(ui, p, "Source type", &mut source, &opts)
+                })
+            });
+            ui.allocate_ui(vec2(half, 56.0), |ui| {
+                widgets::field(ui, p, "Link to the source", |ui| {
+                    widgets::text_input(ui, p, &mut f.m.url, "https://github.com/owner/repo", true)
+                })
+            });
+        });
+        if let Some(s) = Source::ALL.iter().find(|s| s.label() == source) {
+            f.m.source = *s;
+        }
+        f.follow_url();
+        // Going online is a click, and the button says where to.
+        let online = if let Some((repo, git_ref)) = f.filled.github.clone() {
+            Some((
+                "Read CITATION.cff from github.com".to_owned(),
+                Cite::FetchCff(repo, git_ref),
+            ))
+        } else {
+            reqwest_free_host(&f.m.url).map(|host| {
+                (
+                    format!("Read the title from {host}"),
+                    Cite::FetchPage(f.m.url.trim().to_owned()),
+                )
+            })
+        };
+        if let Some((label, act)) = online {
+            ui.horizontal(|ui| {
+                let label = if f.fetching {
+                    "Asking…".to_owned()
+                } else {
+                    label
+                };
+                if Button::icon(icons::EXTERNAL_LINK, &label)
+                    .size(Size::Sm)
+                    .enabled(!f.fetching)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    f.fetching = true;
+                    f.msg = None;
+                    *out = Some(act);
+                }
+                ui.label(
+                    RichText::new("Goes online only now.")
+                        .size(11.0)
+                        .color(p.muted),
+                );
+            });
+        }
+        if let Some((ok, text)) = &f.msg {
+            ui.label(
+                RichText::new(text)
+                    .size(12.0)
+                    .color(if *ok { p.ok } else { p.error }),
+            );
+        }
+        widgets::field(ui, p, "Authors", |ui| {
+            widgets::text_input(
+                ui,
+                p,
+                &mut f.m.authors,
+                "Doe, Jane; Smith, John; {ACME Lab}",
+                false,
+            )
+        });
+        ui.label(
+            RichText::new("Separate authors with ;. One word, or a name in {braces}, stays whole (an organisation).")
+                .size(11.0)
+                .color(p.muted),
+        );
+        widgets::field(ui, p, "Title", |ui| {
+            widgets::text_input(ui, p, &mut f.m.title, "Title", false)
+        });
+        let s = f.m.source;
+        let mut row: Vec<(&str, &mut String, &str)> = Vec::new();
+        if s.has(Field::Version) {
+            row.push(("Version or commit", &mut f.m.version, "v1.2 or 3f2a1c9"));
+        }
+        row.push(("Year", &mut f.m.year, "2026"));
+        if s.has(Field::Accessed) {
+            row.push(("Accessed", &mut f.m.accessed, "YYYY-MM-DD"));
+        }
+        if s.has(Field::Publisher) {
+            row.push(("Publisher", &mut f.m.publisher, "Optional"));
+        }
+        if s.has(Field::Institution) {
+            row.push(("Institution", &mut f.m.institution, "University or lab"));
+        }
+        if s.has(Field::Journal) {
+            row.push(("Journal", &mut f.m.journal, "Journal name"));
+        }
+        let n = row.len().max(1) as f32;
+        let cell = (w - 12.0 * (n - 1.0)) / n;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for (label, value, hint) in row {
+                ui.allocate_ui(vec2(cell, 56.0), |ui| {
+                    widgets::field(ui, p, label, |ui| {
+                        widgets::text_input(ui, p, value, hint, false)
+                    })
+                });
+            }
+        });
+        if s.has(Field::PhdThesis) {
+            widgets::checkbox(ui, p, &mut f.m.phd, "PhD thesis (else a master's thesis)");
+        }
+        widgets::field(ui, p, "Note", |ui| {
+            widgets::text_input(ui, p, &mut f.m.note, "Optional", false)
+        });
+        if !f.key_edited {
+            f.key = lemmata_bib::manual::suggest_key(&f.m);
+        }
+        let key_before = f.key.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui(vec2(half, 56.0), |ui| {
+                widgets::field(ui, p, "Citation key", |ui| {
+                    widgets::text_input(ui, p, &mut f.key, "key", true)
+                })
+            });
+            let opts: Vec<(&str, &str)> = files.iter().map(|x| (x.as_str(), x.as_str())).collect();
+            ui.allocate_ui(vec2(half, 56.0), |ui| {
+                widgets::field(ui, p, "Add to", |ui| {
+                    widgets::select(ui, p, "Bibliography file", &mut self.add_file, &opts)
+                })
+            });
+        });
+        let Some(f) = &mut self.manual else { return };
+        if f.key != key_before {
+            f.key_edited = true;
+        }
+        let text = lemmata_bib::manual::entry(&f.m, f.key.trim(), biblatex);
+        let ready = lemmata_bib::manage::valid_key(f.key.trim()) && !f.m.title.trim().is_empty();
+        let adding = f.adding;
+        self.setup_banner(ui, p);
+        ui.label(
+            RichText::new(if biblatex {
+                "Entry (biblatex)"
+            } else {
+                "Entry (BibTeX)"
+            })
+            .size(12.0)
+            .color(p.muted),
+        );
+        egui::Frame::new()
+            .fill(p.surface_2)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(theme::R_LG)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&text)
+                            .font(FontId::monospace(12.0))
+                            .color(p.ink_2),
+                    )
+                    .wrap(),
+                );
+            });
+        // shortcut: the buttons end the scrolling body instead of sitting in a fixed footer: a
+        // modal footer under a scrolling body grows into the free space (widgets::modal_placed).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if Button::new(if adding { "Adding…" } else { "Add and cite" })
+                .kind(Kind::Primary)
+                .enabled(ready && !adding)
+                .show(ui, p)
+                .clicked()
+            {
+                *out = Some(Cite::AddManual);
+            }
+            if Button::new("Back").show(ui, p).clicked() {
+                self.manual = None;
+            }
+            if !ready {
+                ui.label(
+                    RichText::new("A title and a key without spaces are needed.")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+            }
+        });
+    }
+}
+
+/// The host of an http(s) link, for "Read the title from example.org".
+fn reqwest_free_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    (host.contains('.') && !host.contains(char::is_whitespace)).then(|| host.to_owned())
 }
 
 /// A bordered list box (`ul` with --border and --r-lg), up to `max_h` tall. The room is given
@@ -1490,6 +1851,9 @@ impl Workspace {
                         c.entries = b.entries;
                         c.found = Default::default();
                         c.files = b.files;
+                        c.setup = b.setup;
+                        c.biblatex = b.biblatex;
+                        c.main = b.main;
                     }
                     Err(e) => c.add_msg = Some((false, e)),
                 }
@@ -1552,6 +1916,53 @@ impl Workspace {
         }
     }
 
+    /// Gives the main file what it needs to print a bibliography from `bib` (the first
+    /// reference just went in), in its open buffer as one undo step, else on disk.
+    fn setup_bibliography(
+        &mut self,
+        backend: &Backend,
+        main: String,
+        bib: String,
+        biblatex: bool,
+        needs_url: bool,
+    ) {
+        let say = |main: &str, added: &[String]| {
+            format!(
+                "Set up the bibliography in {main}: added {}.",
+                added
+                    .iter()
+                    .map(|l| l.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        if let Some(ed) = self.editors.get_mut(&main) {
+            if let Some(s) = lemmata_bib::manual::setup(&ed.doc.text(), &bib, biblatex, needs_url) {
+                ed.doc.replace_all(&s.text);
+                ed.mark_reported();
+                let delay = self.buffers.autosave_ms;
+                self.buffers.edit(&main, std::time::Instant::now(), delay);
+                self.notice(say(&main, &s.added), Tone::Ok);
+            }
+            return;
+        }
+        Workspace::job(
+            backend,
+            move |s| s.bib_setup(bib, needs_url),
+            move |ws, b, r| match r {
+                Ok(Some(done)) => {
+                    ws.notice(say(&done.main, &done.added), Tone::Ok);
+                    ws.bib_changed(b, &[]);
+                }
+                Ok(None) => {}
+                Err(e) => ws.notice(
+                    format!("The reference is in, but the bibliography couldn't be set up: {e}"),
+                    Tone::Error,
+                ),
+            },
+        );
+    }
+
     pub(super) fn bib_dialogs(
         &mut self,
         ctx: &egui::Context,
@@ -1583,6 +1994,7 @@ impl Workspace {
                     c.adding_doi = doi.clone();
                     c.online_error.clear();
                     let file = c.add_file.clone();
+                    let plan = c.plan();
                     self.after_bib_saved(backend, settings, move |ws, b| {
                         Workspace::job_async(
                             b,
@@ -1595,6 +2007,9 @@ impl Workspace {
                                         ws.cite = None;
                                         ws.bib_changed(b, std::slice::from_ref(&a.file));
                                         ws.insert_citation(&[a.key]);
+                                        if let Some((main, biblatex)) = plan {
+                                            ws.setup_bibliography(b, main, a.file, biblatex, false);
+                                        }
                                     }
                                     Err(e) => c.online_error = e,
                                 }
@@ -1610,6 +2025,7 @@ impl Workspace {
                     c.adding = true;
                     c.add_msg = None;
                     let (id, file) = (c.add_id.trim().to_owned(), c.add_file.clone());
+                    let plan = c.plan();
                     self.after_bib_saved(backend, settings, move |_, b| {
                         Workspace::job_async(
                             b,
@@ -1626,6 +2042,15 @@ impl Workspace {
                                         c.selected = 0;
                                         c.search_id = None;
                                         ws.bib_changed(b, std::slice::from_ref(&a.file));
+                                        if let Some((main, biblatex)) = plan {
+                                            ws.setup_bibliography(
+                                                b,
+                                                main,
+                                                a.file.clone(),
+                                                biblatex,
+                                                false,
+                                            );
+                                        }
                                         ws.load_cite(b);
                                     }
                                     Err(e) => c.add_msg = Some((false, e)),
@@ -1641,6 +2066,7 @@ impl Workspace {
                     c.adding = true;
                     c.add_msg = None;
                     let (text, file) = (c.query.trim().to_owned(), c.add_file.clone());
+                    let plan = c.plan();
                     self.after_bib_saved(backend, settings, move |_, b| {
                         Workspace::job(
                             b,
@@ -1661,6 +2087,17 @@ impl Workspace {
                                         let files: Vec<String> =
                                             added.into_iter().map(|a| a.file).collect();
                                         ws.bib_changed(b, &files);
+                                        if let (Some((main, biblatex)), Some(f)) =
+                                            (plan, files.first())
+                                        {
+                                            ws.setup_bibliography(
+                                                b,
+                                                main,
+                                                f.clone(),
+                                                biblatex,
+                                                false,
+                                            );
+                                        }
                                         ws.load_cite(b);
                                     }
                                     Err(e) => c.add_msg = Some((false, e)),
@@ -1669,6 +2106,88 @@ impl Workspace {
                         );
                     });
                 }
+                Some(Cite::AddManual) => {
+                    let Some(c) = &mut self.cite else {
+                        return settings_changed;
+                    };
+                    let plan = c.plan();
+                    let (biblatex, main, file) = (c.biblatex, c.main.clone(), c.add_file.clone());
+                    let Some(f) = &mut c.manual else {
+                        return settings_changed;
+                    };
+                    f.adding = true;
+                    f.msg = None;
+                    let key = f.key.trim().to_owned();
+                    let text = lemmata_bib::manual::entry(&f.m, &key, biblatex);
+                    // Classic BibTeX needs the url package for \url.
+                    let needs_url = !biblatex && text.contains("\\url{");
+                    self.after_bib_saved(backend, settings, move |_, b| {
+                        Workspace::job(
+                            b,
+                            move |s| s.bib_add_manual(text, key, file),
+                            move |ws, b, r| match r {
+                                Ok(a) => {
+                                    ws.cite = None;
+                                    ws.bib_changed(b, std::slice::from_ref(&a.file));
+                                    ws.insert_citation(std::slice::from_ref(&a.key));
+                                    if plan.is_some() || needs_url {
+                                        ws.setup_bibliography(b, main, a.file, biblatex, needs_url);
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(f) =
+                                        ws.cite.as_mut().and_then(|c| c.manual.as_mut())
+                                    {
+                                        f.adding = false;
+                                        f.msg = Some((false, e));
+                                    }
+                                }
+                            },
+                        );
+                    });
+                }
+                Some(Cite::FetchCff(repo, git_ref)) => Workspace::job_async(
+                    backend,
+                    move |s| async move { s.bib_cff(repo, git_ref).await },
+                    |ws, _, r| {
+                        let Some(f) = ws.cite.as_mut().and_then(|c| c.manual.as_mut()) else {
+                            return;
+                        };
+                        f.fetching = false;
+                        f.msg = Some(match r {
+                            Ok(Some(c)) => {
+                                f.take(&c.title, &c.authors, &c.version, &c.year);
+                                (true, "Filled in from the repository's CITATION.cff.".into())
+                            }
+                            Ok(None) => (
+                                false,
+                                "This repository has no CITATION.cff; the fields come from the link."
+                                    .into(),
+                            ),
+                            Err(e) => (false, e),
+                        });
+                    },
+                ),
+                Some(Cite::FetchPage(url)) => Workspace::job_async(
+                    backend,
+                    move |s| async move { s.bib_page(url).await },
+                    |ws, _, r| {
+                        let Some(f) = ws.cite.as_mut().and_then(|c| c.manual.as_mut()) else {
+                            return;
+                        };
+                        f.fetching = false;
+                        f.msg = Some(match r {
+                            Ok((title, _)) if title.is_empty() => {
+                                (false, "The page has no title to use.".into())
+                            }
+                            Ok((title, author)) => {
+                                f.take(&title, &author, "", "");
+                                (true, "Filled in from the page.".into())
+                            }
+                            Err(e) => (false, e),
+                        });
+                    },
+                ),
                 Some(Cite::Zotero) => {
                     self.cite = None;
                     self.cite_from_zotero(backend);
