@@ -58,11 +58,15 @@ jobs:
   ci:
     needs: verify
     uses: ./.github/workflows/ci.yml
+    with:
+      skip_cli_package: true
 
   # MiKTeX builds and the app's tests on Windows.
   windows:
     needs: verify
     uses: ./.github/workflows/windows.yml
+    with:
+      skip_unit_tests: true
 
   build:
     needs: verify
@@ -101,6 +105,14 @@ jobs:
         with:
           tool: ${{ runner.os == 'Linux' && 'cargo-packager@0.11.8,cargo-generate-rpm@0.21.1' || 'cargo-packager@0.11.8' }}
           fallback: cargo-binstall
+
+      - name: Cache cargo-packager tool downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/.cargo-packager
+            ~/AppData/Local/cargo-packager
+          key: cargo-packager-tools-${{ matrix.target }}-0.11.8
 
       - name: Build and package
         shell: bash

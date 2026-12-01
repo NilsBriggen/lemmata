@@ -7,6 +7,10 @@ name: Windows
 # (Actions → Windows → Run workflow), and before every release (release.yml).
 on:
   workflow_call:
+    inputs:
+      skip_unit_tests:
+        type: boolean
+        default: false
   workflow_dispatch:
   push:
     branches: [main]
@@ -55,6 +59,7 @@ jobs:
           $mirrors = "https://ctan.math.illinois.edu", "https://mirrors.mit.edu/CTAN", "https://ftp.fau.de/ctan"
           # The setup from the same mirrors, the first that answers.
           $zip = "$env:RUNNER_TEMP\miktexsetup.zip"
+          $working_mirror = $mirrors[0]
           foreach ($m in $mirrors) {
             try {
               $setup = "$m/systems/win32/miktex/setup/windows-x64/"
@@ -62,6 +67,7 @@ jobs:
               if (-not $name) { throw "No miktexsetup zip in the index" }
               $name = $name -replace '^.*/', ''
               Invoke-WebRequest "$setup$name" -OutFile $zip -MaximumRetryCount 2
+              $working_mirror = $m
               break
             } catch { Write-Warning "$m`: $_" }
           }
@@ -69,7 +75,7 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP\miktexsetup.zip" "$env:RUNNER_TEMP\miktexsetup"
           $exe = "$env:RUNNER_TEMP\miktexsetup\miktexsetup_standalone.exe"
           $local = "$env:RUNNER_TEMP\miktex-repository"
-          $repo = "$($mirrors[0])/systems/win32/miktex/tm/packages/"
+          $repo = "$working_mirror/systems/win32/miktex/tm/packages/"
           if (-not (Test-Path "$local\miktex-zzdb1-*.tar.lzma")) {
             # Mirrors time out now and then: the next one is tried.
             foreach ($m in $mirrors) {
@@ -82,12 +88,22 @@ jobs:
           $bin = "C:\Program Files\MiKTeX\miktex\bin\x64"
           if (-not (Test-Path "$bin\pdflatex.exe")) { throw "MiKTeX was not installed where expected" }
           $bin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          # Packages a build asks for come from the same mirror, again without asking api2.miktex.org, and
+          # Packages a build asks for come from a working mirror (without asking api2.miktex.org), and
           # install without a prompt: for the whole machine and for this user, whose settings come first.
-          foreach ($scope in @("--admin"), @()) {
-            & "$bin\mpm.exe" @scope "--set-repository=$repo"
-            & "$bin\initexmf.exe" @scope --set-config-value "[MPM]AutoInstall=1"
+          # Refresh the package DB and pre-install booktabs with mirror fallback so tests never flake on a bad mirror.
+          $installed_ok = $false
+          foreach ($m in @($working_mirror) + ($mirrors | Where-Object { $_ -ne $working_mirror })) {
+            $repo = "$m/systems/win32/miktex/tm/packages/"
+            foreach ($scope in @("--admin"), @()) {
+              & "$bin\mpm.exe" @scope "--set-repository=$repo"
+              & "$bin\initexmf.exe" @scope --set-config-value "[MPM]AutoInstall=1"
+            }
+            & "$bin\mpm.exe" --admin --update-db
+            & "$bin\mpm.exe" --admin --install=booktabs
+            if ($LASTEXITCODE -eq 0) { $installed_ok = $true; break }
+            Write-Warning "MiKTeX mirror $repo failed to install booktabs; trying next mirror..."
           }
+          if (-not $installed_ok) { throw "No CTAN mirror could install booktabs via mpm" }
       # The first build on a fresh MiKTeX installs packages for over a minute; do it before the tests' timeouts start.
       - name: Warm up MiKTeX
         shell: pwsh
@@ -106,7 +122,7 @@ jobs:
       # Pure unit & UI tests run in parallel first (no MiKTeX builds); skipped when called from
       # release.yml since ci.yml's Windows job already runs every unit/UI test on the same commit.
       - name: Run unit and UI tests
-        if: ${{ github.event_name != 'workflow_call' }}
+        if: ${{ !inputs.skip_unit_tests }}
         timeout-minutes: 15
         run: |
           cargo test --locked -p lemmata-app -- --skip app::tests:: --skip app::scenarios:: --test-threads=4
