@@ -298,8 +298,11 @@ impl CitePicker {
         p: &Palette,
         linked: Option<&ZoteroLink>,
     ) -> (bool, Option<Cite>) {
+        if self.manual.is_some() {
+            return self.manual_dialog(ctx, p);
+        }
         let mut out = None;
-        let manual = self.manual.is_some();
+        let manual = false;
         let r = widgets::modal_placed(
             ctx,
             p,
@@ -325,10 +328,6 @@ impl CitePicker {
         out: &mut Option<Cite>,
     ) {
         ui.spacing_mut().item_spacing.y = 10.0;
-        if self.manual.is_some() {
-            self.manual_form(ui, p, out);
-            return;
-        }
         let zotero_avail = self.zotero.filter(|z| *z != Status::Unavailable);
         if zotero_avail.is_some() || linked.is_some() {
             self.zotero_bar(ui, p, zotero_avail, linked, out);
@@ -1096,37 +1095,325 @@ impl CitePicker {
             });
     }
 
-    fn manual_form(&mut self, ui: &mut Ui, p: &Palette, out: &mut Option<Cite>) {
-        use lemmata_bib::manual::{Field, Source};
+    /// "Add a source": the same two-pane dialog as New project. Source types on the left, the
+    /// link, fields and preview on the right, and the key, the target file, the bibliography setup
+    /// and the buttons in a bar that never scrolls away. Escape goes back to the search.
+    fn manual_dialog(&mut self, ctx: &egui::Context, p: &Palette) -> (bool, Option<Cite>) {
+        use lemmata_bib::manual::Source;
+        let mut out = None;
+        let mut closed = false;
+        let mut back = false;
+        let screen = ctx.content_rect();
+        let w = 900.0f32.min(screen.width() - 40.0).max(360.0);
+        let h = 640.0f32.min(screen.height() - 40.0).max(380.0);
+        let compact = w < 700.0;
+        let previous_focus = widgets::modal_focus_enter(ctx, "cite-manual-modal");
+        let any_popup_open = egui::Popup::is_any_open(ctx);
+        egui::Area::new(egui::Id::unique("cite-manual-backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0,
+                    egui::Color32::from_rgba_unmultiplied(12, 17, 22, 92),
+                );
+            });
+        let area = egui::Area::new(egui::Id::unique("cite-manual-modal"))
+            .kind(egui::UiKind::Modal)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(screen.center());
+        let layer = area.layer();
+        ctx.memory_mut(|m| m.set_modal_layer(layer));
+        let setup = !self.setup.is_empty();
+        let resp = area.show(ctx, |ui| {
+            let (outer, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let rad = CornerRadius::same(theme::R_XL);
+            ui.painter().add(p.shadow_lg.as_shape(outer, rad));
+            ui.painter().rect(
+                outer,
+                rad,
+                p.surface,
+                Stroke::new(1.0, p.border),
+                StrokeKind::Inside,
+            );
+            let inner = outer.shrink(1.0);
+            let foot_h = if setup { 158.0 } else { 120.0 };
+            let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - foot_h), inner.max);
+            let top = Rect::from_min_max(inner.min, pos2(inner.right(), foot.top()));
+            ui.painter().rect_filled(
+                foot,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: theme::R_XL - 1,
+                    se: theme::R_XL - 1,
+                },
+                p.surface_2,
+            );
+            ui.painter()
+                .hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
+            let (nav_rect, main_rect) = if compact {
+                let nr = Rect::from_min_size(top.min, vec2(top.width(), 88.0));
+                (
+                    nr,
+                    Rect::from_min_max(pos2(top.left(), nr.bottom()), top.max),
+                )
+            } else {
+                let nr = Rect::from_min_size(top.min, vec2(232.0, top.height()));
+                (nr, Rect::from_min_max(pos2(nr.right(), top.top()), top.max))
+            };
+            ui.painter().rect_filled(
+                nav_rect,
+                CornerRadius {
+                    nw: theme::R_XL - 1,
+                    ne: if compact { theme::R_XL - 1 } else { 0 },
+                    sw: 0,
+                    se: 0,
+                },
+                p.surface_2,
+            );
+            if compact {
+                ui.painter().hline(
+                    nav_rect.x_range(),
+                    nav_rect.bottom() - 0.5,
+                    Stroke::new(1.0, p.border),
+                );
+            } else {
+                ui.painter().vline(
+                    nav_rect.right() - 0.5,
+                    nav_rect.y_range(),
+                    Stroke::new(1.0, p.border),
+                );
+            }
+
+            // The source types, as New project lists its categories.
+            let Some(f) = &mut self.manual else { return };
+            let mut nav =
+                ui.new_child(egui::UiBuilder::new().max_rect(nav_rect.shrink2(vec2(12.0, 14.0))));
+            let title = |ui: &mut Ui, size: f32| {
+                ui.label(
+                    RichText::new("Add a source")
+                        .font(FontId::new(size, theme::font::display()))
+                        .color(p.ink),
+                );
+            };
+            if compact {
+                nav.spacing_mut().item_spacing.y = 6.0;
+                title(&mut nav, 18.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("cite-sources-h")
+                    .show(&mut nav, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for s in Source::ALL {
+                                if Button::new(s.label())
+                                    .kind(Kind::Ghost)
+                                    .size(Size::Sm)
+                                    .on(f.m.source == s)
+                                    .show(ui, p)
+                                    .clicked()
+                                {
+                                    f.m.source = s;
+                                }
+                            }
+                        });
+                    });
+            } else {
+                nav.spacing_mut().item_spacing.y = 2.0;
+                nav.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    title(ui, 20.0);
+                });
+                nav.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Without a DOI or arXiv ID")
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                });
+                nav.add_space(10.0);
+                for s in Source::ALL {
+                    if widgets::side_row(
+                        &mut nav,
+                        p,
+                        Some(source_icon(s)),
+                        None,
+                        s.label(),
+                        f.m.source == s,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        f.m.source = s;
+                    }
+                }
+            }
+
+            // The link leads, like the search box in New project: it fills in the rest.
+            let topbar = Rect::from_min_size(main_rect.min, vec2(main_rect.width(), 56.0));
+            let mut tb = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(topbar.shrink2(vec2(16.0, 12.0)))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            tb.spacing_mut().item_spacing.x = 8.0;
+            if Button::icon(icons::X, "Close")
+                .kind(Kind::Ghost)
+                .size(Size::Md)
+                .show_icon(&mut tb, p)
+                .clicked()
+            {
+                closed = true;
+            }
+            tb.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let lw = ui.available_width();
+                ui.allocate_ui(vec2(lw, 32.0), |ui| {
+                    let r = widgets::text_input(
+                        ui,
+                        p,
+                        &mut f.m.url,
+                        "Paste a link: it fills in what it can",
+                        true,
+                    );
+                    ui.ctx()
+                        .accesskit_node_builder(r.id, |n| n.set_label("Link to the source"));
+                });
+            });
+            f.follow_url();
+
+            let content =
+                Rect::from_min_max(pos2(main_rect.left(), topbar.bottom()), main_rect.max);
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
+            egui::ScrollArea::vertical()
+                .id_salt("cite-manual-fields")
+                .auto_shrink([false, false])
+                .show(&mut cui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 0,
+                            bottom: 16,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.manual_fields(ui, p, &mut out);
+                        });
+                });
+
+            // The bar: key and file, the setup, the buttons (Folder name / Location / Create).
+            let files = if self.files.is_empty() {
+                vec!["refs.bib".to_owned()]
+            } else {
+                self.files.clone()
+            };
+            let biblatex = self.biblatex;
+            let mut fui =
+                ui.new_child(egui::UiBuilder::new().max_rect(foot.shrink2(vec2(18.0, 12.0))));
+            fui.spacing_mut().item_spacing.y = 8.0;
+            let Some(f) = &mut self.manual else { return };
+            let key_before = f.key.clone();
+            let add_file = &mut self.add_file;
+            fui.columns(2, |cols| {
+                cols[0].spacing_mut().item_spacing.y = 4.0;
+                widgets::field(&mut cols[0], p, "Citation key", |ui| {
+                    widgets::text_input(ui, p, &mut f.key, "key", true)
+                });
+                cols[1].spacing_mut().item_spacing.y = 4.0;
+                let opts: Vec<(&str, &str)> =
+                    files.iter().map(|x| (x.as_str(), x.as_str())).collect();
+                widgets::field(&mut cols[1], p, "Add to", |ui| {
+                    widgets::select(ui, p, "Bibliography file", add_file, &opts)
+                });
+            });
+            if f.key != key_before {
+                f.key_edited = true;
+            }
+            let ready =
+                lemmata_bib::manage::valid_key(f.key.trim()) && !f.m.title.trim().is_empty();
+            let adding = f.adding;
+            let kind = lemmata_bib::manual::entry(&f.m, "k", biblatex)
+                .split('{')
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            if setup {
+                let mut on = !self.skip_setup;
+                widgets::checkbox(
+                    &mut fui,
+                    p,
+                    &mut on,
+                    &format!("Also set up the bibliography in {}", self.main),
+                );
+                self.skip_setup = !on;
+                let mut what: Vec<String> = self
+                    .setup
+                    .iter()
+                    .map(|l| l.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+                    .collect();
+                if self.files.is_empty() {
+                    what.insert(0, format!("creates {}", self.add_file));
+                }
+                fui.label(
+                    RichText::new(what.join("  ·  "))
+                        .font(FontId::monospace(11.5))
+                        .color(if on { p.ink_2 } else { p.muted }),
+                );
+            }
+            fui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if Button::new(if adding { "Adding…" } else { "Add and cite" })
+                    .kind(Kind::Primary)
+                    .enabled(ready && !adding)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    out = Some(Cite::AddManual);
+                }
+                if Button::new("Back").enabled(!adding).show(ui, p).clicked() {
+                    back = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let status = if ready {
+                        format!(
+                            "Entry: {kind} · {}",
+                            if biblatex { "biblatex" } else { "BibTeX" }
+                        )
+                    } else {
+                        "A title and a key without spaces are needed.".to_owned()
+                    };
+                    ui.label(RichText::new(status).size(12.5).color(p.muted));
+                });
+            });
+        });
+        resp.response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Dialog, true, "Add a source"));
+        if ctx.memory(|m| m.top_modal_layer() == Some(layer))
+            && !any_popup_open
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            back = true;
+        }
+        if back {
+            self.manual = None;
+        }
+        if closed || back {
+            widgets::modal_focus_restore(ctx, "cite-manual-modal", previous_focus);
+        }
+        (closed, out)
+    }
+
+    /// The form's body: going online, the fields this source type asks for, and the entry.
+    fn manual_fields(&mut self, ui: &mut Ui, p: &Palette, out: &mut Option<Cite>) {
+        use lemmata_bib::manual::Field;
         let biblatex = self.biblatex;
-        let files = if self.files.is_empty() {
-            vec!["refs.bib".to_owned()]
-        } else {
-            self.files.clone()
-        };
         let Some(f) = &mut self.manual else { return };
         ui.spacing_mut().item_spacing.y = 8.0;
         let w = ui.available_width();
-        let half = (w - 12.0) / 2.0;
-        let mut source = f.m.source.label().to_owned();
-        let opts: Vec<(&str, &str)> = Source::ALL.iter().map(|s| (s.label(), s.label())).collect();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.allocate_ui(vec2(half, 56.0), |ui| {
-                widgets::field(ui, p, "Source type", |ui| {
-                    widgets::select(ui, p, "Source type", &mut source, &opts)
-                })
-            });
-            ui.allocate_ui(vec2(half, 56.0), |ui| {
-                widgets::field(ui, p, "Link to the source", |ui| {
-                    widgets::text_input(ui, p, &mut f.m.url, "https://github.com/owner/repo", true)
-                })
-            });
-        });
-        if let Some(s) = Source::ALL.iter().find(|s| s.label() == source) {
-            f.m.source = *s;
-        }
-        f.follow_url();
         // Going online is a click, and the button says where to.
         let online = if let Some((repo, git_ref)) = f.filled.github.clone() {
             Some((
@@ -1182,12 +1469,14 @@ impl CitePicker {
             )
         });
         ui.label(
-            RichText::new("Separate authors with ;. One word, or a name in {braces}, stays whole (an organisation).")
-                .size(11.0)
-                .color(p.muted),
+            RichText::new(
+                "Separate authors with ;. One word, or a name in {braces}, stays whole (an organisation).",
+            )
+            .size(11.0)
+            .color(p.muted),
         );
         widgets::field(ui, p, "Title", |ui| {
-            widgets::text_input(ui, p, &mut f.m.title, "Title", false)
+            widgets::text_input(ui, p, &mut f.m.title, "Required", false)
         });
         let s = f.m.source;
         let mut row: Vec<(&str, &mut String, &str)> = Vec::new();
@@ -1228,29 +1517,7 @@ impl CitePicker {
         if !f.key_edited {
             f.key = lemmata_bib::manual::suggest_key(&f.m);
         }
-        let key_before = f.key.clone();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.allocate_ui(vec2(half, 56.0), |ui| {
-                widgets::field(ui, p, "Citation key", |ui| {
-                    widgets::text_input(ui, p, &mut f.key, "key", true)
-                })
-            });
-            let opts: Vec<(&str, &str)> = files.iter().map(|x| (x.as_str(), x.as_str())).collect();
-            ui.allocate_ui(vec2(half, 56.0), |ui| {
-                widgets::field(ui, p, "Add to", |ui| {
-                    widgets::select(ui, p, "Bibliography file", &mut self.add_file, &opts)
-                })
-            });
-        });
-        let Some(f) = &mut self.manual else { return };
-        if f.key != key_before {
-            f.key_edited = true;
-        }
         let text = lemmata_bib::manual::entry(&f.m, f.key.trim(), biblatex);
-        let ready = lemmata_bib::manage::valid_key(f.key.trim()) && !f.m.title.trim().is_empty();
-        let adding = f.adding;
-        self.setup_banner(ui, p);
         ui.label(
             RichText::new(if biblatex {
                 "Entry (biblatex)"
@@ -1276,29 +1543,19 @@ impl CitePicker {
                     .wrap(),
                 );
             });
-        // shortcut: the buttons end the scrolling body instead of sitting in a fixed footer: a
-        // modal footer under a scrolling body grows into the free space (widgets::modal_placed).
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if Button::new(if adding { "Adding…" } else { "Add and cite" })
-                .kind(Kind::Primary)
-                .enabled(ready && !adding)
-                .show(ui, p)
-                .clicked()
-            {
-                *out = Some(Cite::AddManual);
-            }
-            if Button::new("Back").show(ui, p).clicked() {
-                self.manual = None;
-            }
-            if !ready {
-                ui.label(
-                    RichText::new("A title and a key without spaces are needed.")
-                        .size(12.0)
-                        .color(p.muted),
-                );
-            }
-        });
+    }
+}
+
+fn source_icon(s: lemmata_bib::manual::Source) -> crate::icons::Icon {
+    use lemmata_bib::manual::Source::*;
+    match s {
+        Website => icons::EXTERNAL_LINK,
+        Software => icons::CODE,
+        Report => icons::FILE_TEXT,
+        Book => icons::BOOK_OPEN,
+        Article => icons::SCROLL_TEXT,
+        Thesis => icons::GRADUATION_CAP,
+        Dataset => icons::TABLE,
     }
 }
 

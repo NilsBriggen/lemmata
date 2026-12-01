@@ -3249,7 +3249,8 @@ pub(crate) mod tests {
             h.query_by_label(banner).is_some()
         });
         h.get_by_label("Manual entry…").click();
-        h.run_steps(2);
+        // A new dialog measures itself on its first frame, unseen.
+        h.run_steps(4);
         h.get_by_label("Link to the source").click();
         h.get_by_label("Link to the source")
             .type_text("https://github.com/anthropics/formal-math/tree/main/lattices");

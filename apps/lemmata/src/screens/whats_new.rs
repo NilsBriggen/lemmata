@@ -15,6 +15,23 @@ pub struct Release {
 /// Newest first.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "4.4.0",
+        highlights: &[
+            (
+                "Cite sources without a DOI",
+                "Insert citation > Manual entry adds a website, repository, report, book, article, thesis or dataset. Paste a link and it fills in what it says; CITATION.cff or the page title is read only when you click. The entry fits your bibliography tool and is cited at the cursor.",
+            ),
+            (
+                "Your first citation sets up the bibliography",
+                "In a project without one, adding the first reference also creates refs.bib and adds biblatex, \\addbibresource and \\printbibliography (or \\bibliography for BibTeX) to the main file. The dialog lists what it adds first.",
+            ),
+            (
+                "A calmer maths preview",
+                "In long align or gather blocks the preview shows only the row you're on, at that line. Esc hides it for the formula, Preferences can turn it off, and rows around \\intertext no longer run together.",
+            ),
+        ],
+    },
+    Release {
         version: "4.3.0",
         highlights: &[
             (
