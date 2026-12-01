@@ -2,7 +2,7 @@
 
 All notable changes to Lemmata.
 
-## 4.4.0 (unreleased)
+## 4.4.0 (2026-12-01)
 
 Cite sources that have no DOI, get a working bibliography with your first citation, and a maths preview that stays out of the way.
 
