@@ -124,7 +124,9 @@ done
 for appimage in "$out"/*.AppImage; do
   [[ -e $appimage ]] || continue
   tmp=$(mktemp -d)
-  if (cd "$tmp" && chmod +x "$appimage" && "$appimage" --appimage-extract >/dev/null 2>&1); then
+  # Absolute: the extraction runs inside $tmp, where a relative target/packager/… path doesn't exist.
+  abs=$(realpath "$appimage")
+  if (cd "$tmp" && chmod +x "$abs" && "$abs" --appimage-extract >/dev/null 2>&1); then
     carries "$appimage" "$(find "$tmp/squashfs-root" -type d | sed 's|$|/|')"
   else
     echo "::warning::could not extract $appimage for inspection"
