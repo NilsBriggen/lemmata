@@ -32,7 +32,7 @@ fi
 [[ $(git branch --show-current) == beta ]] || { echo "releases are made on beta: git switch beta" >&2; exit 1; }
 
 if [[ $step == prepare ]]; then
-  [[ -z $(git status --porcelain) ]] || { echo "commit or stash your changes first" >&2; exit 1; }
+  [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo "commit or stash your changes first" >&2; exit 1; }
   command -v git-cliff >/dev/null || { echo "install git-cliff (pacman -S git-cliff or cargo install git-cliff)" >&2; exit 1; }
   python3 -I -c 'import pathlib, re, sys
 p = pathlib.Path("Cargo.toml")
@@ -58,7 +58,7 @@ grep -q "^version = \"$version\"" Cargo.toml || { echo "Cargo.toml isn't at $ver
 # The same section the release workflow publishes as the release notes.
 notes=$(awk -v v="## $version " 'index($0, v) == 1 {on = 1; next} on && /^## / {exit} on' CHANGELOG.md)
 grep -q '[^[:space:]]' <<<"$notes" || { echo "CHANGELOG.md has no section for $version, or it is blank" >&2; exit 1; }
-others=$(git status --porcelain | grep -vE '^ ?M (Cargo\.toml|Cargo\.lock|CHANGELOG\.md)$' || true)
+others=$(git status --porcelain --untracked-files=no | grep -vE '^ ?M (Cargo\.toml|Cargo\.lock|CHANGELOG\.md)$' || true)
 [[ -z $others ]] || { echo "only the version bump and the changelog may be uncommitted:"$'\n'"$others" >&2; exit 1; }
 git add Cargo.toml Cargo.lock CHANGELOG.md
 git commit -m "chore(release): v$version"
