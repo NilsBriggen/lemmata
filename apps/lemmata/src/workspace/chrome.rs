@@ -3337,8 +3337,8 @@ pub fn menus(
             let chapters_hint = if live_inc { "! ▸" } else { "▸" };
             let mut items = vec![
                 MenuItem::Heading("Compile"),
-                MenuItem::check("As I type", settings.auto_compile),
-                MenuItem::check("With Ctrl+S", !settings.auto_compile),
+                MenuItem::check("Every save", settings.auto_compile),
+                MenuItem::check("Only on Ctrl+S", !settings.auto_compile),
                 MenuItem::Separator,
                 MenuItem::Heading("Compiler"),
             ];
@@ -3382,8 +3382,8 @@ pub fn menus(
                 MenuResult::Clicked(i) => {
                     if let MenuItem::Item { label, .. } = items[i] {
                         match label {
-                            "As I type" | "With Ctrl+S" => {
-                                settings.auto_compile = label == "As I type";
+                            "Every save" | "Only on Ctrl+S" => {
+                                settings.auto_compile = label == "Every save";
                                 *action = Some(Action::Settings);
                             }
                             "Normal" | "Fast (draft)" => ws.set_config(backend, settings, |c| {

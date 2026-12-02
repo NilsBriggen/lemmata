@@ -274,8 +274,10 @@ impl Problems {
                                 ui.add_space(6.0);
                             });
                         }
+                        // One excerpt per source line, even when several problems point at it.
+                        let mut excerpted = std::collections::HashSet::new();
                         for (i, d) in primary_errors.iter().enumerate() {
-                            self.card(ui, p, d, i, b, &mut out);
+                            self.card(ui, p, d, i, b, &mut out, &mut excerpted);
                         }
                         if !secondary_errors.is_empty() {
                             let n = secondary_errors.len();
@@ -286,16 +288,16 @@ impl Problems {
                             widgets::checkbox(ui, p, &mut self.show_secondary, &text);
                             if self.show_secondary {
                                 for (i, d) in secondary_errors.iter().enumerate() {
-                                    self.card(ui, p, d, primary_errors.len() + i, b, &mut out);
+                                    self.card(ui, p, d, primary_errors.len() + i, b, &mut out, &mut excerpted);
                                 }
                             }
                         }
                         for (i, d) in warnings.iter().enumerate() {
-                            self.card(ui, p, d, error_count + i, b, &mut out);
+                            self.card(ui, p, d, error_count + i, b, &mut out, &mut excerpted);
                         }
                         if self.show_info {
                             for (i, d) in infos.iter().enumerate() {
-                                self.card(ui, p, d, error_count + warnings.len() + i, b, &mut out);
+                                self.card(ui, p, d, error_count + warnings.len() + i, b, &mut out, &mut excerpted);
                             }
                         }
                         if !infos.is_empty() {
@@ -532,6 +534,7 @@ impl Problems {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn card(
         &mut self,
         ui: &mut Ui,
@@ -540,6 +543,7 @@ impl Problems {
         i: usize,
         b: &Build,
         out: &mut Vec<Action>,
+        excerpted: &mut std::collections::HashSet<(String, u32)>,
     ) {
         let (edge, icon) = match d.severity {
             Severity::Error if d.secondary => (p.muted, icons::CIRCLE_X),
@@ -629,6 +633,7 @@ impl Problems {
                 if d.severity == Severity::Error
                     && i < 12
                     && let (Some(f), Some(line)) = (file_of(d), d.line)
+                    && excerpted.insert((f.to_owned(), line))
                 {
                     let line = line as usize;
                     let from = line.saturating_sub(2).max(1);
@@ -873,7 +878,7 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
         let row = Rect::from_min_size(pos2(rect.left() + 1.0, y), vec2(w - 2.0, h));
         let hit = n == line;
         if hit {
-            clip.rect_filled(row, 0, p.error.gamma_multiply(0.12));
+            clip.rect_filled(row, 0, Palette::mix(p.error, 18.0));
             // stripe keeps the line visible where error_soft is faint (dark theme)
             clip.rect_filled(Rect::from_min_size(row.min, vec2(3.0, h)), 0, p.error);
         }

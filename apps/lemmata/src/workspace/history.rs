@@ -2117,8 +2117,9 @@ impl Workspace {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                // Row 1: where you are. Row 2: what you can do.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if Button::new("Back")
                         .with_icon(icons::ARROW_LEFT)
                         .icon_size(14.0)
@@ -2129,15 +2130,22 @@ impl Workspace {
                     {
                         back = true;
                     }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Changes since {} · {}",
-                            base.label,
-                            crate::when::medium_secs(base.time)
-                        ))
-                        .font(FontId::monospace(12.0))
-                        .color(p.muted),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Changes since {} · {}",
+                                base.label,
+                                crate::when::medium_secs(base.time)
+                            ))
+                            .font(FontId::new(13.0, theme::font::sans_600()))
+                            .color(p.ink),
+                        )
+                        .truncate(),
                     );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if Button::new("Accept all")
                         .kind(Kind::Ghost)
                         .size(Size::Sm)
@@ -2153,6 +2161,7 @@ impl Workspace {
                     }
                     if Button::new("Reject all")
                         .kind(Kind::Ghost)
+                        .ink(p.error)
                         .size(Size::Sm)
                         .enabled(!shown.is_empty() && busy.is_none())
                         .show(ui, p)
@@ -2182,7 +2191,7 @@ impl Workspace {
             Stroke::new(1.0, p.border),
         );
         egui::Frame::NONE.inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-            ui.label(egui::RichText::new("Accept keeps the current text. Reject puts the snapshot's text back for that change only; undo it with Ctrl+Z in the file.").size(11.0).color(p.muted));
+            ui.label(egui::RichText::new("Accept keeps the new text. Reject brings back the old text. Ctrl+Z in the file undoes either.").size(12.0).color(p.muted));
         });
         egui::ScrollArea::vertical()
             .id_salt("history-review")
@@ -2271,6 +2280,7 @@ impl Workspace {
                                         |ui| {
                                             if Button::new("Reject")
                                                 .kind(Kind::Ghost)
+                                                .ink(p.error)
                                                 .size(Size::Sm)
                                                 .enabled(busy.is_none())
                                                 .show(ui, p)
@@ -2279,7 +2289,7 @@ impl Workspace {
                                                 reject.push((f.path.clone(), vec![h.clone()]));
                                             }
                                             if Button::new("Accept")
-                                                .kind(Kind::Ghost)
+                                                .kind(Kind::Default)
                                                 .size(Size::Sm)
                                                 .show(ui, p)
                                                 .clicked()
@@ -2289,7 +2299,10 @@ impl Workspace {
                                         },
                                     );
                                 });
-                                for (text, color) in [(&h.old_text, p.error), (&h.new_text, p.ok)] {
+                                let (pre, suf) = changed_span(&h.old_text, &h.new_text);
+                                for (text, color, mark) in
+                                    [(&h.old_text, p.error, "−"), (&h.new_text, p.ok, "+")]
+                                {
                                     if text.is_empty() {
                                         continue;
                                     }
@@ -2310,14 +2323,52 @@ impl Workspace {
                                         .inner_margin(Margin::symmetric(8, 3))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(shown_text)
-                                                        .font(FontId::monospace(12.0))
-                                                        .color(p.ink),
-                                                )
-                                                .wrap(),
+                                            // −/+ so the diff doesn't rely on colour; the changed words get a stronger tint.
+                                            let font = FontId::monospace(12.0);
+                                            let fmt = |bg| egui::TextFormat {
+                                                font_id: font.clone(),
+                                                color: p.ink,
+                                                background: bg,
+                                                ..Default::default()
+                                            };
+                                            let mut job = egui::text::LayoutJob::default();
+                                            job.append(
+                                                &format!("{mark} "),
+                                                0.0,
+                                                egui::TextFormat {
+                                                    color,
+                                                    ..fmt(egui::Color32::TRANSPARENT)
+                                                },
                                             );
+                                            let end = text.len().saturating_sub(suf);
+                                            if shown_text.len() == text.trim_end_matches('\n').len()
+                                                && pre <= end
+                                                && end <= shown_text.len()
+                                            {
+                                                job.append(
+                                                    &shown_text[..pre],
+                                                    0.0,
+                                                    fmt(egui::Color32::TRANSPARENT),
+                                                );
+                                                job.append(
+                                                    &shown_text[pre..end],
+                                                    0.0,
+                                                    fmt(Palette::mix(color, 30.0)),
+                                                );
+                                                job.append(
+                                                    &shown_text[end..],
+                                                    0.0,
+                                                    fmt(egui::Color32::TRANSPARENT),
+                                                );
+                                            } else {
+                                                job.append(
+                                                    &shown_text,
+                                                    0.0,
+                                                    fmt(egui::Color32::TRANSPARENT),
+                                                );
+                                            }
+                                            job.wrap.max_width = ui.available_width();
+                                            ui.label(job);
                                         });
                                     ui.add_space(2.0);
                                 }
@@ -2931,5 +2982,43 @@ mod tests {
         h.get_by_label("Retry (safe math)").click();
         h.run_steps(2);
         assert!(h.state().0.history.diff_error.is_none());
+    }
+}
+
+/// Byte lengths of the common prefix and suffix of `old` and `new` (on char boundaries, never
+/// overlapping), so only the words in between are marked as changed.
+fn changed_span(old: &str, new: &str) -> (usize, usize) {
+    let pre: usize = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let max_suf = old.len().min(new.len()) - pre;
+    let suf: usize = old
+        .chars()
+        .rev()
+        .zip(new.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .scan(0, |n, l| {
+            *n += l;
+            (*n <= max_suf).then_some(l)
+        })
+        .sum();
+    (pre, suf)
+}
+
+#[cfg(test)]
+mod changed_span_tests {
+    #[test]
+    fn marks_only_the_middle() {
+        assert_eq!(
+            super::changed_span("\\maketitle", "\\maketitle Thanks."),
+            (10, 0)
+        );
+        assert_eq!(super::changed_span("a cat sat", "a dog sat"), (2, 4));
+        assert_eq!(super::changed_span("aa", "aaa"), (2, 0));
+        assert_eq!(super::changed_span("été", "étè"), (3, 0));
     }
 }

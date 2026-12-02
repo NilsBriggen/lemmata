@@ -1724,7 +1724,7 @@ fn grid(
                         painter.text(
                             pos2(page.center().x, y + 14.0),
                             egui::Align2::CENTER_TOP,
-                            "Not built yet",
+                            "Open it to see a preview",
                             FontId::proportional(11.5),
                             p.muted,
                         );

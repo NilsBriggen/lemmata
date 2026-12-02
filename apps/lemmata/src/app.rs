@@ -3910,9 +3910,12 @@ pub(crate) mod tests {
             .click_accesskit();
         h.run_steps(2);
         assert_eq!(h.state().settings.folding, !folding);
-        let modes: Vec<_> = h.get_all_by_label("With Ctrl+S").collect();
-        assert_eq!(modes.len(), 2, "Save and Compile have separate controls");
-        modes.last().unwrap().click();
+        assert_eq!(
+            h.get_all_by_label("With Ctrl+S").count(),
+            1,
+            "Save has its own control"
+        );
+        h.get_by_label("Only on Ctrl+S").click();
         h.run_steps(2);
         assert!(!h.state().settings.auto_compile);
         snap_themes(&mut h, "preferences");

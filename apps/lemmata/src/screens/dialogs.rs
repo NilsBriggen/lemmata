@@ -663,6 +663,14 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
             if Button::new("Cancel").enabled(!busy).show(ui, p).clicked() {
                 action = Some(Action::Close);
             }
+            // Why Create is disabled, right beside it.
+            if needs_name && !busy {
+                ui.label(
+                    egui::RichText::new("Name the folder to create the project")
+                        .size(13.0)
+                        .color(p.ink),
+                );
+            }
             if let Some(name) = &chosen_name {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(
@@ -670,14 +678,6 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
                             .size(12.5)
                             .color(p.muted),
                     );
-                    // Why Create is disabled, where it can be seen without hovering.
-                    if needs_name && !busy {
-                        ui.label(
-                            egui::RichText::new("· Name the folder to create it")
-                                .size(12.5)
-                                .color(p.ink_2),
-                        );
-                    }
                 });
             }
         });

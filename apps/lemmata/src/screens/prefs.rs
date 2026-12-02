@@ -1169,14 +1169,14 @@ fn show_app_section(
                     ui,
                     p,
                     "Compile",
-                    Some("As I type builds after every save. With Ctrl+S builds only when you save or press Recompile."),
+                    Some("Every save builds, autosaves included. Only on Ctrl+S builds when you press Ctrl+S or Recompile."),
                     false,
                     |ui| {
                     let sel = usize::from(!s.auto_compile);
                     if let Some(i) = widgets::segmented(
                         ui,
                         p,
-                        &[(None, "As I type"), (None, "With Ctrl+S")],
+                        &[(None, "Every save"), (None, "Only on Ctrl+S")],
                         sel,
                         false,
                     ) {

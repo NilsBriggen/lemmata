@@ -1982,8 +1982,10 @@ impl Workspace {
                             } else {
                                 ab
                             }
+                        } else if self.git.origin_url.is_some() || !self.git.remote_branches.is_empty() {
+                            "not on the server yet: Push publishes it".to_owned()
                         } else {
-                            "no upstream".to_owned()
+                            "not connected to a server".to_owned()
                         };
                         let tip = repo
                             .upstream
@@ -1992,8 +1994,8 @@ impl Workspace {
                         ui.label(egui::RichText::new(sync).size(11.5).color(p.muted))
                             .on_hover_text(tip);
                         if repo.upstream.is_none()
-                            && Button::new("Add remote…")
-                                .kind(Kind::Ghost)
+                            && Button::new("Connect a server…")
+                                .kind(Kind::Default)
                                 .size(Size::Sm)
                                 .enabled(!busy)
                                 .show(ui, p)
@@ -2159,8 +2161,13 @@ impl Workspace {
                         } else {
                             "Pull".into()
                         };
+                        // Without a server, Pull and Push can't do anything: "Connect a server…" stands in.
+                        let has_remote = repo.upstream.is_some()
+                            || self.git.origin_url.is_some()
+                            || !self.git.remote_branches.is_empty();
                         // Pulling needs a branch on a server to pull from.
-                        if Button::new(&pull)
+                        if has_remote
+                            && Button::new(&pull)
                             .with_icon(icons::ARROW_DOWN)
                             .icon_size(13.0)
                             .size(Size::Sm)
@@ -2192,15 +2199,13 @@ impl Workspace {
                             }
                         }
                         // Without an upstream, Push still publishes the branch if a server is set.
-                        let has_remote = repo.upstream.is_some()
-                            || self.git.origin_url.is_some()
-                            || !self.git.remote_branches.is_empty();
                         let push = if repo.ahead > 0 {
                             format!("Push {}", repo.ahead)
                         } else {
                             "Push".into()
                         };
-                        if Button::new(&push)
+                        if has_remote
+                            && Button::new(&push)
                             .with_icon(icons::ARROW_UP)
                             .icon_size(13.0)
                             .size(Size::Sm)

@@ -369,7 +369,8 @@ pub fn segmented(
                 rect,
                 CornerRadius::same(theme::R),
                 p.segment_on,
-                Stroke::new(1.0, p.card_hairline),
+                // Accent edge: the choice reads at a glance in both themes, not by shade alone.
+                Stroke::new(1.5, p.accent),
                 StrokeKind::Inside,
             );
         }
