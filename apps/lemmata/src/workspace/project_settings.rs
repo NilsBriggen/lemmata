@@ -560,7 +560,7 @@ pub fn show_trust_section(
             hint(
                 ui,
                 p,
-                "Allow the document to run external programs during compilation (needed by packages like minted and svg).",
+                "Lets the document run external programs while it compiles. Keep it off unless a package needs it (minted, svg).",
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

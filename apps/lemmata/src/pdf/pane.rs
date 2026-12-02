@@ -503,31 +503,13 @@ impl Pane {
                 );
                 return;
             }
-            let total_issues = errors + warnings;
-            let (chip_icon, chip_text, chip_tone) = if errors > 0 {
-                (
-                    Some(icons::CIRCLE_X),
-                    format!(
-                        "{total_issues} issue{}",
-                        if total_issues == 1 { "" } else { "s" }
-                    ),
-                    widgets::ChipTone::Error,
-                )
+            let chip_text = super::problems::summary(errors, warnings);
+            let (chip_icon, chip_tone) = if errors > 0 {
+                (Some(icons::CIRCLE_X), widgets::ChipTone::Error)
             } else if warnings > 0 {
-                (
-                    Some(icons::TRIANGLE_ALERT),
-                    format!(
-                        "{total_issues} issue{}",
-                        if total_issues == 1 { "" } else { "s" }
-                    ),
-                    widgets::ChipTone::Warn,
-                )
+                (Some(icons::TRIANGLE_ALERT), widgets::ChipTone::Warn)
             } else {
-                (
-                    Some(icons::CHECK),
-                    "No issues".to_owned(),
-                    widgets::ChipTone::Ok,
-                )
+                (Some(icons::CHECK), widgets::ChipTone::Ok)
             };
             let chip =
                 widgets::chip_button(ui, p, chip_icon, &chip_text, "Build issues", chip_tone)

@@ -170,7 +170,7 @@ impl Problems {
                 &mut h,
                 p,
                 None,
-                &error_count.to_string(),
+                &count(error_count, "error"),
                 widgets::ChipTone::Error,
             );
         }
@@ -179,7 +179,7 @@ impl Problems {
                 &mut h,
                 p,
                 None,
-                &warnings.len().to_string(),
+                &count(warnings.len(), "warning"),
                 widgets::ChipTone::Warn,
             );
         }
@@ -891,9 +891,32 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
     }
 }
 
+/// "1 error", "4 warnings": the one wording for problem counts everywhere in the window.
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "1 error · 4 warnings", leaving out a kind there is none of.
+pub fn summary(errors: usize, warnings: usize) -> String {
+    match (errors, warnings) {
+        (0, 0) => "No problems".into(),
+        (e, 0) => count(e, "error"),
+        (0, w) => count(w, "warning"),
+        (e, w) => format!("{} · {}", count(e, "error"), count(w, "warning")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problem_counts_read_the_same_everywhere() {
+        assert_eq!(summary(0, 0), "No problems");
+        assert_eq!(summary(1, 0), "1 error");
+        assert_eq!(summary(0, 4), "4 warnings");
+        assert_eq!(summary(3, 1), "3 errors · 1 warning");
+    }
 
     #[test]
     fn format_location_preserves_filename_and_line_on_long_external_paths() {

@@ -190,6 +190,9 @@ pub struct Editor {
     /// Cross-frame cache of laid-out visible lines (`Arc<Galley>`), invalidated on edit or style change.
     line_layouts: HashMap<usize, LineLayout>,
     line_layouts_key: (u64, u32, u32, bool, u32, bool),
+    /// The font atlas's options and fill ratio when `line_layouts` were made: either changing
+    /// (fill only grows until a wipe) means epaint started a new atlas.
+    atlas: Option<(egui::epaint::text::TextOptions, f32)>,
     /// Memoized `cmd::matching_bracket` for `(doc.version, main.head)`.
     bracket_cache: (u64, usize, Option<(usize, usize)>),
     /// Memoized `writing::math::preview_math_at` for `(doc.version, main.from(), main.to())` (`WR-3`).
@@ -329,6 +332,7 @@ impl Editor {
             tops_dirty: true,
             line_layouts: HashMap::new(),
             line_layouts_key: (u64::MAX, 0, 0, false, 0, false),
+            atlas: None,
             bracket_cache: (u64::MAX, usize::MAX, None),
             math_cache: (u64::MAX, usize::MAX, usize::MAX, None),
             height_cache: HashMap::new(),
@@ -1452,7 +1456,17 @@ pub fn show(
         tab as u32,
         p.dark,
     );
-    if ed.line_layouts_key != lkey {
+    // epaint starts a new glyph atlas when the text options change (switching theme does, a
+    // frame after the palette) or when it fills up; galleys kept from before then point at other
+    // glyphs and the text comes out garbled.
+    let atlas = ui
+        .ctx()
+        .fonts(|f| (*f.options(), f.font_atlas_fill_ratio()));
+    let atlas_wiped = ed
+        .atlas
+        .is_some_and(|(options, fill)| options != atlas.0 || atlas.1 < fill);
+    ed.atlas = Some(atlas);
+    if ed.line_layouts_key != lkey || atlas_wiped {
         ed.line_layouts.clear();
         ed.line_layouts_key = lkey;
     }
@@ -5371,6 +5385,31 @@ mod tests {
         editor_harness(text, caret, true)
     }
 
+    #[test]
+    fn lines_are_laid_out_again_after_the_font_atlas_is_wiped() {
+        let mut h = editor_harness("\\section{Intro}\nSome text.\n", 0, false);
+        let before: Vec<Arc<Galley>> = h
+            .state()
+            .line_layouts
+            .values()
+            .map(|l| Arc::clone(&l.galley))
+            .collect();
+        assert!(!before.is_empty(), "the visible lines are cached");
+        // New text options make epaint wipe its glyph atlas (switching theme does this).
+        h.ctx.all_styles_mut(|s| {
+            s.visuals.text_options.font_hinting = !s.visuals.text_options.font_hinting;
+        });
+        h.run();
+        let after = &h.state().line_layouts;
+        assert!(
+            !after.is_empty()
+                && after
+                    .values()
+                    .all(|l| before.iter().all(|b| !Arc::ptr_eq(b, &l.galley))),
+            "galleys from before the wipe point at glyphs that are gone"
+        );
+    }
+
     fn editor_harness(
         text: &str,
         caret: usize,
@@ -5487,6 +5526,29 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_line_copied_without_a_selection_pastes_above_the_cursor_line() {
+        let mut h = harness(Editor::new("foobar\nnext\n", true), [620.0, 300.0]);
+        h.run();
+        h.get_by_label("Editor").click();
+        h.run();
+        h.state_mut().doc.selection = Selection::cursor(3);
+        h.event(egui::Event::Copy);
+        h.run();
+        h.event(egui::Event::Paste("foobar\n".into()));
+        h.run();
+        assert_eq!(h.state().doc.text(), "foobar\nfoobar\nnext\n");
+        assert_eq!(
+            h.state().doc.selection.main().head,
+            10,
+            "caret stays on its text"
+        );
+        // Other text still goes in at the cursor.
+        h.event(egui::Event::Paste("x\n".into()));
+        h.run();
+        assert_eq!(h.state().doc.text(), "foobar\nfoox\nbar\nnext\n");
+    }
+
+    #[test]
     fn draws_and_takes_typing() {
         let text = include_str!("../../../../tests/fixtures/article/main.tex");
         let mut ed = Editor::new(text, true);
@@ -5524,29 +5586,6 @@ mod tests {
         h.run();
         assert!(h.state().doc.text().contains("% hello"));
         h.snapshot("editor-alone");
-    }
-
-    #[test]
-    fn a_whole_line_copied_without_a_selection_pastes_above_the_cursor_line() {
-        let mut h = harness(Editor::new("foobar\nnext\n", true), [620.0, 300.0]);
-        h.run();
-        h.get_by_label("Editor").click();
-        h.run();
-        h.state_mut().doc.selection = Selection::cursor(3);
-        h.event(egui::Event::Copy);
-        h.run();
-        h.event(egui::Event::Paste("foobar\n".into()));
-        h.run();
-        assert_eq!(h.state().doc.text(), "foobar\nfoobar\nnext\n");
-        assert_eq!(
-            h.state().doc.selection.main().head,
-            10,
-            "caret stays on its text"
-        );
-        // Other text still goes in at the cursor.
-        h.event(egui::Event::Paste("x\n".into()));
-        h.run();
-        assert_eq!(h.state().doc.text(), "foobar\nfoox\nbar\nnext\n");
     }
 
     #[test]

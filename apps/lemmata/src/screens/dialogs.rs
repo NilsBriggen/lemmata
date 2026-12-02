@@ -308,6 +308,7 @@ fn clamped(
 pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Option<Action> {
     let mut action = None;
     let can = st.can_create();
+    let needs_name = st.name.trim().is_empty();
     let busy = st.busy;
     let chosen_name = st
         .templates
@@ -654,6 +655,7 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
                 .kind(Kind::Primary)
                 .enabled(can && !busy)
                 .show(ui, p)
+                .on_disabled_hover_text("Give the project a folder name first.")
                 .clicked()
             {
                 action = Some(Action::Submit);
@@ -668,6 +670,14 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
                             .size(12.5)
                             .color(p.muted),
                     );
+                    // Why Create is disabled, where it can be seen without hovering.
+                    if needs_name && !busy {
+                        ui.label(
+                            egui::RichText::new("· Name the folder to create it")
+                                .size(12.5)
+                                .color(p.ink_2),
+                        );
+                    }
                 });
             }
         });
@@ -1674,16 +1684,27 @@ mod tests {
         }
     }
 
-    /// The mock backend's templates.
+    /// The mock backend's templates. The bundled ones carry their real preview.png, as the
+    /// backend reads it; the online ones have none here.
     fn mock_templates() -> Vec<Template> {
-        let d = |id: &str, name: &str, desc: &str, cat: &str| Template {
-            id: id.into(),
-            name: name.into(),
-            description: desc.into(),
-            user: false,
-            category: cat.into(),
-            tags: vec![],
-            preview: None,
+        let d = |id: &str, name: &str, desc: &str, cat: &str| {
+            use base64::Engine;
+            let bundled = ["article", "thesis", "slides", "cv", "letter", "homework"].contains(&id);
+            Template {
+                id: id.into(),
+                name: name.into(),
+                description: desc.into(),
+                user: false,
+                category: cat.into(),
+                tags: vec![],
+                preview: bundled.then(|| {
+                    format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD
+                            .encode(crate::testing::template_preview(id))
+                    )
+                }),
+            }
         };
         vec![
             d(
@@ -1783,7 +1804,7 @@ mod tests {
     fn dialogs_match_the_references() {
         let mut results = egui_kittest::SnapshotResults::new();
         for (p, scheme) in [(theme::LIGHT, "light"), (theme::DARK, "dark")] {
-            let mut np = NewProject::new("/home/you/Documents/papers".into(), String::new());
+            let mut np = NewProject::new("/home/alex/Documents/papers".into(), String::new());
             np.set_templates(mock_templates(), true);
             np.online_loading = false;
             results.add(snap(
@@ -1793,7 +1814,7 @@ mod tests {
                     new_project(ctx, p, &mut np);
                 },
             ));
-            let mut np = NewProject::new("/home/you/Documents/papers".into(), String::new());
+            let mut np = NewProject::new("/home/alex/Documents/papers".into(), String::new());
             np.set_templates(mock_templates(), true);
             np.online_loading = false;
             np.show_cat("Papers");
@@ -1804,7 +1825,11 @@ mod tests {
                     new_project(ctx, p, &mut np);
                 },
             ));
-            let mut cl = Clone::new("/home/you/Documents/papers".into(), String::new());
+            // As after pasting a link: the folder name comes from the URL.
+            let mut cl = Clone::new(
+                "/home/alex/Documents/papers".into(),
+                "https://github.com/alex/rl-thesis.git".into(),
+            );
             results.add(snap(
                 &format!("library-clone-{scheme}"),
                 p,
@@ -1813,8 +1838,8 @@ mod tests {
                 },
             ));
             let mut im = Import::new(
-                "/home/you/Downloads/Overleaf Projects (6 items).zip".into(),
-                "/home/you/Documents/papers".into(),
+                "/home/alex/Downloads/Overleaf Projects (6 items).zip".into(),
+                "/home/alex/Documents/papers".into(),
             );
             im.set_info(ZipInfo {
                 bulk: true,
@@ -1837,7 +1862,7 @@ mod tests {
                 },
             ));
             let mut sv = SaveTemplate::new(
-                "/home/you/Documents/papers/rl-thesis".into(),
+                "/home/alex/Documents/papers/rl-thesis".into(),
                 "rl-thesis".into(),
             );
             results.add(snap(

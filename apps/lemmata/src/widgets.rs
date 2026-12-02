@@ -368,7 +368,7 @@ pub fn segmented(
             painter.rect(
                 rect,
                 CornerRadius::same(theme::R),
-                p.surface,
+                p.segment_on,
                 Stroke::new(1.0, p.card_hairline),
                 StrokeKind::Inside,
             );
@@ -447,7 +447,7 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Respon
             .animate_bool_with_time(r.id, *value, theme::ease_secs());
         let alpha = if enabled { 1.0 } else { 0.5 };
         let track = p
-            .border_strong
+            .toggle_off
             .lerp_to_gamma(p.accent, t)
             .gamma_multiply(alpha);
         let painter = ui.painter();

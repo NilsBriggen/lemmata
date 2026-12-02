@@ -56,10 +56,10 @@ pub fn detection() -> lemmata_tex::detect::Detection {
 pub fn recents(now: f64) -> crate::store::Recents {
     crate::store::Recents(
         [
-            ("/home/you/Documents/papers/rl-thesis", 0.0),
-            ("/home/you/Documents/uni/CA_Assignement_4", 86400e3),
-            ("/home/you/Documents/uni/NET_assignment_4", 3.0 * 86400e3),
-            ("/home/you/Documents/cv", 20.0 * 86400e3),
+            ("/home/alex/Documents/papers/rl-thesis", 0.0),
+            ("/home/alex/Documents/uni/CA_Assignement_4", 86400e3),
+            ("/home/alex/Documents/uni/NET_assignment_4", 3.0 * 86400e3),
+            ("/home/alex/Documents/cv", 20.0 * 86400e3),
         ]
         .into_iter()
         .map(|(path, back)| crate::store::Recent {
@@ -67,6 +67,31 @@ pub fn recents(now: f64) -> crate::store::Recents {
             last_opened: now - back,
         })
         .collect(),
+    )
+}
+
+/// A bundled template's preview, the first page of its PDF.
+pub fn template_preview(id: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../templates/{id}/preview.png",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// First-page thumbnails for the recent projects that have been built, as the app saves them
+/// after a build; the CV was never built, so it shows the fallback.
+pub fn built_thumbnails(
+    recents: &crate::store::Recents,
+) -> std::sync::Arc<std::collections::HashMap<String, Vec<u8>>> {
+    let pages = ["thesis", "homework", "article"];
+    std::sync::Arc::new(
+        recents
+            .0
+            .iter()
+            .zip(pages)
+            .map(|(r, t)| (r.path.clone(), template_preview(t)))
+            .collect(),
     )
 }
 

@@ -428,14 +428,23 @@ impl BuildState {
         }
     }
 
+    /// What the Problems panel lists (the build's diagnostics plus the live check's that don't
+    /// repeat them), so every count in the window is the same; the build's own until that list
+    /// is made for the current diagnostics.
+    fn counted(&self) -> &[Diagnostic] {
+        match &self.panel_diagnostics {
+            Some((g, v)) if *g == self.diag_gen => v,
+            _ => &self.diagnostics,
+        }
+    }
     pub fn errors(&self) -> usize {
-        self.diagnostics
+        self.counted()
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count()
     }
     pub fn warnings(&self) -> usize {
-        self.diagnostics
+        self.counted()
             .iter()
             .filter(|d| d.severity == Severity::Warning)
             .count()
@@ -664,7 +673,7 @@ impl Workspace {
     /// Build diagnostics combined with non-masked live texlab diagnostics for the Problems panel,
     /// cached on `BuildState` keyed by `diag_gen` so per-frame redraws do zero cloning/merging
     /// (`BUG-160`).
-    fn ensure_panel_diagnostics(&mut self) {
+    pub(crate) fn ensure_panel_diagnostics(&mut self) {
         if self
             .build
             .panel_diagnostics
@@ -769,9 +778,10 @@ impl Workspace {
     }
 
     pub fn next_build_problem(&mut self, backend: &Backend, direction: i8) {
+        self.ensure_panel_diagnostics();
         let mut problems: Vec<(String, usize, String)> = self
             .build
-            .diagnostics
+            .counted()
             .iter()
             .filter_map(|d| {
                 Some((
@@ -2375,6 +2385,39 @@ mod tests {
         let wrapped = vec![mk(2, 72.0, 710.0, 200.0), mk(3, 72.0, 80.0, 150.0)];
         let (page, _) = pick_forward_sync_boxes(&wrapped, Some(1)).unwrap();
         assert_eq!(page, 2);
+    }
+
+    #[test]
+    fn counts_follow_the_problems_list_once_it_is_made() {
+        let d = |severity, message: &str| Diagnostic {
+            severity,
+            kind: Kind::Other,
+            file: Some("main.tex".into()),
+            line: Some(1),
+            message: message.into(),
+            hint: None,
+            fix: None,
+            secondary: false,
+        };
+        let mut b = BuildState {
+            diagnostics: vec![d(Severity::Error, "build")],
+            diag_gen: 3,
+            ..BuildState::default()
+        };
+        assert_eq!(
+            (b.errors(), b.warnings()),
+            (1, 0),
+            "the build's own until then"
+        );
+        // The live check adds a warning the build didn't report: the Problems panel lists it.
+        b.panel_diagnostics = Some((
+            3,
+            vec![d(Severity::Error, "build"), d(Severity::Warning, "live")],
+        ));
+        assert_eq!((b.errors(), b.warnings()), (1, 1));
+        // A newer build makes that list stale until it is made again.
+        b.diag_gen = 4;
+        assert_eq!((b.errors(), b.warnings()), (1, 0));
     }
 
     #[test]

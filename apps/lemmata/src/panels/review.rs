@@ -1004,6 +1004,7 @@ impl Review {
                                             }
                                         } else if Button::new("Delete")
                                             .kind(Kind::Ghost)
+                                            .ink(p.error)
                                             .size(Size::Sm)
                                             .show(ui, p)
                                             .clicked()

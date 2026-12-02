@@ -915,7 +915,7 @@ pub fn show(
             foot.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Saved in lemmata.toml, so they travel with the project.")
+                        RichText::new("Save writes them to lemmata.toml, so they travel with the project.")
                             .size(12.5)
                             .color(p.faint),
                     )
@@ -1164,7 +1164,13 @@ fn show_app_section(
                 }
             }
             ui.push_id("compile-mode", |ui| {
-                setting_row(ui, p, "Compile", None, false, |ui| {
+                setting_row(
+                    ui,
+                    p,
+                    "Compile",
+                    Some("As I type builds after every save. With Ctrl+S builds only when you save or press Recompile."),
+                    false,
+                    |ui| {
                     let sel = usize::from(!s.auto_compile);
                     if let Some(i) = widgets::segmented(
                         ui,
@@ -1229,7 +1235,7 @@ fn show_app_section(
                 ui,
                 p,
                 "Close brackets and $ automatically",
-                None,
+                Some("Typing (, [, { or $ adds the closing one."),
                 &mut s.auto_close,
                 "Close brackets and dollar signs automatically",
                 false,

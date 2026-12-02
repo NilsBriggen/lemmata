@@ -2044,7 +2044,7 @@ impl BibManager {
                                     if Button::new("Keep").size(Size::Sm).kind(Kind::Ghost).show(ui, p).clicked() {
                                         self.confirming.clear();
                                     }
-                                } else if Button::new("Delete…").size(Size::Sm).kind(Kind::Ghost).enabled(!self.busy).show(ui, p).clicked() {
+                                } else if Button::new("Delete…").size(Size::Sm).kind(Kind::Ghost).ink(p.error).enabled(!self.busy).show(ui, p).clicked() {
                                     self.confirming = id.clone();
                                 }
                             });

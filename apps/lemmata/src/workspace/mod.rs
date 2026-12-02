@@ -2882,6 +2882,8 @@ impl Workspace {
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, p.app);
+        // Every problem count this frame (rail, status bar, PDF chip, Problems) reads one list.
+        self.ensure_panel_diagnostics();
 
         let rail_w = if self.focus_mode { 0.0 } else { 52.0 };
         if !self.focus_mode {

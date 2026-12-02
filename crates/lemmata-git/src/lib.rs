@@ -1298,6 +1298,15 @@ pub fn create_branch(root: &Path, name: &str) -> Result<()> {
     r.ok_user(&["switch", "-c", name]).map(|_| ())
 }
 
+/// git's relative date, with "0 seconds ago" and the like read as "just now".
+fn humane_age(ar: &str) -> String {
+    if ar.ends_with(" seconds ago") || ar.ends_with(" second ago") {
+        "just now".into()
+    } else {
+        ar.into()
+    }
+}
+
 /// The last 50 commits of the current branch.
 pub fn log(root: &Path) -> Result<Vec<Commit>> {
     let r = Repo::open(root)?;
@@ -1321,7 +1330,7 @@ pub fn log(root: &Path) -> Result<Vec<Commit>> {
                 hash: f.next().filter(|h| !h.is_empty())?.into(),
                 subject: f.next()?.into(),
                 author: f.next()?.into(),
-                date: f.next()?.into(),
+                date: humane_age(f.next()?),
             })
         })
         .collect())
@@ -2240,6 +2249,13 @@ mod security_tests {
                 "both\n"
             );
         }
+    }
+
+    #[test]
+    fn ages_under_a_minute_read_just_now() {
+        assert_eq!(humane_age("0 seconds ago"), "just now");
+        assert_eq!(humane_age("1 second ago"), "just now");
+        assert_eq!(humane_age("3 minutes ago"), "3 minutes ago");
     }
 
     #[test]

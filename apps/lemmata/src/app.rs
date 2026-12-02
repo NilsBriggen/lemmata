@@ -1990,8 +1990,23 @@ pub(crate) mod tests {
                         .is_none_or(|_| ws.pane.view.settled(frame))
             })
         });
+        // The pointer would leave hover states on whatever it last clicked (not mid-drag: the
+        // drag is the picture then).
+        if !h.ctx.input(|i| i.pointer.any_down()) {
+            h.event(egui::Event::PointerGone);
+        }
         h.run_steps(2);
         h.try_snapshot_options(name, &loose()).unwrap();
+    }
+
+    /// [`snap`] as `<name>-light`, then the same screen in the dark theme as `<name>-dark`.
+    pub(crate) fn snap_themes(h: &mut Harness<App>, name: &str) {
+        snap(h, &format!("{name}-light"));
+        let before = std::mem::replace(&mut h.state_mut().settings.theme, "dark".into());
+        h.run_steps(3);
+        snap(h, &format!("{name}-dark"));
+        h.state_mut().settings.theme = before;
+        h.run_steps(3);
     }
 
     /// Whole screens hold a clock, a build's time, a fading SyncTeX box and a PDF that may sit a
@@ -2561,7 +2576,7 @@ pub(crate) mod tests {
                 .is_none()
         });
         h.run_steps(2);
-        snap(&mut h, "editor-split-built-light");
+        snap_themes(&mut h, "editor-split-built");
     }
 
     #[test]
@@ -2639,7 +2654,7 @@ pub(crate) mod tests {
             h.query_by_label("main.tex:11").is_some(),
             "the card links to the line"
         );
-        snap(&mut h, "logs-light");
+        snap_themes(&mut h, "logs");
         h.get_by_label("main.tex:11").click();
         h.run_steps(2);
         assert_eq!(h.state().project.as_ref().unwrap().cursor.1, 11);
@@ -2722,13 +2737,12 @@ pub(crate) mod tests {
             });
         }
         let before = location(&h);
-        h.state_mut()
-            .project
-            .as_mut()
-            .unwrap()
-            .build
-            .diagnostics
-            .clear();
+        {
+            // As a build does: new diagnostics come with a new generation.
+            let build = &mut h.state_mut().project.as_mut().unwrap().build;
+            build.diagnostics.clear();
+            build.diag_gen += 1;
+        }
         h.key_press(egui::Key::F8);
         h.run_steps(3);
         assert_eq!(location(&h), before);
@@ -3155,7 +3169,7 @@ pub(crate) mod tests {
                 .is_empty(),
             "the text is marked"
         );
-        snap(&mut h, "review-light");
+        snap(&mut h, "comments-light");
 
         // TODOs.
         std::fs::write(
@@ -3191,7 +3205,7 @@ pub(crate) mod tests {
         wait_for(&mut h, "the repository", |h| {
             h.query_by_label("Commit message").is_some()
         });
-        snap(&mut h, "git-light");
+        snap_themes(&mut h, "git");
 
         // History: the session's first save took a snapshot.
         h.get_by_label("Git").click();
@@ -3206,8 +3220,64 @@ pub(crate) mod tests {
                 .snapshots
                 .is_empty()
         });
+        // A named snapshot, an edit after it, and a review of what changed since.
+        {
+            let app = h.state_mut();
+            let ws = app.project.as_mut().unwrap();
+            ws.take_snapshot(&app.backend, "Sent to supervisor".into());
+        }
+        h.get_by_label("Text of main.tex").click();
         h.run_steps(2);
-        snap(&mut h, "history-light");
+        wait_for(&mut h, "the named snapshot", |h| {
+            h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .history
+                .snapshots
+                .iter()
+                .any(|s| s.label == "Sent to supervisor")
+        });
+        {
+            let app = h.state_mut();
+            let ed = app
+                .project
+                .as_mut()
+                .unwrap()
+                .editors
+                .get_mut("main.tex")
+                .unwrap();
+            let n = (0..ed.doc.line_count())
+                .find(|&n| ed.doc.line(n).starts_with("\\maketitle"))
+                .unwrap();
+            ed.doc.selection = crate::editor::buffer::Selection::cursor(ed.doc.line_end(n));
+        }
+        h.get_by_label("Text of main.tex")
+            .type_text(" Thanks to my supervisor for the notes.");
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        wait_for(&mut h, "the save", |_| {
+            std::fs::read_to_string(project.join("main.tex"))
+                .is_ok_and(|t| t.contains("supervisor for the notes"))
+        });
+        {
+            let app = h.state_mut();
+            let history = &mut app.project.as_mut().unwrap().history;
+            history.since = history
+                .snapshots
+                .iter()
+                .find(|s| s.label == "Sent to supervisor")
+                .unwrap()
+                .id
+                .clone();
+        }
+        h.run_steps(2);
+        snap_themes(&mut h, "history");
+        h.get_by_label("Review changes").click();
+        wait_for(&mut h, "the review", |h| {
+            h.query_all_by_label("Accept all").next().is_some()
+        });
+        snap(&mut h, "history-review-light");
     }
 
     #[test]
@@ -3282,7 +3352,7 @@ pub(crate) mod tests {
             f.key.clone()
         };
         // The dialog grows to the taller form over a few frames: click once it stands still.
-        h.run_steps(20);
+        h.run_steps(3);
         snap(&mut h, "cite-manual-light");
         h.get_by_label("Add and cite").scroll_to_me();
         h.run_steps(3);
@@ -3371,7 +3441,7 @@ pub(crate) mod tests {
         });
         // The dialog grew: let it settle in the middle.
         h.run_steps(3);
-        snap(&mut h, "bib-manager-light");
+        snap_themes(&mut h, "bib-manager");
         h.query_all_by_label("Rename key…").last().unwrap().click();
         h.run_steps(4);
         h.get_by_label("Rename").click();
@@ -3834,8 +3904,9 @@ pub(crate) mod tests {
         });
         h.run_steps(3);
         let folding = h.state().settings.folding;
+        // Further down the page than the window shows, under the footer's edge.
         h.get_by_label("Code folding for sections and environments")
-            .click();
+            .click_accesskit();
         h.run_steps(2);
         assert_eq!(h.state().settings.folding, !folding);
         let modes: Vec<_> = h.get_all_by_label("With Ctrl+S").collect();
@@ -3843,7 +3914,7 @@ pub(crate) mod tests {
         modes.last().unwrap().click();
         h.run_steps(2);
         assert!(!h.state().settings.auto_compile);
-        snap(&mut h, "preferences-light");
+        snap_themes(&mut h, "preferences");
 
         // A snippet: incomplete ones are left out on Save.
         h.get_by_label("Add…").click();
@@ -3935,7 +4006,7 @@ pub(crate) mod tests {
         h.run_steps(3);
         h.get_by_label("Type a command").type_text("keyboard");
         h.run_steps(2);
-        snap(&mut h, "palette-light");
+        snap_themes(&mut h, "palette");
         h.key_press(egui::Key::Enter);
         wait_for(&mut h, "the sheet", |h| {
             h.query_by_label("Search shortcuts").is_some()
@@ -4031,6 +4102,10 @@ pub(crate) mod tests {
             .view
             .shown_bytes()
             .unwrap();
+        // A real talk when pdflatex can build one; the article's pages otherwise.
+        let bytes = beamer_deck(tmp.path())
+            .map(std::sync::Arc::new)
+            .unwrap_or(bytes);
         let mut show: Option<crate::pdf::present::Presentation> = None;
         let mut ph = egui_kittest::Harness::builder()
             .with_size([1180.0, 740.0])
@@ -4058,6 +4133,24 @@ pub(crate) mod tests {
         h.key_press(egui::Key::Escape);
         h.run_steps(2);
         assert!(h.state().project.as_ref().unwrap().presentation.is_none());
+    }
+
+    /// A three-frame Beamer talk built with pdflatex, for the presenter view's picture.
+    fn beamer_deck(dir: &std::path::Path) -> Option<Vec<u8>> {
+        let dir = dir.join("deck");
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(
+            dir.join("deck.tex"),
+            "\\documentclass{beamer}\n\\title{Learning to Plan}\\author{Alex Doe}\\date{Thesis defence}\n\\begin{document}\n\\frame{\\titlepage}\n\\begin{frame}{Motivation}\n\\begin{itemize}\n\\item Long horizons make planning hard\n\\item Learned models drift over time\n\\item We combine both with a value prior\n\\end{itemize}\n\\end{frame}\n\\begin{frame}{Results}\nOur method solves 87\\% of tasks, up from 61\\%.\n\\end{frame}\n\\end{document}\n",
+        )
+        .ok()?;
+        let ok = std::process::Command::new("pdflatex")
+            .args(["-interaction=nonstopmode", "-halt-on-error", "deck.tex"])
+            .current_dir(&dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        ok.then(|| std::fs::read(dir.join("deck.pdf")).ok())
+            .flatten()
     }
 
     #[test]
@@ -4115,7 +4208,7 @@ pub(crate) mod tests {
         };
         let toast = || update::Toast {
             update: lemmata_shell::update::Update {
-                version: "9.9.9".into(),
+                version: "4.6.0".into(),
                 // Nothing listens there: the download fails at once.
                 url: "http://127.0.0.1:9/Lemmata.AppImage".into(),
                 signature: String::new(),
@@ -4125,7 +4218,7 @@ pub(crate) mod tests {
         };
         h.state_mut().update = Some(toast());
         wait_for(&mut h, "the toast", |h| {
-            h.query_by_label("Lemmata 9.9.9 is available.").is_some()
+            h.query_by_label("Lemmata 4.6.0 is available.").is_some()
         });
         h.run_steps(2);
         snap(&mut h, "update-light");
@@ -4907,7 +5000,7 @@ pub(crate) mod tests {
             .as_mut()
             .unwrap()
             .export(backend, &settings, crate::backend::Save::Pdf);
-        h.run_steps(20);
+        h.run_steps(3);
         let ws = h.state().project.as_ref().unwrap();
         assert!(
             ws.notices.iter().any(|n| n.text.contains("out of date")),
@@ -4974,7 +5067,7 @@ pub(crate) mod tests {
             .as_mut()
             .unwrap()
             .export(backend, &settings, crate::backend::Save::Pdf);
-        h.run_steps(20);
+        h.run_steps(3);
         let action = h
             .state()
             .project
@@ -5054,7 +5147,7 @@ pub(crate) mod tests {
             .as_mut()
             .unwrap()
             .export(backend, &settings, crate::backend::Save::Zip);
-        h.run_steps(20);
+        h.run_steps(3);
         let action = h
             .state()
             .project
@@ -5132,7 +5225,7 @@ pub(crate) mod tests {
         let ws = app.project.as_mut().unwrap();
         ws.export(backend, &settings, crate::backend::Save::Pdf);
         ws.export(backend, &settings, crate::backend::Save::Pdf);
-        h.run_steps(20);
+        h.run_steps(3);
         let ws = h.state().project.as_ref().unwrap();
         assert_eq!(ws.build.seq, before);
         assert!(ws.build.export.is_none());

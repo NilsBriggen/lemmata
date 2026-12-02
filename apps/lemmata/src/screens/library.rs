@@ -2482,19 +2482,31 @@ mod snapshots {
             library_view: view.into(),
             ..Settings::default()
         };
-        let mut st = State::default();
+        // As in use: built projects show their first page, one never built shows the fallback.
+        let built = testing::built_thumbnails(&recents);
+        let want = built.len();
+        let st = std::sync::Arc::new(std::sync::Mutex::new(State::default()));
+        let shared = st.clone();
         let mut h = testing::harness(p, move |ui| {
+            let built = built.clone();
             let mut c = Ctx {
                 recents: &recents,
                 groups: &mut groups,
                 settings: &mut settings,
                 error: None,
                 no_main_in: None,
-                thumbnail: std::sync::Arc::new(|_| None),
+                thumbnail: std::sync::Arc::new(move |path| built.get(path).cloned()),
                 now_ms: now,
             };
-            show(ui, &p, &mut st, &mut c);
+            show(ui, &p, &mut shared.lock().unwrap(), &mut c);
         });
+        let start = std::time::Instant::now();
+        while st.lock().unwrap().thumbs.values().flatten().count() < want
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.step();
+        }
         h.run();
         h.try_snapshot(name)
     }

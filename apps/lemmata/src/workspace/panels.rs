@@ -1996,6 +1996,9 @@ impl Workspace {
                                 .size(Size::Sm)
                                 .enabled(!busy)
                                 .show(ui, p)
+                                .on_hover_text(
+                                    "Connects this repository to GitHub, GitLab or another server",
+                                )
                                 .clicked()
                         {
                             toggle_remote = true;
@@ -2155,12 +2158,16 @@ impl Workspace {
                         } else {
                             "Pull".into()
                         };
+                        // Pulling needs a branch on a server to pull from.
                         if Button::new(&pull)
                             .with_icon(icons::ARROW_DOWN)
                             .icon_size(13.0)
                             .size(Size::Sm)
-                            .enabled(!busy)
+                            .enabled(!busy && repo.upstream.is_some())
                             .show(ui, p)
+                            .on_disabled_hover_text(
+                                "Nothing to pull from yet: add a remote, then push this branch once.",
+                            )
                             .clicked()
                         {
                             act = Some(1);
@@ -2194,6 +2201,11 @@ impl Workspace {
                             .size(Size::Sm)
                             .enabled(!busy)
                             .show(ui, p)
+                            .on_hover_text(if repo.upstream.is_some() {
+                                "Sends your commits to the server"
+                            } else {
+                                "Publishes this branch to the remote (add one first)"
+                            })
                             .clicked()
                         {
                             act = Some(2);

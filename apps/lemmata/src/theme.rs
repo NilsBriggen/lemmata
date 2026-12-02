@@ -47,6 +47,10 @@ pub struct Palette {
     pub line_hl: Color32,
     /// Subtle 1 px hairline around cards, active rows and inputs.
     pub card_hairline: Color32,
+    /// The chosen segment of a segmented control: lighter than its track in both themes.
+    pub segment_on: Color32,
+    /// An off switch's track: 3:1 against the surface so it reads as a control.
+    pub toggle_off: Color32,
 
     pub shadow_card: Shadow,
     pub shadow: Shadow,
@@ -110,6 +114,8 @@ pub const LIGHT: Palette = Palette {
     rail_active: hex(0xffffff),
     line_hl: hex(0xf4f6f8),
     card_hairline: rgba(16, 24, 32, 0.08),
+    segment_on: hex(0xffffff),
+    toggle_off: hex(0x8b96a1),
 
     shadow_card: shadow(1, 2, 0, rgba(16, 24, 32, 0.06)),
     shadow: shadow(8, 24, -8, rgba(16, 24, 32, 0.18)),
@@ -122,12 +128,14 @@ pub const DARK: Palette = Palette {
     surface: hex(0x171d23),
     surface_2: hex(0x1b2229),
     surface_3: hex(0x232b33),
-    border: hex(0x2a333c),
-    border_strong: hex(0x38434e),
+    // Card and field edges about 1.9:1 against the window (they vanished at 1.4:1).
+    border: hex(0x3b4651),
+    border_strong: hex(0x4e5a67),
     ink: hex(0xe2e8ed),
     ink_2: hex(0xc3ccd4),
     muted: hex(0x93a0ac),
-    faint: hex(0x8a95a0),
+    // AA (4.5:1) on the selected-row fill as well.
+    faint: hex(0x95a0ab),
 
     accent: hex(0x4a97cf),
     accent_hover: hex(0x5aa5db),
@@ -148,9 +156,11 @@ pub const DARK: Palette = Palette {
     atom: hex(0xe0a85a),
     code_comment: hex(0x8a95a0),
 
-    rail_active: hex(0x1e262e),
+    rail_active: hex(0x2a3540),
     line_hl: hex(0x1c232a),
-    card_hairline: rgba(255, 255, 255, 0.06),
+    card_hairline: rgba(255, 255, 255, 0.12),
+    segment_on: hex(0x3a4652),
+    toggle_off: hex(0x5c6976),
 
     shadow_card: shadow(1, 2, 0, rgba(0, 0, 0, 0.40)),
     shadow: shadow(8, 24, -8, rgba(0, 0, 0, 0.6)),
@@ -727,7 +737,7 @@ mod tests {
         assert_eq!(LIGHT.accent, Color32::from_rgb(0x2a, 0x71, 0xa4));
         assert_eq!(LIGHT.error, Color32::from_rgb(0xb8, 0x3c, 0x24));
         assert_eq!(DARK.app, Color32::from_rgb(0x0f, 0x14, 0x18));
-        assert_eq!(DARK.rail_active, Color32::from_rgb(0x1e, 0x26, 0x2e));
+        assert_eq!(DARK.rail_active, Color32::from_rgb(0x2a, 0x35, 0x40));
         assert_eq!(DARK.accent_text, Color32::from_rgb(0x7c, 0xbb, 0xe6));
     }
 
@@ -750,12 +760,13 @@ mod tests {
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         };
         for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
-            let pairs: [(&str, Color32, &str, Color32); 32] = [
+            let pairs: [(&str, Color32, &str, Color32); 33] = [
                 ("ink", p.ink, "app", p.app),
                 ("ink", p.ink, "surface", p.surface),
                 ("ink", p.ink, "surface_2", p.surface_2),
                 ("ink", p.ink, "surface_3", p.surface_3),
                 ("ink", p.ink, "rail_active", p.rail_active),
+                ("ink", p.ink, "segment_on", p.segment_on),
                 ("ink_2", p.ink_2, "app", p.app),
                 ("ink_2", p.ink_2, "surface", p.surface),
                 ("ink_2", p.ink_2, "surface_2", p.surface_2),
