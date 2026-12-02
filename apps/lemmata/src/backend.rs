@@ -87,6 +87,11 @@ pub enum Msg {
         seq: u64,
         result: Result<Vec<u8>, String>,
     },
+    /// The first pass's PDF of build `seq`; dropped once that build has finished.
+    EarlyPdf {
+        seq: u64,
+        result: Result<Vec<u8>, String>,
+    },
     Synced(Result<Vec<lemmata_synctex::PdfBox>, String>),
     SourceHit(Result<Option<lemmata_shell::SourceHit>, String>),
     /// The raw TeX log, read after this build.

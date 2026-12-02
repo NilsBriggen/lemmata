@@ -889,6 +889,7 @@ impl App {
             | Msg::Info(_)
             | Msg::Built(..)
             | Msg::Pdf { .. }
+            | Msg::EarlyPdf { .. }
             | Msg::Synced(_)
             | Msg::SourceHit(_)
             | Msg::Log(..)
@@ -1979,6 +1980,7 @@ pub(crate) mod tests {
             h.state().project.as_ref().is_none_or(|ws| {
                 !ws.build.building
                     && ws.build.deadline.is_none()
+                    && !ws.build.pdf_loading
                     && ws
                         .build
                         .outcome

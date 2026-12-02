@@ -332,6 +332,8 @@ pub struct BuildState {
     focus_running: Option<String>,
     /// The chapter the shown PDF covers alone: it came from a focus build.
     pub partial: Option<String>,
+    /// The finished build's PDF is being read; until it lands an early one may be on screen.
+    pub(crate) pdf_loading: bool,
     /// Beamer `\pause` count captured during `sync_forward` for `Msg::Synced` tie-breaking.
     pending_sync_pause: Option<usize>,
     told_no_tex: bool,
@@ -376,6 +378,7 @@ impl Default for BuildState {
             focus_ok: false,
             focus_running: None,
             partial: None,
+            pdf_loading: false,
             pending_sync_pause: None,
             told_no_tex: false,
             last_thumbnail: None,
@@ -963,6 +966,8 @@ impl Workspace {
         self.build.seq += 1;
         self.build.building = true;
         self.build.note = None;
+        // A read for the build this one replaces answers under an old number and is dropped.
+        self.build.pdf_loading = false;
         let seq = self.build.seq;
         let focus = std::mem::take(&mut self.build.focus_ok)
             .then(|| self.focus_chapter())
@@ -978,6 +983,7 @@ impl Workspace {
     pub fn stop_build(&mut self, backend: &Backend) {
         self.build.seq += 1;
         self.build.building = false;
+        self.build.pdf_loading = false;
         self.build.cancelled_seq = None;
         self.build.deadline = None;
         self.spawn(backend, |shell| {
@@ -1453,6 +1459,7 @@ impl Workspace {
                         self.build.outcome = Some(o);
                         self.refresh_synctex_flag(backend);
                         if wrote {
+                            self.build.pdf_loading = true;
                             self.spawn(backend, move |shell| Msg::Pdf {
                                 seq,
                                 result: shell.read_pdf(),
@@ -1472,6 +1479,7 @@ impl Workspace {
                         {
                             // No new PDF (up to date, or failed with a surviving `.last-good.pdf`):
                             // load the best available PDF without blanking the viewer if none exists.
+                            self.build.pdf_loading = true;
                             self.spawn(backend, move |shell| Msg::Pdf {
                                 seq,
                                 result: shell.read_pdf(),
@@ -1547,6 +1555,7 @@ impl Workspace {
                 seq,
                 result: Ok(bytes),
             } if seq == self.build.seq => {
+                self.build.pdf_loading = false;
                 if self.presentation.is_some() {
                     let pdf_arc = std::sync::Arc::new(bytes.clone());
                     let ctx = backend.ctx().clone();
@@ -1567,7 +1576,17 @@ impl Workspace {
                 self.refresh_synctex_flag(backend);
             }
             // No PDF has been built yet, or an older read answered late.
-            Msg::Pdf { .. } => {}
+            Msg::Pdf { seq, .. } => {
+                if seq == self.build.seq {
+                    self.build.pdf_loading = false;
+                }
+            }
+            // Until the build has finished: a late read must not cover its final PDF.
+            Msg::EarlyPdf {
+                seq,
+                result: Ok(bytes),
+            } if seq == self.build.seq && self.build.building => self.pane.view.load(bytes),
+            Msg::EarlyPdf { .. } => {}
             Msg::Synced(Ok(boxes)) => {
                 let pause_count = self.build.pending_sync_pause.take();
                 if let Some((page, page_boxes)) = pick_forward_sync_boxes(&boxes, pause_count) {
@@ -1750,7 +1769,7 @@ impl Workspace {
             Msg::Event(lemmata_shell::Event::EarlyPdf(path)) if self.build.building => {
                 let seq = self.build.seq;
                 self.build.note = Some("Updating references…".into());
-                self.spawn(backend, move |_| Msg::Pdf {
+                self.spawn(backend, move |_| Msg::EarlyPdf {
                     seq,
                     result: lemmata_env::fs::read(&path).map_err(|e| e.to_string()),
                 });
