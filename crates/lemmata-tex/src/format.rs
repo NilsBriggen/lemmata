@@ -63,20 +63,33 @@ fn shim_for(project: &Project, main: &str) -> String {
 
 /// Whether this project's builds may use a precompiled preamble at all.
 pub(crate) fn eligible(project: &Project, miktex: bool) -> bool {
+    refusal(project, miktex).is_none()
+}
+
+/// Why this project's builds can't use a precompiled preamble, or `None` when they can.
+pub(crate) fn refusal(project: &Project, miktex: bool) -> Option<&'static str> {
     let c = &project.config;
     // Paths go into TeX code and onto the command line unquoted.
     let plain = |s: &str| {
         s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-/\\".contains(c))
     };
-    c.fast_preamble
-        && c.engine == Engine::Pdflatex
-        && !c.shell_escape
+    if !c.fast_preamble {
+        Some("turned off in settings")
+    } else if c.engine != Engine::Pdflatex {
+        Some("only pdfLaTeX")
+    } else if c.shell_escape {
+        Some("shell escape")
+    } else if !c.include_only_names().is_empty() {
         // \includeonly must come before the preamble, which the format has already read.
-        && c.include_only_names().is_empty()
-        && !miktex
-        && plain(&c.outdir)
-        && plain(&project.main.to_string_lossy())
+        Some("chapter filter")
+    } else if miktex {
+        Some("MiKTeX")
+    } else if !plain(&c.outdir) || !plain(&project.main.to_string_lossy()) {
+        Some("file name")
+    } else {
+        None
+    }
 }
 
 /// The `-fmt` argument for a usable format of the current preamble.
@@ -182,12 +195,24 @@ pub fn stop_background(root: &Path) {
 
 /// Stops any background format runs under `root` and awaits their cleanup (`BUG-045`).
 pub async fn stop_background_async(root: &Path) {
+    settle_background(root, true).await;
+}
+
+/// Waits for the background format runs under `root` to finish, so the next build can use the
+/// format (`lemmata build --warm`).
+pub async fn wait_background(root: &Path) {
+    settle_background(root, false).await;
+}
+
+async fn settle_background(root: &Path, stop: bool) {
     let waiters: Vec<Arc<Notify>> = {
         let busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
         busy.iter()
             .filter(|j| j.dir.starts_with(root))
             .map(|j| {
-                let _ = j.stop.send(true);
+                if stop {
+                    let _ = j.stop.send(true);
+                }
                 Arc::clone(&j.done)
             })
             .collect()

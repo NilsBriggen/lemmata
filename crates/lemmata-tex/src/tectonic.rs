@@ -442,6 +442,7 @@ pub async fn build(
                 last_good_synctex: last_st,
                 diagnostics: Vec::new(),
                 latexmk_failed: false,
+                profile: Default::default(),
             });
         }
         Status::Timeout => {
@@ -480,6 +481,7 @@ pub async fn build(
                 last_good_synctex: last_st,
                 diagnostics: d,
                 latexmk_failed: false,
+                profile: Default::default(),
             });
         }
         _ => {}
@@ -554,6 +556,7 @@ pub async fn build(
         last_good_synctex: last_st,
         diagnostics,
         latexmk_failed: false,
+        profile: Default::default(),
     })
 }
 

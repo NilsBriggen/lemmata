@@ -68,6 +68,8 @@ pub enum Event {
     BuildStarted,
     /// What the build status says now (Tectonic fetching packages).
     BuildProgress(String),
+    /// A copy of the running build's first-pass PDF, to show while it runs more passes.
+    EarlyPdf(PathBuf),
     /// The active compiler changed from a `% !TeX program` directive (`BD-5`).
     EngineChanged(lemmata_project::Engine),
     /// Files changed or removed by another program.
@@ -800,6 +802,13 @@ fn stop_background_blocking(root: &Path) {
 
 impl Shell {
     pub async fn build(&self, force: bool) -> CmdResult<Outcome> {
+        self.build_focus(force, None).await
+    }
+
+    /// Builds only the chapter `focus` (an `\include` name, as `include_only` takes it) when
+    /// given and the project doesn't filter chapters itself: the app's builds while typing.
+    /// `lemmata.toml` is not touched. Tectonic builds ignore `focus`.
+    pub async fn build_focus(&self, force: bool, focus: Option<String>) -> CmdResult<Outcome> {
         let generation = cancel_running(self);
         // Wait for the cancelled build to kill latexmk and its children before starting another in the same folder.
         let _running = self.build_lock.lock().await;
@@ -821,6 +830,7 @@ impl Shell {
                 last_good_synctex: None,
                 diagnostics: Vec::new(),
                 latexmk_failed: false,
+                profile: Default::default(),
             });
         }
         let _ = self.sync_magic_engine();
@@ -875,7 +885,18 @@ impl Shell {
             perl_dir: detection.tool("perl").and_then(|p| p.parent()),
         };
         let skip_latexmk = self.latexmk_broken.load(Ordering::Relaxed) || !latexmk.is_file();
-        let outcome = lemmata_tex::build_with(&project, &opts, rx, skip_latexmk, force)
+        let mut project = project;
+        if let Some(chapter) = focus
+            && project.config.include_only.is_empty()
+        {
+            project.config.include_only = vec![chapter];
+        }
+        let sink = Arc::clone(&self.sink);
+        let generation = self.current_project();
+        let outcome =
+            lemmata_tex::build_with_early(&project, &opts, rx, skip_latexmk, force, move |pdf| {
+                sink(Event::Project(generation, Box::new(Event::EarlyPdf(pdf))))
+            })
             .await
             .map_err(err)?;
         forget_synctex_after_build(&project, &outcome);

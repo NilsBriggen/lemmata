@@ -538,7 +538,9 @@ impl ToolBridge for WorkspaceToolBridge {
                             ws.ai_flush_dirty_to_disk(backend);
                         })
                         .await;
-                    match shell.build(true).await {
+                    // Not forced: unchanged sources reuse the last good build, and a warm
+                    // rebuild may start from the precompiled preamble.
+                    match shell.build(false).await {
                         Ok(outcome) => {
                             let mut lines = vec![format!(
                                 "Build {:?} ({} diagnostics)",

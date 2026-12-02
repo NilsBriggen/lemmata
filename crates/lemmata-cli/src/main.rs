@@ -49,6 +49,9 @@ enum Cmd {
         /// Print diagnostics as JSON.
         #[arg(long)]
         json: bool,
+        /// Wait for the precompiled preamble to be made, so the next build can start from it.
+        #[arg(long)]
+        warm: bool,
     },
     /// Compile now, then again whenever a file in the project changes.
     Watch {
@@ -301,9 +304,14 @@ async fn main() -> anyhow::Result<()> {
             target,
             all_targets,
             json,
+            warm,
         } => {
             if target.is_none() && !all_targets {
-                build(&dir, json).await?.status == Status::Success
+                let ok = build(&dir, json).await?.status == Status::Success;
+                if warm {
+                    lemmata_tex::wait_background(&open(&dir)?.root).await;
+                }
+                ok
             } else {
                 build_targets(&dir, target.as_deref(), all_targets, json).await?
             }
@@ -672,6 +680,9 @@ fn print_build_summary(project: &Project, outcome: &Outcome) {
             outcome.duration_ms
         ),
         None => println!("no PDF written ({} ms)", outcome.duration_ms),
+    }
+    if let Some(s) = outcome.profile.summary() {
+        println!("  {s}");
     }
 }
 

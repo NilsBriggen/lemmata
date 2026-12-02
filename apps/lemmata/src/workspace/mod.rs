@@ -2150,7 +2150,12 @@ impl Workspace {
     /// Ctrl+S: every unsaved file now.
     pub fn save_all(&mut self, backend: &Backend, settings: &Settings) {
         self.conflict_deferred.clear();
-        for p in self.buffers.unsaved() {
+        let unsaved = self.buffers.unsaved();
+        // Everything was saved already, but the PDF covers one chapter: build them all now.
+        if unsaved.is_empty() && self.build.partial.is_some() {
+            self.build_soon(false, false);
+        }
+        for p in unsaved {
             self.write(backend, &p, settings);
         }
     }

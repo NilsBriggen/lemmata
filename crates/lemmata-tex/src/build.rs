@@ -72,6 +72,79 @@ pub struct Outcome {
     /// `skip_latexmk` to `build_with` next time to avoid the failed start.
     #[serde(skip)]
     pub latexmk_failed: bool,
+    /// Where the time went, for the timing readout and the benchmark.
+    pub profile: Profile,
+}
+
+/// The tools a build ran and why it did or didn't start from the precompiled preamble.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Profile {
+    /// Each tool run in order (`pdflatex`, `bibtex`, `latexmk`...) with its wall time in ms.
+    pub steps: Vec<(String, u64)>,
+    /// `"precompiled"`, or why the preamble was read again (`"cold build"`, `"explicit
+    /// recompile"`, `"not ready yet"`, or the reason the project can't have one). `None` when
+    /// no TeX ran (nothing changed) or the build used Tectonic.
+    pub preamble: Option<&'static str>,
+}
+
+impl Profile {
+    /// One line for people: each tool's time in order, then the preamble state.
+    pub fn summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .steps
+            .iter()
+            .map(|(name, ms)| format!("{name} {:.1} s", *ms as f64 / 1000.0))
+            .collect();
+        if let Some(p) = self.preamble {
+            parts.push(format!("preamble: {p}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+tokio::task_local! {
+    /// Steps of the build running on this task; [`run_step`] appends to it when it is set.
+    static STEPS: std::cell::RefCell<Vec<(String, u64)>>;
+    /// Where [`build_with_early`] wants the first pass's PDF.
+    static EARLY: Box<dyn Fn(PathBuf) + Send + Sync>;
+}
+
+/// [`build_with`], also handing `early` a copy of the first pass's PDF when more passes will
+/// follow (references, contents, bibliography), so it can be shown while they run. Only the
+/// direct build calls it; latexmk runs its passes out of sight.
+pub async fn build_with_early(
+    project: &Project,
+    opts: &BuildOptions<'_>,
+    cancel: oneshot::Receiver<()>,
+    skip_latexmk: bool,
+    force: bool,
+    early: impl Fn(PathBuf) + Send + Sync + 'static,
+) -> Result<Outcome, Error> {
+    EARLY
+        .scope(
+            Box::new(early),
+            build_with(project, opts, cancel, skip_latexmk, force),
+        )
+        .await
+}
+
+/// Copies this pass's PDF aside (the next pass rewrites it) and hands it to [`build_with_early`]'s
+/// callback, when there is one and the pass wrote a valid PDF.
+fn publish_early(project: &Project, pass_started: SystemTime) {
+    if EARLY.try_with(|_| ()).is_err() {
+        return;
+    }
+    let pdf = project.pdf_path();
+    if !written_since(&pdf, pass_started) || !is_valid_pdf(&pdf) {
+        return;
+    }
+    let early = out_file(project, "early.pdf");
+    let tmp = out_file(project, "early.pdf.tmp");
+    unlink_if_symlink(&early);
+    unlink_if_symlink(&tmp);
+    if std::fs::copy(&pdf, &tmp).is_ok() && std::fs::rename(&tmp, &early).is_ok() {
+        let _ = EARLY.try_with(|f| f(early));
+    }
 }
 
 impl Outcome {
@@ -818,10 +891,12 @@ fn cancel_artifacts_intact_paths(aux: &Path, pdf: &Path, last_good: &Path) -> bo
 pub(crate) struct RunningGuard {
     running_stamp: PathBuf,
     ok_stamp: PathBuf,
+    partial_stamp: PathBuf,
     aux_path: PathBuf,
     pdf_path: PathBuf,
     last_good_pdf: PathBuf,
     prior_ok: bool,
+    prior_partial: bool,
     done: bool,
 }
 
@@ -830,6 +905,7 @@ impl RunningGuard {
         let outdir = project.outdir_abs();
         let running_stamp = outdir.join(RUNNING_STAMP);
         let ok_stamp = outdir.join(OK_STAMP);
+        let partial_stamp = outdir.join(PARTIAL_STAMP);
         let aux_path = out_file(project, "aux");
         let pdf_path = project.pdf_path();
         let last_good_pdf = last_good_pdf_path(project);
@@ -837,20 +913,27 @@ impl RunningGuard {
         let prior_ok = !had_crashed
             && std::fs::read_to_string(&ok_stamp)
                 .is_ok_and(|s| s == project.main.to_string_lossy());
+        let prior_partial = !had_crashed
+            && !prior_ok
+            && std::fs::read_to_string(&partial_stamp)
+                .is_ok_and(|s| s == project.main.to_string_lossy());
         if !prior_ok {
             let _ = std::fs::remove_file(out_file(project, "fdb_latexmk"));
             if had_crashed {
                 let _ = std::fs::remove_file(&ok_stamp);
+                let _ = std::fs::remove_file(&partial_stamp);
             }
         }
         let _ = write_build_file(&running_stamp, project.main.to_string_lossy().as_bytes());
         Self {
             running_stamp,
             ok_stamp,
+            partial_stamp,
             aux_path,
             pdf_path,
             last_good_pdf,
             prior_ok,
+            prior_partial,
             done: false,
         }
     }
@@ -859,15 +942,31 @@ impl RunningGuard {
         self.prior_ok
     }
 
+    /// The last build failed but still wrote a valid PDF (`finish_partial`): its aux files came
+    /// from complete passes, so the next build can go direct too.
+    pub(crate) fn prior_partial(&self) -> bool {
+        self.prior_partial
+    }
+
     pub(crate) fn finish_success(mut self) {
         self.done = true;
         let _ = std::fs::remove_file(&self.running_stamp);
+        let _ = std::fs::remove_file(&self.partial_stamp);
     }
 
     pub(crate) fn finish_failed(mut self) {
         self.done = true;
         let _ = std::fs::remove_file(&self.running_stamp);
         let _ = std::fs::remove_file(&self.ok_stamp);
+        let _ = std::fs::remove_file(&self.partial_stamp);
+    }
+
+    /// Failed with errors, but nonstop mode wrote a valid PDF.
+    pub(crate) fn finish_partial(mut self, main: &str) {
+        self.done = true;
+        let _ = std::fs::remove_file(&self.running_stamp);
+        let _ = std::fs::remove_file(&self.ok_stamp);
+        let _ = write_build_file(&self.partial_stamp, main.as_bytes());
     }
 
     pub(crate) fn finish_cancelled(mut self) {
@@ -875,6 +974,7 @@ impl RunningGuard {
         let _ = std::fs::remove_file(&self.running_stamp);
         if !cancel_artifacts_intact_paths(&self.aux_path, &self.pdf_path, &self.last_good_pdf) {
             let _ = std::fs::remove_file(&self.ok_stamp);
+            let _ = std::fs::remove_file(&self.partial_stamp);
         }
     }
 }
@@ -885,6 +985,7 @@ impl Drop for RunningGuard {
             let _ = std::fs::remove_file(&self.running_stamp);
             if !cancel_artifacts_intact_paths(&self.aux_path, &self.pdf_path, &self.last_good_pdf) {
                 let _ = std::fs::remove_file(&self.ok_stamp);
+                let _ = std::fs::remove_file(&self.partial_stamp);
             }
         }
     }
@@ -898,6 +999,46 @@ pub async fn build_with(
     cancel: oneshot::Receiver<()>,
     skip_latexmk: bool,
     // Build even when no project file changed (an explicit Recompile).
+    force: bool,
+) -> Result<Outcome, Error> {
+    STEPS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let mut res = build_steps(project, opts, cancel, skip_latexmk, force).await;
+            if let Ok(o) = &mut res {
+                o.profile.steps = STEPS.with(|s| s.take());
+            }
+            res
+        })
+        .await
+}
+
+/// Why a build did or didn't start from the precompiled preamble (`Profile::preamble`).
+fn preamble_note(
+    used: bool,
+    warm: bool,
+    after_errors: bool,
+    force: bool,
+    project: &Project,
+    miktex: bool,
+) -> &'static str {
+    if used {
+        "precompiled"
+    } else if force {
+        "explicit recompile"
+    } else if !warm {
+        "cold build"
+    } else if after_errors {
+        "last build had errors"
+    } else {
+        format::refusal(project, miktex).unwrap_or("not ready yet")
+    }
+}
+
+async fn build_steps(
+    project: &Project,
+    opts: &BuildOptions<'_>,
+    cancel: oneshot::Receiver<()>,
+    skip_latexmk: bool,
     force: bool,
 ) -> Result<Outcome, Error> {
     let engine = tool(opts, project.config.engine.binary());
@@ -981,14 +1122,17 @@ pub async fn build_with(
         // shadow `<stem>.last-good.*` (`BD-9`).
         remove_stale_primary_outputs(project);
     }
-    let warm = warm_candidate && prior_ok;
+    // After a build with errors that still wrote a PDF the next one goes direct too, without the
+    // precompiled preamble: a failure with it would cost a second run to clear it.
+    let warm = warm_candidate && (prior_ok || running_guard.prior_partial());
     // A warm rebuild can start from the precompiled preamble; an explicit Recompile never does.
     let fmt = match &engine {
-        Some(e) if warm && !force && format::eligible(project, opts.miktex) => {
+        Some(e) if warm && prior_ok && !force && format::eligible(project, opts.miktex) => {
             format::usable_with_tree(project, e, &tree)
         }
         _ => None,
     };
+    let preamble = preamble_note(fmt.is_some(), warm, !prior_ok, force, project, opts.miktex);
     let mut backed_up = false;
     // On skipping, the earlier failure's output file stays to explain the note below.
     let mut status = Status::Failed;
@@ -1006,7 +1150,9 @@ pub async fn build_with(
             deadline.saturating_duration_since(Instant::now()),
             &mut cancel,
             fmt.as_deref(),
-            keep_going,
+            // Warm builds exclude what only latexmk handles (latexmkrc, custom indexes), so they
+            // keep going past errors themselves, as latexmk -f would.
+            !project.config.stop_on_error,
             &tree,
             !direct_only,
         )
@@ -1023,12 +1169,11 @@ pub async fn build_with(
         let _ = std::fs::remove_file(project.log_path());
         direct_log = None;
     }
-    // A failed direct build is run again by latexmk, which keeps going past errors the way the user
-    // chose. Without latexmk it already went on past them, unless the precompiled preamble failed.
-    let settled =
-        warm && !needs_latexmk && (status != Status::Failed || (direct_only && !fmt_failed));
+    // A failed warm build already went on past its errors; only one that started from the
+    // precompiled preamble runs again without it, in case the errors are the format's.
+    let settled = warm && !needs_latexmk && (status != Status::Failed || !fmt_failed);
     let mut fell_back = false;
-    if !settled && no_latexmk {
+    if !settled && (no_latexmk || (fmt_failed && can_go_direct)) {
         if prior_ok && !backed_up {
             preserve_last_good_rename(project);
         }
@@ -1038,7 +1183,8 @@ pub async fn build_with(
             deadline.saturating_duration_since(Instant::now()),
             &mut cancel,
             None,
-            keep_going,
+            // Without latexmk, or after the format failed in a warm build: on past errors.
+            !project.config.stop_on_error,
             &tree,
             false,
         )
@@ -1156,6 +1302,10 @@ pub async fn build_with(
             last_good_synctex: last_st,
             diagnostics: Vec::new(),
             latexmk_failed: false,
+            profile: Profile {
+                steps: Vec::new(),
+                preamble: Some(preamble),
+            },
         });
     }
     if status == Status::Timeout {
@@ -1196,6 +1346,10 @@ pub async fn build_with(
             last_good_synctex: last_st,
             diagnostics: d,
             latexmk_failed: false,
+            profile: Profile {
+                steps: Vec::new(),
+                preamble: Some(preamble),
+            },
         });
     }
 
@@ -1255,7 +1409,7 @@ pub async fn build_with(
         }
         (Some(pdf), PdfFreshness::Fresh)
     } else if status == Status::Failed && fresh && pdf_valid {
-        running_guard.finish_failed();
+        running_guard.finish_partial(&project.main.to_string_lossy());
         (Some(pdf), PdfFreshness::PartialWithErrors)
     } else {
         running_guard.finish_failed();
@@ -1281,6 +1435,10 @@ pub async fn build_with(
         last_good_synctex: last_st,
         diagnostics,
         latexmk_failed: fell_back,
+        profile: Profile {
+            steps: Vec::new(),
+            preamble: Some(preamble),
+        },
     })
 }
 
@@ -1529,6 +1687,7 @@ pub(crate) fn cached_outcome_with(
         last_good_synctex: last_st,
         diagnostics,
         latexmk_failed: false,
+        profile: Default::default(),
     })
 }
 
@@ -1856,7 +2015,8 @@ pub(crate) async fn run_step(
         Err(e) => return Err(Error::SpawnTool(program, e)),
     };
     let mut guard = attach_tree_guard(&child);
-    Ok(Some(tokio::select! {
+    let step_started = Instant::now();
+    let status = tokio::select! {
         res = child.wait() => {
             if let Some(g) = guard.as_mut() {
                 g.disarm();
@@ -1874,7 +2034,12 @@ pub(crate) async fn run_step(
             stop(&mut child, guard.as_mut()).await;
             Status::Cancelled
         }
-    }))
+    };
+    let ms = step_started.elapsed().as_millis() as u64;
+    let name = program.strip_suffix(".exe").unwrap_or(&program).to_owned();
+    // Unset outside `build_with` (format making, tests): nothing to record then.
+    let _ = STEPS.try_with(|s| s.borrow_mut().push((name, ms)));
+    Ok(Some(status))
 }
 
 /// A tool by name from one folder, if it is there.
@@ -1929,6 +2094,10 @@ pub(crate) const OK_STAMP: &str = ".lemmata-ok";
 /// Transient marker written while a build is in progress (`BD-3`), replacing premature deletion
 /// of [`OK_STAMP`] before spawn.
 pub(crate) const RUNNING_STAMP: &str = ".lemmata-running";
+
+/// Written instead of [`OK_STAMP`] when a build failed but still wrote a valid PDF, so the
+/// builds that follow while the error is being fixed can stay direct.
+pub(crate) const PARTIAL_STAMP: &str = ".lemmata-partial";
 
 /// Beside `OK_STAMP`: a hash of every project file's path and bytes when the last good build
 /// began. Content, not times: an autosave just before a build is in it, an edit during it isn't,
@@ -2098,6 +2267,12 @@ pub(crate) fn files_hash_with_tree(
     let mut h = StableHasher::new();
     let mut buf = Vec::with_capacity(64 * 1024);
     walk(&project.root, entries, &mut buf, &mut h);
+    // A chapter filter set for one build only (the app's focus build) is in no file: a build of
+    // only some chapters must not pass for one of all of them.
+    let names = project.config.include_only_names();
+    if !names.is_empty() {
+        h.update_str(&names.join(","));
+    }
     h.finish_hex()
 }
 
@@ -2246,11 +2421,15 @@ fn warm_ok_with_tree(project: &Project, tree: &[lemmata_project::Entry]) -> bool
     if outdir.join(RUNNING_STAMP).exists() {
         return false;
     }
-    if !std::fs::read_to_string(outdir.join(OK_STAMP)).is_ok_and(|s| s == main) {
+    let Some(stamp) = [OK_STAMP, PARTIAL_STAMP]
+        .into_iter()
+        .map(|s| outdir.join(s))
+        .find(|s| std::fs::read_to_string(s).is_ok_and(|s| s == main))
+    else {
         return false;
-    }
-    // Nothing changed since the last good build: latexmk sees that at once (faster than an engine run).
-    if !changed_since_with_tree(project, &outdir.join(OK_STAMP), tree) {
+    };
+    // Nothing changed since the last build: latexmk sees that at once (faster than an engine run).
+    if !changed_since_with_tree(project, &stamp, tree) {
         return false;
     }
     if has_project_latexmkrc(project) || user_rcs().into_iter().any(|p| p.exists()) {
@@ -2599,6 +2778,11 @@ async fn direct_build(
         // The bibliography tool runs at most once, and only when what it reads has changed.
         // A contents list that changed in this pass needs another one to print it.
         let mut again = rerun || toc_state(project) != before;
+        // More passes follow: the first one's PDF can be shown meanwhile.
+        let early_sent = pass == 0 && again;
+        if early_sent {
+            publish_early(project, pass_started);
+        }
         if !bib_checked && pass < MAX_PASSES - 1 {
             bib_checked = true;
             match run_bibliography_with_tree(
@@ -2642,6 +2826,9 @@ async fn direct_build(
                 Bib::Ran { changed } => again |= changed,
                 Bib::Skipped => {}
             }
+        }
+        if pass == 0 && again && !early_sent {
+            publish_early(project, pass_started);
         }
         if !again {
             break;
@@ -3067,13 +3254,11 @@ fn bib_fingerprint_with_tree(
         }
         h.update_u8(0);
     }
-    let bibs: Vec<String> = bib_files_with_tree(tree)
-        .iter()
-        .map(|e| format!("{}:{}:{}", e.path, e.size, e.modified))
-        .collect();
+    let bibs = bib_files_with_tree(tree);
     h.update_u64(bibs.len() as u64);
-    for b in &bibs {
-        h.update_str(b);
+    for e in &bibs {
+        h.update_str(&e.path);
+        update_bib_source(&mut h, &project.root.join(&e.path));
     }
     // The sources the tool read last time, as its log names them: a .bib outside the project
     // (`\addbibresource{~/library.bib}`) is not among the project's files.
@@ -3092,17 +3277,34 @@ fn bib_fingerprint_with_tree(
             let path = [project.root.join(p), project.outdir_abs().join(p)]
                 .into_iter()
                 .find(|p| p.is_file());
-            let stat = path
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| (m.len(), m.modified().ok()));
             h.update_u8(1);
             h.update_str(p);
-            h.update_stat(stat);
+            match path {
+                Some(path) => update_bib_source(&mut h, &path),
+                None => h.update_stat(None),
+            }
         }
     }
     h.update_u8(0);
     let tag = if biber { "biber" } else { "bibtex" };
     Some(format!("{tag}:{}", h.finish_hex()))
+}
+
+/// A bibliography source by content, so a reference manager writing the same file again (Better
+/// BibTeX does on every library change) doesn't rerun the bibliography tool. By size and time
+/// when it is very large.
+fn update_bib_source(h: &mut StableHasher, path: &Path) {
+    const CAP: u64 = 32 << 20;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= CAP => match lemmata_env::fs::read(path) {
+            Ok(bytes) => {
+                h.update_u8(2);
+                h.update_bytes(&bytes);
+            }
+            Err(_) => h.update_u8(3),
+        },
+        m => h.update_stat(m.ok().map(|m| (m.len(), m.modified().ok()))),
+    }
 }
 
 /// The project's .bib files, extracted from an existing project tree.
@@ -3401,6 +3603,7 @@ pub fn clean(project: &Project) -> std::io::Result<usize> {
         preserve_last_good_copy(project);
     }
     let _ = std::fs::remove_file(outdir.join(OK_STAMP));
+    let _ = std::fs::remove_file(outdir.join(PARTIAL_STAMP));
     let _ = std::fs::remove_file(outdir.join(RUNNING_STAMP));
     let _ = std::fs::remove_dir_all(outdir.join(format::DIR));
     clean_dir(&outdir, &project.pdf_path())
@@ -3819,13 +4022,14 @@ mod tests {
         let f = Fake::new();
         f.build().await;
         f.calls();
-        // The direct build fails, so latexmk gets to try as well.
+        // The warm build fails and already went on past its errors: no second run by latexmk.
         std::fs::write(f.dir.path().join("fail"), "").unwrap();
         assert_eq!(f.build().await.status, Status::Failed);
-        assert_eq!(f.calls(), "pdflatex latexmk");
+        assert_eq!(f.calls(), "pdflatex");
+        // It still wrote a PDF, so fixing the error is a direct build too.
         std::fs::remove_file(f.dir.path().join("fail")).unwrap();
         assert_eq!(f.build().await.status, Status::Success);
-        assert_eq!(f.calls(), "latexmk");
+        assert_eq!(f.calls(), "pdflatex");
         assert_eq!(f.build().await.status, Status::Success);
         assert_eq!(f.calls(), "pdflatex");
         clean(&Project::open(f.dir.path()).unwrap()).unwrap();
@@ -4124,6 +4328,24 @@ mod tests {
         std::fs::write(d.path().join("r.bib"), "@misc{k, title={Changed}}").unwrap();
         mark_ok(&p, started, &files_hash(&p));
         assert_eq!(fp(), None, "the next build must not skip bibtex");
+    }
+
+    #[test]
+    fn rewriting_a_bib_with_the_same_entries_does_not_rerun_the_tool() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        p.config.bib = lemmata_project::Bib::Bibtex;
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        std::fs::write(out_file(&p, "aux"), "\\citation{k}\n\\bibdata{r}\n").unwrap();
+        let bib = d.path().join("r.bib");
+        std::fs::write(&bib, "@misc{k, title={Same}}").unwrap();
+        let before = bib_fingerprint(&p, false);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&bib, "@misc{k, title={Same}}").unwrap();
+        assert_eq!(bib_fingerprint(&p, false), before, "same bytes, new time");
+        std::fs::write(&bib, "@misc{k, title={Diff}}").unwrap();
+        assert_ne!(bib_fingerprint(&p, false), before, "same size, other bytes");
     }
 
     /// A \cite in an \include'd chapter lands in the chapter's .aux, which main.aux only names.
@@ -6024,6 +6246,129 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_profile_names_the_tools_and_the_preamble_state() {
+        let doc = "\\documentclass{article}\n\\begin{document}\nTimed.\n\\end{document}\n";
+        let Some(r) = Real::new(doc, "") else {
+            return;
+        };
+        let cold = r.build().await;
+        assert_eq!(cold.status, Status::Success, "{:?}", Real::errors(&cold));
+        assert_eq!(cold.profile.preamble, Some("cold build"));
+        assert!(
+            !cold.profile.steps.is_empty(),
+            "a cold build runs at least one tool"
+        );
+        assert!(r.verdict().await, "preamble format should validate");
+        let warm = r.build().await;
+        assert_eq!(warm.profile.preamble, Some("precompiled"));
+        assert!(
+            warm.profile.steps.iter().all(|(n, _)| n == "pdflatex"),
+            "{:?}",
+            warm.profile.steps
+        );
+        let opts = BuildOptions {
+            latexmk: &r.latexmk,
+            bin_dir: Some(&r.bin),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+        let (_tx, rx) = oneshot::channel();
+        let same = build(&r.project(), &opts, rx).await.unwrap();
+        assert_eq!(
+            same.profile,
+            Profile::default(),
+            "nothing changed, nothing ran"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_build_that_reruns_hands_over_its_first_pdf() {
+        let doc = "\\documentclass{article}\n\\begin{document}\nSee~\\ref{a}.\n\\section{A}\\label{a}\n\\end{document}\n";
+        let Some(r) = Real::new(doc, "") else {
+            return;
+        };
+        let cold = r.build().await;
+        assert_eq!(cold.status, Status::Success, "{:?}", Real::errors(&cold));
+        let opts = BuildOptions {
+            latexmk: &r.latexmk,
+            bin_dir: Some(&r.bin),
+            installer: None,
+            miktex: false,
+            perl_dir: None,
+        };
+        let early_build = || async {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s = std::sync::Arc::clone(&seen);
+            let (_tx, rx) = oneshot::channel();
+            let out = build_with_early(&r.project(), &opts, rx, false, false, move |p| {
+                s.lock().unwrap().push(p)
+            })
+            .await
+            .unwrap();
+            let seen = seen.lock().unwrap().clone();
+            (out, seen)
+        };
+        // A plain edit needs one pass: nothing to show early.
+        r.edit("See~", "Now see~");
+        let (plain, seen) = early_build().await;
+        assert_eq!(plain.status, Status::Success, "{:?}", Real::errors(&plain));
+        assert!(seen.is_empty(), "{seen:?}");
+        // A new label needs a second pass: its first PDF comes first.
+        r.edit(
+            "\\end{document}",
+            "\\section{B}\\label{b} And~\\ref{b}.\n\\end{document}",
+        );
+        let (rerun, seen) = early_build().await;
+        assert_eq!(rerun.status, Status::Success, "{:?}", Real::errors(&rerun));
+        assert!(rerun.profile.steps.len() >= 2, "{:?}", rerun.profile.steps);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(is_valid_pdf(&seen[0]));
+    }
+
+    #[test]
+    fn a_build_of_some_chapters_is_not_one_of_all() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{book}\n").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        let tree = lemmata_project::tree_with_trust(&p.root, &p.config.outdir, true);
+        let all = files_hash_with_tree(&p, &tree);
+        p.config.include_only = vec!["chapters/a".into()];
+        assert_ne!(files_hash_with_tree(&p, &tree), all);
+        p.config.include_only.clear();
+        assert_eq!(files_hash_with_tree(&p, &tree), all);
+    }
+
+    #[test]
+    fn profile_summary_lists_steps_then_preamble() {
+        assert_eq!(Profile::default().summary(), None);
+        let p = Profile {
+            steps: vec![("pdflatex".into(), 900), ("bibtex".into(), 120)],
+            preamble: Some("cold build"),
+        };
+        assert_eq!(
+            p.summary().as_deref(),
+            Some("pdflatex 0.9 s, bibtex 0.1 s, preamble: cold build")
+        );
+    }
+
+    #[test]
+    fn format_refusal_names_the_reason() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        assert_eq!(format::refusal(&p, false), None);
+        assert_eq!(format::refusal(&p, true), Some("MiKTeX"));
+        p.config.engine = lemmata_project::Engine::Lualatex;
+        assert_eq!(format::refusal(&p, false), Some("only pdfLaTeX"));
+        p.config.engine = lemmata_project::Engine::Pdflatex;
+        p.config.include_only = vec!["chapters/a".into()];
+        assert_eq!(format::refusal(&p, false), Some("chapter filter"));
+    }
+
     #[test]
     fn bd_6_minted_outputdir_injection_traverses_preamble_and_respects_guards() {
         let d = tempfile::tempdir().unwrap();
@@ -6910,6 +7255,7 @@ mod tests {
             last_good_synctex: None,
             diagnostics: Vec::new(),
             latexmk_failed: false,
+            profile: Default::default(),
         };
         assert_eq!(cached.display_pdf(), None);
 

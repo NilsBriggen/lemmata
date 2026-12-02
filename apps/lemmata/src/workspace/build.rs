@@ -21,8 +21,9 @@ fn is_editable_source(path: &str, inside_project: bool, outdir: &str) -> bool {
 }
 
 /// Automatic builds wait this long after the last autosave, so a build isn't started and
-/// cancelled again while typing (`BD-3`).
-const AUTO_COMPILE_DELAY: Duration = Duration::from_millis(800);
+/// cancelled again while typing (`BD-3`). Short: the autosave already waited for a pause, an edit
+/// cancels a running build at once, and this wait is about a third of a warm build of a thesis.
+const AUTO_COMPILE_DELAY: Duration = Duration::from_millis(300);
 
 fn engine_label(engine: lemmata_project::Engine) -> &'static str {
     match engine {
@@ -324,6 +325,13 @@ pub struct BuildState {
     pub note: Option<String>,
     /// A build waits until then; `force` with it.
     pub deadline: Option<(Instant, bool)>,
+    /// Every request behind `deadline` came from an autosave, so the build may cover only the
+    /// chapter being edited (focus build).
+    focus_ok: bool,
+    /// The chapter the running build covers alone, if it is a focus build.
+    focus_running: Option<String>,
+    /// The chapter the shown PDF covers alone: it came from a focus build.
+    pub partial: Option<String>,
     /// Beamer `\pause` count captured during `sync_forward` for `Msg::Synced` tie-breaking.
     pending_sync_pause: Option<usize>,
     told_no_tex: bool,
@@ -365,6 +373,9 @@ impl Default for BuildState {
             want_problems: false,
             note: None,
             deadline: None,
+            focus_ok: false,
+            focus_running: None,
+            partial: None,
             pending_sync_pause: None,
             told_no_tex: false,
             last_thumbnail: None,
@@ -823,8 +834,31 @@ impl Workspace {
             } else {
                 Duration::ZERO
             };
+        let pending = self.build.deadline.is_some();
         let force = force || self.build.deadline.is_some_and(|(_, f)| f);
+        self.build.focus_ok = auto && !force && (!pending || self.build.focus_ok);
         self.build.deadline = Some((at, force));
+    }
+
+    /// The `\include` chapter being edited, when a build of it alone stands for the document:
+    /// the main file includes several chapters, and nothing else filters chapters already.
+    fn focus_chapter(&self) -> Option<String> {
+        if !self.info.config.include_only.is_empty()
+            || self.info.config.engine == lemmata_project::Engine::Tectonic
+            || self.main_has_live_includeonly()
+        {
+            return None;
+        }
+        let active = self.active.as_deref()?;
+        let name = active.strip_suffix(".tex")?.trim_start_matches("./");
+        let chapters = self.main_included_chapters();
+        (chapters.len() > 1)
+            .then(|| {
+                chapters
+                    .into_iter()
+                    .find(|c| c.trim_start_matches("./").trim_end_matches(".tex") == name)
+            })
+            .flatten()
     }
 
     /// Recompile: everything saved, then built even if nothing changed.
@@ -930,9 +964,14 @@ impl Workspace {
         self.build.building = true;
         self.build.note = None;
         let seq = self.build.seq;
+        let focus = std::mem::take(&mut self.build.focus_ok)
+            .then(|| self.focus_chapter())
+            .flatten()
+            .filter(|_| !force);
+        self.build.focus_running = focus.clone();
         // Whether the project may run programs is the shell's to know (`Shell::open_project`).
         self.spawn_async(backend, move |shell| async move {
-            Msg::Built(seq, shell.build(force).await)
+            Msg::Built(seq, shell.build_focus(force, focus).await)
         });
     }
 
@@ -1406,6 +1445,11 @@ impl Workspace {
                         let wrote = o.pdf.is_some();
                         let has_display_pdf = o.display_pdf().is_some();
                         let ok = o.status == Status::Success;
+                        // Without a new PDF the one shown stays, and so does what it covers.
+                        let focus = self.build.focus_running.take();
+                        if wrote {
+                            self.build.partial = focus;
+                        }
                         self.build.outcome = Some(o);
                         self.refresh_synctex_flag(backend);
                         if wrote {
@@ -1701,6 +1745,16 @@ impl Workspace {
             }
             Msg::PackageAdded(Err(e)) => self.open_error = Some(e),
             Msg::Event(lemmata_shell::Event::BuildProgress(note)) => self.build.note = Some(note),
+            // The first pass's PDF while the build settles references: shown at once, replaced
+            // by the final one under the same build number.
+            Msg::Event(lemmata_shell::Event::EarlyPdf(path)) if self.build.building => {
+                let seq = self.build.seq;
+                self.build.note = Some("Updating references…".into());
+                self.spawn(backend, move |_| Msg::Pdf {
+                    seq,
+                    result: lemmata_env::fs::read(&path).map_err(|e| e.to_string()),
+                });
+            }
             Msg::Event(lemmata_shell::Event::BuildStarted) => {}
             Msg::Event(lemmata_shell::Event::EngineChanged(engine)) => {
                 self.apply_magic_engine(engine);
@@ -2305,21 +2359,27 @@ mod tests {
     }
 
     #[test]
-    fn auto_compile_delay_is_fixed_800ms() {
-        assert_eq!(AUTO_COMPILE_DELAY, Duration::from_millis(800));
+    fn auto_compile_delay_is_fixed_300ms() {
+        assert_eq!(AUTO_COMPILE_DELAY, Duration::from_millis(300));
     }
 
     fn test_workspace(
         trusted: bool,
     ) -> (tempfile::TempDir, eframe::egui::Context, Backend, Workspace) {
+        test_workspace_with(
+            trusted,
+            "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n",
+        )
+    }
+
+    fn test_workspace_with(
+        trusted: bool,
+        main: &str,
+    ) -> (tempfile::TempDir, eframe::egui::Context, Backend, Workspace) {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(
-            proj.join("main.tex"),
-            "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n",
-        )
-        .unwrap();
+        std::fs::write(proj.join("main.tex"), main).unwrap();
         let dirs = crate::store::Dirs {
             config: tmp.path().join("config"),
             data: tmp.path().join("data"),
@@ -2333,6 +2393,43 @@ mod tests {
             .unwrap();
         let ws = Workspace::open(analysis, &dirs, &backend, true, 1, trusted);
         (tmp, ctx, backend, ws)
+    }
+
+    #[test]
+    fn only_autosave_builds_of_an_included_chapter_build_it_alone() {
+        let main = "\\documentclass{book}\n\\begin{document}\n\\include{chapters/a}\n\\include{chapters/b}\n\\end{document}\n";
+        let (_tmp, _ctx, backend, mut ws) = test_workspace_with(true, main);
+        // The app reads the main file's chapters off-thread; the test gives them directly.
+        ws.cached_main_chapters = Some(lemmata_project::included_chapters(main));
+        ws.active = Some("chapters/a.tex".into());
+        assert_eq!(ws.focus_chapter().as_deref(), Some("chapters/a"));
+        ws.active = Some("main.tex".into());
+        assert_eq!(ws.focus_chapter(), None, "the main file is no chapter");
+
+        // Opening queued the first build, which covers everything.
+        ws.build_soon(true, false);
+        assert!(!ws.build.focus_ok, "joined the opening build");
+        ws.build.deadline = None;
+        ws.build_soon(true, false);
+        assert!(ws.build.focus_ok, "an autosave");
+        ws.build_soon(false, false);
+        assert!(
+            !ws.build.focus_ok,
+            "an explicit save joined it: all chapters"
+        );
+        ws.build.deadline = None;
+        ws.build_soon(true, true);
+        assert!(!ws.build.focus_ok, "Recompile builds everything");
+
+        // Ctrl+S with nothing left to save still builds all chapters after a focus build.
+        ws.build.deadline = None;
+        ws.build.partial = Some("chapters/a".into());
+        ws.save_all(&backend, &Settings::default());
+        assert!(ws.build.deadline.is_some() && !ws.build.focus_ok);
+
+        ws.active = Some("chapters/a.tex".into());
+        ws.info.config.include_only = vec!["chapters/b".into()];
+        assert_eq!(ws.focus_chapter(), None, "the project's own filter wins");
     }
 
     #[test]
@@ -2420,7 +2517,7 @@ mod tests {
         ws.buffers.resolve("main.tex", true);
 
         // 3. Saving while a build is running (`after_save` with `auto_compile = true`) cancels
-        // immediately, keeps `building == true` until `Msg::Built` arrives, and arms the 800ms
+        // immediately, keeps `building == true` until `Msg::Built` arrives, and arms the 300ms
         // debounce deadline (`BD-3`).
         ws.build.seq = 2;
         ws.build.building = true;
@@ -2443,12 +2540,12 @@ mod tests {
         assert!(!force);
         let delay = deadline.saturating_duration_since(before_save);
         assert!(
-            delay >= Duration::from_millis(750) && delay <= Duration::from_millis(950),
-            "BD-3: expected ~800ms debounce, got {delay:?}"
+            delay >= Duration::from_millis(250) && delay <= Duration::from_millis(450),
+            "BD-3: expected ~300ms debounce, got {delay:?}"
         );
 
         // 4. Pending export & arXiv requests survive edit-cancel when `Msg::Built(2, Cancelled)`
-        // arrives while the replacement build's 800ms debounce is still pending!
+        // arrives while the replacement build's 300ms debounce is still pending!
         ws.on_build_msg(
             &backend,
             &settings,
@@ -2463,6 +2560,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );
@@ -2501,6 +2599,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );
@@ -2532,6 +2631,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );
@@ -2559,6 +2659,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );

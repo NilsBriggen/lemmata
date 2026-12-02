@@ -474,8 +474,17 @@ pub fn toolbar(
         use lemmata_tex::Status;
         if o.status == Status::Success {
             let secs = o.duration_ms as f64 / 1000.0;
-            let visual = format!("Compiled {secs:.1} s");
-            let a11y = format!("Compiled in {secs:.1} s");
+            let partial = ws.build.partial.as_deref();
+            let (visual, a11y) = match partial {
+                Some(ch) => (
+                    format!("Compiled {secs:.1} s · one chapter"),
+                    format!("Compiled {ch} only, in {secs:.1} s"),
+                ),
+                None => (
+                    format!("Compiled {secs:.1} s"),
+                    format!("Compiled in {secs:.1} s"),
+                ),
+            };
             let g = r.painter().layout_no_wrap(
                 visual.clone(),
                 FontId::new(12.0, theme::font::sans_500()),
@@ -491,15 +500,28 @@ pub fn toolbar(
                 g,
                 p.ok,
             );
-            if let Some(at) = ws
+            let finished = ws
                 .build
                 .finished_at
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                sresp.on_hover_text(format!(
-                    "Finished at {}",
-                    crate::when::time_ms(at.as_millis() as f64)
-                ));
+                .map(|at| {
+                    format!(
+                        "Finished at {}",
+                        crate::when::time_ms(at.as_millis() as f64)
+                    )
+                });
+            let only = partial.map(|ch| {
+                format!(
+                    "Only {ch} was built while you type. Saving with Ctrl+S, Recompile and exports build all chapters."
+                )
+            });
+            let hover = [only, finished, o.profile.summary()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !hover.is_empty() {
+                sresp.on_hover_text(hover);
             }
         } else {
             let errors = ws.build.errors();

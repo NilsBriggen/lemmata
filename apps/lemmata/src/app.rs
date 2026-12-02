@@ -3747,6 +3747,7 @@ pub(crate) mod tests {
             last_good_synctex: None,
             diagnostics: vec![],
             latexmk_failed: false,
+            profile: Default::default(),
         });
         h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Show problems")
@@ -5155,6 +5156,7 @@ pub(crate) mod tests {
                 last_good_synctex: None,
                 diagnostics: vec![],
                 latexmk_failed: false,
+                profile: Default::default(),
             }),
             Ok(lemmata_tex::Outcome {
                 status: lemmata_tex::Status::Cancelled,
@@ -5165,6 +5167,7 @@ pub(crate) mod tests {
                 last_good_synctex: None,
                 diagnostics: vec![],
                 latexmk_failed: false,
+                profile: Default::default(),
             }),
             Err("build backend failed".to_owned()),
         ] {
@@ -5998,6 +6001,7 @@ pub(crate) mod tests {
                             secondary: false,
                         }],
                         latexmk_failed: false,
+                        profile: Default::default(),
                     }),
                 )),
             ),
