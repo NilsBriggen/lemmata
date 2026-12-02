@@ -12,16 +12,11 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
-  # Work lands on main only through pull requests from beta: one that touches the build code has
-  # to pass here before it can be merged.
+  # Work lands on main only through pull requests from beta, and each one has to pass here: main's branch
+  # protection requires this check, so it runs for every pull request into main (one that never started
+  # would block the merge).
   pull_request:
-    paths:
-      - "crates/**"
-      - "Cargo.lock"
-      - "tests/fixtures/**"
-      - "apps/lemmata/**"
-      - "scripts/windows-smoke.ps1"
-      - ".github/workflows/windows.yml"
+    branches: [main]
   push:
     branches: [main]
     paths:

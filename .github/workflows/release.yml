@@ -1,8 +1,9 @@
 name: Release
 
-# Push a tag made by scripts/release.sh (vX.Y.Z or vX.Y.Z-rc.N). A plain tag is a production release (the
-# "latest" one, with the updater manifest); a tag with a suffix is a GitHub pre-release that the updater and the
-# website's "latest" link never see.
+# Push a tag made by scripts/release.sh. A plain vX.Y.Z tag, on main after the release pull request was merged,
+# is a production release: the "latest" one, with latest.json for the updater, and the website rebuilds. A tag
+# with a suffix (vX.Y.Z-beta.N), on beta, is a beta: a GitHub pre-release, never "latest", not announced on the
+# website, with beta.json that only apps with beta updates turned on read.
 on:
   push:
     tags: ["v*"]
@@ -22,11 +23,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # Releases come from main, which only changes through reviewed pull requests; betas from beta.
+      - name: Check the tag is on the right branch
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/beta || git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+              echo "::error::A beta tag must be on beta (or main)."; exit 1; }
+          else
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+              echo "::error::A release tag must be on main: merge the release pull request first, then run scripts/release.sh publish."; exit 1; }
+          fi
       - name: Check the tag and the version fields
         shell: bash
         run: |
           if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::$GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-suffix. Use scripts/release.sh prepare and tag."
+            echo "::error::$GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-suffix. Use scripts/release.sh prepare and commit."
             exit 1
           fi
           version=${GITHUB_REF_NAME#v}
@@ -43,8 +57,9 @@ jobs:
           WEBSITE_DISPATCH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
           WEBSITE_REPO: ${{ vars.WEBSITE_REPO }}
         run: |
-          # The website job runs for every release.
-          needed="WEBSITE_DISPATCH_TOKEN WEBSITE_REPO"
+          # The website job runs for every release (not for betas).
+          needed=""
+          [[ "$GITHUB_REF_NAME" == *-* ]] || needed="WEBSITE_DISPATCH_TOKEN WEBSITE_REPO"
           missing=""
           for name in $needed; do [[ -n "${!name}" ]] || missing="$missing $name"; done
           if [[ -n "$missing" ]]; then
@@ -261,15 +276,17 @@ jobs:
       # manifest names is here, under its own name, and verifies with the key built into the app.
       - name: Check the updater manifest
         run: |
-          if [[ ! -f dist/latest.json ]]; then
-            [[ "${{ steps.meta.outputs.plain }}" == "false" ]] && exit 0 # pre-releases have none
-            echo "::error::a stable release without latest.json: no one would be offered it"; exit 1
+          # latest.json for a release, beta.json for a beta; a beta must never carry latest.json.
+          if [[ "${{ steps.meta.outputs.plain }}" == "true" ]]; then manifest=latest.json; else manifest=beta.json; fi
+          if [[ "$manifest" == beta.json && -f dist/latest.json ]]; then
+            echo "::error::a beta with latest.json would reach the stable channel"; exit 1
           fi
+          [[ -f "dist/$manifest" ]] || { echo "::error::no $manifest: no one would be offered this version"; exit 1; }
           sudo apt-get install -y minisign >/dev/null
           grep -m1 'const PUBLIC_KEY' crates/lemmata-shell/src/update.rs | cut -d'"' -f2 | base64 -d > key.pub
-          python3 -I scripts/updater-files.py dist/latest.json > checks.txt
+          python3 -I scripts/updater-files.py "dist/$manifest" > checks.txt
           while read -r file sig; do
-            [[ -f "dist/$file" ]] || { echo "::error::latest.json names $file, which is not in dist/"; exit 1; }
+            [[ -f "dist/$file" ]] || { echo "::error::$manifest names $file, which is not in dist/"; exit 1; }
             echo "$sig" | base64 -d > file.minisig
             minisign -Vq -p key.pub -m "dist/$file" -x file.minisig || { echo "::error::$file does not verify against the app's public key"; exit 1; }
           done < checks.txt
@@ -285,8 +302,10 @@ jobs:
           if [[ "${{ steps.meta.outputs.plain }}" == "true" ]]; then flag=--latest; else flag=--prerelease; fi
           gh release create "$GITHUB_REF_NAME" dist/* --title "Lemmata ${{ steps.meta.outputs.version }}" --notes-file notes.md $flag
 
+  # Betas are not announced: the website rebuilds for releases only.
   website:
     needs: publish
+    if: needs.publish.outputs.plain == 'true'
     runs-on: ubuntu-latest
     env:
       WEBSITE_REPO: ${{ vars.WEBSITE_REPO }}

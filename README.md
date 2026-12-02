@@ -145,19 +145,53 @@ cargo run -p lemmata-app
 
 ### Releasing
 
+Work happens on the `beta` branch. `main` is protected and only changes through pull requests from `beta`, which need CI and the Windows workflow to pass.
+
+A release, on `beta`:
+
 ```bash
 scripts/release.sh prepare 4.6.0
 ```
 
 ```bash
-scripts/release.sh tag 4.6.0
+scripts/release.sh commit 4.6.0
 ```
 
 ```bash
-git push --follow-tags
+git push origin beta
 ```
 
-`prepare` sets the version and adds its section to the changelog, to be edited before `tag` commits and tags it. The tag starts `.github/workflows/release.yml`, which builds every system and publishes the release. Plain versions also go to the update feed. Version numbers with `-rc` become pre-releases. The checklist is in [docs/release-checklist.md](docs/release-checklist.md).
+```bash
+gh pr create --base main --head beta --title "chore(release): v4.6.0" --body "Release 4.6.0"
+```
+
+Merge the pull request with a merge commit (not squash, so `beta` stays in step with `main`), then:
+
+```bash
+scripts/release.sh publish 4.6.0
+```
+
+```bash
+git push origin v4.6.0
+```
+
+`prepare` sets the version and adds its section to the changelog, to be edited before `commit` commits it. `publish` tags `main`'s merged commit, and the tag starts `.github/workflows/release.yml`, which builds every system, publishes the GitHub release as the latest one, adds `latest.json` to the update feed and rebuilds the website.
+
+A beta is tagged on `beta` itself, without a pull request:
+
+```bash
+scripts/release.sh prepare 4.6.0-beta.1
+```
+
+```bash
+scripts/release.sh commit 4.6.0-beta.1
+```
+
+```bash
+git push --follow-tags origin beta
+```
+
+Betas become GitHub pre-releases: never the latest release, not announced on the website, and offered by the in-app updater only to people who turned on *Beta updates* (Preferences → Updates), through the release's `beta.json`. The checklist is in [docs/release-checklist.md](docs/release-checklist.md).
 
 ## Licence
 

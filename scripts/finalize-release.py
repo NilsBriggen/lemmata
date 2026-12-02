@@ -11,9 +11,10 @@ Windows) as scripts/package-cli.sh made it. This script:
 
   * copies every installer to Lemmata_<version>_<label><ext>
   * copies the command-line archives as they are
-  * writes latest.json for the app's updater when .sig files are present, but
-    only for plain X.Y.Z versions: a release candidate (X.Y.Z-rc.N) must never
-    reach users of the stable channel through the updater
+  * writes the app's updater manifest from the .sig files: latest.json for a
+    plain X.Y.Z version, beta.json for a pre-release (X.Y.Z-beta.N). Only
+    latest.json reaches the stable channel (through lemmata.briggen.dev); the
+    app reads beta.json only when the user turned on beta updates
   * writes SHA256SUMS.txt
 
 The names are a contract with the website (docs/website-handoff.md) and the
@@ -106,9 +107,7 @@ def main() -> None:
         sys.exit("no installers found")
 
     prerelease = "-" in version
-    if prerelease:
-        print(f"{version} is a pre-release: skipping the updater manifest so stable users are not offered it")
-    elif signatures:
+    if signatures:
         base = f"https://github.com/{repo}/releases/download/{tag}"
         platforms = {}
         for label, entries in UPDATER.items():
@@ -116,7 +115,7 @@ def main() -> None:
                 sig = signatures.get((label, ext))
                 if sig:
                     platforms[platform] = {"signature": sig, "url": f"{base}/Lemmata_{version}_{label}{ext}"}
-        # A stable release without a platform would leave that platform's users on the old version.
+        # A release without a platform would leave that platform's users on the old version.
         missing = [p for entries in UPDATER.values() for p, _ in entries if p not in platforms]
         if missing:
             sys.exit(f"no signed installer for {', '.join(missing)}: the updater manifest would leave them out")
@@ -126,11 +125,12 @@ def main() -> None:
             "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "platforms": platforms,
         }
-        name = "latest.json"
+        # Stable users only ever see latest.json; a beta must never be named that.
+        name = "beta.json" if prerelease else "latest.json"
         (out / name).write_text(json.dumps(manifest, indent=2) + "\n")
         print(f"wrote {name} for {', '.join(platforms)}")
     else:
-        sys.exit("no .sig files for a stable release, so no updater manifest (TAURI_SIGNING_PRIVATE_KEY secret not set?)")
+        sys.exit("no .sig files, so no updater manifest (TAURI_SIGNING_PRIVATE_KEY secret not set?)")
 
     lines = []
     for f in sorted(out.iterdir()):

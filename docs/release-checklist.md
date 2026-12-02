@@ -1,6 +1,6 @@
-# Release candidate checklist
+# Beta checklist
 
-Run this on real machines for every `-rc.N` before the final release. CI covers the app's behaviour (unit tests, every template, the end-to-end scenarios on Linux and Windows); this list covers what only a real computer shows: installers, the system's file and link handling, other people's TeX setups, real accounts and real documents. Tick each item on each system you test, and note the rc and OS next to anything that fails.
+Run this on real machines for every beta (`-beta.N`, published from the `beta` branch, see the README's *Releasing*) before the final release goes to `main` in a pull request. CI covers the app's behaviour (unit tests, every template, the end-to-end scenarios on Linux and Windows); this list covers what only a real computer shows: installers, the system's file and link handling, other people's TeX setups, real accounts and real documents. Tick each item on each system you test, and note the rc and OS next to anything that fails.
 
 Systems: Linux (the AppImage and the .deb or .rpm), Windows 10 or 11, macOS (Apple silicon; Intel if one is at hand).
 
@@ -8,6 +8,7 @@ Systems: Linux (the AppImage and the .deb or .rpm), Windows 10 or 11, macOS (App
 
 - [ ] A fresh install starts and shows the 4-step welcome setup (TeX check, Appearance, Workflow, Start).
 - [ ] Updating from the previous release through the in-app updater works, keeps settings and recent projects, and shows the What's new window once (not again after a restart).
+- [ ] With *Beta updates* on (Preferences → Updates), Check now offers this beta; with it off, it doesn't.
 - [ ] The installer replaces an older version cleanly (Windows: Apps & features shows one Lemmata).
 - [ ] macOS: the app opens from the DMG without a Gatekeeper dead end (right-click, Open, if it is ad hoc signed).
 
@@ -87,4 +88,4 @@ macOS has no end-to-end tests in CI, so these get extra care:
 
 ## Sign-off
 
-Ship the final release when an rc has gone through this list on all three systems with nothing open, and no new bug has been reported against it for a week.
+Ship the final release when a beta has gone through this list on all three systems with nothing open, and no new bug has been reported against it for a week.

@@ -10,11 +10,10 @@ on:
         default: false
   # By hand on any branch: Actions → CI → Run workflow.
   workflow_dispatch:
+  # Every pull request into main runs in full, docs-only ones too: main's branch protection requires these
+  # checks, and a check that never starts would block the merge.
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
-      - "!CHANGELOG.md"
+    branches: [main]
   # beta is the working branch: every push there is checked before it goes to main in a pull request.
   push:
     branches: [main, beta]
