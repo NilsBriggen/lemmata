@@ -2,6 +2,23 @@
 
 All notable changes to Lemmata.
 
+## 4.6.0-beta.1 (2026-12-02)
+
+The first beta: a PDF that keeps up with your typing in long documents, and opt-in beta updates.
+
+### Added
+- **Beta updates (off by default):** Preferences → Updates → **Beta updates** also offers test versions like this one before they are released. Lemmata then offers whichever is newer, the latest beta or the latest release. Turning it off doesn't go back to an older version.
+- **Where the build time goes:** hover over *Compiled N s* to see how long each step took (pdflatex passes, biber, latexmk) and whether the preamble was precompiled, and if not, why. `lemmata build` prints the same line, and `lemmata build --warm` waits until the preamble is precompiled, so the next build starts faster.
+
+### Faster
+- **Only the chapter you are editing:** in a document split into chapters with `\include`, the builds that follow your typing compile only the current chapter; page numbers and references to other chapters stay as they were. The status reads *Compiled … · one chapter*. Saving with Ctrl+S, Recompile and exporting build all chapters, and a chapter filter you set yourself always wins. On a 169-page thesis, an edit went from 0.94 s to 0.54 s.
+- **The first pass's PDF right away:** when an edit changes references, the contents or the bibliography, the PDF of the first pass is shown at once while Lemmata finishes the remaining passes (about 1 s instead of 1.9 s on the same thesis).
+- **Builds with an error in the document:** while you fix a LaTeX error, builds no longer start over through latexmk: the first one takes 2.3 s instead of 4.2 s and the ones after 1.3 s instead of 3.1 s on the thesis.
+- **Builds start sooner:** after an autosave the build starts after 0.3 s instead of 0.8 s.
+- **Unchanged bibliographies:** a reference manager writing the same `.bib` file again (Better BibTeX does, on every library change) no longer reruns biber or BibTeX.
+- **The assistant's builds** reuse the last good build when nothing changed, instead of always building from scratch.
+- **Smaller and lighter:** opening a project reads only the newest AI conversations, dark-mode PDF pages use less memory, downloaded spell-check dictionaries take 66 to 75% less disk space, and the file tree rebuilds with less work.
+
 ## 4.5.0 (2026-12-01)
 
 An optional, off-by-default AI assistant that works with both direct API models and your own local CLI subscriptions (Claude Code, Gemini CLI, Codex, OpenCode), plus a faster release pipeline.
