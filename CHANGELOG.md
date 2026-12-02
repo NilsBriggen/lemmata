@@ -2,6 +2,21 @@
 
 All notable changes to Lemmata.
 
+## 4.6.0-beta.3 (2026-12-02)
+
+Clearer reviewing and Git, and settings that say what they do.
+
+### Changed
+- Reviewing changes since a snapshot: a tidier header, −/+ on every changed line, and the changed words highlighted. Accept is the stronger button; Reject is red.
+- Git says "not connected to a server" in plain words, offers "Connect a server…", and hides Pull and Push until there is one.
+- Problems show a code excerpt once per line, even when several problems point at it; the error line is visible in the dark theme.
+- Preferences: Compile has its own choices, "Every save" and "Only on Ctrl+S"; the selected option has a coloured edge.
+- New project: the reason "Create project" is unavailable sits right beside it.
+- Library cards without a preview say "Open it to see a preview".
+
+### Fixed
+- A stale test screenshot that failed CI.
+
 ## 4.6.0-beta.2 (2026-12-02)
 
 A pass over every screen: clearer labels, fewer surprises, and fixes from a code review.
