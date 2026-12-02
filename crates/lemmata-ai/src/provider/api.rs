@@ -17,12 +17,63 @@ use tokio::sync::watch;
 const MAX_AGENT_STEPS: usize = 12;
 const MAX_BUILD_CALLS_PER_TURN: usize = 3;
 
+// Connect + idle limits instead of a total one: long replies and slow local models can
+// stream for many minutes, but a connection that stops sending is dead.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const TRUNCATED: &str = "The reply hit the model's output limit and was cut off. Ask for a shorter reply or smaller edits.";
+
+fn client_builder(
+    connect: std::time::Duration,
+    idle: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(idle)
+}
+
 fn http_client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
+    client_builder(CONNECT_TIMEOUT, IDLE_TIMEOUT)
         .build()
         .map_err(|e| Error::Provider(format!("HTTP client error: {e}")))
+}
+
+/// Claude 3 and 3.5 cap output at 4096 and 8192 tokens; later models allow at least 32k.
+fn anthropic_max_tokens(model: &str) -> u32 {
+    // `contains`: proxies and gateways prefix ids (`anthropic.claude-3-5-sonnet…`).
+    if model.contains("claude-3-5") {
+        8192
+    } else if model.contains("claude-3-") && !model.contains("claude-3-7") {
+        4096
+    } else {
+        32000
+    }
+}
+
+/// Pops the next complete line off an SSE byte buffer. Decoding whole lines (never single
+/// network chunks) keeps multi-byte characters that a chunk boundary splits intact.
+fn next_line(buf: &mut Vec<u8>) -> Option<String> {
+    let pos = buf.iter().position(|&b| b == b'\n')?;
+    let line: Vec<u8> = buf.drain(..=pos).collect();
+    Some(String::from_utf8_lossy(&line).trim().to_owned())
+}
+
+/// The message of an in-stream error event (all three APIs put it under `error`).
+fn stream_error(ev: &Value) -> Option<String> {
+    let err = ev.get("error").filter(|e| !e.is_null())?;
+    Some(
+        err.get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string()),
+    )
+}
+
+fn step_cap_error() -> Error {
+    Error::Provider(format!(
+        "Stopped after {MAX_AGENT_STEPS} tool steps. Send a follow-up to let the assistant continue."
+    ))
 }
 
 pub async fn run_api_turn(
@@ -132,7 +183,7 @@ async fn run_anthropic_loop(
 
         let mut body = json!({
             "model": req.profile.model,
-            "max_tokens": 4096,
+            "max_tokens": anthropic_max_tokens(&req.profile.model),
             "system": system,
             "messages": messages,
             "stream": true
@@ -166,16 +217,14 @@ async fn run_anthropic_loop(
         let mut cur_tool: Option<(String, String, String)> = None;
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
             }
             let bytes = chunk.map_err(|e| Error::Provider(format!("Stream error: {e}")))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_owned();
-                buf.drain(..=pos);
+            buf.extend_from_slice(&bytes);
+            while let Some(line) = next_line(&mut buf) {
                 let Some(data) = line.strip_prefix("data: ") else {
                     continue;
                 };
@@ -185,6 +234,9 @@ async fn run_anthropic_loop(
                 let Ok(ev) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                if let Some(msg) = stream_error(&ev) {
+                    return Err(Error::Provider(format!("Anthropic error: {msg}")));
+                }
                 match ev.get("type").and_then(|v| v.as_str()) {
                     Some("content_block_start") => {
                         if let Some(cb) = ev.get("content_block")
@@ -229,6 +281,12 @@ async fn run_anthropic_loop(
                                 _ => {}
                             }
                         }
+                    }
+                    Some("message_delta")
+                        if ev.pointer("/delta/stop_reason").and_then(Value::as_str)
+                            == Some("max_tokens") =>
+                    {
+                        return Err(Error::Provider(TRUNCATED.into()));
                     }
                     Some("content_block_stop") => {
                         if let Some(t) = cur_tool.take() {
@@ -326,7 +384,7 @@ async fn run_anthropic_loop(
         messages.push(json!({ "role": "user", "content": tool_results }));
     }
 
-    Ok(())
+    Err(step_cap_error())
 }
 
 // ── OpenAI & OpenAI-compatible (Ollama, LM Studio, vLLM, OpenRouter) ────────
@@ -451,16 +509,14 @@ async fn run_openai_loop(
         let mut tool_calls: Vec<(String, String, String)> = Vec::new();
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
             }
             let bytes = chunk.map_err(|e| Error::Provider(format!("Stream error: {e}")))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_owned();
-                buf.drain(..=pos);
+            buf.extend_from_slice(&bytes);
+            while let Some(line) = next_line(&mut buf) {
                 let Some(data) = line.strip_prefix("data: ") else {
                     continue;
                 };
@@ -470,6 +526,16 @@ async fn run_openai_loop(
                 let Ok(ev) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                if let Some(msg) = stream_error(&ev) {
+                    return Err(Error::Provider(format!("OpenAI error: {msg}")));
+                }
+                if ev
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                    == Some("length")
+                {
+                    return Err(Error::Provider(TRUNCATED.into()));
+                }
                 let Some(delta) = ev
                     .get("choices")
                     .and_then(|c| c.get(0))
@@ -601,7 +667,7 @@ async fn run_openai_loop(
         }
     }
 
-    Ok(())
+    Err(step_cap_error())
 }
 
 // ── Google Gemini API ───────────────────────────────────────────────────────
@@ -706,22 +772,30 @@ async fn run_gemini_loop(
         let mut fn_calls: Vec<(String, Value)> = Vec::new();
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
             }
             let bytes = chunk.map_err(|e| Error::Provider(format!("Stream error: {e}")))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_owned();
-                buf.drain(..=pos);
+            buf.extend_from_slice(&bytes);
+            while let Some(line) = next_line(&mut buf) {
                 let Some(data) = line.strip_prefix("data: ") else {
                     continue;
                 };
                 let Ok(ev) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                if let Some(msg) = stream_error(&ev) {
+                    return Err(Error::Provider(format!("Gemini error: {msg}")));
+                }
+                if ev
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(Value::as_str)
+                    == Some("MAX_TOKENS")
+                {
+                    return Err(Error::Provider(TRUNCATED.into()));
+                }
                 let Some(parts) = ev
                     .get("candidates")
                     .and_then(|c| c.get(0))
@@ -820,7 +894,7 @@ async fn run_gemini_loop(
         contents.push(json!({ "role": "user", "parts": resp_parts }));
     }
 
-    Ok(())
+    Err(step_cap_error())
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -830,5 +904,220 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AiProfile, ComposerMode};
+    use crate::tools::{BoxFuture, ToolOutput};
+    use crate::types::{ApprovalDecision, ApprovalRequest, AutoContext};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct EchoBridge;
+    impl ToolBridge for EchoBridge {
+        fn execute(&self, name: &str, _args: Value) -> BoxFuture<'_, ToolOutput> {
+            let n = name.to_owned();
+            Box::pin(async move { ToolOutput::ok(format!("ran:{n}")) })
+        }
+        fn request_approval(&self, _req: ApprovalRequest) -> BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Allow })
+        }
+    }
+
+    /// Serves every request with the same body, written in separate chunks `gap` apart.
+    async fn server(chunks: Vec<Vec<u8>>, gap: Duration) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let chunks = chunks.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut b).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&b[..n]);
+                        let text = String::from_utf8_lossy(&req).to_lowercase();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    for c in chunks {
+                        let _ = sock.write_all(&c).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(gap).await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn anthropic_turn(chunks: Vec<Vec<u8>>) -> (Result<()>, Vec<StreamEvent>) {
+        let base = server(chunks, Duration::from_millis(15)).await;
+        let req = TurnRequest {
+            profile: AiProfile {
+                id: "t".into(),
+                name: "Test".into(),
+                kind: ProviderKind::Anthropic,
+                model: "claude-test".into(),
+                base_url: Some(base),
+                binary: None,
+                args: Vec::new(),
+                env_var: None,
+                allow_shell: false,
+            },
+            api_key: Some("k".into()),
+            mode: ComposerMode::Ask,
+            trusted: false,
+            project_root: std::env::temp_dir(),
+            auto_context: AutoContext::default(),
+            history: Vec::new(),
+            user_prompt: "hi".into(),
+            attachments: Vec::new(),
+            harness_session_id: None,
+            mcp_url: None,
+            mcp_token: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let res = run_api_turn(req, Arc::new(EchoBridge), tx, cancel).await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (res, events)
+    }
+
+    fn text_of(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sse_lines_keep_characters_split_across_chunks() {
+        let line = "data: {\"t\":\"é€\"}\n".as_bytes();
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        // Feed one byte at a time, so every multi-byte character is split.
+        for b in line {
+            buf.push(*b);
+            while let Some(l) = next_line(&mut buf) {
+                out.push(l);
+            }
+        }
+        assert_eq!(out, vec!["data: {\"t\":\"é€\"}".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_text_split_inside_a_character_arrives_intact() {
+        let ev = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Grüße\"}}\n\n";
+        let bytes = ev.as_bytes();
+        let split = ev.find('ü').unwrap() + 1; // inside the two-byte 'ü'
+        let (res, events) =
+            anthropic_turn(vec![bytes[..split].to_vec(), bytes[split..].to_vec()]).await;
+        res.unwrap();
+        assert_eq!(text_of(&events), "Grüße");
+    }
+
+    #[test]
+    fn null_error_fields_are_not_errors() {
+        assert_eq!(stream_error(&json!({ "error": null, "choices": [] })), None);
+        assert_eq!(
+            stream_error(&json!({ "error": { "message": "quota" } })).as_deref(),
+            Some("quota")
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_event_fails_the_turn() {
+        let ev = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let (res, _) = anthropic_turn(vec![ev.as_bytes().to_vec()]).await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("Overloaded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_truncated_tool_call_fails_the_turn() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"ma\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+        );
+        let (res, events) = anthropic_turn(vec![body.as_bytes().to_vec()]).await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("output limit"), "{err}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolStarted(_))),
+            "a cut-off tool call must not run"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_step_cap_is_reported() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"get_outline\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\"}\n\n",
+        );
+        let (res, _) = anthropic_turn(vec![body.as_bytes().to_vec()]).await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("steps"), "{err}");
+    }
+
+    #[test]
+    fn anthropic_output_limit_fits_the_model() {
+        assert_eq!(anthropic_max_tokens("claude-3-haiku-20240307"), 4096);
+        assert_eq!(anthropic_max_tokens("claude-3-5-sonnet-latest"), 8192);
+        assert_eq!(
+            anthropic_max_tokens("anthropic.claude-3-5-haiku-20241022-v1:0"),
+            8192
+        );
+        assert!(anthropic_max_tokens("claude-sonnet-4-5") > 8192);
+        assert!(anthropic_max_tokens("claude-3-7-sonnet-latest") > 8192);
+    }
+
+    #[tokio::test]
+    async fn slow_streams_outlive_the_idle_timeout_but_stalls_do_not() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let idle = Duration::from_millis(400);
+        let client = client_builder(Duration::from_secs(5), idle)
+            .build()
+            .unwrap();
+        let read_all = |url: String| {
+            let client = client.clone();
+            async move {
+                let resp = client.get(url).send().await?;
+                resp.bytes().await
+            }
+        };
+        // Ten chunks 150 ms apart: well past the idle timeout in total, never idle that long.
+        let trickle = server(vec![b"x".to_vec(); 10], Duration::from_millis(150)).await;
+        assert_eq!(read_all(trickle).await.unwrap().len(), 10);
+        let stall = server(vec![b"x".to_vec(); 2], Duration::from_millis(1200)).await;
+        assert!(read_all(stall).await.is_err());
     }
 }

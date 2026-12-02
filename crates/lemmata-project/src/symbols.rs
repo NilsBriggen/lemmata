@@ -43,13 +43,16 @@ pub struct Occurrence {
 }
 
 static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\label\s*\{([^{}]*)\}").unwrap());
-static REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\([a-zA-Z]*ref)\*?(?:\[[^\]]*\])?\s*\{([^{}]*)\}").unwrap());
+static REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\([a-zA-Z]*ref(?:range)?)\*?(?:\[[^\]]*\])?\s*\{([^{}]*)\}").unwrap()
+});
 /// `\hyperref[label]{text}`: the label is in the brackets.
 static HYPERREF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\hyperref\s*\[([^\]]*)\]").unwrap());
 static CITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\([a-zA-Z]*[Cc]ite[a-zA-Z]*)\*?(?:\[[^\]]*\]){0,2}\s*\{([^{}]*)\}").unwrap()
+    Regex::new(
+        r"\\([a-zA-Z]*[Cc]ite[a-zA-Z]*)\*?(?:\s*\([^()]*\)){0,2}(?:\s*\[[^\]]*\]){0,2}\s*\{([^{}]*)\}",
+    ).unwrap()
 });
 static BIB_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*@([A-Za-z]+)\s*[{(]\s*([^,\s{}()]+)\s*,").unwrap());
@@ -93,15 +96,23 @@ fn files_with(entries: &[Entry], ext: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Names inside one braced argument, split at commas (`\cref{a,b}`), with
-/// their byte offsets in the line.
-fn names_in(group: regex::Match) -> Vec<(String, usize, usize)> {
+/// Names inside one braced argument starting at byte `at`, split at commas (`\cref{a,b}`).
+/// A group with a paragraph break is a runaway argument, not a list of names.
+fn names_in(at: usize, group: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
-    let mut at = group.start();
-    for part in group.as_str().split(',') {
+    let segments: Vec<&str> = group.split('\n').collect();
+    if segments.len() > 2
+        && segments[1..segments.len() - 1]
+            .iter()
+            .any(|l| l.trim().is_empty())
+    {
+        return out;
+    }
+    let mut at = at;
+    for part in group.split(',') {
         let lead = part.len() - part.trim_start().len();
         let name = part.trim();
-        if !name.is_empty() && !name.contains('\\') {
+        if !name.is_empty() && !name.contains(['\\', '\n']) {
             let start = at + lead;
             out.push((name.to_string(), start, start + name.len()));
         }
@@ -110,12 +121,43 @@ fn names_in(group: regex::Match) -> Vec<(String, usize, usize)> {
     out
 }
 
+/// Further `[opt]{names}` groups right after byte `at`, as in `\parencites[a]{x}[b]{y}` and
+/// `\crefrange{a}{b}`; at most `max` of them.
+fn more_groups(code: &str, mut at: usize, max: usize) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    while out.len() < max {
+        let mut rest = code[at..].trim_start();
+        for _ in 0..2 {
+            match rest
+                .strip_prefix('[')
+                .and_then(|r| Some(&r[r.find(']')? + 1..]))
+            {
+                Some(r) => rest = r.trim_start(),
+                None => break,
+            }
+        }
+        let Some(body) = rest.strip_prefix('{') else {
+            break;
+        };
+        let Some(end) = body
+            .find(['{', '}'])
+            .filter(|&e| body[e..].starts_with('}'))
+        else {
+            break;
+        };
+        let start = code.len() - body.len();
+        out.push((start, &body[..end]));
+        at = start + end + 1;
+    }
+    out
+}
+
 /// Every label, reference, citation key and citation in one file's text.
 pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
-    let mut out = Vec::new();
-    let mut scanner = CodeScanner::default();
-    for (i, raw) in text.lines().enumerate() {
-        let make = |kind, role, name: String, start: usize, end: usize| Occurrence {
+    let lines: Vec<&str> = text.lines().collect();
+    let make = |kind, role, name: String, i: usize, start: usize, end: usize| {
+        let raw = lines[i];
+        Occurrence {
             kind,
             role,
             name,
@@ -125,8 +167,11 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
             text: raw.trim().chars().take(120).collect(),
             byte_start: start,
             byte_end: end,
-        };
-        if is_bib {
+        }
+    };
+    let mut out = Vec::new();
+    if is_bib {
+        for (i, raw) in lines.iter().enumerate() {
             if let Some(caps) = BIB_ENTRY.captures(raw)
                 && let (Some(kind), Some(g)) = (caps.get(1), caps.get(2))
                 && !matches!(
@@ -138,62 +183,78 @@ pub fn scan_text(file: &str, text: &str, is_bib: bool) -> Vec<Occurrence> {
                     Kind::Cite,
                     Role::Def,
                     g.as_str().to_string(),
+                    i,
                     g.start(),
                     g.end(),
                 ));
             }
+        }
+        return out;
+    }
+    // Scan the whole file at once so arguments that span lines are found. Each line is masked
+    // (comments and verbatim blanked) and padded to its length, so offsets map straight back.
+    let mut scanner = CodeScanner::default();
+    let mut code = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(lines.len());
+    for raw in &lines {
+        starts.push(code.len());
+        let masked = scanner.mask_line(raw);
+        code.push_str(&masked);
+        code.extend(std::iter::repeat_n(' ', raw.len() - masked.len()));
+        code.push('\n');
+    }
+    let mut push = |kind, role, at: usize, group: &str| {
+        for (n, s, e) in names_in(at, group) {
+            let i = starts.partition_point(|&l| l <= s) - 1;
+            out.push(make(kind, role, n, i, s - starts[i], e - starts[i]));
+        }
+    };
+    for c in LABEL.captures_iter(&code) {
+        if let Some(g) = c.get(1)
+            && is_real_command(&code, c.get(0).unwrap().start())
+        {
+            push(Kind::Label, Role::Def, g.start(), g.as_str());
+        }
+    }
+    for c in REF.captures_iter(&code) {
+        let (Some(cmd), Some(g)) = (c.get(1), c.get(2)) else {
+            continue;
+        };
+        // \href{url}{text} and \hyperref take links and text, not labels.
+        if !is_real_command(&code, c.get(0).unwrap().start())
+            || matches!(cmd.as_str(), "href" | "hyperref")
+        {
             continue;
         }
-        let masked = scanner.mask_line(raw);
-        let code = masked.as_ref();
-        for c in LABEL.captures_iter(code) {
-            if !is_real_command(code, c.get(0).unwrap().start()) {
-                continue;
-            }
-            if let Some(g) = c.get(1) {
-                for (n, s, e) in names_in(g) {
-                    out.push(make(Kind::Label, Role::Def, n, s, e));
-                }
-            }
-        }
-        for c in REF.captures_iter(code) {
-            if !is_real_command(code, c.get(0).unwrap().start()) {
-                continue;
-            }
-            // \href{url}{text} and \hyperref take links and text, not labels.
-            if matches!(c.get(1).map(|m| m.as_str()), Some("href" | "hyperref")) {
-                continue;
-            }
-            if let Some(g) = c.get(2) {
-                for (n, s, e) in names_in(g) {
-                    out.push(make(Kind::Label, Role::Use, n, s, e));
-                }
-            }
-        }
-        for c in HYPERREF.captures_iter(code) {
-            if !is_real_command(code, c.get(0).unwrap().start()) {
-                continue;
-            }
-            if let Some(g) = c.get(1) {
-                for (n, s, e) in names_in(g) {
-                    out.push(make(Kind::Label, Role::Use, n, s, e));
-                }
-            }
-        }
-        for c in CITE.captures_iter(code) {
-            if !is_real_command(code, c.get(0).unwrap().start()) {
-                continue;
-            }
-            if c.get(1).is_some_and(|m| is_non_cite_macro(m.as_str())) {
-                continue;
-            }
-            if let Some(g) = c.get(2) {
-                for (n, s, e) in names_in(g) {
-                    out.push(make(Kind::Cite, Role::Use, n, s, e));
-                }
+        push(Kind::Label, Role::Use, g.start(), g.as_str());
+        if cmd.as_str().ends_with("range") {
+            for (at, group) in more_groups(&code, g.end() + 1, 1) {
+                push(Kind::Label, Role::Use, at, group);
             }
         }
     }
+    for c in HYPERREF.captures_iter(&code) {
+        if let Some(g) = c.get(1)
+            && is_real_command(&code, c.get(0).unwrap().start())
+        {
+            push(Kind::Label, Role::Use, g.start(), g.as_str());
+        }
+    }
+    for c in CITE.captures_iter(&code) {
+        let (Some(cmd), Some(g)) = (c.get(1), c.get(2)) else {
+            continue;
+        };
+        if !is_real_command(&code, c.get(0).unwrap().start()) || is_non_cite_macro(cmd.as_str()) {
+            continue;
+        }
+        push(Kind::Cite, Role::Use, g.start(), g.as_str());
+        if crate::prose::MULTI_CITE_CMDS.contains(&cmd.as_str()) {
+            for (at, group) in more_groups(&code, g.end() + 1, usize::MAX) {
+                push(Kind::Cite, Role::Use, at, group);
+            }
+        }
+    }
+    out.sort_by_key(|o| o.line); // stable: within a line, labels, refs, then cites
     out
 }
 
@@ -293,6 +354,30 @@ mod tests {
                 (Kind::Cite, Role::Use, "lonely"),
             ]
         );
+    }
+
+    #[test]
+    fn finds_cites_and_refs_across_lines_and_in_every_group() {
+        let text = "\\cite{knuth84,\n  lamport94} and \\parencites(see)[p.~1]{a}[p.~2]{b} \\cites{c}{d}\nFrom \\crefrange{eq:1}{eq:3}.\n\\cite{open\n\nnot, keys}\n";
+        let got = scan_text("a.tex", text, false);
+        assert_eq!(
+            names(&got),
+            [
+                (Kind::Cite, Role::Use, "knuth84"),
+                (Kind::Cite, Role::Use, "lamport94"),
+                (Kind::Cite, Role::Use, "a"),
+                (Kind::Cite, Role::Use, "b"),
+                (Kind::Cite, Role::Use, "c"),
+                (Kind::Cite, Role::Use, "d"),
+                (Kind::Label, Role::Use, "eq:1"),
+                (Kind::Label, Role::Use, "eq:3"),
+            ]
+        );
+        let lamport = &got[1];
+        assert_eq!((lamport.line, lamport.col, lamport.byte_start), (2, 2, 2));
+        let (new, n) = rename_in_text("a.tex", text, false, Kind::Cite, "lamport94", "l94");
+        assert_eq!(n, 1);
+        assert!(new.starts_with("\\cite{knuth84,\n  l94}"), "{new}");
     }
 
     #[test]

@@ -405,6 +405,20 @@ enum InlineVerbResult {
 /// Inline verbatim commands supported by both highlighting (`ED-11`) and completion suppression (`ED-1`).
 const INLINE_VERB_CMDS: &[&str] = &["verb", "Verb", "lstinline", "mintinline", "path"];
 
+/// The inline verbatim command just matched by `match_cmd`, if any. TikZ's `\path[draw] (0,0) …`
+/// shares its name with url's `\path{…}` / `\path|…|`; only a brace or symbol delimiter means url.
+fn inline_verb_cmd(s: &Stream) -> Option<&'static str> {
+    let cmd = INLINE_VERB_CMDS
+        .iter()
+        .copied()
+        .find(|c| s.current_after_backslash_eq(c))?;
+    let tikz = |d: char| d == '[' || d == '(' || d.is_alphanumeric() || d.is_whitespace();
+    if cmd == "path" && s.peek().is_none_or(tikz) {
+        return None;
+    }
+    Some(cmd)
+}
+
 /// Consumes the arguments and delimited body of an inline verbatim command right after `\cmd`.
 fn skip_inline_verbatim(s: &mut Stream, cmd: &str) -> InlineVerbResult {
     let is_verb = cmd == "verb";
@@ -492,9 +506,7 @@ pub(crate) fn scan_before_cursor(before: &str) -> (bool, bool) {
         match s.peek() {
             Some('\\') => {
                 if s.match_cmd(|c| c.is_ascii_alphabetic()) {
-                    if let Some(&cmd) = INLINE_VERB_CMDS
-                        .iter()
-                        .find(|&&c| s.current_after_backslash_eq(c))
+                    if let Some(cmd) = inline_verb_cmd(&s)
                         && skip_inline_verbatim(&mut s, cmd) == InlineVerbResult::InBody
                     {
                         return (false, true);
@@ -542,10 +554,7 @@ fn closed_math_env(s: &Stream) -> Option<&'static str> {
 
 fn normal(s: &mut Stream, st: &mut State) -> Option<Token> {
     if s.match_cmd(cmd_char) {
-        if let Some(&verb_cmd) = INLINE_VERB_CMDS
-            .iter()
-            .find(|&&c| s.current_after_backslash_eq(c))
-        {
+        if let Some(verb_cmd) = inline_verb_cmd(s) {
             skip_inline_verbatim(s, verb_cmd);
             return Some(Token::Atom);
         }
@@ -1019,10 +1028,7 @@ fn code_without_inline_verbatim(text: &str) -> String {
         match s.peek() {
             Some('\\') => {
                 if s.match_cmd(|c| c.is_ascii_alphabetic()) {
-                    if let Some(&cmd) = INLINE_VERB_CMDS
-                        .iter()
-                        .find(|&&c| s.current_after_backslash_eq(c))
-                    {
+                    if let Some(cmd) = inline_verb_cmd(&s) {
                         skip_inline_verbatim(&mut s, cmd);
                         out.push(' ');
                     } else {
@@ -1062,7 +1068,7 @@ fn opens_verbatim(text: &str) -> Option<&'static str> {
     if !code.contains("\\begin{") {
         return None;
     }
-    super::commands::VERBATIM.into_iter().find(|&name| {
+    super::commands::VERBATIM.iter().copied().find(|&name| {
         rfind_begin_env(&code, name).is_some_and(|i| find_end_env(&code[i..], name).is_none())
     })
 }
@@ -1452,6 +1458,9 @@ mod tests {
         let t2 = toks("\\path{a/$b_c} and plain");
         assert_eq!(t2[0], ("\\path{a/$b_c}".into(), Token::Atom));
         assert!(t2.iter().all(|(_, k)| *k != Token::Keyword));
+        let t3 = toks("\\path[draw] (0,0) -- (1,1); $x$");
+        assert_eq!(t3[0], ("\\path".into(), Token::Tag));
+        assert_eq!(t3.last(), Some(&("$".into(), Token::Keyword)));
 
         // PLUGINS includes cleveref, all WR-7 biblatex MULTI_CITE_CMDS, and include commands.
         for &mc in lemmata_project::prose::MULTI_CITE_CMDS {
@@ -1549,6 +1558,10 @@ mod tests {
         assert!(!in_inline_verbatim("\\mintinline[linenos]{py"));
         assert!(in_inline_verbatim("\\path{foo/\\bar"));
         assert!(!in_inline_verbatim("\\path{foo/bar} \\sec"));
+        // TikZ's `\path` is a drawing command, not url's verbatim `\path`.
+        assert!(!in_inline_verbatim("\\path[draw] (0,0) -- (1,1); \\sec"));
+        assert!(!in_inline_verbatim("\\path (0,0) node {\\sec"));
+        assert!(in_inline_verbatim("\\path|foo/\\bar"));
         // Escaped backslash before `verb` is literal text, not `\verb`.
         assert!(!in_inline_verbatim("\\\\verb|\\sec"));
         assert!(in_inline_verbatim("\\\\\\verb|\\sec"));

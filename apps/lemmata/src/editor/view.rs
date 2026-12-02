@@ -204,6 +204,9 @@ pub struct Editor {
     goal_x: Option<f32>,
     /// Scroll so the main cursor shows (after typing, a jump, a search).
     pub reveal: bool,
+    /// Whole lines this editor last copied without a selection: pasting exactly them goes in
+    /// above the cursor's line, not into it (as in CodeMirror).
+    linewise_clip: Option<String>,
     /// Take the keyboard focus on the next frame (after a dialog that inserted text closes).
     pub refocus: bool,
     /// A shortcut's command picked in the palette, run as its keys would once the editor has
@@ -333,6 +336,7 @@ impl Editor {
             cache_key: (0, 0, false, 0),
             goal_x: None,
             reveal: false,
+            linewise_clip: None,
             refocus: false,
             queued: None,
             center_line: None,
@@ -4073,6 +4077,15 @@ fn handle_event(
             out.pasted_image = Some(img.clone());
             false
         }
+        Event::Paste(t)
+            if ed.doc.selection.ranges.len() == 1
+                && ed.doc.selection.main().is_empty()
+                && ed.linewise_clip.as_deref() == Some(t.replace("\r\n", "\n").as_str()) =>
+        {
+            cmd::paste_lines_above(&mut ed.doc, t);
+            ed.reveal = true;
+            true
+        }
         Event::Paste(t) => {
             // Cells copied from a spreadsheet become a booktabs table outside tabular envs, or
             // bare rows inside an existing tabular-family env (`WR-5`); a toast can revert to plain text.
@@ -4146,6 +4159,7 @@ fn handle_event(
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+            ed.linewise_clip = lines.then(|| text.clone());
             ui.ctx().copy_text(text);
             if cut {
                 if lines {
@@ -5510,6 +5524,29 @@ mod tests {
         h.run();
         assert!(h.state().doc.text().contains("% hello"));
         h.snapshot("editor-alone");
+    }
+
+    #[test]
+    fn a_whole_line_copied_without_a_selection_pastes_above_the_cursor_line() {
+        let mut h = harness(Editor::new("foobar\nnext\n", true), [620.0, 300.0]);
+        h.run();
+        h.get_by_label("Editor").click();
+        h.run();
+        h.state_mut().doc.selection = Selection::cursor(3);
+        h.event(egui::Event::Copy);
+        h.run();
+        h.event(egui::Event::Paste("foobar\n".into()));
+        h.run();
+        assert_eq!(h.state().doc.text(), "foobar\nfoobar\nnext\n");
+        assert_eq!(
+            h.state().doc.selection.main().head,
+            10,
+            "caret stays on its text"
+        );
+        // Other text still goes in at the cursor.
+        h.event(egui::Event::Paste("x\n".into()));
+        h.run();
+        assert_eq!(h.state().doc.text(), "foobar\nfoox\nbar\nnext\n");
     }
 
     #[test]

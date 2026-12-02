@@ -653,7 +653,7 @@ impl Shell {
             .collect();
         let wanted: Vec<String> = lemmata_bib::cited_keys(&p)
             .into_iter()
-            .filter(|k| !known.contains(&k.to_ascii_lowercase()))
+            .filter(|k| k != "*" && !known.contains(&k.to_ascii_lowercase()))
             .collect();
         let (text, missing) = if wanted.is_empty() {
             (String::new(), Vec::new())

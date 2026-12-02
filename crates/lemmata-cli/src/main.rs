@@ -550,6 +550,9 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
     // A failing build isn't fatal here: the next edit (to lemmata.toml, say) may fix it.
     let mut last_build = std::time::SystemTime::now();
     if let Err(e) = build(&dir, json).await {
+        if e.is::<Interrupted>() {
+            return Err(e);
+        }
         eprintln!("{e:#}");
     }
     eprintln!(
@@ -587,6 +590,9 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
                 outdir = updated.config.outdir;
             }
             if let Err(e) = build(&dir, json).await {
+                if e.is::<Interrupted>() {
+                    return Err(e);
+                }
                 eprintln!("{e:#}");
             }
         }
@@ -971,9 +977,68 @@ tokio::task_local! {
     static TEST_TEX_BIN: PathBuf;
 }
 
-/// Builds the project without printing anything: with latexmk, or with Tectonic when the
-/// project asks for it or no TeX is installed (the app's rule).
+/// Ctrl+C stopped the build.
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Interrupted.")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// The running build's stop switch, and whether Ctrl+C used it.
+static RUNNING: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A stop signal for one build that Ctrl+C fires. TeX runs in its own process group, so the
+/// terminal's SIGINT reaches only us; stopping the build kills TeX's whole process tree. Once
+/// tokio handles SIGINT it no longer ends the process, so Ctrl+C with no build running exits.
+fn ctrl_c_cancel() -> tokio::sync::oneshot::Receiver<()> {
+    static LISTENER: std::sync::Once = std::sync::Once::new();
+    LISTENER.call_once(|| {
+        tokio::spawn(async {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if !interrupt() {
+                    std::process::exit(130);
+                }
+            }
+        });
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// Stops the running build, if there is one.
+fn interrupt() -> bool {
+    let Some(tx) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return false;
+    };
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = tx.send(());
+    true
+}
+
+/// Builds the project without printing anything; Ctrl+C stops it with [`Interrupted`].
 async fn compile(project: &Project) -> anyhow::Result<Outcome> {
+    let res = run_compile(project, ctrl_c_cancel()).await;
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(Interrupted.into());
+    }
+    res
+}
+
+/// Builds with latexmk, or with Tectonic when the project asks for it or no TeX is installed
+/// (the app's rule).
+async fn run_compile(
+    project: &Project,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<Outcome> {
     // Like the app: a project runs nothing of its own unless the user says so (--trust).
     let mut project = project.clone();
     project.trusted = project.trusted || TRUST.load(std::sync::atomic::Ordering::Relaxed);
@@ -981,7 +1046,6 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
     #[cfg(test)]
     if let Ok(bin) = TEST_TEX_BIN.try_with(|p| p.clone()) {
         let latexmk = bin.join("latexmk");
-        let (_cancel, rx) = tokio::sync::oneshot::channel();
         let opts = BuildOptions {
             latexmk: &latexmk,
             bin_dir: Some(&bin),
@@ -989,7 +1053,7 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
             miktex: false,
             perl_dir: None,
         };
-        return Ok(lemmata_tex::build_with(project, &opts, rx, false, false).await?);
+        return Ok(lemmata_tex::build_with(project, &opts, cancel, false, false).await?);
     }
     let det = lemmata_tex::detect(&[]);
     let has_engine = det.tool(project.config.engine.binary()).is_some();
@@ -1001,15 +1065,13 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
                 "This project uses Tectonic, which isn't installed. Install it from Lemmata's start screen, or put tectonic on PATH."
             );
         };
-        let (_cancel, rx) = tokio::sync::oneshot::channel();
-        return Ok(lemmata_tex::tectonic::build(project, exe, rx, false, &|_| {}).await?);
+        return Ok(lemmata_tex::tectonic::build(project, exe, cancel, false, &|_| {}).await?);
     }
     let latexmk = match det.tool("latexmk") {
         Some(p) => p,
         None if has_engine => Path::new(""),
         None => bail!("latexmk not found. Run `lemmata doctor` for install instructions."),
     };
-    let (_cancel, rx) = tokio::sync::oneshot::channel();
     let opts = BuildOptions {
         latexmk,
         bin_dir: det.bin_dir.as_deref(),
@@ -1017,7 +1079,7 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
         miktex: matches!(det.distribution, lemmata_tex::Distribution::Miktex { .. }),
         perl_dir: det.tool("perl").and_then(|p| p.parent()),
     };
-    Ok(lemmata_tex::build_with(project, &opts, rx, !latexmk.is_file(), false).await?)
+    Ok(lemmata_tex::build_with(project, &opts, cancel, !latexmk.is_file(), false).await?)
 }
 
 /// `s` without control characters other than line breaks and tabs: text from a document or a
@@ -1940,12 +2002,71 @@ mod tests {
         );
     }
 
+    /// Builds share one Ctrl+C switch: tests that build take turns.
+    #[cfg(unix)]
+    static BUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Ctrl+C during a build stops the TeX process, which runs in its own process group and so
+    /// never sees the terminal's SIGINT itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ctrl_c_stops_the_running_tex_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = BUILDS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (proj, bin) = (tmp.path().join("proj"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n",
+        )
+        .unwrap();
+        let pid_file = tmp.path().join("tex.pid");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && {{ echo 'latexmk 4.83'; exit 0; }}\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        );
+        for tool in ["latexmk", "pdflatex"] {
+            let path = bin.join(tool);
+            std::fs::write(&path, &script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let project = Project::open(&proj).unwrap();
+        let run = TEST_TEX_BIN.scope(bin, async move { compile(&project).await });
+        let build = tokio::spawn(run);
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(started.elapsed().as_secs() < 10, "TeX never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(interrupt(), "a build was running");
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), build)
+            .await
+            .expect("the build stopped")
+            .unwrap();
+        assert!(res.unwrap_err().is::<Interrupted>());
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "TeX is still running");
+        assert!(!interrupt(), "nothing to stop once the build is over");
+    }
+
     /// End-to-end async test covering `lemmata build --all-targets`, `lemmata lint --all-targets`,
     /// and `lemmata export --arxiv --preflight --readme` using an isolated mock `latexmk`.
     #[cfg(unix)]
     #[tokio::test]
     async fn build_all_targets_lint_all_targets_and_export_arxiv_preflight_readme() {
         use std::os::unix::fs::PermissionsExt;
+        let _turn = BUILDS.lock().await;
 
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");

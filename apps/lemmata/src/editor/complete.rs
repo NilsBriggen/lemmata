@@ -742,14 +742,26 @@ fn text_commands(math: bool) -> Vec<Item> {
 
 // ── Sources (completions.ts) ───────────────────────────────────────────────
 
-static REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\([a-zA-Z]*ref[a-zA-Z]*)\*?\{([^{}\n]*)$").unwrap());
-/// Commands REF matches that don't take a label.
-static NOT_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\(?:href|refstepcounter)\{[^{}\n]*$").unwrap());
-static CITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\[a-zA-Z]*cite[a-zA-Z]*\*?(?:\[[^\]\n]*\]){0,2}\{([^{}\n]*)$").unwrap()
+/// `\ref{`, `\cref*{a,`, `\crefrange{a}{`: the command, an earlier group, what's typed so far.
+static REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\([a-zA-Z]*ref(?:range)?)\*?\s*(\{[^{}\n]*\}\s*)?\{([^{}\n]*)$").unwrap()
 });
+/// Commands REF matches that don't take a label.
+static NOT_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\href\s*\{[^{}\n]*$").unwrap());
+/// `\cite[pre][post]{`, `\parencites(pre)(post)[a]{x}[b]{y,` : the command and what's typed.
+static CITE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\\([a-zA-Z]*cite[a-zA-Z]*)\*?(?:\s*\([^()\n]*\)){0,2}(?:\s*(?:\[[^\]\n]*\]\s*){0,2}\{[^{}\n]*\})*(?:\s*\[[^\]\n]*\]){0,2}\s*\{([^{}\n]*)$",
+    )
+    .unwrap()
+});
+/// Macros whose name has `cite` in it but that take no citation keys.
+fn not_a_cite(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "setcitestyle" | "citestyle" | "defcitealias" | "citetext" | "citecolor" | "citesetup"
+    ) || cmd.starts_with("Declare")
+}
 static FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\\(input|include|subfile|includegraphics|bibliography|addbibresource|includepdf)\*?(?:\[[^\]\n]*\])?\{([^{}\n]*)$").unwrap()
 });
@@ -1222,9 +1234,13 @@ pub fn latex_with_verbatim(
         return None;
     }
 
-    if let Some(m) = REF.captures(&before).filter(|_| !NOT_REF.is_match(&before)) {
+    if let Some(m) = REF
+        .captures(&before)
+        .filter(|m| m.get(2).is_none() || m[1].ends_with("range"))
+        .filter(|_| !NOT_REF.is_match(&before))
+    {
         let cmd = &m[1];
-        let inner = &m[2];
+        let inner = &m[3];
         let (from, typed) = list_item(inner, pos);
         let tail = after
             .chars()
@@ -1253,8 +1269,8 @@ pub fn latex_with_verbatim(
         });
     }
 
-    if let Some(m) = CITE.captures(&before) {
-        let inner = &m[1];
+    if let Some(m) = CITE.captures(&before).filter(|m| !not_a_cite(&m[1])) {
+        let inner = &m[2];
         let (from, _) = list_item(inner, pos);
         let tail = after
             .chars()
@@ -2015,6 +2031,34 @@ mod tests {
             ["amsmath", "graphicx"]
         );
         assert!(complete("hello wor", None).is_none());
+    }
+
+    #[test]
+    fn ref_and_cite_completion_only_where_a_label_or_key_goes() {
+        let has = |doc: &str, l: &str| labels(&complete(doc, None)).contains(&l.to_string());
+        for doc in ["\\preface{", "\\refname{", "\\renewcommand\\refname{Lit"] {
+            assert!(!has(doc, "sec:intro"), "{doc}");
+        }
+        for doc in ["\\ref {", "\\crefrange{sec:a}{", "\\Cref*{"] {
+            assert!(has(doc, "sec:intro"), "{doc}");
+        }
+        for doc in [
+            "\\setcitestyle{",
+            "\\citestyle{",
+            "\\defcitealias{",
+            "\\citetext{",
+        ] {
+            assert!(!has(doc, "knuth1984"), "{doc}");
+        }
+        for doc in [
+            "\\cite [p.~1]{",
+            "\\cite {",
+            "\\parencites[pre]{a}[post]{",
+            "\\cites{a}{",
+            "\\parencites(see)()[p.~2]{",
+        ] {
+            assert!(has(doc, "knuth1984"), "{doc}");
+        }
     }
 
     /// An opaque key is still found by what the entry shows beside it.

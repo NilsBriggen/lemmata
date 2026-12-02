@@ -122,6 +122,25 @@ struct Hit {
 
 /// Lowercases `text` character-by-character while duplicating the originating glyph index for
 /// case-expanding Unicode letters (e.g. `İ` → `i\u{307}`, `ẞ` → `ß`), so `chars.len() == map.len()`.
+/// The page index PageDown/PageUp lands on in Fit::Page: first page of the next/previous row,
+/// so a two-page spread doesn't stop on its right half.
+fn row_step_target(rects: &[Rect], cur: usize, down: bool) -> usize {
+    let top = rects[cur].top();
+    if down {
+        (cur + 1..rects.len())
+            .find(|&j| rects[j].top() > top + 1.0)
+            .unwrap_or(rects.len() - 1)
+    } else {
+        let Some(k) = (0..cur).rev().find(|&j| rects[j].top() < top - 1.0) else {
+            return 0;
+        };
+        rects
+            .iter()
+            .position(|r| r.top() > rects[k].top() - 1.0)
+            .unwrap_or(0)
+    }
+}
+
 fn folded_search_text(text: &str, map: Vec<Option<usize>>) -> (Vec<char>, Vec<Option<usize>>) {
     let mut chars = Vec::with_capacity(text.len());
     let mut out_map = Vec::with_capacity(map.len());
@@ -1990,8 +2009,10 @@ impl PdfView {
         match act {
             KeyNav::PageDown => {
                 if self.fit == Fit::Page {
-                    let next = (self.current_page + 1).min(self.pages.len());
-                    if let Some(r) = self.rects.get(next.saturating_sub(1)) {
+                    let cur_i = self.current_page.saturating_sub(1);
+                    if cur_i < self.rects.len()
+                        && let r = &self.rects[row_step_target(&self.rects, cur_i, true)]
+                    {
                         self.jump = Some(Jump::Smooth(vec2(cur.x, (r.top() - 12.0).max(0.0))));
                     }
                 } else {
@@ -2000,8 +2021,10 @@ impl PdfView {
             }
             KeyNav::PageUp => {
                 if self.fit == Fit::Page {
-                    let prev = self.current_page.saturating_sub(1).max(1);
-                    if let Some(r) = self.rects.get(prev.saturating_sub(1)) {
+                    let cur_i = self.current_page.saturating_sub(1);
+                    if cur_i < self.rects.len()
+                        && let r = &self.rects[row_step_target(&self.rects, cur_i, false)]
+                    {
                         self.jump = Some(Jump::Smooth(vec2(cur.x, (r.top() - 12.0).max(0.0))));
                     }
                 } else {
@@ -2335,6 +2358,26 @@ impl PdfView {
 mod tests {
     use super::*;
     use egui_kittest::kittest::{NodeT, Queryable};
+
+    #[test]
+    fn page_step_moves_whole_spread_rows() {
+        let r = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(10.0, 10.0));
+        // Rows: [0], [1 2], [3 4]
+        let rects = [
+            r(5.0, 0.0),
+            r(0.0, 20.0),
+            r(10.0, 20.0),
+            r(0.0, 40.0),
+            r(10.0, 40.0),
+        ];
+        assert_eq!(row_step_target(&rects, 1, true), 3);
+        assert_eq!(row_step_target(&rects, 2, true), 3);
+        assert_eq!(row_step_target(&rects, 4, true), 4);
+        assert_eq!(row_step_target(&rects, 4, false), 1);
+        assert_eq!(row_step_target(&rects, 3, false), 1);
+        assert_eq!(row_step_target(&rects, 1, false), 0);
+        assert_eq!(row_step_target(&rects, 0, false), 0);
+    }
 
     #[cfg(target_os = "linux")]
     fn pdf_threads() -> usize {

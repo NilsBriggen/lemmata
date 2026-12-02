@@ -576,6 +576,37 @@ impl PresenterStore {
     }
 }
 
+/// Moves frame-numbered notes (from [`extract_tex_notes`]) onto every PDF page their frame
+/// produced, using the `\beamer@framepages{first}{last}` lines Beamer writes to `<job>.nav`, so
+/// notes stay on their frame after overlays. Without a usable `.nav`, frame numbers stand in.
+/// shortcut: frames are matched by order, so a `\begin{frame}` that makes several frames
+/// (`\AtBeginSection`, `allowframebreaks`) or `\againframe` shifts later notes; match on frame
+/// labels or titles if that gets reported.
+pub fn notes_by_page(notes: BTreeMap<usize, String>, nav: Option<&str>) -> BTreeMap<usize, String> {
+    let frames: Vec<(usize, usize)> = nav
+        .unwrap_or("")
+        .lines()
+        .filter_map(|l| {
+            let (first, rest) = l.split_once("\\beamer@framepages {")?.1.split_once("}{")?;
+            let last = rest.split_once('}')?.0;
+            Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
+        })
+        .collect();
+    if frames.is_empty() {
+        return notes;
+    }
+    let mut out = BTreeMap::new();
+    for (frame, text) in notes {
+        let Some(&(first, last)) = frame.checked_sub(1).and_then(|i| frames.get(i)) else {
+            continue; // the .nav predates this frame; it shows after the next build
+        };
+        for page in first..=last.min(first + 1000) {
+            out.insert(page, text.clone());
+        }
+    }
+    out
+}
+
 /// Lightweight parser that extracts Beamer `\note{...}` commands and `% NOTE:` comments
 /// grouped by `\begin{frame}...\end{frame}` (1-based frame index). Used to pre-seed
 /// speaker notes when a deck does not yet have saved presenter notes.
@@ -786,6 +817,28 @@ mod tests {
         assert!((uv[1] - 0.25).abs() < 1e-5);
         assert_eq!(from_norm(uv, r), pos2(200.0, 100.0));
         assert!(to_norm(pos2(50.0, 100.0), r).is_none());
+    }
+
+    #[test]
+    fn notes_follow_frames_onto_their_overlay_pages() {
+        // Frame 1 has a `\pause` (pages 1-2); frame 2 is page 3; frame 3 is pages 4-5.
+        let tex = "\\begin{frame}A\\pause B\\note{one}\\end{frame}\n\\begin{frame}C\\note{two}\\end{frame}\n\\begin{frame}D\\only<2>{E}\\note{three}\\end{frame}\n";
+        let nav = "\\headcommand {\\slideentry {0}{0}{1}{1/2}{}{0}}\n\\headcommand {\\beamer@framepages {1}{2}}\n\\headcommand {\\beamer@framepages {3}{3}}\n\\headcommand {\\beamer@framepages {4}{5}}\n\\headcommand {\\beamer@documentpages {5}}\n";
+        let notes = notes_by_page(extract_tex_notes(tex), Some(nav));
+        let at = |p| notes.get(&p).map(String::as_str);
+        assert_eq!(
+            [at(1), at(2), at(3), at(4), at(5)],
+            [
+                Some("one"),
+                Some("one"),
+                Some("two"),
+                Some("three"),
+                Some("three")
+            ]
+        );
+        // No `.nav` yet (never built): frame numbers stand in for pages.
+        let plain = notes_by_page(extract_tex_notes(tex), None);
+        assert_eq!(plain.get(&2).map(String::as_str), Some("two"));
     }
 
     #[test]

@@ -12,14 +12,17 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FAILED_AUTH: usize = 8;
+const AUTH_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const READ_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 /// Dynamic policy enforced on incoming MCP `tools/list` and `tools/call` requests.
 #[derive(Clone, Debug)]
@@ -67,7 +70,7 @@ impl McpHandle {
 
         let srv_token = token.clone();
         let srv_policy = policy.clone();
-        let failed_auth = Arc::new(AtomicUsize::new(0));
+        let failed_auth = Arc::new(Mutex::new((0usize, Instant::now())));
 
         tokio::spawn(async move {
             loop {
@@ -154,13 +157,18 @@ async fn handle_connection(
     bridge: Arc<dyn ToolBridge>,
     expected_token: &str,
     policy_lock: Arc<RwLock<McpPolicy>>,
-    failed_auth: Arc<AtomicUsize>,
+    failed_auth: Arc<Mutex<(usize, Instant)>>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.split();
     let mut reader = BufReader::new(read_half);
+    // One deadline for reading the whole request, so a stalled client can't hold a task.
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    let timed = |r: std::result::Result<std::io::Result<usize>, _>| {
+        r.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    };
 
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
+    if timed(tokio::time::timeout_at(deadline, reader.read_line(&mut req_line)).await)? == 0 {
         return Ok(());
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -172,7 +180,7 @@ async fn handle_connection(
     let mut auth_header = String::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        if timed(tokio::time::timeout_at(deadline, reader.read_line(&mut line)).await)? == 0 {
             break;
         }
         let trimmed = line.trim();
@@ -188,27 +196,34 @@ async fn handle_connection(
         }
     }
 
-    if failed_auth.load(Ordering::Relaxed) >= MAX_FAILED_AUTH {
-        return write_http(
-            &mut write_half,
-            "403 Forbidden",
-            r#"{"error":"MCP server locked after repeated auth failures"}"#,
-        )
-        .await;
-    }
-
     let presented = auth_header
         .strip_prefix("Bearer ")
         .or_else(|| auth_header.strip_prefix("bearer "))
         .unwrap_or("");
+    // The right token always gets in; failures only throttle wrong ones, per time window.
     if !ct_eq(presented.as_bytes(), expected_token.as_bytes()) {
-        failed_auth.fetch_add(1, Ordering::Relaxed);
-        return write_http(
-            &mut write_half,
-            "401 Unauthorized",
-            r#"{"error":"invalid bearer token"}"#,
-        )
-        .await;
+        let locked = failed_auth.lock().is_ok_and(|mut f| {
+            if f.1.elapsed() > AUTH_WINDOW {
+                *f = (0, Instant::now());
+            }
+            f.0 += 1;
+            f.0 > MAX_FAILED_AUTH
+        });
+        return if locked {
+            write_http(
+                &mut write_half,
+                "403 Forbidden",
+                r#"{"error":"too many auth failures, try again later"}"#,
+            )
+            .await
+        } else {
+            write_http(
+                &mut write_half,
+                "401 Unauthorized",
+                r#"{"error":"invalid bearer token"}"#,
+            )
+            .await
+        };
     }
 
     if content_len == 0 || content_len > MAX_BODY_BYTES {
@@ -221,7 +236,7 @@ async fn handle_connection(
     }
 
     let mut body = vec![0u8; content_len];
-    reader.read_exact(&mut body).await?;
+    timed(tokio::time::timeout_at(deadline, reader.read_exact(&mut body)).await)?;
 
     let Ok(rpc) = serde_json::from_slice::<Value>(&body) else {
         return write_http(
@@ -520,5 +535,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sens_resp["result"]["isError"], true);
+    }
+
+    fn ask_policy() -> McpPolicy {
+        McpPolicy {
+            enabled: true,
+            mode: ComposerMode::Ask,
+            trusted: false,
+            allow_shell: false,
+            allow_gated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_tokens_never_lock_out_the_right_one() {
+        let handle = McpHandle::start(Arc::new(DummyBridge), ask_policy())
+            .await
+            .unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::new();
+        let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap();
+        let send = |token: String| {
+            client
+                .post(&handle.url)
+                .header("authorization", format!("Bearer {token}"))
+                .body(body.clone())
+                .send()
+        };
+        for _ in 0..(MAX_FAILED_AUTH + 4) {
+            let status = send("wrong".into()).await.unwrap().status();
+            assert!(status == 401 || status == 403, "{status}");
+        }
+        assert_eq!(send(handle.token.clone()).await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn stalled_requests_are_dropped() {
+        let handle = McpHandle::start(Arc::new(DummyBridge), ask_policy())
+            .await
+            .unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(b"POST /mcp HTTP/1.1\r\nContent-Length: 10\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(
+            READ_TIMEOUT + std::time::Duration::from_secs(2),
+            sock.read_to_end(&mut buf),
+        )
+        .await;
+        assert!(read.is_ok(), "server kept a stalled connection open");
     }
 }

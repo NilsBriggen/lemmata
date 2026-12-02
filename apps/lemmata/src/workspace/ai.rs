@@ -533,11 +533,13 @@ impl ToolBridge for WorkspaceToolBridge {
                     }
                 }
                 "build_project" => {
-                    let _ = self
-                        .run_on_ui(|ws, backend| {
-                            ws.ai_flush_dirty_to_disk(backend);
-                        })
-                        .await;
+                    // Building files that failed to save would report on stale text.
+                    if let Ok(Err(e)) = self
+                        .run_on_ui(|ws, backend| ws.ai_flush_dirty_to_disk(backend))
+                        .await
+                    {
+                        return ToolOutput::err(format!("{e}. Nothing was built."));
+                    }
                     // Not forced: unchanged sources reuse the last good build, and a warm
                     // rebuild may start from the precompiled preamble.
                     match shell.build(false).await {
@@ -1014,23 +1016,30 @@ impl Workspace {
         }
     }
 
-    fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) {
-        let dirty = self.buffers.unsaved();
-        for p in dirty {
-            self.ai_write_buffer_to_disk(&p, backend);
-        }
-    }
-
-    fn ai_write_buffer_to_disk(&mut self, path: &str, backend: &Backend) {
-        if let Some(ed) = self.editors.get(path) {
-            let text = ed.doc.text();
-            let full = self.info.root.join(path);
-            if lemmata_env::fs::write_atomic(&full, text.as_bytes()).is_ok() {
-                self.buffers.loaded(path, &text);
-                self.buffers.dirty.remove(path);
-                let _ = backend;
+    /// Saves every unsaved buffer; the first failure is returned after trying them all.
+    fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) -> Result<(), String> {
+        let mut first_err = Ok(());
+        for p in self.buffers.unsaved() {
+            if let Err(e) = self.ai_write_buffer_to_disk(&p, backend) {
+                first_err = first_err.and(Err(e));
             }
         }
+        first_err
+    }
+
+    /// On failure the buffer stays dirty, so autosave retries and the tab shows it unsaved.
+    fn ai_write_buffer_to_disk(&mut self, path: &str, backend: &Backend) -> Result<(), String> {
+        let _ = backend;
+        let Some(ed) = self.editors.get(path) else {
+            return Ok(());
+        };
+        let text = ed.doc.text();
+        let full = self.info.root.join(path);
+        lemmata_env::fs::write_atomic(&full, text.as_bytes())
+            .map_err(|e| format!("Could not save `{path}`: {e}"))?;
+        self.buffers.loaded(path, &text);
+        self.buffers.dirty.remove(path);
+        Ok(())
     }
 
     fn ai_apply_file_edit(
@@ -1080,7 +1089,8 @@ impl Workspace {
         }
         self.buffers
             .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
-        self.ai_write_buffer_to_disk(path, backend);
+        self.ai_write_buffer_to_disk(path, backend)
+            .map_err(|e| format!("{e}. The change is in the editor buffer but not on disk."))?;
         Ok(format!("Updated `{path}` in live editor buffer."))
     }
 
@@ -1250,7 +1260,7 @@ impl Workspace {
             }
             self.buffers
                 .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
-            self.ai_write_buffer_to_disk(path, backend);
+            let _ = self.ai_write_buffer_to_disk(path, backend);
         }
     }
 
@@ -1265,7 +1275,7 @@ impl Workspace {
                 ed.doc.replace_all(&orig);
                 self.buffers
                     .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
-                self.ai_write_buffer_to_disk(&path, backend);
+                let _ = self.ai_write_buffer_to_disk(&path, backend);
             }
         }
     }
@@ -1281,7 +1291,7 @@ impl Workspace {
                             std::time::Instant::now(),
                             self.buffers.autosave_ms,
                         );
-                        self.ai_write_buffer_to_disk(path, backend);
+                        let _ = self.ai_write_buffer_to_disk(path, backend);
                     } else {
                         let full = self.info.root.join(path);
                         let _ = lemmata_env::fs::write_atomic(&full, text.as_bytes());
@@ -2441,4 +2451,41 @@ fn render_assistant_markdown(ui: &mut Ui, p: &Palette, text: &str) -> Option<Str
         );
     }
     to_insert
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::store::Dirs;
+
+    #[test]
+    fn edit_file_reports_a_failed_disk_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let doc = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n";
+        std::fs::write(proj.join("main.tex"), doc).unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        // A read-only folder makes the atomic write (temp file + rename) fail.
+        std::fs::set_permissions(&proj, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = ws.ai_apply_file_edit("main.tex", Some("Hello."), "Bye.", &backend);
+        std::fs::set_permissions(&proj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = res.expect_err("a failed save must not be reported as success");
+        assert!(err.contains("main.tex"), "{err}");
+        assert_eq!(std::fs::read_to_string(proj.join("main.tex")).unwrap(), doc);
+    }
 }

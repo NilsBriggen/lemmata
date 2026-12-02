@@ -359,25 +359,38 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                 continue;
             }
         };
-        let pages = pdf.pages();
-        let index: HashMap<(u32, i32), usize> = pages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                p.raw()
-                    .obj_id()
-                    .map(|id| ((id.obj_number, id.gen_number), i))
-            })
-            .collect();
-        let sizes: Vec<Vec2> = pages
-            .iter()
-            .map(|p| {
-                let (w, h) = p.render_dimensions();
-                let w = if w.is_finite() && w > 0.0 { w } else { 1.0 };
-                let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
-                vec2(w, h)
-            })
-            .collect();
+        // The page tree is parsed lazily, here: guard it like every other hayro call, or a panic
+        // ends this worker and the document spins forever.
+        let Some((pages, index, sizes)) = guard(|| {
+            let pages = pdf.pages();
+            let index: HashMap<(u32, i32), usize> = pages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    p.raw()
+                        .obj_id()
+                        .map(|id| ((id.obj_number, id.gen_number), i))
+                })
+                .collect();
+            let sizes: Vec<Vec2> = pages
+                .iter()
+                .map(|p| {
+                    let (w, h) = p.render_dimensions();
+                    let w = if w.is_finite() && w > 0.0 { w } else { 1.0 };
+                    let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
+                    vec2(w, h)
+                })
+                .collect();
+            (pages, index, sizes)
+        }) else {
+            if announce {
+                send(Done::Loaded {
+                    doc,
+                    result: Err("This PDF could not be read.".into()),
+                });
+            }
+            continue;
+        };
         let dests = Dests {
             pdf: &pdf,
             index: &index,
@@ -386,7 +399,7 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
             let outline = guard(|| dests.outline()).unwrap_or_default();
             send(Done::Loaded {
                 doc,
-                result: Ok((sizes, outline)),
+                result: Ok((sizes.clone(), outline)),
             });
         }
 
@@ -463,7 +476,7 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                     let Some(pg) = pages.get(page) else { continue };
                     // A page hayro can't draw stays blank rather than taking the app down.
                     let image = guard(|| draw(pg, &cache, &settings, scale, dark))
-                        .unwrap_or_else(|| blank(pg, scale));
+                        .unwrap_or_else(|| blank(sizes[page], scale));
                     send(Done::Rendered {
                         doc,
                         page,
@@ -494,10 +507,11 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                     if d != doc {
                         continue;
                     }
-                    let Some(pg) = pages.first() else { continue };
-                    let (w, _) = pg.render_dimensions();
+                    let (Some(pg), Some(size)) = (pages.first(), sizes.first()) else {
+                        continue;
+                    };
                     let Some(img) =
-                        guard(|| draw(pg, &cache, &settings, width / w.max(1.0), false))
+                        guard(|| draw(pg, &cache, &settings, width / size.x.max(1.0), false))
                     else {
                         continue;
                     };
@@ -527,8 +541,8 @@ fn guard<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
-fn blank(page: &Page<'_>, scale: f32) -> ColorImage {
-    let (w, h) = page.render_dimensions();
+fn blank(page: Vec2, scale: f32) -> ColorImage {
+    let (w, h) = (page.x, page.y);
     let size = match fit(w, h, scale) {
         Some(s) => [(w * s) as usize, (h * s) as usize],
         None => [1, 1],
@@ -574,7 +588,7 @@ fn draw<'a>(
 ) -> ColorImage {
     let (w, h) = page.render_dimensions();
     let Some(s) = fit(w, h, scale) else {
-        return blank(page, scale);
+        return blank(vec2(w, h), scale);
     };
     let pix = PixmapSettings {
         x_scale: s,

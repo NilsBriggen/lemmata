@@ -70,6 +70,10 @@ impl Shell {
         with(self, |r| g::abort(&r)).await
     }
 
+    pub async fn git_continue(&self) -> CmdResult<String> {
+        with(self, |r| g::continue_op(&r)).await
+    }
+
     pub async fn git_push(&self) -> CmdResult<String> {
         with(self, |r| g::push(&r)).await
     }

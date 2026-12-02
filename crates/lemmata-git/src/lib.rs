@@ -991,6 +991,34 @@ pub fn abort(root: &Path) -> Result<String> {
     }
 }
 
+/// Finishes an in-progress merge or rebase once its conflicts are resolved and staged.
+pub fn continue_op(root: &Path) -> Result<String> {
+    let r = Repo::open(root)?;
+    let Some(op) = r.in_progress() else {
+        return msg("No merge or rebase is in progress.");
+    };
+    if !r.status()?.conflicted.is_empty() {
+        return msg("Some files still have conflicts. Resolve them and stage them first.");
+    }
+    check_identity(&r.git, &r.top)?;
+    // There is no terminal to edit the commit message in: keep the one git prepared.
+    let no_editor = GitAuthEnv::new(vec![("GIT_EDITOR".into(), "true".into())]);
+    let args: &[&str] = if op == "merge" {
+        &["commit", "--no-edit"]
+    } else {
+        &["rebase", "--continue"]
+    };
+    let o = r.run_user_with_env(args, LOCAL, Some(&no_editor))?;
+    if !o.ok {
+        return msg(tidy(&format!("{}\n{}", o.stdout, o.stderr)));
+    }
+    Ok(if op == "merge" {
+        "Merge finished.".into()
+    } else {
+        "Rebase finished.".into()
+    })
+}
+
 /// Aborts an in-progress rebase, returning an error if no rebase is active.
 pub fn rebase_abort(root: &Path) -> Result<String> {
     let r = Repo::open(root)?;
@@ -2183,6 +2211,35 @@ mod security_tests {
             ".lemmata/*\n!.lemmata/comments/\n"
         );
         assert!(!ensure_comments_unignored(empty.path()).unwrap());
+    }
+
+    #[test]
+    fn a_merge_or_rebase_paused_on_conflicts_can_be_continued() {
+        for op in ["merge", "rebase"] {
+            let d = init_repo();
+            let root = d.path();
+            // An editor that fails: continuing must not need one (there is no terminal).
+            assert!(raw_git(root, &["config", "core.editor", "false"]).ok);
+            assert!(raw_git(root, &["checkout", "-q", "-b", "other"]).ok);
+            std::fs::write(root.join("a.tex"), "theirs\n").unwrap();
+            assert!(raw_git(root, &["commit", "-qam", "theirs"]).ok);
+            assert!(raw_git(root, &["checkout", "-q", "main"]).ok);
+            std::fs::write(root.join("a.tex"), "ours\n").unwrap();
+            assert!(raw_git(root, &["commit", "-qam", "ours"]).ok);
+            assert!(!raw_git(root, &[op, "other"]).ok, "{op} should conflict");
+
+            let early = continue_op(root).unwrap_err().to_string();
+            assert!(early.contains("conflict"), "{op}: {early}");
+            std::fs::write(root.join("a.tex"), "both\n").unwrap();
+            stage(root, &["a.tex".into()]).unwrap();
+            let done = continue_op(root).unwrap();
+            assert!(done.contains("finished"), "{op}: {done}");
+            assert_eq!(Repo::open(root).unwrap().in_progress(), None, "{op}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.tex")).unwrap(),
+                "both\n"
+            );
+        }
     }
 
     #[test]

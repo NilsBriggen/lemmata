@@ -1307,6 +1307,10 @@ pub struct Changes {
     pub changed: Vec<String>,
     /// Paths that no longer exist (a deleted folder is reported once, as itself).
     pub removed: Vec<String>,
+    /// The repository's index, HEAD or branches changed (a commit or checkout in a terminal).
+    pub git: bool,
+    /// Shared review comments (`.lemmata/comments/`) changed, e.g. after a pull.
+    pub comments: bool,
 }
 
 /// Sorts raw event paths into `changed` and `removed`: hidden files and
@@ -1320,6 +1324,17 @@ pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf])
             continue;
         };
         let p = rel.to_string_lossy().replace('\\', "/");
+        // Inside hidden folders, only what changes git status or the shared comments counts.
+        if matches!(p.as_str(), ".git/index" | ".git/HEAD" | ".git/MERGE_HEAD")
+            || (p.starts_with(".git/refs/") && !p.ends_with(".lock"))
+        {
+            out.git = true;
+            continue;
+        }
+        if p.starts_with(".lemmata/comments/") {
+            out.comments = true;
+            continue;
+        }
         if p.is_empty()
             || p.split('/')
                 .any(|seg| seg.starts_with('.') || seg == "node_modules")
@@ -1435,10 +1450,12 @@ pub fn watch(
             let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
             let mut changes = classify(&root, &outdir, &written, &paths);
             drop_unchanged(&root, &mut seen, &mut changes);
-            if !changes.changed.is_empty() || !changes.removed.is_empty() {
+            if changes != Changes::default() {
                 sink(crate::Event::FilesChanged {
                     changed: changes.changed,
                     removed: changes.removed,
+                    git: changes.git,
+                    comments: changes.comments,
                 });
             }
         },
@@ -1768,6 +1785,7 @@ mod tests {
             let mut c = Changes {
                 changed: changed.iter().map(|s| s.to_string()).collect(),
                 removed: removed.iter().map(|s| s.to_string()).collect(),
+                ..Changes::default()
             };
             drop_unchanged(&root, &mut seen, &mut c);
             c.changed
@@ -1837,6 +1855,37 @@ mod tests {
             classify(&root, "", &written(), &all[3..]).changed,
             ["build2/x.tex"]
         );
+    }
+
+    #[test]
+    fn git_state_and_shared_comments_are_flagged_not_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let at = |rels: &[&str]| -> Vec<PathBuf> { rels.iter().map(|r| root.join(r)).collect() };
+        let c = classify(
+            &root,
+            "build",
+            &written(),
+            &at(&[".git/index", ".git/objects/ab/cd"]),
+        );
+        assert!(c.git && !c.comments);
+        assert!(c.changed.is_empty() && c.removed.is_empty());
+        let c = classify(&root, "build", &written(), &at(&[".git/refs/heads/main"]));
+        assert!(c.git);
+        let c = classify(
+            &root,
+            "build",
+            &written(),
+            &at(&[".git/objects/ab/cd", ".git/index.lock"]),
+        );
+        assert!(!c.git, "objects and lock files are not status changes");
+        let c = classify(
+            &root,
+            "build",
+            &written(),
+            &at(&[".lemmata/comments/t1.json"]),
+        );
+        assert!(c.comments && !c.git && c.changed.is_empty());
     }
 
     #[test]

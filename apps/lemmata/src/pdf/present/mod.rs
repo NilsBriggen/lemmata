@@ -9,7 +9,7 @@ mod stage;
 pub use data::{
     DeckItem, PenColor, PresenterStore, Region, RehearsalSummary, ScreenMode, StageTool,
     StrokePath, StrokeSize, Timer, WhiteboardSlide, clamp_page, extract_tex_notes, fit_scale,
-    from_norm, has_notes_page, region_size, regions_swapped, to_norm,
+    from_norm, has_notes_page, notes_by_page, region_size, regions_swapped, to_norm,
 };
 pub use export::export_annotated_pdf;
 
@@ -683,7 +683,8 @@ impl Presentation {
         self.finish_active_stroke();
         self.commit_editing_notes();
         self.record_current_slide_time();
-        let after_pdf_page = match self.deck_item(self.page) {
+        let current = self.deck_item(self.page);
+        let after_pdf_page = match current {
             Some(DeckItem::Pdf(idx)) => idx + 1,
             Some(DeckItem::Whiteboard(id)) => self
                 .store
@@ -692,12 +693,26 @@ impl Presentation {
             None => 0,
         };
         let id = self.store.next_whiteboard_id();
-        self.store.whiteboards.push(WhiteboardSlide {
-            id,
-            after_pdf_page,
-            grid: false,
-            strokes: Vec::new(),
-        });
+        // build_deck orders boards sharing an anchor by Vec order.
+        let boards = &self.store.whiteboards;
+        let at = match current {
+            Some(DeckItem::Whiteboard(cur)) => {
+                boards.iter().position(|w| w.id == cur).map(|i| i + 1)
+            }
+            _ => boards
+                .iter()
+                .position(|w| w.after_pdf_page == after_pdf_page),
+        }
+        .unwrap_or(boards.len());
+        self.store.whiteboards.insert(
+            at,
+            WhiteboardSlide {
+                id,
+                after_pdf_page,
+                grid: false,
+                strokes: Vec::new(),
+            },
+        );
         self.invalidate_deck_cache();
         let new_slide = self
             .deck_index_for_item(DeckItem::Whiteboard(id))
@@ -4184,6 +4199,32 @@ mod tests {
         assert_eq!(p.frozen_page, Some(DeckItem::Whiteboard(wb2)));
         p.remove_whiteboard(wb2);
         assert_eq!(p.frozen_page, None);
+    }
+
+    #[test]
+    fn whiteboard_lands_directly_after_the_current_slide() {
+        let ctx = egui::Context::default();
+        let mut p = test_presentation(&ctx);
+        let wb_at = |p: &Presentation, n: usize| match p.deck_item(n) {
+            Some(DeckItem::Whiteboard(id)) => Some(id),
+            _ => None,
+        };
+        p.page = 3;
+        p.insert_whiteboard_after_current();
+        let a = p.current_whiteboard_id().unwrap();
+        // Back on slide 3: the newest board goes before the older one with the same anchor.
+        p.page = 3;
+        p.insert_whiteboard_after_current();
+        let b = p.current_whiteboard_id().unwrap();
+        assert_eq!((wb_at(&p, 4), wb_at(&p, 5)), (Some(b), Some(a)));
+        // On the first of two boards: the new one lands between them.
+        p.page = 4;
+        p.insert_whiteboard_after_current();
+        let c = p.current_whiteboard_id().unwrap();
+        assert_eq!(
+            (wb_at(&p, 4), wb_at(&p, 5), wb_at(&p, 6)),
+            (Some(b), Some(c), Some(a))
+        );
     }
 
     #[test]

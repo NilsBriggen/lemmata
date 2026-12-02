@@ -63,7 +63,7 @@ fn clip(text: &str) -> String {
 }
 
 static COMMENT_TODO: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"(?i)^%\s*(todo|fixme|xxx)\b:?\s*(.*)$").unwrap());
+    std::sync::LazyLock::new(|| Regex::new(r"(?i)^%+\s*(todo|fixme|xxx)\b:?\s*(.*)$").unwrap());
 static NOTE_TODO: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\\todo(?:\[[^\]]*\])?\s*\{").unwrap());
 
@@ -116,7 +116,11 @@ fn scan_entries(
         } else if Path::new(&e.name)
             .extension()
             .and_then(|x| x.to_str())
-            .is_some_and(|x| x.eq_ignore_ascii_case("tex"))
+            .is_some_and(|x| {
+                ["tex", "sty", "cls"]
+                    .iter()
+                    .any(|t| x.eq_ignore_ascii_case(t))
+            })
         {
             let full = root.join(&e.path);
             if lemmata_env::fs::may_read(root, trusted, &full)
@@ -128,8 +132,8 @@ fn scan_entries(
     }
 }
 
-/// Every TODO, FIXME, XXX comment and `\todo` note in the project's `.tex`
-/// files, sorted by file and line. The build folder is skipped.
+/// Every TODO, FIXME, XXX comment and `\todo` note in the project's `.tex`,
+/// `.sty` and `.cls` files, sorted by file and line. The build folder is skipped.
 pub fn scan_project(root: &Path, outdir: &str, trusted: bool) -> Vec<Todo> {
     let mut out = Vec::new();
     scan_entries(
@@ -398,6 +402,22 @@ mod tests {
             .into_iter()
             .map(|t| (t.line, t.kind, t.text))
             .collect()
+    }
+
+    #[test]
+    fn multi_percent_comments_count() {
+        assert_eq!(kinds("%% TODO a\n%%% FIXME: b").len(), 2);
+    }
+
+    #[test]
+    fn scans_sty_and_cls_files() {
+        let dir = std::env::temp_dir().join(format!("lemmata-todo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my.sty"), "% TODO x\n").unwrap();
+        std::fs::write(dir.join("my.cls"), "% FIXME y\n").unwrap();
+        let todos = scan_project(&dir, "build", true);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(todos.len(), 2, "{todos:?}");
     }
 
     #[test]

@@ -2469,7 +2469,20 @@ impl Workspace {
                 }
             }
             Msg::Info(r) => self.on_info(backend, r),
-            Msg::Event(lemmata_shell::Event::FilesChanged { changed, removed }) => {
+            Msg::Event(lemmata_shell::Event::FilesChanged {
+                changed,
+                removed,
+                git: _, // the status refresh below covers it
+                comments,
+            }) => {
+                if comments {
+                    self.load_comments(backend);
+                }
+                // Edits made outside change git status too, not only commits and checkouts.
+                self.refresh_git_status(backend);
+                if changed.is_empty() && removed.is_empty() {
+                    return None;
+                }
                 self.spawn(backend, |shell| Msg::Info(shell.project_info_cmd()));
                 for path in &removed {
                     if tree::is_viewer_file(path) || tree::kind(path) == tree::Kind::Image {
@@ -4244,6 +4257,7 @@ impl Workspace {
         let root = self.info.root.clone();
         let trusted = self.trusted;
         let main_rel = self.info.main.clone();
+        let outdir = self.info.config.outdir.clone();
         let open_editors: HashMap<String, String> = self
             .editors
             .iter()
@@ -4256,10 +4270,23 @@ impl Workspace {
                 let combined = gather_tex_sources_with(&root, trusted, &main_rel, |rel| {
                     open_editors.get(rel).cloned()
                 });
-                combined
+                let notes = combined
                     .as_deref()
                     .map(crate::pdf::present::extract_tex_notes)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // Beamer's `.nav` (kept in the output folder by both engines) says which pages
+                // each frame became.
+                let stem = std::path::Path::new(&main_rel)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("main");
+                let nav = root
+                    .join(outdir.trim_start_matches("./"))
+                    .join(format!("{stem}.nav"));
+                let nav = lemmata_env::fs::may_read(&root, trusted, &nav)
+                    .then(|| std::fs::read_to_string(&nav).ok())
+                    .flatten();
+                crate::pdf::present::notes_by_page(notes, nav.as_deref())
             },
             |ws, _, notes| {
                 if let Some(pres) = &mut ws.presentation {
@@ -6224,6 +6251,8 @@ mod tests {
             crate::backend::Msg::Event(lemmata_shell::Event::FilesChanged {
                 changed: vec!["plot.png".into()],
                 removed: Vec::new(),
+                git: false,
+                comments: false,
             }),
         );
         wait_size([10, 2]);

@@ -2011,7 +2011,7 @@ fn show_app_section(
                                             ui.spacing_mut().item_spacing.x = 8.0;
                                             field_lbl(ui, "API key");
                                             let btn_reserve =
-                                                if key_status.is_some() { 148.0 } else { 84.0 };
+                                                if key_status.is_some() { 180.0 } else { 84.0 };
                                             let w = (ui.available_width() - btn_reserve).max(100.0);
                                             ui.allocate_ui(vec2(w, 32.0), |ui| {
                                                 let r = widgets::masked_input(
@@ -2034,10 +2034,7 @@ fn show_app_section(
                                                     store.set(&prof.id, key_buf)
                                             {
                                                 let saved_key = key_buf.trim().to_owned();
-                                                st.ai_status_note = Some(format!(
-                                                    "Saved API key for {} ({where_stored:?}).",
-                                                    prof.name
-                                                ));
+                                                st.ai_status_note = Some(saved_key_note(&prof.name, where_stored));
                                                 key_buf.clear();
                                                 if let Some(m) = st.ai_models.get_mut(&prof.id) {
                                                     m.fetched_sig = None;
@@ -2049,10 +2046,11 @@ fn show_app_section(
                                                 ));
                                             }
                                             if let Some(where_stored) = key_status {
+                                                let (label, warn) = key_storage(where_stored);
                                                 ui.label(
-                                                    RichText::new(format!("{where_stored:?}"))
+                                                    RichText::new(label)
                                                         .size(11.0)
-                                                        .color(p.ok),
+                                                        .color(if warn { p.warn } else { p.ok }),
                                                 );
                                             }
                                         },
@@ -2260,10 +2258,7 @@ fn show_app_section(
                                                     && let Ok(where_stored) =
                                                         store.set(&prof.id, key_buf)
                                                 {
-                                                    st.ai_status_note = Some(format!(
-                                                        "Saved API key for {} ({where_stored:?}).",
-                                                        prof.name
-                                                    ));
+                                                    st.ai_status_note = Some(saved_key_note(&prof.name, where_stored));
                                                     key_buf.clear();
                                                 }
                                             },
@@ -2567,9 +2562,40 @@ fn snippets_list_max_height(vh: f32) -> f32 {
     (vh - 250.0).clamp(80.0, (vh * 0.5).max(80.0))
 }
 
+/// Where a saved API key lives, in words short enough for the label beside the field, and
+/// whether to warn: without an OS keychain the key is in memory only, gone after a restart.
+fn key_storage(s: lemmata_ai::SecretStorage) -> (&'static str, bool) {
+    match s {
+        lemmata_ai::SecretStorage::Keyring => ("In OS keychain", false),
+        lemmata_ai::SecretStorage::EnvVar => ("From env variable", false),
+        lemmata_ai::SecretStorage::SessionMemory => ("This session only", true),
+    }
+}
+
+fn saved_key_note(profile: &str, s: lemmata_ai::SecretStorage) -> String {
+    if key_storage(s).1 {
+        format!(
+            "Saved API key for {profile} for this session only: no OS keychain was found, so enter it again after a restart."
+        )
+    } else {
+        format!("Saved API key for {profile}.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_kept_only_for_this_session_says_so() {
+        use lemmata_ai::SecretStorage;
+        let (label, warn) = key_storage(SecretStorage::SessionMemory);
+        assert!(warn && label.contains("session"), "{label}");
+        let note = saved_key_note("Claude", SecretStorage::SessionMemory);
+        assert!(note.contains("restart"), "{note}");
+        assert!(!key_storage(SecretStorage::Keyring).1);
+        assert!(!key_storage(SecretStorage::EnvVar).1);
+    }
 
     #[test]
     fn snippets_max_height_never_panics_on_small_viewports() {

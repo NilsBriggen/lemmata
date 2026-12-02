@@ -1914,7 +1914,7 @@ pub fn strip_comment(line: &str) -> &str {
 }
 
 /// Environments whose body is not interpreted as normal LaTeX commands.
-const CODE_VERBATIM_ENVS: &[&str] = &[
+pub const CODE_VERBATIM_ENVS: &[&str] = &[
     "verbatim",
     "verbatim*",
     "Verbatim",
@@ -2063,6 +2063,11 @@ impl CodeScanner {
             .iter()
             .find_map(|c| Some((*c, after.strip_prefix(c)?)))
             && !r.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            // TikZ's `\path[draw] (0,0) …` is not url's `\path{…}` / `\path|…|`.
+            && !(cmd == "path"
+                && r.chars().next().is_none_or(|d| {
+                    d == '[' || d == '(' || d.is_alphanumeric() || d.is_whitespace()
+                }))
         {
             let mut r = r.strip_prefix('*').unwrap_or(r);
             if cmd != "verb" {
@@ -3276,6 +3281,12 @@ mod tests {
         assert!(masked_vb.contains("\\label{sec:vb}"));
         let mut sc3 = CodeScanner::default();
         assert_eq!(sc3.comment_start(verb_bracket), vb_comment);
+
+        // TikZ's `\path[draw] (0,0) -- (1,1);` is a drawing command, not url's `\path{...}`.
+        let tikz = r"\path[draw] (0,0) -- (1,1); \label{fig:p} % tail";
+        let (masked_tikz, tikz_comment) = CodeScanner::default().scan_line(tikz);
+        assert_eq!(tikz_comment, tikz.rfind('%'));
+        assert!(masked_tikz.contains("\\label{fig:p}"));
     }
 
     #[test]

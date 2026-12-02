@@ -324,6 +324,26 @@ pub fn insert_text(d: &mut Doc, text: &str) {
 }
 
 /// Pasted text: one line per cursor when the line count matches the cursors, as CodeMirror does.
+/// Puts whole lines (copied without a selection) above the cursor's line; the cursor stays on
+/// its own text.
+pub fn paste_lines_above(d: &mut Doc, text: &str) {
+    let insert = text.replace("\r\n", "\n").replace('\n', d.eol);
+    let n = insert.chars().count();
+    let (c, s) = d.change_by_range(|d, r| {
+        let at = d.line_start(d.line_of(r.head));
+        let insert = insert.clone();
+        (
+            vec![Change {
+                from: at,
+                to: at,
+                insert,
+            }],
+            Range::cursor(r.head + n),
+        )
+    });
+    d.apply(c, s, EditKind::Other);
+}
+
 pub fn paste(d: &mut Doc, text: &str) {
     let text = text.replace("\r\n", "\n");
     let eol = d.eol;
@@ -941,15 +961,9 @@ pub fn comment_start(text: &str) -> Option<usize> {
     None
 }
 
-/// Their lines are content, not code: indenting them would change it.
-pub(crate) const VERBATIM: [&str; 6] = [
-    "verbatim",
-    "verbatim*",
-    "Verbatim",
-    "lstlisting",
-    "minted",
-    "comment",
-];
+/// Their lines are content, not code: indenting them would change it. One list with the
+/// project scanner, so the editor and the project agree on what is verbatim.
+pub(crate) const VERBATIM: &[&str] = lemmata_project::CODE_VERBATIM_ENVS;
 
 /// List environments where `style.auto_item` continues `\item` / `\bibitem` on Enter (`ED-7`).
 const LIST_ENVS: &[&str] = &[
@@ -1151,7 +1165,7 @@ fn in_verbatim_env(d: &Doc, pos: usize) -> bool {
 /// lines up with its `\begin` or `\[` (part of the same undo step as the typing, `ED-7`).
 pub fn indent_on_input(d: &mut Doc, indent: Indent) -> bool {
     static END: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*\\end\{?[^}]*\}?$").unwrap());
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*\\end(?:\{[^}]*\}?)?$").unwrap());
     static CLOSE_DISPLAY: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*\\\]$").unwrap());
     let head = d.selection.main().head;
@@ -2010,6 +2024,17 @@ mod tests {
     }
 
     #[test]
+    fn typing_endhead_or_endgroup_is_not_an_end() {
+        for word in ["\\endhead", "\\endfirsthead", "\\endgroup", "\\endinput"] {
+            let text = format!("\\begin{{longtable}}{{ll}}\n  a & b \\\\\n  {word}");
+            let mut d = Doc::new(&text);
+            d.selection = Selection::cursor(d.len());
+            assert!(!indent_on_input(&mut d, Indent::Spaces(2)), "{word}");
+            assert_eq!(d.text(), text, "{word}");
+        }
+    }
+
+    #[test]
     fn groups_move_over_words_and_punctuation() {
         let mut d = doc("\\section{Intro text}", 0);
         group_right(&mut d, false);
@@ -2244,6 +2269,15 @@ mod tests {
             environment_indent(&d, d.line_start(3), "plain", Indent::Spaces(2)),
             None
         );
+
+        // Every environment the project scanner treats as verbatim is left alone too.
+        for env in ["alltt", "filecontents*", "Verbatim*", "comment*"] {
+            let mut d = doc(
+                &format!("\\begin{{{env}}}\n\\begin{{foo}}\nx\n\\end{{{env}}}\n"),
+                0,
+            );
+            assert!(!reindent_lines(&mut d, Indent::Spaces(2)), "{env}");
+        }
 
         let d2 = doc("a \\\\begin{foo}\nbar", 15);
         assert_eq!(environment_indent(&d2, 15, "bar", Indent::Spaces(2)), None);

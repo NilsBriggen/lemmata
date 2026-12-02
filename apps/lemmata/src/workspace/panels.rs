@@ -1569,7 +1569,8 @@ impl Workspace {
                 if let Some(op) = repo.operation.as_deref()
                     && !overleaf_conflict_active
                 {
-                    let mut abort = false;
+                    let (mut abort, mut resume) = (false, false);
+                    let resolved = repo.conflicted.is_empty();
                     section(ui, &mut |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -1578,6 +1579,16 @@ impl Workspace {
                                     .size(12.0)
                                     .color(p.warn),
                             );
+                            if Button::new(&format!("Continue {op}"))
+                                .kind(Kind::Primary)
+                                .size(Size::Sm)
+                                .enabled(!busy && resolved)
+                                .show(ui, p)
+                                .on_disabled_hover_text("Resolve and stage the conflicted files first.")
+                                .clicked()
+                            {
+                                resume = true;
+                            }
                             if Button::new(&format!("Abort {op}"))
                                 .kind(Kind::Danger)
                                 .size(Size::Sm)
@@ -1592,6 +1603,11 @@ impl Workspace {
                     if abort {
                         self.git_act(backend, settings, "Aborting…", true, |s| async move {
                             s.git_abort().await.map(Some)
+                        });
+                    }
+                    if resume {
+                        self.git_act(backend, settings, "Continuing…", true, |s| async move {
+                            s.git_continue().await.map(Some)
                         });
                     }
                 }

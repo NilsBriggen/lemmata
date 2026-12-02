@@ -76,6 +76,10 @@ pub enum Event {
     FilesChanged {
         changed: Vec<String>,
         removed: Vec<String>,
+        /// Git's index, HEAD or branches changed.
+        git: bool,
+        /// Shared review comments changed.
+        comments: bool,
     },
     /// A message from texlab, tagged with the server's generation.
     LspMessage {
