@@ -2,6 +2,31 @@
 
 All notable changes to Lemmata.
 
+## 4.6.0-beta.2 (2026-12-02)
+
+A pass over every screen: clearer labels, fewer surprises, and fixes from a code review.
+
+### Added
+- One problem count everywhere ("1 error, 4 warnings") instead of different numbers per indicator.
+- Disabled buttons say why; Bibliography and Comments keep Delete in a "…" menu.
+- Clone shows the folder it will create and refuses a name that is already taken.
+- Preferences fades at the bottom when more settings are below.
+- Clearer dark theme: card edges, selected states and toggles are easier to see.
+
+### Changed
+- Problem excerpts wrap at spaces, never mid-word; the error line stands out in both themes.
+- Git: a labelled "New branch" button; Push is off only when no server is set; the commit box hides when nothing changed.
+- Presenter: "Talk length" instead of "Target".
+- AI switches read positively: "AI for everyone on this project" and "AI for this project, on this computer only".
+- Welcome: a visible "Skip setup" button and plain shortcut labels.
+
+### Fixed
+- Bugs from the code review: AI streams split inside a character, silent AI errors, long streams cut off, the MCP lockout, TikZ highlighting, multi-line citations, continuing a merge or rebase, and Beamer note drift.
+- Bibliography rows no longer drift out of line.
+
+### Documentation
+- The Git and Comments sections of the guide match the app.
+
 ## 4.6.0-beta.1 (2026-12-02)
 
 The first beta: a PDF that keeps up with your typing in long documents, and opt-in beta updates.
