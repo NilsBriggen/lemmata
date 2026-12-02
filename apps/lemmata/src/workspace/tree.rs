@@ -35,8 +35,12 @@ impl Rows {
             .map(|(e, depth)| {
                 let count = if e.is_dir { count_files(e) } else { 0 };
                 let bare = Entry {
+                    name: e.name.clone(),
+                    path: e.path.clone(),
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    modified: e.modified,
                     children: Vec::new(),
-                    ..e.clone()
                 };
                 (bare, depth, count)
             })

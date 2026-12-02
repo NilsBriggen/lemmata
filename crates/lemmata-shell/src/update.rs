@@ -205,7 +205,7 @@ pub async fn install(u: &Update, progress: impl Fn(f32)) -> Result<AfterExit, St
         return Err(too_big());
     }
     let total = res.content_length().unwrap_or(0) as f32;
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(res.content_length().unwrap_or(0).min(MAX_DOWNLOAD) as usize);
     while let Some(chunk) = res.chunk().await.map_err(offline)? {
         data.extend_from_slice(&chunk);
         if data.len() as u64 > MAX_DOWNLOAD {

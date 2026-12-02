@@ -511,9 +511,10 @@ fn validate_utf8_file(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Converts raw staged `raw.aff`/`raw.dic` into UTF-8 `index.aff`/`index.dic` inside `stage_dir`.
-/// Plain UTF-8 dictionaries without `FLAG num` are validated in streaming chunks and renamed in
-/// place without buffering the full `.dic` in RAM.
+/// Converts raw staged `raw.aff`/`raw.dic` into gzip-compressed UTF-8 `index.aff.gz`/`index.dic.gz`
+/// inside `stage_dir` (the SHA-256 was already checked on the raw bytes). Plain UTF-8 dictionaries
+/// without `FLAG num` are validated and compressed in streaming chunks without buffering the full
+/// `.dic` in RAM.
 fn finalize_staged_files(stage_dir: &Path, label: &str) -> Result<(), Error> {
     let io = |e: std::io::Error| Error(format!("Couldn't save the {label} dictionary: {e}"));
     let raw_aff = stage_dir.join("raw.aff");
@@ -537,18 +538,29 @@ fn finalize_staged_files(stage_dir: &Path, label: &str) -> Result<(), Error> {
             ));
         }
         validate_utf8_file(&raw_dic)?;
-        std::fs::rename(&raw_aff, &final_aff).map_err(io)?;
-        std::fs::rename(&raw_dic, &final_dic).map_err(io)?;
-        return Ok(());
+        write_gz(&final_aff, &mut aff_bytes.as_slice()).map_err(io)?;
+        let mut dic = std::fs::File::open(&raw_dic).map_err(io)?;
+        write_gz(&final_dic, &mut dic).map_err(io)?;
+    } else {
+        let dic_bytes = std::fs::read(&raw_dic).map_err(io)?;
+        let (aff, dic) = to_utf8(&aff_bytes, &dic_bytes)?;
+        write_gz(&final_aff, &mut aff.as_bytes()).map_err(io)?;
+        write_gz(&final_dic, &mut dic.as_bytes()).map_err(io)?;
     }
-
-    let dic_bytes = std::fs::read(&raw_dic).map_err(io)?;
-    let (aff, dic) = to_utf8(&aff_bytes, &dic_bytes)?;
-    std::fs::write(&final_aff, aff).map_err(io)?;
-    std::fs::write(&final_dic, dic).map_err(io)?;
     let _ = std::fs::remove_file(&raw_aff);
     let _ = std::fs::remove_file(&raw_dic);
     Ok(())
+}
+
+/// Streams `src` gzip-compressed into `<path>.gz`; `read_dict_file` falls back to it.
+fn write_gz(path: &Path, src: &mut impl std::io::Read) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut gz_path = path.as_os_str().to_owned();
+    gz_path.push(".gz");
+    let file = std::io::BufWriter::new(std::fs::File::create(gz_path)?);
+    let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    std::io::copy(src, &mut enc)?;
+    enc.finish()?.flush()
 }
 
 /// Atomically swaps `stage` into `<root>/<code>` using unique backup dirs so concurrent downloads
@@ -839,6 +851,20 @@ mod tests {
     }
 
     #[test]
+    fn finalize_recodes_legacy_encodings_into_gzip_files() {
+        let stage = tempfile::tempdir().unwrap();
+        std::fs::write(stage.path().join("raw.aff"), b"SET ISO8859-2\nTRY \xb1\n").unwrap();
+        std::fs::write(stage.path().join("raw.dic"), b"1\n\xb1\n").unwrap();
+        finalize_staged_files(stage.path(), "Polski").unwrap();
+        assert!(!stage.path().join("index.dic").exists());
+        assert!(!stage.path().join("raw.aff").exists());
+        let aff = crate::read_dict_file(stage.path(), "index.aff", "pl").unwrap();
+        let dic = crate::read_dict_file(stage.path(), "index.dic", "pl").unwrap();
+        assert!(aff.contains("SET UTF-8") && aff.contains("TRY ą"), "{aff}");
+        assert_eq!(dic, "1\ną\n");
+    }
+
+    #[test]
     fn concurrent_install_files_uses_unique_dirs_without_race() {
         // BUG-135: concurrent installs for the same language must not collide on temp/backup paths.
         let dir = tempfile::tempdir().unwrap();
@@ -938,6 +964,8 @@ mod tests {
             }
         });
 
+        // Normally `http_client()` installs it; this test builds its own client.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let events = std::sync::Mutex::new(Vec::<(u64, Option<u64>)>::new());
@@ -971,6 +999,9 @@ mod tests {
             Some((expected_total, Some(expected_total)))
         );
 
+        let es = dir.path().join("es");
+        assert!(es.join("index.dic.gz").is_file() && es.join("index.aff.gz").is_file());
+        assert!(!es.join("index.dic").exists() && !es.join("raw.dic").exists());
         let sp = crate::Speller::load(&[dir.path()], "es").unwrap();
         assert!(sp.check("hola") && sp.check("mundo") && !sp.check("nope"));
 

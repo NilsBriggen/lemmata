@@ -581,15 +581,12 @@ fn draw<'a>(
         y_scale: s,
         bg_color: WHITE,
     };
-    let pixmap = render(page, cache, settings, &RenderSettings::default(), &pix);
+    let mut pixmap = render(page, cache, settings, &RenderSettings::default(), &pix);
     let size = [pixmap.width() as usize, pixmap.height() as usize];
     if dark {
-        let mut data = pixmap.data_as_u8_slice().to_vec();
-        darken(&mut data);
-        ColorImage::from_rgba_premultiplied(size, &data)
-    } else {
-        ColorImage::from_rgba_premultiplied(size, pixmap.data_as_u8_slice())
+        darken(pixmap.data_as_u8_slice_mut());
     }
+    ColorImage::from_rgba_premultiplied(size, pixmap.data_as_u8_slice())
 }
 
 /// `filter: invert(0.92) hue-rotate(180deg)`, the dark-pages look of the web app, per pixel.
@@ -1360,6 +1357,21 @@ mod tests {
         let took = start.elapsed();
         assert_eq!(page, want, "identical to working out every pixel");
         eprintln!("darkened a 1700×2200 page in {took:?}");
+    }
+
+    #[test]
+    fn dark_draw_matches_darkening_the_light_draw() {
+        let pdf =
+            Pdf::new(include_bytes!("../../tests/pdf/type3-bitmap-fonts.pdf").to_vec()).unwrap();
+        let (cache, settings) = (RenderCache::new(), InterpreterSettings::default());
+        let page = &pdf.pages()[0];
+        let light = draw(page, &cache, &settings, 0.5, false);
+        let dark = draw(page, &cache, &settings, 0.5, true);
+        let mut want: Vec<u8> = light.pixels.iter().flat_map(|c| c.to_array()).collect();
+        darken(&mut want);
+        let got: Vec<u8> = dark.pixels.iter().flat_map(|c| c.to_array()).collect();
+        assert_eq!(dark.size, light.size);
+        assert!(got == want, "dark render is darken() of the light render");
     }
 
     #[test]
