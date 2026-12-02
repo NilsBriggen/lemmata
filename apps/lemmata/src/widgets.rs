@@ -1307,21 +1307,21 @@ pub fn radial_glow(
 
 /// `.input`: 32 px tall, 10 px padding, `--border-strong`, accent border and a soft glow on focus.
 pub fn text_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, mono: bool) -> Response {
-    text_input_inner(ui, p, text, hint, mono, false)
+    text_input_with(ui, p, text, hint, mono, |edit| edit)
 }
 
-/// Password-masked `.input` matching [`text_input`].
-pub fn password_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> Response {
-    text_input_inner(ui, p, text, hint, true, true)
+/// Masked `.input` matching [`text_input`] for API keys and tokens.
+pub fn masked_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> Response {
+    text_input_with(ui, p, text, hint, true, |edit| edit.password(true))
 }
 
-fn text_input_inner(
+fn text_input_with(
     ui: &mut Ui,
     p: &Palette,
     text: &mut String,
     hint: &str,
     mono: bool,
-    password: bool,
+    configure: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
 ) -> Response {
     let font = if mono {
         FontId::monospace(12.5)
@@ -1330,16 +1330,17 @@ fn text_input_inner(
     };
     // The fill goes under the text, so its slot is taken before the text is drawn.
     let fill_slot = ui.painter().add(egui::Shape::Noop);
-    let out = egui::TextEdit::singleline(text)
-        .password(password)
-        .hint_text(egui::RichText::new(hint).font(font.clone()).color(p.faint))
-        .font(font)
-        .text_color(p.ink)
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 0)))
-        .align(egui::Align2::LEFT_CENTER)
-        .min_size(Vec2::new(0.0, 32.0))
-        .desired_width(ui.available_width())
-        .show(ui);
+    let edit = configure(
+        egui::TextEdit::singleline(text)
+            .hint_text(egui::RichText::new(hint).font(font.clone()).color(p.faint))
+            .font(font)
+            .text_color(p.ink)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 0)))
+            .align(egui::Align2::LEFT_CENTER)
+            .min_size(Vec2::new(0.0, 32.0))
+            .desired_width(ui.available_width()),
+    );
+    let out = edit.show(ui);
     let response = out.response.response;
     if let Some(name) = ui.data(|d| d.get_temp::<String>(field_label_id())) {
         ui.ctx()

@@ -2014,7 +2014,7 @@ fn show_app_section(
                                                 if key_status.is_some() { 148.0 } else { 84.0 };
                                             let w = (ui.available_width() - btn_reserve).max(100.0);
                                             ui.allocate_ui(vec2(w, 32.0), |ui| {
-                                                let r = widgets::password_input(
+                                                let r = widgets::masked_input(
                                                     ui,
                                                     p,
                                                     key_buf,
@@ -2241,7 +2241,7 @@ fn show_app_section(
                                                 field_lbl(ui, "API key");
                                                 let w = (ui.available_width() - 84.0).max(100.0);
                                                 ui.allocate_ui(vec2(w, 32.0), |ui| {
-                                                    let r = widgets::password_input(
+                                                    let r = widgets::masked_input(
                                                         ui,
                                                         p,
                                                         key_buf,
