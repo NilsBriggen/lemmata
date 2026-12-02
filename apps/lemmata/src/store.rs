@@ -80,6 +80,8 @@ pub struct Settings {
     pub font_family: String,
     pub line_height: f64,
     pub check_for_updates: bool,
+    /// Also offer beta releases (GitHub pre-releases from the beta branch) as updates.
+    pub beta_updates: bool,
     /// A TeX bin folder chosen during onboarding.
     pub tex_dir: Option<String>,
     pub pdf_dark: bool,
@@ -169,6 +171,7 @@ impl Default for Settings {
             font_family: "plex".into(),
             line_height: 1.65,
             check_for_updates: true,
+            beta_updates: false,
             tex_dir: None,
             pdf_dark: false,
             layout: "split".into(),

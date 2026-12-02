@@ -916,8 +916,9 @@ impl App {
 
     fn check_updates(&mut self, asked: bool) {
         self.update_checked = Some(std::time::Instant::now());
+        let beta = self.settings.beta_updates;
         self.backend.spawn_async(move |_| async move {
-            let r = lemmata_shell::update::check(env!("CARGO_PKG_VERSION")).await;
+            let r = lemmata_shell::update::check(env!("CARGO_PKG_VERSION"), beta).await;
             Msg::Update(UpdateMsg::Checked(asked, r))
         });
     }

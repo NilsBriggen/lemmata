@@ -2322,6 +2322,17 @@ fn show_app_section(
                 "Check for updates automatically",
                 false,
             );
+            changed |= setting_switch(
+                ui,
+                p,
+                "Beta updates",
+                Some(
+                    "Also offers test versions from the beta branch before they are released. They may have bugs; turning this off later doesn't go back to an older version.",
+                ),
+                &mut s.beta_updates,
+                "Beta updates",
+                false,
+            );
             let ver = format!("Lemmata {}", env!("CARGO_PKG_VERSION"));
             setting_row(ui, p, "Current version", Some(&ver), true, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;

@@ -255,7 +255,7 @@ Projects you create with **New project** are trusted unless the template holds a
 
 ## Updates
 
-Lemmata checks for updates on start and every six hours, and asks before installing. You can turn the check off with *Check for updates automatically* in Preferences, or run **Check now** there. After an update, a short **What's new** window lists what the new version lets you do, once; it doesn't appear on a fresh install. Releases with a suffix such as `-rc.1` are published as pre-releases and are never offered by the updater.
+Lemmata checks for updates on start and every six hours, and asks before installing. You can turn the check off with *Check for updates automatically* in Preferences, or run **Check now** there. After an update, a short **What's new** window lists what the new version lets you do, once; it doesn't appear on a fresh install. Betas (versions such as `4.7.0-beta.1`) are test versions from the beta branch, published on GitHub as pre-releases. The updater offers them only when you turn on *Beta updates* in Preferences → Updates, and then offers whichever is newer, the latest beta or the latest release; it looks up betas on api.github.com. Turning beta updates off doesn't go back to an older version: you stay on the beta until a newer release comes out.
 
 ## Reporting a problem
 

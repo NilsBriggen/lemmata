@@ -2,12 +2,20 @@
 //! redirects to the latest GitHub release (docs/website-handoff.md). Downloads are signed with the
 //! same minisign key as before, so scripts/finalize-release.py and the release signing stay as
 //! they are. The manifest only ever names stable releases.
+//!
+//! Beta updates (opt-in in the app) come from GitHub pre-releases instead: each beta release
+//! carries its own `beta.json` in the same format, and the newest one is found through the GitHub
+//! releases API. A beta user is offered whichever of the two is newer.
 
 use base64::Engine;
 use std::path::PathBuf;
 use std::time::Duration;
 
 const MANIFEST: &str = "https://lemmata.briggen.dev/update/latest.json";
+/// The releases, pre-releases included, newest first; beta releases carry [`BETA_MANIFEST`].
+const RELEASES: &str = "https://api.github.com/repos/NilsBriggen/lemmata/releases?per_page=10";
+/// The updater manifest of a beta release (scripts/finalize-release.py).
+const BETA_MANIFEST: &str = "beta.json";
 /// The `pubkey` of the Tauri updater config: a minisign public key file, base64-encoded.
 const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJBNTI5M0JBMzY4N0VDOUQKUldTZDdJYzJ1cE5TdWh4c242bDZqdUxFY1VqclFadHZkTkpXMmJEQUYwdEUwSTRQb1N5eVpIdTIK";
 
@@ -160,32 +168,88 @@ fn offline(e: reqwest::Error) -> String {
     format!("Couldn't reach lemmata.briggen.dev ({e}). Check your internet connection.")
 }
 
-/// The newer release, if there is one. `current` is this build's version.
-pub async fn check(current: &str) -> Result<Option<Update>, String> {
-    let platform = platform().ok_or("There are no updates for this computer.")?;
-    // Tauri's updater replaced only the AppImage; .deb and .rpm installs update with the system.
-    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
-        return Err("This Lemmata was installed by a package manager: update it there.".into());
-    }
+/// Up to `cap` bytes from `url`.
+async fn fetch(url: &str, cap: u64) -> Result<Vec<u8>, String> {
     let mut res = crate::http_client(Duration::from_secs(30))?
-        .get(MANIFEST)
+        .get(url)
+        .header("Accept", "application/vnd.github+json, application/json")
         .send()
         .await
         .map_err(offline)?;
     if !res.status().is_success() {
         return Err(format!("The update server answered {}.", res.status()));
     }
-    if res.content_length().is_some_and(|n| n > MAX_MANIFEST) {
-        return Err("The update information is unexpectedly large.".into());
+    let too_big = || "The update information is unexpectedly large.".to_string();
+    if res.content_length().is_some_and(|n| n > cap) {
+        return Err(too_big());
     }
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(offline)? {
         body.extend_from_slice(&chunk);
-        if body.len() as u64 > MAX_MANIFEST {
-            return Err("The update information is unexpectedly large.".into());
+        if body.len() as u64 > cap {
+            return Err(too_big());
         }
     }
-    pick(&body, platform, current)
+    Ok(body)
+}
+
+/// The `beta.json` of the newest beta release in the GitHub `releases` list, if any.
+fn newest_beta_manifest(releases: &[u8]) -> Result<Option<String>, String> {
+    let list: serde_json::Value =
+        serde_json::from_slice(releases).map_err(|_| "The beta releases can't be read.")?;
+    let newest = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["prerelease"].as_bool() == Some(true) && r["draft"].as_bool() != Some(true))
+        .filter_map(|r| {
+            let version =
+                semver::Version::parse(r["tag_name"].as_str()?.trim_start_matches('v')).ok()?;
+            let url = r["assets"]
+                .as_array()?
+                .iter()
+                .find(|a| a["name"].as_str() == Some(BETA_MANIFEST))?["browser_download_url"]
+                .as_str()?
+                .to_owned();
+            Some((version, url))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0));
+    match newest {
+        Some((_, url)) => validate_download_url(&url).map(|u| Some(u.into())),
+        None => Ok(None),
+    }
+}
+
+/// The newer of two offers.
+fn newer(a: Option<Update>, b: Option<Update>) -> Option<Update> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let v = |u: &Update| semver::Version::parse(&u.version).ok();
+            Some(if v(&b) > v(&a) { b } else { a })
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// The newer release, if there is one. `current` is this build's version; with `beta`, beta
+/// releases count too (whichever of the newest beta and the newest stable release is newer).
+pub async fn check(current: &str, beta: bool) -> Result<Option<Update>, String> {
+    let platform = platform().ok_or("There are no updates for this computer.")?;
+    // Tauri's updater replaced only the AppImage; .deb and .rpm installs update with the system.
+    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+        return Err("This Lemmata was installed by a package manager: update it there.".into());
+    }
+    let stable = pick(&fetch(MANIFEST, MAX_MANIFEST).await?, platform, current)?;
+    if !beta {
+        return Ok(stable);
+    }
+    // The list holds release notes too: more room than one manifest.
+    let releases = fetch(RELEASES, 8 * MAX_MANIFEST).await?;
+    let beta = match newest_beta_manifest(&releases)? {
+        Some(url) => pick(&fetch(&url, MAX_MANIFEST).await?, platform, current)?,
+        None => None,
+    };
+    Ok(newer(stable, beta))
 }
 
 /// Downloads the update, checks its signature and puts it in place. `progress` gets the
@@ -438,6 +502,55 @@ mod tests {
                 .contains("no download")
         );
         assert!(pick(b"<html>", "linux-x86_64", "2.2.1").is_err());
+    }
+
+    #[test]
+    fn the_newest_beta_release_with_a_manifest_is_found() {
+        let base = "https://github.com/NilsBriggen/lemmata/releases/download";
+        let list = format!(
+            r#"[
+            {{"tag_name":"v4.6.0","prerelease":false,"draft":false,"assets":[{{"name":"latest.json","browser_download_url":"{base}/v4.6.0/latest.json"}}]}},
+            {{"tag_name":"v4.7.0-beta.1","prerelease":true,"draft":false,"assets":[{{"name":"beta.json","browser_download_url":"{base}/v4.7.0-beta.1/beta.json"}}]}},
+            {{"tag_name":"v4.7.0-beta.2","prerelease":true,"draft":false,"assets":[{{"name":"beta.json","browser_download_url":"{base}/v4.7.0-beta.2/beta.json"}}]}},
+            {{"tag_name":"v4.8.0-beta.1","prerelease":true,"draft":true,"assets":[{{"name":"beta.json","browser_download_url":"{base}/v4.8.0-beta.1/beta.json"}}]}},
+            {{"tag_name":"v3.0.0-rc.4","prerelease":true,"draft":false,"assets":[]}}
+        ]"#
+        );
+        assert_eq!(
+            newest_beta_manifest(list.as_bytes()).unwrap().as_deref(),
+            Some(format!("{base}/v4.7.0-beta.2/beta.json").as_str()),
+            "the newest published pre-release that has one; drafts don't count"
+        );
+        assert_eq!(newest_beta_manifest(b"[]").unwrap(), None);
+        let off = r#"[{"tag_name":"v9.0.0-beta.1","prerelease":true,"assets":[{"name":"beta.json","browser_download_url":"https://evil.example/beta.json"}]}]"#;
+        assert!(newest_beta_manifest(off.as_bytes()).is_err(), "off GitHub");
+    }
+
+    #[test]
+    fn a_beta_user_gets_the_newer_of_beta_and_stable() {
+        let u = |v: &str| {
+            Some(Update {
+                version: v.into(),
+                url: String::new(),
+                signature: String::new(),
+            })
+        };
+        let v = |o: Option<Update>| o.map(|u| u.version);
+        assert_eq!(
+            v(newer(u("4.6.0"), u("4.7.0-beta.1"))).as_deref(),
+            Some("4.7.0-beta.1")
+        );
+        assert_eq!(
+            v(newer(u("4.7.0"), u("4.7.0-beta.3"))).as_deref(),
+            Some("4.7.0"),
+            "the release beats its betas"
+        );
+        assert_eq!(
+            v(newer(None, u("4.7.0-beta.1"))).as_deref(),
+            Some("4.7.0-beta.1")
+        );
+        assert_eq!(v(newer(u("4.6.0"), None)).as_deref(), Some("4.6.0"));
+        assert_eq!(newer(None, None), None);
     }
 
     #[test]
