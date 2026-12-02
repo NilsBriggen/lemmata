@@ -15,17 +15,19 @@ on:
       - "docs/**"
       - "**/*.md"
       - "!CHANGELOG.md"
+  # beta is the working branch: every push there is checked before it goes to main in a pull request.
   push:
-    branches: [main]
+    branches: [main, beta]
     paths-ignore:
       - "docs/**"
       - "**/*.md"
       - "!CHANGELOG.md"
 
-# A newer push to a pull request makes its older run pointless. On main every commit gets its own group, so a
-# later push never cancels a run. Called from release.yml, github.workflow is "Release": its own group too.
+# A newer push to a pull request or to beta makes its older run pointless. On main every commit gets its own
+# group, so a later push never cancels a run. Called from release.yml, github.workflow is "Release": its own
+# group too.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/beta') && github.ref || github.sha }}
   cancel-in-progress: true
 
 permissions:

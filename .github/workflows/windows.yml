@@ -12,6 +12,16 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+  # Work lands on main only through pull requests from beta: one that touches the build code has
+  # to pass here before it can be merged.
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.lock"
+      - "tests/fixtures/**"
+      - "apps/lemmata/**"
+      - "scripts/windows-smoke.ps1"
+      - ".github/workflows/windows.yml"
   push:
     branches: [main]
     paths:
@@ -21,6 +31,13 @@ on:
       - "apps/lemmata/**"
       - "scripts/windows-smoke.ps1"
       - ".github/workflows/windows.yml"
+
+# A newer push to a pull request makes its older run pointless; on main every commit gets its own
+# group. Called from release.yml, github.workflow is "Release" here and in ci.yml alike: the
+# "windows-" prefix keeps the two out of one group, where one would cancel the other.
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
