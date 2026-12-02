@@ -608,30 +608,27 @@ pub fn show_trust_section(
         .hline(ui.max_rect().x_range(), y2, Stroke::new(1.0, p.border));
     ui.add_space(10.0);
 
-    // Repository-level AI lock in lemmata.toml (`[ai] disabled = true`).
+    // Repository-level AI lock in lemmata.toml (`[ai] disabled = true`), shown as "on = allowed".
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 48.0).max(160.0);
         ui.vertical(|ui| {
             ui.set_width(w);
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.label(
-                RichText::new("Disable AI for this project")
+                RichText::new("AI for everyone on this project")
                     .font(FontId::new(13.5, theme::font::sans_500()))
                     .color(p.ink),
             );
             hint(
                 ui,
                 p,
-                "Saved in lemmata.toml ([ai] disabled = true) so AI features stay off for this manuscript across all collaborators.",
+                "Turn off to keep AI features off for every collaborator. Saved with the project.",
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::switch(
-                ui,
-                p,
-                &mut c.ai.disabled,
-                "Disable AI for this project in lemmata.toml",
-            );
+            let mut on = !c.ai.disabled;
+            widgets::switch(ui, p, &mut on, "AI for everyone on this project");
+            c.ai.disabled = !on;
         });
     });
 }

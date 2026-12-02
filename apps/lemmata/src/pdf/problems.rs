@@ -851,7 +851,7 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
                 },
             );
             job.wrap.max_width = code_w;
-            job.wrap.break_anywhere = true;
+            job.wrap.break_anywhere = false; // wrap at spaces, never mid-word
             ui.fonts_mut(|f| f.layout_job(job))
         })
         .collect();
@@ -873,7 +873,9 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
         let row = Rect::from_min_size(pos2(rect.left() + 1.0, y), vec2(w - 2.0, h));
         let hit = n == line;
         if hit {
-            clip.rect_filled(row, 0, p.error_soft);
+            clip.rect_filled(row, 0, p.error.gamma_multiply(0.12));
+            // stripe keeps the line visible where error_soft is faint (dark theme)
+            clip.rect_filled(Rect::from_min_size(row.min, vec2(3.0, h)), 0, p.error);
         }
         clip.text(
             pos2(row.left() + num_right, y + row_h / 2.0),

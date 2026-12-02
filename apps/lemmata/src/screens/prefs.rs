@@ -366,7 +366,7 @@ fn scope_switch(ui: &mut Ui, p: &Palette, project_name: &str, scope: Scope) -> O
     painter.rect_filled(track, CornerRadius::same(9), p.surface_3);
     let btn_w = ((w - 8.0) / 2.0).max(40.0);
     let mut picked = None;
-    for (i, (sc, text)) in [(Scope::App, "Lemmata"), (Scope::Project, project_name)]
+    for (i, (sc, text)) in [(Scope::App, "All projects"), (Scope::Project, project_name)]
         .into_iter()
         .enumerate()
     {
@@ -747,7 +747,7 @@ pub fn show(
                 .max_rect(body_pad)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        egui::ScrollArea::vertical()
+        let body_scroll = egui::ScrollArea::vertical()
             .id_salt((
                 "settings-body",
                 st.scope as u8,
@@ -850,7 +850,7 @@ pub fn show(
                                     );
                                     if !pr.trust_key.is_empty() {
                                         ui.add_space(10.0);
-                                        let mut local_off = s
+                                        let mut local_on = !s
                                             .ai
                                             .disabled_projects
                                             .iter()
@@ -858,13 +858,13 @@ pub fn show(
                                         if setting_switch(
                                             ui,
                                             p,
-                                            "Disable AI on this computer",
-                                            Some("Machine-local override stored in settings.json; does not modify lemmata.toml."),
-                                            &mut local_off,
-                                            "Disable AI on this computer",
+                                            "AI for this project, on this computer only",
+                                            Some("Only affects you. Your collaborators keep their own choice."),
+                                            &mut local_on,
+                                            "AI for this project, on this computer only",
                                             false,
                                         ) {
-                                            s.ai.set_project_disabled(pr.trust_key, local_off);
+                                            s.ai.set_project_disabled(pr.trust_key, !local_on);
                                             if out.is_none() {
                                                 out = Some(Out::Changed);
                                             }
@@ -877,6 +877,7 @@ pub fn show(
                 }
                 ui.add_space(16.0);
             });
+        widgets::scroll_fade(ui, p.surface, &body_scroll);
 
         // Footer (`s-foot`).
         ui.painter().hline(

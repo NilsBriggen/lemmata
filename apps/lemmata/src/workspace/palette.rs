@@ -928,7 +928,7 @@ impl Palette {
                         foot.spacing_mut().item_spacing.x = 6.0;
                         let hint = |ui: &mut egui::Ui, key: &str, what: &str| {
                             widgets::kbd(ui, p, key);
-                            ui.label(RichText::new(what).size(11.5).color(p.faint));
+                            ui.label(RichText::new(what).size(12.0).color(p.muted));
                             ui.add_space(6.0);
                         };
                         hint(&mut foot, "↑↓", "move");
@@ -943,11 +943,24 @@ impl Palette {
                             foot.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(
-                                        RichText::new("> cmd · @ sec · # sym · : line · ~ proj")
-                                            .size(11.0)
-                                            .color(p.faint),
-                                    );
+                                    // Typed first, these switch what the palette lists. Right to
+                                    // left: each word goes in before the key that starts it.
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (key, what) in [
+                                        ("~", "projects"),
+                                        (":", "line"),
+                                        ("#", "symbols"),
+                                        ("@", "sections"),
+                                        (">", "commands"),
+                                    ] {
+                                        // Drop hints that would run into the left ones.
+                                        if ui.available_width() < 80.0 {
+                                            break;
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new(what).size(12.0).color(p.muted));
+                                        widgets::kbd(ui, p, key);
+                                    }
                                 },
                             );
                         }

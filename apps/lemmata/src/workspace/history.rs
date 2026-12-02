@@ -848,6 +848,7 @@ impl Workspace {
                                 } else {
                                     "Review changes"
                                 })
+                                .kind(Kind::Primary)
                                 .size(Size::Sm)
                                 .enabled(base.is_some() && busy.is_none())
                                 .show(ui, p)
@@ -2222,28 +2223,31 @@ impl Workspace {
                                     .size(11.0)
                                     .color(p.muted),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if Button::new("Reject all")
-                                            .kind(Kind::Ghost)
-                                            .size(Size::Sm)
-                                            .enabled(busy.is_none())
-                                            .show(ui, p)
-                                            .clicked()
-                                        {
-                                            reject.push((f.path.clone(), pend.clone()));
-                                        }
-                                        if Button::new("Accept all")
-                                            .kind(Kind::Ghost)
-                                            .size(Size::Sm)
-                                            .show(ui, p)
-                                            .clicked()
-                                        {
-                                            accept.push((f.path.clone(), f.hunks.clone()));
-                                        }
-                                    },
-                                );
+                                // With one file the header's Accept all / Reject all are the same.
+                                if shown.len() > 1 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if Button::new("Reject file")
+                                                .kind(Kind::Ghost)
+                                                .size(Size::Sm)
+                                                .enabled(busy.is_none())
+                                                .show(ui, p)
+                                                .clicked()
+                                            {
+                                                reject.push((f.path.clone(), pend.clone()));
+                                            }
+                                            if Button::new("Accept file")
+                                                .kind(Kind::Ghost)
+                                                .size(Size::Sm)
+                                                .show(ui, p)
+                                                .clicked()
+                                            {
+                                                accept.push((f.path.clone(), f.hunks.clone()));
+                                            }
+                                        },
+                                    );
+                                }
                             });
                         });
                     for h in &pend {

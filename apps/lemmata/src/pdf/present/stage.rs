@@ -1098,8 +1098,8 @@ fn presenter_header(
             p.reset_timer();
         }
         let target_lbl = match p.store.target_minutes {
-            Some(mins) if mins > 0 => format!("{mins}m"),
-            _ => "Target".into(),
+            Some(mins) if mins > 0 => format!("{mins} min talk"),
+            _ => "Talk length".into(),
         };
         let target_on = p.target_menu_open || p.store.target_minutes.is_some();
         let tr = Button::new(&target_lbl)

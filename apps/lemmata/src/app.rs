@@ -2157,7 +2157,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the first screen", |h| {
-            h.query_by_label("Skip").is_some() || h.query_by_label("Check again").is_some()
+            h.query_by_label("Skip setup").is_some() || h.query_by_label("Check again").is_some()
         });
         if h.query_by_label("Check again").is_some() {
             // No TeX on this machine: onboarding, and "Continue without compiling" gets past it.
@@ -2168,7 +2168,7 @@ pub(crate) mod tests {
             });
             return;
         }
-        h.get_by_label("Skip").click();
+        h.get_by_label("Skip setup").click();
         wait_for(&mut h, "the empty library", |h| {
             h.query_by_label_contains("No projects yet").is_some()
         });
@@ -2703,10 +2703,10 @@ pub(crate) mod tests {
             Some((path.clone(), ws.editors.get(&path)?.cursor_line()))
         };
         for (file, line, status) in [
-            ("main.tex", 3, "Problem 2 of 3"),
-            ("main.tex", 8, "Problem 3 of 3"),
-            ("chapters/method.tex", 2, "Problem 1 of 3"),
-            ("main.tex", 3, "Problem 2 of 3"),
+            ("main.tex", 3, "2 of 3 places with problems"),
+            ("main.tex", 8, "3 of 3 places with problems"),
+            ("chapters/method.tex", 2, "1 of 3 places with problems"),
+            ("main.tex", 3, "2 of 3 places with problems"),
         ] {
             h.key_press(egui::Key::F8);
             wait_for(
@@ -2714,7 +2714,7 @@ pub(crate) mod tests {
                 &format!("the destination and status {status}"),
                 |h| {
                     location(h) == Some((file.into(), line))
-                        && h.query_all_by_value(&format!("{status}: {file}:{line}"))
+                        && h.query_all_by_value(&format!("{file} line {line} · {status}"))
                             .next()
                             .is_some()
                 },
@@ -3203,7 +3203,8 @@ pub(crate) mod tests {
         h.get_by_label("Turn this project into a git repository")
             .click();
         wait_for(&mut h, "the repository", |h| {
-            h.query_by_label("Commit message").is_some()
+            h.query_by_label("No changes. Everything is committed.")
+                .is_some()
         });
         snap_themes(&mut h, "git");
 
@@ -3955,10 +3956,11 @@ pub(crate) mod tests {
                 .is_some()
         });
         h.run_steps(3);
+        // Captured before switching it on: shell escape is off by default.
+        snap(&mut h, "project-settings-light");
         h.get_by_label("Allow the document to run programs (shell escape)")
             .click();
         h.run_steps(3);
-        snap(&mut h, "project-settings-light");
         h.get_by_label("Save").click();
         wait_for(&mut h, "lemmata.toml", |_| {
             std::fs::read_to_string(project.join("lemmata.toml"))
@@ -4141,7 +4143,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(
             dir.join("deck.tex"),
-            "\\documentclass{beamer}\n\\title{Learning to Plan}\\author{Alex Doe}\\date{Thesis defence}\n\\begin{document}\n\\frame{\\titlepage}\n\\begin{frame}{Motivation}\n\\begin{itemize}\n\\item Long horizons make planning hard\n\\item Learned models drift over time\n\\item We combine both with a value prior\n\\end{itemize}\n\\end{frame}\n\\begin{frame}{Results}\nOur method solves 87\\% of tasks, up from 61\\%.\n\\end{frame}\n\\end{document}\n",
+            "\\documentclass[aspectratio=169]{beamer}\n\\setbeamertemplate{navigation symbols}{}\n\\title{Learning to Plan}\\author{Alex Doe}\\date{Thesis defence}\n\\begin{document}\n\\frame{\\titlepage}\n\\begin{frame}{Motivation}\n\\begin{itemize}\n\\item Long horizons make planning hard\n\\item Learned models drift over time\n\\item We combine both with a value prior\n\\end{itemize}\n\\end{frame}\n\\begin{frame}{Results}\nOur method solves 87\\% of tasks, up from 61\\%.\n\\end{frame}\n\\end{document}\n",
         )
         .ok()?;
         let ok = std::process::Command::new("pdflatex")
@@ -4216,6 +4218,8 @@ pub(crate) mod tests {
             progress: None,
             error: None,
         };
+        // A realistic path in the capture instead of the temp folder.
+        h.state_mut().recents.0[0].path = "/home/you/Documents/papers/paper".into();
         h.state_mut().update = Some(toast());
         wait_for(&mut h, "the toast", |h| {
             h.query_by_label("Lemmata 4.6.0 is available.").is_some()

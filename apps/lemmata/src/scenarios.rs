@@ -1291,7 +1291,8 @@ fn a_saved_edit_is_committed_from_the_git_panel() {
     h.get_by_label("Turn this project into a git repository")
         .click();
     wait_for(&mut h, "the repository", |h| {
-        h.query_by_label("Commit message").is_some()
+        h.query_by_label("No changes. Everything is committed.")
+            .is_some()
     });
     type_at(&mut h, 0, "% committed from the panel\n");
     save(&mut h);

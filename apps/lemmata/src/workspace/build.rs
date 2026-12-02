@@ -832,9 +832,12 @@ impl Workspace {
         self.build.problem = Some((file.clone(), line, message));
         self.build.problem_focus = Some(file.clone());
         self.goto(backend, &file, line);
-        self.notices.retain(|n| !n.text.starts_with("Problem "));
+        self.notices.retain(|n| !n.text.ends_with(" with problems"));
         self.notice(
-            format!("Problem {n} of {}: {file}:{line}", problems.len()),
+            format!(
+                "{file} line {line} · {n} of {} places with problems",
+                problems.len()
+            ),
             Tone::Info,
         );
     }

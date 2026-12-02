@@ -623,7 +623,7 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
             widgets::field(&mut cols[0], p, "Folder name", |ui| {
                 let r = ui
                     .add_enabled_ui(!busy, |ui| {
-                        widgets::text_input(ui, p, &mut st.name, "master-thesis", false)
+                        widgets::text_input(ui, p, &mut st.name, "e.g. master-thesis", false)
                     })
                     .inner;
                 if !st.focused {
@@ -835,6 +835,15 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
                             );
                             ly += 9.0;
                         }
+                        // An online template's picture comes with it; say so instead of
+                        // looking unfinished.
+                        painter.text(
+                            pos2(thumb.center().x, thumb.bottom() - 6.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            "No preview",
+                            FontId::proportional(10.5),
+                            p.muted,
+                        );
                     }
                 }
                 let y = thumb.bottom() + 8.0;
@@ -1296,6 +1305,8 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                     });
             }
             location(ui, p, "Location", &mut st.parent, !busy, &mut body_action);
+            let target = std::path::Path::new(&st.parent).join(st.name().trim());
+            let taken = !busy && !st.name().trim().is_empty() && target.exists();
             widgets::field(ui, p, "Folder name", |ui| {
                 let mut name = st.name();
                 let nr = ui
@@ -1308,8 +1319,24 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                 if nr.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && st.can_submit()
+                    && !taken
                 {
                     body_action = Some(Action::Submit);
+                }
+                // Where it goes, and whether something is there already (git would refuse).
+                if !st.name().trim().is_empty() && !st.parent.is_empty() {
+                    let (text, color) = if taken {
+                        (
+                            "A folder with this name is already there. Choose another name."
+                                .to_owned(),
+                            p.error,
+                        )
+                    } else {
+                        (format!("Creates {}", target.display()), p.muted)
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap(),
+                    );
                 }
             });
             if busy {
@@ -1319,7 +1346,7 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                 );
             }
             error_line(ui, p, &st.error);
-            can_cell.set(st.can_submit());
+            can_cell.set(st.can_submit() && !taken);
         },
         Some(&mut |ui: &mut Ui| {
             if Button::new(if busy { "Cloning…" } else { "Clone" })
@@ -1873,6 +1900,23 @@ mod tests {
                 },
             ));
         }
+    }
+
+    #[test]
+    fn cloning_onto_an_existing_folder_is_refused_with_a_reason() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("thesis")).unwrap();
+        let mut cl = Clone::new(
+            d.path().to_string_lossy().into_owned(),
+            "https://github.com/you/thesis.git".into(),
+        );
+        let mut h = crate::testing::harness(theme::LIGHT, move |ui| {
+            clone(ui.ctx(), &theme::LIGHT, &mut cl);
+        });
+        h.run();
+        assert!(h.query_by_label_contains("already there").is_some());
+        assert!(h.get_by_label("Clone").accesskit_node().is_disabled());
     }
 
     #[test]

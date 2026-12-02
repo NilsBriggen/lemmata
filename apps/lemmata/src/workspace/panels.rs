@@ -1950,17 +1950,18 @@ impl Workspace {
                         }
                         let o: Vec<(&str, &str)> =
                             opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-                        let w = (ui.available_width() - 34.0).max(80.0);
+                        let w = (ui.available_width() - 110.0).max(80.0);
                         ui.allocate_ui(vec2(w, 28.0), |ui| {
                             if widgets::select(ui, p, "Branch", &mut cur, &o) && !cur.is_empty() {
                                 switch = Some(cur.clone());
                             }
                         });
-                        if Button::icon(icons::PLUS, "New branch")
+                        if Button::new("New branch")
+                            .with_icon(icons::PLUS)
+                            .kind(Kind::Ghost)
                             .size(Size::Sm)
-                            .icon_size(14.0)
                             .enabled(!busy)
-                            .show_icon(ui, p)
+                            .show(ui, p)
                             .on_hover_text("New branch from here")
                             .clicked()
                         {
@@ -2190,6 +2191,10 @@ impl Workspace {
                                 act = Some(4);
                             }
                         }
+                        // Without an upstream, Push still publishes the branch if a server is set.
+                        let has_remote = repo.upstream.is_some()
+                            || self.git.origin_url.is_some()
+                            || !self.git.remote_branches.is_empty();
                         let push = if repo.ahead > 0 {
                             format!("Push {}", repo.ahead)
                         } else {
@@ -2199,12 +2204,15 @@ impl Workspace {
                             .with_icon(icons::ARROW_UP)
                             .icon_size(13.0)
                             .size(Size::Sm)
-                            .enabled(!busy)
+                            .enabled(!busy && has_remote)
                             .show(ui, p)
+                            .on_disabled_hover_text(
+                                "Nowhere to push yet: connect a server first.",
+                            )
                             .on_hover_text(if repo.upstream.is_some() {
                                 "Sends your commits to the server"
                             } else {
-                                "Publishes this branch to the remote (add one first)"
+                                "Publishes this branch to the server"
                             })
                             .clicked()
                         {
@@ -2574,6 +2582,9 @@ impl Workspace {
                 } else {
                     None
                 };
+                // Nothing to commit: the box would only be an empty field and a disabled button.
+                let nothing = !repo.dirty() && repo.untracked.is_empty() && repo.operation.is_none();
+                if !nothing {
                 section(ui, &mut |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let r = widgets::text_area(
@@ -2615,6 +2626,7 @@ impl Workspace {
                         commit = true;
                     }
                 });
+                }
                 if commit {
                     let message = std::mem::take(&mut self.git.message);
                     self.git.sent = Some(message.clone());

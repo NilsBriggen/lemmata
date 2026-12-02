@@ -220,7 +220,7 @@ pub(super) fn guide_shell(
         }
         rui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if show_skip
-                && Button::new("Skip")
+                && Button::new("Skip setup")
                     .kind(Kind::Ghost)
                     .size(Size::Sm)
                     .ink(p.muted)
@@ -390,27 +390,22 @@ pub(super) fn guide_shell(
                 .layout(egui::Layout::bottom_up(egui::Align::Min)),
         );
         bui.spacing_mut().item_spacing.y = 8.0;
-        let ver_label = if cfg!(test) {
-            "Lemmata"
-        } else {
-            concat!("Lemmata ", env!("CARGO_PKG_VERSION"))
-        };
-        bui.label(egui::RichText::new(ver_label).size(11.5).color(p.faint));
-        if show_skip {
-            let r = bui
-                .add(
-                    egui::Label::new(
-                        egui::RichText::new("Skip setup")
-                            .font(FontId::new(12.5, theme::font::sans_500()))
-                            .color(p.muted),
-                    )
-                    .sense(Sense::click()),
+        bui.label(
+            egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
+                .size(11.5)
+                .color(p.faint),
+        );
+        if show_skip
+            && Button::new("Skip setup")
+                .kind(Kind::Ghost)
+                .size(Size::Sm)
+                .show(&mut bui, p)
+                .on_hover_text(
+                    "Go straight to your projects; everything here is in Preferences too",
                 )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Skip"));
-            if r.clicked() {
-                skipped = true;
-            }
+                .clicked()
+        {
+            skipped = true;
         }
     }
 
@@ -1312,17 +1307,23 @@ fn step_workflow(ui: &mut Ui, p: &Palette, s: &mut Settings, action: &mut Option
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(
+                egui::RichText::new("Good to know")
+                    .font(FontId::new(12.5, theme::font::sans_600()))
+                    .color(p.ink),
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
                 for (keys, desc) in [
-                    (cp.as_str(), "Commands"),
-                    (qo.as_str(), "Quick open"),
-                    (sync, "SyncTeX jump"),
+                    (cp.as_str(), "Every command"),
+                    (qo.as_str(), "Open a file"),
+                    (sync, "Jump between text and PDF"),
                 ] {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         widgets::kbd(ui, p, keys);
-                        ui.label(egui::RichText::new(desc).size(12.0).color(p.muted));
+                        ui.label(egui::RichText::new(desc).size(12.5).color(p.ink_2));
                     });
                 }
             });

@@ -1002,14 +1002,29 @@ impl Review {
                                             {
                                                 self.confirm_delete = None;
                                             }
-                                        } else if Button::new("Delete")
-                                            .kind(Kind::Ghost)
-                                            .ink(p.error)
-                                            .size(Size::Sm)
-                                            .show(ui, p)
-                                            .clicked()
-                                        {
-                                            self.confirm_delete = Some(t.id.clone());
+                                        } else {
+                                            // Delete sits in a "…" menu, away from Resolve.
+                                            let menu_id = egui::Id::unique(("comment-menu", &t.id));
+                                            let was_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
+                                            let more = Button::icon(icons::ELLIPSIS, "More actions for this comment")
+                                                .size(Size::Sm)
+                                                .kind(Kind::Ghost)
+                                                .on(was_open)
+                                                .show_icon(ui, p)
+                                                .on_hover_text("More actions");
+                                            let mut open = was_open ^ more.clicked();
+                                            if open {
+                                                let items = [MenuItem::new(icons::TRASH, "Delete…").danger()];
+                                                match widgets::drop_menu(ui.ctx(), p, menu_id.with("menu"), more.rect, true, &items) {
+                                                    MenuResult::Clicked(_) => {
+                                                        open = false;
+                                                        self.confirm_delete = Some(t.id.clone());
+                                                    }
+                                                    MenuResult::Closed => open = false,
+                                                    MenuResult::Open => {}
+                                                }
+                                            }
+                                            ui.ctx().data_mut(|d| d.insert_temp(menu_id, open));
                                         }
                                         if Button::new(if t.resolved {
                                             "Reopen"
@@ -1436,7 +1451,9 @@ mod tests {
         assert!(h.state().review.replies.contains_key("t2"));
 
         // Deleting t2 removes its reply draft too.
-        h.get_by_label("Delete").click();
+        h.get_by_label("More actions for this comment").click();
+        h.run_steps(2);
+        h.get_by_label("Delete…").click();
         h.run_steps(2);
         h.get_by_label("Delete for good").click();
         h.run_steps(2);

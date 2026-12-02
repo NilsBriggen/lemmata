@@ -657,7 +657,7 @@ fn rail_ui(ui: &mut Ui, p: &Palette, st: &mut State, c: &mut Ctx, action: &mut O
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("Organize projects into folders")
+                        egui::RichText::new("Group projects into folders with +")
                             .size(11.5)
                             .color(p.faint),
                     );
@@ -1212,8 +1212,8 @@ fn more_button(
             .max_rect(rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    // .acts: faint until the row is hovered.
-    child.set_opacity(if row_hovered { 1.0 } else { 0.45 });
+    // Card buttons sit on thumbnails and stay fully opaque; list rows stay quieter until hovered.
+    child.set_opacity(if row_hovered || !ghost { 1.0 } else { 0.8 });
     let b = Button::icon(icons::ELLIPSIS, label)
         .size(Size::Sm)
         .kind(if ghost { Kind::Ghost } else { Kind::Default })
@@ -1720,6 +1720,14 @@ fn grid(
                             );
                             y += 12.0;
                         }
+                        // Not a broken preview: there is no PDF to show yet.
+                        painter.text(
+                            pos2(page.center().x, y + 14.0),
+                            egui::Align2::CENTER_TOP,
+                            "Not built yet",
+                            FontId::proportional(11.5),
+                            p.muted,
+                        );
                     }
                 }
             },

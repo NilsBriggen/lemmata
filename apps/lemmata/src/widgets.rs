@@ -2352,6 +2352,25 @@ pub fn splitter(
     SplitterChange::None
 }
 
+/// Fades the bottom of a scroll area into `bg` while more content sits below, so a clipped last
+/// row reads as "scroll for more" rather than as cut off.
+pub fn scroll_fade<R>(ui: &Ui, bg: Color32, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let below = out.content_size.y - out.state.clamped_offset().y - out.inner_rect.height();
+    if below <= 1.0 {
+        return;
+    }
+    let r = out.inner_rect;
+    let top = egui::pos2(r.left(), r.bottom() - 28.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(top, Color32::TRANSPARENT);
+    mesh.colored_vertex(egui::pos2(r.right(), top.y), Color32::TRANSPARENT);
+    mesh.colored_vertex(r.right_bottom(), bg);
+    mesh.colored_vertex(r.left_bottom(), bg);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

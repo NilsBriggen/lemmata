@@ -17,6 +17,9 @@ use lemmata_bib::search::Hit;
 use lemmata_bib::zotero::{Status, ZoteroCollection};
 use std::collections::{HashMap, HashSet};
 
+/// Width of a bibliography row's action buttons; the text column leaves exactly this much.
+const ACTIONS_W: f32 = 332.0;
+
 // ── bib/manager.ts ─────────────────────────────────────────────────────────────
 
 /// The search's words, lowercased once for all the entries it is matched against.
@@ -1916,7 +1919,7 @@ impl BibManager {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
-                            let main_w = ui.available_width() - 270.0 - 12.0;
+                            let main_w = ui.available_width() - ACTIONS_W - 12.0;
                             ui.allocate_ui_with_layout(vec2(main_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.set_width(main_w);
                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -1992,8 +1995,8 @@ impl BibManager {
                                     }
                                 }
                             });
-                            // .actions: keep single-line when space allows, wrap on narrow modals.
-                            ui.allocate_ui_with_layout(vec2(332.0, 0.0), egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), |ui| {
+                            // .actions: one right-aligned line so Open sits in the same column on every row.
+                            ui.allocate_ui_with_layout(vec2(ACTIONS_W, 0.0), egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                                 if Button::new("Open").size(Size::Sm).show(ui, p).clicked() {
                                     *out = Some(Manage::Open(e.entry.file.clone(), e.line));
@@ -2044,8 +2047,30 @@ impl BibManager {
                                     if Button::new("Keep").size(Size::Sm).kind(Kind::Ghost).show(ui, p).clicked() {
                                         self.confirming.clear();
                                     }
-                                } else if Button::new("Delete…").size(Size::Sm).kind(Kind::Ghost).ink(p.error).enabled(!self.busy).show(ui, p).clicked() {
-                                    self.confirming = id.clone();
+                                } else {
+                                    // Delete lives in the row's "…" menu so it doesn't compete with Open.
+                                    let menu_id = egui::Id::unique(("bib-row-menu", &id));
+                                    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
+                                    let more = Button::icon(icons::ELLIPSIS, "More actions for this entry")
+                                        .size(Size::Sm)
+                                        .kind(Kind::Ghost)
+                                        .on(was_open)
+                                        .enabled(!self.busy)
+                                        .show_icon(ui, p)
+                                        .on_hover_text("More actions");
+                                    let mut open = was_open ^ more.clicked();
+                                    if open {
+                                        let items = [widgets::MenuItem::new(icons::TRASH, "Delete…").danger()];
+                                        match widgets::drop_menu(ui.ctx(), p, menu_id.with("menu"), more.rect, true, &items) {
+                                            widgets::MenuResult::Clicked(_) => {
+                                                open = false;
+                                                self.confirming = id.clone();
+                                            }
+                                            widgets::MenuResult::Closed => open = false,
+                                            widgets::MenuResult::Open => {}
+                                        }
+                                    }
+                                    ui.ctx().data_mut(|d| d.insert_temp(menu_id, open));
                                 }
                             });
                         });
