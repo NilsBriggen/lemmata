@@ -1,5 +1,7 @@
 # UI redesign: implementation handoff
 
+> **Status (4.5.0, December 2026): done.** Every screen in this handoff and the clean-up shipped in Lemmata 4.3–4.5, followed by the citation wizard (Add a source) in 4.4. This file is kept as the record of the design; the code is the reference now.
+
 This document is for whoever builds the redesign in Rust (Antigravity or a person). It says what to build, in which order, where the code lives today and how to check it. Read it top to bottom once before starting.
 
 - **The design:** the mockups in `design/mockups/`. Open `design/mockups/index.html` in a browser. Every page has a switch at the bottom right for dark mode and for today's UI. The mockups are the spec: when this document and a mockup disagree, ask; don't guess.

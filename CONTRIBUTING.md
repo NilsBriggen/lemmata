@@ -21,7 +21,7 @@ cargo build -p lemmata-cli && scripts/check-fixtures.sh target/debug/lemmata
 
 ## Where things live
 
-[docs/architecture.md](docs/architecture.md) explains the architecture. In short: Rust crates under `crates/` do the work (TeX, logs, SyncTeX, history, spelling, bibliography), `crates/lemmata-shell` ties them together for the app, and `apps/lemmata` is the interface, drawn with egui on wgpu.
+[docs/architecture.md](docs/architecture.md) explains the architecture. In short: Rust crates under `crates/` do the work (TeX, logs, SyncTeX, history, spelling, bibliography, the optional AI assistant), `crates/lemmata-shell` ties them together for the app, and `apps/lemmata` is the interface, drawn with egui on wgpu.
 
 ## Easy first contributions
 

@@ -4,7 +4,7 @@ This document defines the contract between Lemmata releases and the static site 
 
 ## Product summary
 
-Lemmata is a free, open-source (GPL-3.0) native LaTeX editor for Linux, macOS, and Windows. It brings the Overleaf workflow (editor, live PDF preview, SyncTeX click-to-jump) to local folders with Git history, no account, and no upload.
+Lemmata is a free, open-source (GPL-3.0) native LaTeX editor for Linux, macOS, and Windows. It brings the Overleaf workflow (editor, live PDF preview, SyncTeX click-to-jump) to local folders with Git history, no account, and no upload. Since 4.5 it has an optional AI assistant that is off by default.
 
 - **Source:** `https://github.com/NilsBriggen/lemmata`
 - **User guide (source of truth for features):** `https://github.com/NilsBriggen/lemmata/blob/main/docs/guide.md`
@@ -12,11 +12,13 @@ Lemmata is a free, open-source (GPL-3.0) native LaTeX editor for Linux, macOS, a
 
 Only describe features documented in [guide.md](guide.md). Do not invent features, numbers, testimonials, or user counts. State plainly that Lemmata is a local editor with no real-time collaboration and no rich-text (visual) editor.
 
+**Privacy wording.** Never say Lemmata is offline-only or never connects. It goes online only when the user asks: reference lookups (doi.org, Crossref, a repository's CITATION.cff or a page title), the template collection, dictionaries and Tectonic downloads, a grammar server the user chooses, Git remotes, the update check, and, only if the user turns it on, the AI provider they choose (a local model or harness keeps everything on the computer). The AI assistant is optional and off by default: always say so wherever it is mentioned.
+
 ## Pages
 
 | Path | Content |
 |---|---|
-| `/` | Editorial hero with OS-detected download CTA, framed 4.0 light/dark workspace screenshot, feature highlights, visual showcases (citations, guided setup, templates), 3-step getting started, and bottom download CTA |
+| `/` | Editorial hero with OS-detected download CTA, framed light/dark workspace screenshot, feature highlights, visual showcases (citations, the optional AI assistant, guided setup, templates), 3-step getting started, and bottom download CTA |
 | `/download` | Every platform and format, version, release date, file sizes, SHA-256 checksums, CLI downloads, and install/verification commands |
 | `/tex` | Per-OS TeX Live / MiKTeX install commands rendered from `data/install.toml`, plus Tectonic no-install notes |
 | `/changelog` | Release notes from GitHub Releases, newest first |

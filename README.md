@@ -14,7 +14,7 @@ Your projects are ordinary folders on your disk, and they build with the TeX you
 - Completion for commands, environments, labels, citations, files and packages, including the commands of the packages your document loads.
 - `\begin` and `\end` stay in step when you rename one.
 - Indentation follows your environments as you type. Long lines wrap under their own indentation, and faint guides show how environments nest.
-- Folding, snippets, a maths preview as you type, and hover cards for `\ref` and `\cite`.
+- Folding, snippets, a maths preview as you type (row by row in long `align` blocks), and hover cards for `\ref` and `\cite`.
 - Renaming a label or citation key renames it everywhere.
 
 **Building**
@@ -29,7 +29,9 @@ Your projects are ordinary folders on your disk, and they build with the TeX you
 - Zoom with Ctrl and the mouse wheel, or by pinching on a touchpad (on Linux under X11, Ctrl and scroll only).
 
 **References and language**
-- Add references by DOI, arXiv ID or an online search, or from Zotero.
+- Add references by DOI, arXiv ID, pasted BibTeX or an online search, or from Zotero.
+- Cite sources without a DOI (websites, GitHub repositories, software, reports, datasets) from a form that a pasted link fills in.
+- The first citation sets up the bibliography: `refs.bib`, biblatex or BibTeX, and the commands the document needs.
 - A bibliography manager that finds duplicates and unused entries.
 - Spell checking:
   - English, German, Swiss German and French come with Lemmata.
@@ -41,6 +43,11 @@ Your projects are ordinary folders on your disk, and they build with the TeX you
 - A PDF with the changes marked, made with latexdiff.
 - Git built in: commit, pull, push and switch branches, or clone a project from GitHub, GitLab or Overleaf.
 - Review comments on any part of the text.
+
+**AI assistant (optional, off by default)**
+- Use the Anthropic, OpenAI or Gemini API, a local model (Ollama, LM Studio), or a coding assistant you already have (Claude Code, Gemini CLI, Codex, OpenCode).
+- Ask about your project, or let it edit, build and fix errors; every edit can be kept or rejected change by change, and risky actions ask first.
+- Restricted projects keep it read-only, and a project can turn it off for everyone in `lemmata.toml`.
 
 **Projects**
 - Guided 4-step first-run setup for your TeX engine, theme & typography, writing workflow, and starter project.
@@ -54,7 +61,8 @@ Your projects are ordinary folders on your disk, and they build with the TeX you
 - dictionaries and Tectonic, when you download them;
 - a grammar server you choose;
 - your Git remotes;
-- the update check.
+- the update check;
+- the AI provider you choose, if you turn the assistant on.
 
 ## Install
 
@@ -92,6 +100,7 @@ The release also has `lemmata`, a command-line tool for scripts and CI:
 | `lemmata doctor` | Checks your TeX installation. |
 | `lemmata wordcount`, `bib`, `outline` | Word counts, bibliography checks and the section tree. |
 | `lemmata export` | Writes a zip or an arXiv bundle. |
+| `lemmata mcp` | Connects an AI assistant running in a terminal to the open Lemmata window. |
 
 Each command can print JSON. See [the guide](docs/guide.md#the-command-line).
 
@@ -124,7 +133,8 @@ cargo run -p lemmata-app
 | `crates/lemmata-git` | Git: status, commit, pull, push, branches and clone |
 | `crates/lemmata-spell` | Hunspell spell checking |
 | `crates/lemmata-grammar` | The LanguageTool client |
-| `crates/lemmata-bib` | `.bib` parsing, DOI and arXiv lookup, Zotero |
+| `crates/lemmata-bib` | `.bib` parsing, DOI and arXiv lookup, manual entries, Zotero |
+| `crates/lemmata-ai` | The optional AI assistant: providers, tools, approvals and the MCP bridge |
 | `crates/lemmata-pkgmap` | Which TeX package provides a missing file, and how to install it |
 | `crates/lemmata-env` | Gives programs started from the AppImage the system's libraries |
 | `crates/lemmata-cli` | The `lemmata` command-line tool |
@@ -136,11 +146,11 @@ cargo run -p lemmata-app
 ### Releasing
 
 ```bash
-scripts/release.sh prepare 4.0.0
+scripts/release.sh prepare 4.6.0
 ```
 
 ```bash
-scripts/release.sh tag 4.0.0
+scripts/release.sh tag 4.6.0
 ```
 
 ```bash

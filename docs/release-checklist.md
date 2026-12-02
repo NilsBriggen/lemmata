@@ -42,6 +42,8 @@ On a machine (or user account) without any TeX distribution:
 - [ ] Preferences: choosing a spell-check language that isn't installed downloads it and spell check works in it.
 - [ ] A project with `% !TeX spellcheck = es` (not installed) offers the download in a notice.
 - [ ] References: online search by title finds a paper and adds it.
+- [ ] References: **Manual entry…** with a GitHub link fills in author, title and branch or commit; **Read CITATION.cff from github.com** fills in the rest for a repository that has one; **Add and cite** adds the entry and cites it.
+- [ ] A new project without a bibliography: adding the first reference creates `refs.bib` and adds biblatex (or BibTeX) to the main file, and the PDF shows the reference after the next build.
 
 ## Git and history
 
@@ -56,6 +58,18 @@ On a machine (or user account) without any TeX distribution:
 - [ ] Two screens: the presenter view shows current/next slide, speaker notes, timer/target pacing bar, and wall clock on one screen, slides on the other; ending the talk closes both.
 - [ ] Live laser (`L`), spotlight (`S`), pen (`D`), freeze (`F`), blackout (`B`), whiteout (`W`), and filmstrip (`M`) sync cleanly to the audience screen.
 - [ ] Saving an annotated PDF with speaker notes works both during the talk (**Save PDF**) and from the post-presentation prompt without modifying `.tex` files.
+
+## AI assistant
+
+With the assistant off (a fresh install), there is no AI icon, no Ctrl+K and nothing in the Problems panel; then turn it on in Preferences → AI:
+
+- [ ] A direct API profile (Anthropic, OpenAI or Gemini) with a key saved in the keychain lists its models and answers in Ask mode.
+- [ ] A local profile (Ollama, or Claude Code / Gemini CLI if installed) answers in a trusted project.
+- [ ] Agent mode: an edit shows green shading with Keep / Reject; **Fix with AI** on a build error fixes it; a Checkpoint restores the state before the turn.
+- [ ] Asking it to change `lemmata.toml` or create a `latexmkrc` shows an approval card first.
+- [ ] A restricted project stays in Ask mode and refuses local harnesses.
+- [ ] `[ai] disabled = true` in `lemmata.toml` hides the assistant for that project.
+- [ ] With *External MCP bridge* on, `lemmata mcp` in the project folder connects a terminal assistant to the window.
 
 ## Export
 

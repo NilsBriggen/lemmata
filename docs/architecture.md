@@ -16,11 +16,13 @@ apps/
       pdf/              hayro PDF renderer, text layer, links, outline,
                         thumbnails, SyncTeX mapping, full-screen presenter
       workspace/        Activity rail, file tree, outline, search, problems,
-                        git, history, comments, TODOs, command palette, modals
-      library/          Start screen, folders, grid/list views, templates
-      welcome.rs        4-step guided first-run setup (TeX, Appearance,
-                        Workflow, Start)
-      onboarding.rs     TeX Live / MiKTeX / Tectonic setup & detection view
+                        git, history, comments, TODOs, command palette, modals,
+                        citation picker and Add a source (bib.rs), the AI
+                        sidebar, hunk review and approvals (ai.rs)
+      screens/          Library start screen, New project gallery, dialogs,
+                        Settings (prefs.rs), 4-step welcome setup (welcome.rs),
+                        TeX setup (onboarding.rs), What's new, updates
+      writing/          Maths preview parsing and rendering, images, tables
       store.rs          Settings, recent projects, trust decisions, sessions
     tests/snapshots/    Headless wgpu kittest UI snapshots
 
@@ -38,10 +40,15 @@ crates/
   lemmata-spell/        Hunspell spell checking (gzip-compressed bundled dicts)
   lemmata-grammar/      Optional LanguageTool HTTP client
   lemmata-bib/          `.bib` parser, duplicate detection, DOI/arXiv/Crossref
-                        lookup, Zotero Better BibTeX bridge
+                        lookup, manual entries (CITATION.cff, page titles),
+                        first-citation setup, Zotero Better BibTeX bridge
+  lemmata-ai/           Optional AI assistant: direct API providers, Claude Code
+                        and ACP harnesses, tool policy and approvals, sessions,
+                        keychain secrets, authenticated loopback MCP server
   lemmata-pkgmap/       Maps missing LaTeX files to TeX Live & distro packages
   lemmata-env/          Restores host library paths when launching tools from AppImage
-  lemmata-cli/          Standalone `lemmata` CLI for scripts and CI
+  lemmata-cli/          Standalone `lemmata` CLI for scripts and CI, and the
+                        `lemmata mcp` stdio bridge to a running window
 
 data/
   dictionaries/         Gzip-compressed bundled Hunspell dictionaries (en, en-GB, de, fr)
@@ -69,7 +76,14 @@ scripts/                Release, packaging, and fixture-check scripts
 ### Rendering & footprint
 - Reactive rendering: unfocused windows pause background repaint loops to keep idle CPU at zero.
 - `wgpu` backends are OS-gated in `apps/lemmata/Cargo.toml` (Metal on macOS; Vulkan + GLES on Linux; DX12 + Vulkan + GLES on Windows).
-- Release builds use LTO, `codegen-units = 1`, `panic = "abort"`, and stripped symbols (`Cargo.toml`).
+- Release builds use ThinLTO, `panic = "unwind"` (so a PDF that crashes the renderer is caught) and stripped symbols; the CLI has its own `release-cli` profile that aborts on panic and optimises for size (`Cargo.toml`).
+
+### AI assistant (`crates/lemmata-ai`, `apps/lemmata/src/workspace/ai.rs`)
+- Off by default (`AiSettings.enabled = false`): no UI, shortcuts, servers or network traffic until enabled. A project can opt out in `lemmata.toml` (`[ai] disabled = true`) or per machine.
+- Providers: Anthropic, OpenAI, OpenAI-compatible and Gemini over HTTPS, or local harnesses (Claude Code `stream-json`, ACP) spawned from user-level profiles only. API keys live in the OS keychain.
+- Every tool has a policy (`tools.rs`): read-only, auto in Agent mode (live-buffer edits with hunk review, builds, citations), or approval-gated (delete, `lemmata.toml`, Git commits, snapshots, shell). Writes to build-influencing paths (`latexmkrc`, `lemmata.toml`, `.git/**`, agent instruction files) always need approval (`is_sensitive_write_path`).
+- Restricted projects force read-only Ask mode with direct APIs only (`effective_mode`).
+- The external bridge listens on `127.0.0.1` only, with a random bearer token in a 0600 file that `lemmata mcp` reads.
 
 ## Testing and verification
 

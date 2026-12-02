@@ -1,6 +1,6 @@
 # Lemmata user guide
 
-Lemmata is a LaTeX editor that builds your document as you write and shows the PDF next to the source. Projects are ordinary folders. Lemmata goes online only when you ask it to: for references you look up or search for, the template collection, spell-check dictionaries and Tectonic that you download, a grammar server you choose, git remotes, and the update check.
+Lemmata is a LaTeX editor that builds your document as you write and shows the PDF next to the source. Projects are ordinary folders. Lemmata goes online only when you ask it to: for references you look up or search for, the template collection, spell-check dictionaries and Tectonic that you download, a grammar server you choose, git remotes, the update check, and the AI assistant if you turn it on and choose an online provider.
 
 ## First launch
 
@@ -65,7 +65,7 @@ If a save fails, the tab stays open with your text, the status bar says **Not sa
 - **Environments stay paired.** Type `\begin{itemize` and accept the suggestion: Lemmata adds the body and the matching `\end{itemize}`. Rename either half and the other follows. After a `\begin{name}` with no `\end`, **Enter** adds it.
 - **Indentation** is 4 spaces per level by default. Choose 2, 4 or 8 spaces, or a Tab character, under *Preferences → Indentation*; Tab, Enter after `\begin`, and the figures and tables Lemmata inserts all follow it. Existing files are not reformatted.
 - **Completion** suggests environments, commands, `\ref` labels from every file, `\cite` keys (with author and title), file names for `\input` and `\includegraphics`, and package names for `\usepackage`. texlab adds more: the one on your `PATH`, or a pinned build Lemmata downloads the first time it is needed.
-- **Maths**: inside `$…$`, `\[…\]` or an equation environment, typing `\` suggests symbols and structures first (`\alpha`, `\frac`, `\sum`), each with a rendered preview and a larger one for the highlighted entry; Tab moves between the fields of a template like `\frac{}{}`. In prose, text commands come first. The rendered formula above the cursor works for `$…$`, `$$…$$`, `\[…\]` and the maths environments, also while you're still typing, and keeps the last good version when an expression is incomplete.
+- **Maths**: inside `$…$`, `\[…\]` or an equation environment, typing `\` suggests symbols and structures first (`\alpha`, `\frac`, `\sum`), each with a rendered preview and a larger one for the highlighted entry; Tab moves between the fields of a template like `\frac{}{}`. In prose, text commands come first. The rendered formula above the cursor works for `$…$`, `$$…$$`, `\[…\]` and the maths environments, also while you're still typing, and keeps the last good version when an expression is incomplete. In a long `align`, `gather` or similar block (more than four rows) it shows only the row you're on, labelled *Row 4 of 26*, right at that line instead of covering the editor. **Esc** hides the preview until the cursor leaves that formula; *Preferences → Editing → Maths preview* turns it off.
 - **Folding**: click the arrow in the gutter to fold a section, environment or block of comments.
 - **Formatting**: Ctrl+B and Ctrl+I toggle bold and italic, Ctrl+/ comments lines, Ctrl+] and Ctrl+[ change a heading's level, Ctrl+Shift+E wraps the selection in an environment. The toolbar above the editor has buttons for these, headings, links, figures, tables, lists and citations.
 - **Insert dialogs**: **Figure** (pick an image from the project or your computer, caption, label, width), **Table** (choose the size on a grid) and **Symbols** (about 300 maths symbols, Ctrl+Shift+M).
@@ -110,6 +110,7 @@ Press **Ctrl+Shift+/** or **F1** for the full list inside Lemmata. It has a sear
 | Ctrl+W, Ctrl+Tab | Close tab, next tab |
 | Ctrl+J | Show this line in the PDF |
 | Ctrl+Alt+M | Add a comment on the selection |
+| Ctrl+K | Ask the AI assistant about the selection (when it's on) |
 | F8 / Shift+F8 | Next / previous problem |
 | F12 / Shift+F12 | Go to definition / find references (labels, citations, files) |
 | F2 | Rename a label everywhere |
@@ -121,11 +122,15 @@ On macOS, use Cmd instead of Ctrl.
 
 **Cite** in the editor toolbar, or **Ctrl+Shift+C**, searches your `.bib` files by author, title, year or key. Inside an open `\cite{` it adds the key; elsewhere it inserts a new `\cite{…}`.
 
-To add a reference, paste a DOI (`10.1038/nature14539`) or an arXiv ID (`arXiv:1707.06347`) into the picker. Lemmata looks it up on doi.org, gives it a readable key such as `schulman2017proximal` and appends it to the `.bib` file you choose.
+To add a reference, paste a DOI (`10.1038/nature14539`) or an arXiv ID (`arXiv:1707.06347`) into the picker. Lemmata looks it up on doi.org, gives it a readable key such as `schulman2017proximal` and appends it to the `.bib` file you choose. A whole BibTeX entry pasted into the search box is added as it is.
 
 Don't have the DOI? Type a title or author in the picker and click **Search online**. That sends your search to Crossref, and only when you click it; nothing is sent while you type. Pick a result to add it to your `.bib` file and cite it.
 
-Those two are the only times Lemmata goes online for references. Zotero, below, talks only to Zotero on your computer.
+**No DOI at all?** A website, a GitHub repository, software, a report, a book, an article, a thesis or a dataset: click **Manual entry…** in the picker. **Add a source** lists the kinds of source on the left; pick one and only its fields show. Paste a link first: for a GitHub link Lemmata fills in the owner as author, the repository and folder as title, a commit as the version (or the branch as a note) and today as the accessed date. **Read CITATION.cff from github.com** (for repositories) or **Read the title from …** (for other pages) fills in the rest, and goes online only when you click it. The entry follows your bibliography tool (`@software` or `@online` with `urldate` for biblatex; `@misc` with `\url{…}` for BibTeX), is shown before it's added, gets a readable key you can change, and **Add and cite** puts it in your `.bib` file and cites it at the cursor.
+
+**Your first citation sets up the bibliography.** In a project that doesn't print a bibliography yet, adding the first reference (in any of the ways above) also creates `refs.bib` and adds what the main file needs: `\usepackage[backend=biber]{biblatex}`, `\addbibresource{refs.bib}` and `\printbibliography` for biblatex, or `\bibliographystyle{plain}` and `\bibliography{refs}` for BibTeX, plus `csquotes` (with babel) or `url` where needed. A choice the document already shows wins over the project setting, and Tectonic projects get BibTeX. The dialog lists exactly what it will add, and you can untick it. If the main file is open, the change is one Ctrl+Z.
+
+Lemmata goes online for references only for these lookups (doi.org, Crossref, and a repository's CITATION.cff or a page title when you click), and only when you click. Zotero, below, talks only to Zotero on your computer.
 
 **Bibliography manager…** (main menu or command palette) lists every entry in your `.bib` files, with the file each one is in. It marks **Duplicate key**, **Same DOI** and **Same title** entries and **Not cited** ones, and lists keys that are cited but in no `.bib` file at the top. The menu next to the search box shows all entries, only the duplicates or only the uncited ones, and another menu sorts by key, author or year. On each row, **Open** goes to the entry, **Fields** shows its fields and **Delete…** removes it after you confirm. Entries with a duplicate key also have **Rename key…**, which changes the key in the `.bib` file only; to change it in your `.tex` files too, use *Rename label or citation key…*.
 
@@ -218,12 +223,29 @@ Files changed by other programs (another editor, `git pull`) reload automaticall
 - **Export for arXiv** builds the project, then zips exactly the files the build used plus the compiled bibliography (`.bbl`), with comments removed (but not a `%` inside verbatim environments, `\verb` or URLs). If the document doesn't build without errors, Lemmata warns first and offers **Export anyway**. That's ready to upload to arXiv.
 - **Export for arXiv as one .tex file** (in the command palette and the app menu) does the same, but puts the whole document into the main file: `\input`, `\include`, `\subfile` and `\import` are replaced by the text of the file they load, and with BibTeX the `.bbl` text replaces `\bibliography`. The files that were merged are left out of the zip. With biblatex, `\printbibliography` stays and the `.bbl` is in the zip. An input that can't be found, or that lies outside the project, is left as it is.
 
+## The AI assistant (optional)
+
+Lemmata has an AI assistant that is **off until you turn it on** in *Preferences → AI → Enable AI assistant*. While it's off there are no AI buttons, shortcuts or background servers, and nothing is sent anywhere.
+
+**Providers.** *Local CLI harnesses* lists the coding assistants it finds on your computer (Claude Code, Gemini CLI, Codex, OpenCode): click one to use your existing subscription, with no API key. Under *Provider profiles* the buttons add one or more of: the Anthropic, OpenAI or Google Gemini API; an OpenAI-compatible server such as Ollama, LM Studio, vLLM or OpenRouter (*Local / Ollama*); or a coding assistant you already use on your computer: **Claude Code** (`claude`) or any ACP harness such as Gemini CLI, Codex or OpenCode (set its program and arguments). API keys are saved in your system's keychain with **Save key**, never in the settings file. Pick the model from the list (**Refresh available models**) or type its ID. What you send goes to the provider you chose and nowhere else; a local model or harness keeps it on your computer.
+
+**Using it.** The **AI** icon in the left activity rail opens the panel. **Ctrl+K** opens it with the selected text attached, **Fix with AI** on a problem in the Problems panel sends that error and its source, and typing `@` in the message box attaches a file, a section of the outline or a page of the PDF (as an image, for models that can see). Two modes, at the bottom of the panel:
+
+- **Ask** only reads: it answers questions about your project and changes nothing.
+- **Agent** can also edit files, build, add citations and packages, and leave review comments. Edits go into your open files with the changes shaded green; **Keep** or **Reject** each change, or **Keep all**, and every turn has a **Checkpoint** to go back to. Deleting a file, editing `lemmata.toml`, `latexmkrc`, `.git` or agent instruction files, Git commits, History snapshots and shell commands always ask you first, in the panel. Shell commands are off unless you allow them in the profile (*Allow approval-gated shell commands in trusted projects*).
+
+In a trusted project the assistant also reads `AGENTS.md` or `CLAUDE.md` from the project folder as instructions.
+
+**Turning it off for a project.** *Project settings → Disable AI for this project* writes `[ai] disabled = true` to `lemmata.toml`, so it stays off for everyone who opens the project. *Disable AI on this computer* in the project's settings does the same only for you.
+
+**Terminal agents.** With *External MCP bridge (lemmata mcp)* on, an assistant running in a terminal (Claude Code, Codex, Gemini CLI) can work with the open Lemmata window: point it at `lemmata mcp` in the project folder. It talks to Lemmata over an authenticated connection on your own computer and gets the same tools and the same rules as the panel. *Allow gated tools over external MCP* also offers the tools that ask first.
+
 ## Trusted and restricted projects
 
 A LaTeX project can run programs on your computer: a `latexmkrc` file is a Perl program, shell escape lets the document run commands, and a git repository can bring hooks that run when it is used. So the first time you open a folder, Lemmata asks whether you trust its authors.
 
 - **Trust** for projects you made yourself or got from people you trust. They build with `latexmk` as usual, with their `latexmkrc`, with shell escape when `lemmata.toml` turns it on, and with the Git panel and *PDF of the changes*.
-- **Open restricted** for anything else. The project still builds and shows its PDF, but nothing of its own runs: Lemmata calls the TeX engine and the bibliography tool itself instead of `latexmk`, leaves the `latexmkrc` out and keeps shell escape off. The Git panel and *PDF of the changes* are off, and History uses only a snapshot store Lemmata made itself. Documents that need an index or glossary tool, a `latexmkrc` or shell escape say so in the Problems panel.
+- **Open restricted** for anything else. The project still builds and shows its PDF, but nothing of its own runs: Lemmata calls the TeX engine and the bibliography tool itself instead of `latexmk`, leaves the `latexmkrc` out and keeps shell escape off. The Git panel and *PDF of the changes* are off, and History uses only a snapshot store Lemmata made itself. Documents that need an index or glossary tool, a `latexmkrc` or shell escape say so in the Problems panel. The AI assistant stays in read-only **Ask** mode with API profiles only (a local Ollama server counts): no edits, no Claude Code or other harnesses, and the project's `AGENTS.md` and `CLAUDE.md` are not read.
 
 Projects you create with **New project** are trusted unless the template holds a `latexmkrc` or turns on shell escape. Cloned and imported projects always ask. Your answer is kept on this computer, not in the project. Change it any time with *Trust this project* in *Project settings*; forgetting or deleting a project also forgets the answer.
 
@@ -248,6 +270,7 @@ Run **Report a problem** from the command palette. It shows the details it will 
 | `lemmata bib [dir]` | Lists the bibliography entries. `--unused` lists entries no `.tex` file cites. `--missing` lists keys that are cited but in no `.bib` file, and exits 1 if there are any. |
 | `lemmata outline [dir]` | Shows the section tree with line numbers and word counts. |
 | `lemmata export --zip out.zip [dir]` | Zips the project's source files, without hidden files, build output or the PDF. |
+| `lemmata mcp [dir]` | Connects an assistant running in a terminal to the open Lemmata window for that project (needs *External MCP bridge* on; see [The AI assistant](#the-ai-assistant-optional)). |
 | `lemmata export --arxiv out.zip [dir]` | Builds, then zips the files the build used plus the compiled bibliography, with comments removed, like Export for arXiv in the app. `--flatten` merges `\input` and `\include` files into the main file, `--keep-comments` keeps the comments, `--anyway` exports even if the build has errors. |
 
 `dir` is the project folder and defaults to the current folder. `build`, `watch`, `lint`, `wordcount`, `bib`, `outline` and `export` take `--json` for machine-readable output. The exit status is 0 on success, 1 when a check finds problems or a build fails (`doctor` exits 1 when TeX is not ready), and 2 for a usage error such as an unknown option. For example, `lemmata lint --strict && lemmata bib --missing` fails a CI job on any warning or missing citation.

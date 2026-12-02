@@ -1,5 +1,7 @@
 # Lemmata UI redesign
 
+> **Status (4.5.0, December 2026): implemented.** The redesign below shipped across Lemmata 4.3–4.5; the mockups in `mockups/` show the plan, not necessarily the final pixels.
+
 Building it: see `HANDOFF.md` in this folder for the step-by-step implementation guide.
 
 The plan is one screen at a time. Each screen gets an HTML mockup and an OK before any Rust is written.
