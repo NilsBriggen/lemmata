@@ -2088,6 +2088,18 @@ fn outline_rows(
 
 // ── Tabs ───────────────────────────────────────────────────────────────────
 
+/// The tab strip's labels and laid-out galleys, kept while the tab list, the active tab and the
+/// label colours stay the same (SH-12).
+#[derive(Clone)]
+struct TabStrip {
+    tabs: Vec<String>,
+    active: Option<String>,
+    ink: egui::Color32,
+    muted: egui::Color32,
+    names: Vec<String>,
+    galleys: Vec<std::sync::Arc<egui::Galley>>,
+}
+
 pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, backend: &Backend) {
     let rect = ui.max_rect();
     ui.set_clip_rect(ui.clip_rect().intersect(rect));
@@ -2114,30 +2126,52 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     let mut drop_at = None;
     let tabs = ws.tabs.clone();
     let mut tab_rects = Vec::new();
-    let names = tab_display_names(&tabs);
-    let label_galleys: Vec<std::sync::Arc<egui::Galley>> = tabs
-        .iter()
-        .zip(&names)
-        .map(|(t, name)| {
-            let on = ws.active.as_deref() == Some(t.as_str());
-            let ink = if on { p.ink } else { p.muted };
-            ui.painter().layout_no_wrap(
-                name.clone(),
-                FontId::new(
-                    12.5,
-                    if on {
-                        theme::font::sans_500()
-                    } else {
-                        egui::FontFamily::Proportional
-                    },
-                ),
-                ink,
-            )
-        })
-        .collect();
+    // Names and galleys are laid out once per tab-list/look change, not every frame (SH-12).
+    let cache_id = egui::Id::unique("tab-strip-layout");
+    let cached: Option<TabStrip> = ui.data(|d| d.get_temp(cache_id));
+    let fresh = cached.as_ref().is_some_and(|c| {
+        c.tabs == tabs && c.active == ws.active && c.ink == p.ink && c.muted == p.muted
+    });
+    let strip = if fresh {
+        cached.unwrap()
+    } else {
+        let names = tab_display_names(&tabs);
+        let galleys = tabs
+            .iter()
+            .zip(&names)
+            .map(|(t, name)| {
+                let on = ws.active.as_deref() == Some(t.as_str());
+                let ink = if on { p.ink } else { p.muted };
+                ui.painter().layout_no_wrap(
+                    name.clone(),
+                    FontId::new(
+                        12.5,
+                        if on {
+                            theme::font::sans_500()
+                        } else {
+                            egui::FontFamily::Proportional
+                        },
+                    ),
+                    ink,
+                )
+            })
+            .collect();
+        let strip = TabStrip {
+            tabs: tabs.clone(),
+            active: ws.active.clone(),
+            ink: p.ink,
+            muted: p.muted,
+            names,
+            galleys,
+        };
+        ui.data_mut(|d| d.insert_temp(cache_id, strip.clone()));
+        strip
+    };
+    let names = &strip.names;
+    let label_galleys = &strip.galleys;
     let naturals: Vec<f32> = tabs
         .iter()
-        .zip(&label_galleys)
+        .zip(label_galleys)
         .map(|(t, g)| {
             let dirty_w = if ws.buffers.is_dirty(t) { 10.0 } else { 0.0 };
             ((if ws.pinned.contains(t) { 10.0 } else { 14.0 })
@@ -2188,6 +2222,12 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         let w = widths[idx];
         let tr = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height() - 1.0));
         tab_rects.push(tr);
+        // A scrolled-out tab keeps its slot (the widths need every tab) but isn't drawn or
+        // interacted with: nothing of it would be visible anyway (SH-12).
+        if !tr.intersects(rect) {
+            x = tr.right();
+            continue;
+        }
         let on = ws.active.as_deref() == Some(t.as_str());
         let r = ui.interact(
             tr,

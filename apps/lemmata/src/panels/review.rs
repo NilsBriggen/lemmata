@@ -497,6 +497,64 @@ pub fn locate(text: &str, line: usize, quote: &str) -> Option<(usize, usize, usi
     None
 }
 
+/// [`locate`] over a rope: the same answer without copying the whole text (SH-07), for the
+/// per-keystroke comment marks.
+pub fn locate_rope(rope: &ropey::Rope, line: usize, quote: &str) -> Option<(usize, usize, usize)> {
+    let needle = quote.as_bytes();
+    if !needle.is_empty() {
+        // KMP over the rope's chunks, so a quote spanning lines is found as one string would.
+        let mut fail = vec![0usize; needle.len()];
+        for i in 1..needle.len() {
+            let mut k = fail[i - 1];
+            while k > 0 && needle[i] != needle[k] {
+                k = fail[k - 1];
+            }
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let len = quote.chars().count();
+        let mut best: Option<(usize, usize, usize)> = None;
+        let (mut matched, mut pos) = (0usize, 0usize);
+        for chunk in rope.chunks() {
+            for &b in chunk.as_bytes() {
+                while matched > 0 && b != needle[matched] {
+                    matched = fail[matched - 1];
+                }
+                if b == needle[matched] {
+                    matched += 1;
+                }
+                pos += 1;
+                if matched == needle.len() {
+                    let at = pos - needle.len();
+                    let l = rope.byte_to_line(at) + 1;
+                    let ch = rope.byte_to_char(at);
+                    // The nearest copy to its line, the first on a tie; overlapping copies count.
+                    if best.is_none_or(|(_, _, bl)| l.abs_diff(line) < bl.abs_diff(line)) {
+                        best = Some((ch, ch + len, l));
+                    }
+                    matched = fail[matched - 1];
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    // A quote that's gone falls back to its line, if the file still has it.
+    if line < 1 || line > rope.len_lines() {
+        return None;
+    }
+    let l = rope.line(line - 1);
+    let mut len = l.len_chars();
+    if len > 0 && l.char(len - 1) == '\n' {
+        len -= 1;
+    }
+    let start = rope.line_to_char(line - 1);
+    Some((start, start + len, line))
+}
+
 /// What the panel asks of the workspace.
 pub enum Action {
     Add(String),
@@ -1112,6 +1170,41 @@ mod tests {
         // Overlapping copies (they share the middle ä), in chars, not bytes.
         assert_eq!(locate("ää\nä\nä", 2, "ä\nä"), Some((3, 6, 2)));
         assert_eq!(locate("ää\nä\nä", 1, "ä\nä"), Some((1, 4, 1)));
+    }
+
+    #[test]
+    fn rope_locate_agrees_with_text_locate() {
+        let texts = [
+            "intro\nthe result\nmore\nmore\nthe result\nend",
+            "one\ntwo\nthree",
+            "ää\nä\nä",
+            "a\r\nb\r\nquote here\r\nquote here",
+            "no trailing newline\nsecond line",
+            "\n\n\n",
+            "",
+        ];
+        let quotes = [
+            "the result",
+            "vanished",
+            "",
+            "ä\nä",
+            "quote here",
+            "\n",
+            "e",
+            "zz",
+        ];
+        for text in texts {
+            let rope = ropey::Rope::from_str(text);
+            for line in 0..6 {
+                for quote in quotes {
+                    assert_eq!(
+                        locate_rope(&rope, line, quote),
+                        locate(text, line, quote),
+                        "{text:?} line {line} quote {quote:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

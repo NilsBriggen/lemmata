@@ -46,7 +46,22 @@ pub struct HunkCache {
     path: String,
     doc_version: u64,
     base: String,
-    hunks: Vec<Hunk>,
+    hunks: Arc<Vec<Hunk>>,
+    /// The editor lines the hunks cover, shared with the editor's `ai_diff_lines`.
+    lines: Arc<HashSet<usize>>,
+    /// Unique per computation, so a consumer can tell a reused list from a rebuilt one.
+    generation: u64,
+}
+
+/// The editor lines (0-based) the hunks cover, for the in-editor shading set.
+fn hunk_lines(hunks: &[Hunk]) -> HashSet<usize> {
+    let mut lines = HashSet::new();
+    for h in hunks {
+        let count = h.new_text.lines().count().max(1);
+        let start0 = h.line.saturating_sub(1);
+        lines.extend(start0..start0 + count);
+    }
+    lines
 }
 
 /// Sends `StreamEvent::Done` when the turn task ends for any reason, including a panic or an
@@ -75,6 +90,10 @@ pub struct AiState {
     pub pending_edits: BTreeMap<String, String>,
     /// Last computed hunks for one file, reused until its document or baseline changes (SH-03).
     pub hunk_cache: std::cell::RefCell<Option<HunkCache>>,
+    /// Where `hunk_gen` is: bumped whenever `hunk_cache` is rebuilt (SH-03).
+    hunk_gen: std::cell::Cell<u64>,
+    /// The hunk generation last written into each file's editor `ai_diff_lines` (SH-03).
+    hunk_lines_applied: std::cell::RefCell<BTreeMap<String, u64>>,
     /// Pre-turn baseline captured before the first edit in the current turn (`None` = newly created).
     pub turn_checkpoint: BTreeMap<String, Option<String>>,
     pub changed_tray_open: bool,
@@ -120,6 +139,8 @@ impl AiState {
             approvals: Vec::new(),
             pending_edits: BTreeMap::new(),
             hunk_cache: std::cell::RefCell::new(None),
+            hunk_gen: std::cell::Cell::new(0),
+            hunk_lines_applied: std::cell::RefCell::new(BTreeMap::new()),
             turn_checkpoint: BTreeMap::new(),
             changed_tray_open: true,
             expanded_tools: HashSet::new(),
@@ -1461,12 +1482,12 @@ impl Workspace {
 
     // ── Live-buffer hunk review (reusing panels/hunks.rs) ──────────────────
 
-    pub fn ai_hunks_for(&self, path: &str) -> Vec<Hunk> {
+    pub fn ai_hunks_for(&self, path: &str) -> Arc<Vec<Hunk>> {
         let Some(base) = self.ai.pending_edits.get(path) else {
-            return Vec::new();
+            return Arc::new(Vec::new());
         };
         let Some(ed) = self.editors.get(path) else {
-            return Vec::new();
+            return Arc::new(Vec::new());
         };
         let version = ed.doc.version;
         // The diff is O(document): reuse it while neither the text nor the baseline moved.
@@ -1478,13 +1499,45 @@ impl Workspace {
             return c.hunks.clone();
         }
         let current = ed.doc.text();
-        let hunks = hunks::compute(base, &current);
+        let hunks = Arc::new(hunks::compute(base, &current));
+        let lines = hunk_lines(&hunks);
+        let generation = self.ai.hunk_gen.get() + 1;
+        self.ai.hunk_gen.set(generation);
         *self.ai.hunk_cache.borrow_mut() = Some(HunkCache {
             path: path.to_owned(),
             doc_version: version,
             base: base.clone(),
             hunks: hunks.clone(),
+            lines: Arc::new(lines),
+            generation,
         });
+        hunks
+    }
+
+    /// The active file's hunks, writing their lines into its editor shading only when the cached
+    /// hunk list changed (SH-03): the diff and the per-line set are rebuilt per edit, not per frame.
+    pub fn sync_ai_diff_lines(&mut self, path: &str) -> Arc<Vec<Hunk>> {
+        let hunks = self.ai_hunks_for(path);
+        let (generation, lines) = {
+            let cache = self.ai.hunk_cache.borrow();
+            match cache.as_ref().filter(|c| c.path == path) {
+                Some(c) => (c.generation, Some(c.lines.clone())),
+                None => (0, None),
+            }
+        };
+        let applied = self.ai.hunk_lines_applied.borrow().get(path).copied();
+        if applied != Some(generation) {
+            if let Some(ed) = self.editors.get_mut(path) {
+                ed.ai_diff_lines.clear();
+                if let Some(lines) = &lines {
+                    ed.ai_diff_lines.extend(lines.iter().copied());
+                }
+            }
+            self.ai
+                .hunk_lines_applied
+                .borrow_mut()
+                .insert(path.to_owned(), generation);
+        }
         hunks
     }
 
@@ -2848,6 +2901,18 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].new_text.contains('b'));
 
+        // The editor shading is rebuilt when the hunks change, not on every frame (SH-03).
+        let synced = ws.sync_ai_diff_lines("main.tex");
+        assert!(std::sync::Arc::ptr_eq(&synced, &first));
+        let shaded = ws.editors["main.tex"].ai_diff_lines.clone();
+        assert!(!shaded.is_empty());
+        let again = ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            std::sync::Arc::ptr_eq(&again, &synced),
+            "an unchanged hunk list must not be recomputed"
+        );
+        assert_eq!(ws.editors["main.tex"].ai_diff_lines, shaded);
+
         ws.editors
             .get_mut("main.tex")
             .unwrap()
@@ -2857,6 +2922,11 @@ mod tests {
         assert!(
             second.iter().any(|h| h.new_text.contains('c')),
             "the cache must follow the edited document: {second:?}"
+        );
+        let resynced = ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            !std::sync::Arc::ptr_eq(&resynced, &synced),
+            "an edit must rebuild the hunk list and the shading"
         );
     }
 }

@@ -550,7 +550,7 @@ impl Workspace {
         let line = self
             .editors
             .get(&t.file)
-            .and_then(|e| review::locate(&e.doc.text(), t.line, &t.quote))
+            .and_then(|e| review::locate_rope(&e.doc.rope, t.line, &t.quote))
             .map_or(t.line, |l| l.2);
         self.goto(backend, &t.file, line);
     }
@@ -569,10 +569,10 @@ impl Workspace {
         if mine.is_empty() {
             return Vec::new();
         }
-        let text = ed.doc.text();
+        let rope = &ed.doc.rope;
         mine.into_iter()
             .filter_map(|t| {
-                let (a, b, _) = review::locate(&text, t.line, &t.quote)?;
+                let (a, b, _) = review::locate_rope(rope, t.line, &t.quote)?;
                 (b > a).then(|| crate::editor::view::CommentMark {
                     id: t.id.clone(),
                     from: a,
