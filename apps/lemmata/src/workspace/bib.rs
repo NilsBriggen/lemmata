@@ -3089,7 +3089,7 @@ mod tests {
     fn after_bib_saved_writes_dirty_bib_once_without_retry_deadline() {
         // BUG-084: after_bib_saved must delegate directly to after_saving without an extra
         // pre-write loop that hits `in_flight` and schedules a spurious 50 ms retry autosave.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

@@ -41,6 +41,24 @@ pub struct PendingApproval {
     pub responder: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
+/// Hunks for one file, keyed by the document version and baseline they were computed from.
+pub struct HunkCache {
+    path: String,
+    doc_version: u64,
+    base: String,
+    hunks: Vec<Hunk>,
+}
+
+/// Sends `StreamEvent::Done` when the turn task ends for any reason, including a panic or an
+/// abort on shutdown, so the composer never stays stuck in the streaming state (AI-15).
+struct DoneGuard(mpsc::UnboundedSender<StreamEvent>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(StreamEvent::Done);
+    }
+}
+
 pub struct AiState {
     pub threads: Vec<Thread>,
     pub active: usize,
@@ -55,6 +73,8 @@ pub struct AiState {
     pub approvals: Vec<PendingApproval>,
     /// Unreviewed AI edits: relative file path -> pre-edit baseline text for live hunk review.
     pub pending_edits: BTreeMap<String, String>,
+    /// Last computed hunks for one file, reused until its document or baseline changes (SH-03).
+    pub hunk_cache: std::cell::RefCell<Option<HunkCache>>,
     /// Pre-turn baseline captured before the first edit in the current turn (`None` = newly created).
     pub turn_checkpoint: BTreeMap<String, Option<String>>,
     pub changed_tray_open: bool,
@@ -62,21 +82,30 @@ pub struct AiState {
     pub attach_menu_open: bool,
     pub mcp: Option<McpHandle>,
     pub mcp_external_published: bool,
+    /// A `McpHandle::start` is in flight on the runtime; don't spawn another.
+    pub mcp_starting: bool,
+    /// When a start last failed, so a failing bind is retried on a timer, not every frame.
+    pub mcp_retry_at: Option<std::time::Instant>,
+    /// Bumped when AI is disabled so a late start result can't re-enable the server.
+    pub mcp_epoch: u64,
     /// Shared trust flag read dynamically by `WorkspaceToolBridge` so revoking trust takes effect immediately.
     pub bridge_trusted: Arc<AtomicBool>,
     pub sessions: SessionStore,
     pub app_cache_dir: PathBuf,
     pub trust_key: String,
+    /// Project data dir, so thread files can be listed off the UI thread (AI-25).
+    pub data_dir: PathBuf,
+    /// Whether thread files have been read from disk; they load on a worker after open.
+    pub threads_loaded: bool,
 }
 
 impl AiState {
     pub fn new(dirs: &Dirs, project_root: &str) -> Self {
         let trust_key = crate::store::trust_key(project_root);
         let sessions = SessionStore::for_project(&dirs.data, &trust_key);
-        let mut threads = sessions.list();
-        if threads.is_empty() {
-            threads.push(Thread::new(new_id("t"), now_unix()));
-        }
+        // Reading and parsing every thread file is deferred to a worker (AI-25): start with
+        // one empty thread so the panel is usable immediately.
+        let threads = vec![Thread::new(new_id("t"), now_unix())];
         Self {
             threads,
             active: 0,
@@ -90,16 +119,22 @@ impl AiState {
             cancel_tx: None,
             approvals: Vec::new(),
             pending_edits: BTreeMap::new(),
+            hunk_cache: std::cell::RefCell::new(None),
             turn_checkpoint: BTreeMap::new(),
             changed_tray_open: true,
             expanded_tools: HashSet::new(),
             attach_menu_open: false,
             mcp: None,
             mcp_external_published: false,
+            mcp_starting: false,
+            mcp_retry_at: None,
+            mcp_epoch: 0,
             bridge_trusted: Arc::new(AtomicBool::new(false)),
             sessions,
             app_cache_dir: dirs.cache.clone(),
             trust_key,
+            data_dir: dirs.data.clone(),
+            threads_loaded: false,
         }
     }
 
@@ -276,11 +311,29 @@ impl ToolBridge for WorkspaceToolBridge {
                         .get("case_sensitive")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    match self
-                        .run_on_ui(move |ws, _| ws.ai_search_text(&query, case_sens))
-                        .await
-                    {
-                        Ok(hits) => ToolOutput::ok(hits),
+                    // Snapshot what the worker needs on the UI thread (live buffers win over
+                    // disk), then do every file read off it.
+                    let gathered = self
+                        .run_on_ui(|ws, _| {
+                            let mut paths = Vec::new();
+                            collect_tree_paths(&ws.info.tree, &mut paths);
+                            let live: std::collections::HashMap<String, String> = ws
+                                .editors
+                                .iter()
+                                .map(|(p, e)| (p.clone(), e.doc.text()))
+                                .collect();
+                            (ws.info.root.clone(), paths, live)
+                        })
+                        .await;
+                    match gathered {
+                        Ok((root, paths, live)) => {
+                            let hits = tokio::task::spawn_blocking(move || {
+                                search_project_text(&root, &paths, &live, &query, case_sens)
+                            })
+                            .await
+                            .unwrap_or_else(|e| format!("Search failed: {e}"));
+                            ToolOutput::ok(hits)
+                        }
                         Err(e) => ToolOutput::err(e),
                     }
                 }
@@ -444,26 +497,22 @@ impl ToolBridge for WorkspaceToolBridge {
                         return ToolOutput::err("Git is disabled in restricted projects.");
                     }
                     let path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
+                    // `lemmata_git::diff` runs under the git guard (`--no-ext-diff --no-textconv`
+                    // and disabled filters), so a repo-configured diff driver can't execute here.
                     let res = tokio::task::spawn_blocking(move || {
-                        let mut cmd = std::process::Command::new("git");
-                        lemmata_env::host(&mut cmd);
-                        cmd.current_dir(&root).arg("diff");
-                        if let Some(p) = path {
-                            cmd.arg("--").arg(p);
-                        }
-                        cmd.output()
+                        lemmata_git::diff(&root, path.as_deref(), false)
                     })
                     .await;
                     match res {
-                        Ok(Ok(out)) => {
-                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                            if text.is_empty() {
+                        Ok(Ok(text)) => {
+                            if text.trim().is_empty() {
                                 ToolOutput::ok("No unstaged Git diff.")
                             } else {
                                 ToolOutput::ok(text.chars().take(12_000).collect::<String>())
                             }
                         }
-                        _ => ToolOutput::err("Could not run git diff."),
+                        Ok(Err(e)) => ToolOutput::err(e.to_string()),
+                        Err(e) => ToolOutput::err(e.to_string()),
                     }
                 }
                 "list_comments" => match self
@@ -704,29 +753,36 @@ impl ToolBridge for WorkspaceToolBridge {
                             c
                         };
                         lemmata_env::host(&mut cmd);
-                        lemmata_env::proc::isolate(&mut cmd);
-                        cmd.current_dir(&root).output()
+                        cmd.current_dir(&root);
+                        run_shell_capped(cmd)
                     })
                     .await;
                     match res {
-                        Ok(Ok(out)) => {
-                            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-                            let err = String::from_utf8_lossy(&out.stderr);
-                            if !err.is_empty() {
+                        Ok(Ok((status, stdout, stderr, timed_out))) => {
+                            let mut s = stdout;
+                            if !stderr.is_empty() {
                                 s.push_str("\n[stderr]\n");
-                                s.push_str(&err);
+                                s.push_str(&stderr);
                             }
-                            if out.status.success() {
+                            if timed_out {
+                                ToolOutput::err(format!(
+                                    "Command timed out after {}s and was stopped.\n{}",
+                                    SHELL_TIMEOUT.as_secs(),
+                                    s.chars().take(4_000).collect::<String>()
+                                ))
+                            } else if status.success() {
                                 ToolOutput::ok(s.chars().take(12_000).collect::<String>())
                             } else {
                                 ToolOutput::err(format!(
-                                    "Exit {}: {}",
-                                    out.status,
+                                    "Exit {status}: {}",
                                     s.chars().take(4_000).collect::<String>()
                                 ))
                             }
                         }
-                        _ => ToolOutput::err("Failed to execute shell command."),
+                        Ok(Err(e)) => {
+                            ToolOutput::err(format!("Failed to execute shell command: {e}"))
+                        }
+                        Err(e) => ToolOutput::err(e.to_string()),
                     }
                 }
                 other => ToolOutput::err(format!("Unknown tool: {other}")),
@@ -745,6 +801,156 @@ impl ToolBridge for WorkspaceToolBridge {
         let _ = self.apply_tx.send(Msg::Apply(self.project_gen, job));
         self.egui_ctx.request_repaint();
         Box::pin(async move { rx.await.unwrap_or(ApprovalDecision::Deny) })
+    }
+}
+
+/// Wall-clock limit for one `run_shell` command before its process tree is stopped.
+const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bytes kept per stream from `run_shell`; the rest is drained and dropped.
+const SHELL_OUTPUT_CAP: u64 = 256 * 1024;
+
+/// Minimum wait between failed MCP server starts.
+const MCP_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the loopback MCP server may be started again given the last failure time.
+fn mcp_retry_due(retry_at: Option<std::time::Instant>) -> bool {
+    retry_at.is_none_or(|at| at.elapsed() >= MCP_RETRY)
+}
+
+/// Runs an AI-requested shell command with a byte cap per stream and a wall-clock timeout that
+/// stops the whole process tree (`yes` or a hung build must neither OOM nor wedge the turn).
+/// Returns `(status, stdout, stderr, timed_out)`.
+fn run_shell_capped(
+    cmd: std::process::Command,
+) -> std::io::Result<(std::process::ExitStatus, String, String, bool)> {
+    run_shell_capped_with(cmd, SHELL_TIMEOUT, SHELL_OUTPUT_CAP)
+}
+
+/// [`run_shell_capped`] with explicit limits, so the caps and the timeout are testable.
+fn run_shell_capped_with(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    cap: u64,
+) -> std::io::Result<(std::process::ExitStatus, String, String, bool)> {
+    use std::io::Read as _;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    lemmata_env::proc::isolate(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let drain = |mut r: Box<dyn std::io::Read + Send>, tag: u8| {
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.by_ref().take(cap).read_to_end(&mut v);
+            let truncated = v.len() as u64 == cap && {
+                let mut probe = [0u8; 1];
+                matches!(r.read(&mut probe), Ok(n) if n > 0)
+            };
+            // Keep draining so the child never blocks on a full pipe, but drop the rest.
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+            let mut s = String::from_utf8_lossy(&v).into_owned();
+            if truncated {
+                s.push_str("\n… (output truncated)");
+            }
+            let _ = tx.send((tag, s));
+        })
+    };
+    drain(Box::new(child.stdout.take().unwrap()), 0);
+    drain(Box::new(child.stderr.take().unwrap()), 1);
+    drop(done_tx);
+
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            // Reaped normally: don't SIGKILL a possibly reused group on drop.
+            guard.disarm();
+            break st;
+        }
+        if start.elapsed() > timeout {
+            timed_out = true;
+            guard.kill_child(&mut child, std::time::Duration::from_secs(3));
+            break child.wait()?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    };
+
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    // A grandchild still holding the pipe open must not hang the turn after the leader exits.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match done_rx.recv_timeout(left) {
+            Ok((0, s)) => stdout = s,
+            Ok((_, s)) => stderr = s,
+            Err(_) => break,
+        }
+    }
+    Ok((status, stdout, stderr, timed_out))
+}
+
+/// Searches `paths` under `root` for `query` (at most 60 matching lines), preferring the live
+/// editor text in `live` over disk. Runs on a worker, never the UI thread (AI-17).
+fn search_project_text(
+    root: &std::path::Path,
+    paths: &[String],
+    live: &std::collections::HashMap<String, String>,
+    query: &str,
+    case_sensitive: bool,
+) -> String {
+    if query.is_empty() {
+        return "Empty query.".into();
+    }
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        if out.len() >= 60 {
+            break;
+        }
+        let text = match live.get(p) {
+            Some(t) => t.clone(),
+            None => {
+                if lemmata_env::fs::inside_rel(p).is_none() {
+                    continue;
+                }
+                // Always enforce containment under the project root for AI reads.
+                match lemmata_env::fs::read_project_text(
+                    root,
+                    false,
+                    std::path::Path::new(p),
+                    2 * 1024 * 1024,
+                ) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                }
+            }
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let hay = if case_sensitive {
+                line.to_owned()
+            } else {
+                line.to_lowercase()
+            };
+            if hay.contains(&needle) {
+                out.push(format!("{p}:{}: {}", idx + 1, line.trim()));
+                if out.len() >= 60 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        "No matches found.".into()
+    } else {
+        out.join("\n")
     }
 }
 
@@ -780,7 +986,41 @@ impl Workspace {
         if !enabled {
             self.ai.mcp = None;
             self.ai.mcp_external_published = false;
+            self.ai.mcp_starting = false;
+            self.ai.mcp_retry_at = None;
+            self.ai.mcp_epoch = self.ai.mcp_epoch.wrapping_add(1);
             return;
+        }
+        // Thread files load once, on a worker, after the project opens (AI-25).
+        if !self.ai.threads_loaded {
+            self.ai.threads_loaded = true;
+            let data = self.ai.data_dir.clone();
+            let key = self.ai.trust_key.clone();
+            let tx = backend.apply_sender();
+            let project = backend.project();
+            let ctx = backend.egui_ctx();
+            backend.runtime_handle().spawn(async move {
+                let loaded = tokio::task::spawn_blocking(move || {
+                    SessionStore::for_project(&data, &key).list()
+                })
+                .await
+                .unwrap_or_default();
+                if loaded.is_empty() {
+                    return;
+                }
+                let job: crate::backend::Job = Box::new(move |ws, _| {
+                    // Keep a conversation already started in the placeholder thread.
+                    let current = ws.ai.current_thread().clone();
+                    let mut merged = loaded;
+                    if !current.messages.is_empty() {
+                        merged.insert(0, current);
+                    }
+                    ws.ai.threads = merged;
+                    ws.ai.active = 0;
+                });
+                let _ = tx.send(Msg::Apply(project, job));
+                ctx.request_repaint();
+            });
         }
         let allow_shell = settings.ai.active().is_some_and(|p| p.allow_shell);
         let (eff_mode, _) = effective_mode(self.ai.mode, self.trusted, None);
@@ -803,6 +1043,12 @@ impl Workspace {
             }
             return;
         }
+        // Start the loopback server off the UI thread, at most once at a time: a failing bind
+        // used to be retried with `block_on` every frame, each attempt blocking the UI and
+        // spawning another server task.
+        if self.ai.mcp_starting || !mcp_retry_due(self.ai.mcp_retry_at) {
+            return;
+        }
         let bridge = Arc::new(WorkspaceToolBridge {
             project_gen: backend.project(),
             project_root: self.info.root.clone(),
@@ -814,32 +1060,71 @@ impl Workspace {
         let cache = self.ai.app_cache_dir.clone();
         let root = self.info.root.clone();
         let publish = settings.ai.external_mcp;
-        if let Ok(mut handle) = backend
-            .runtime_handle()
-            .block_on(McpHandle::start(bridge, policy))
-        {
-            if publish {
-                handle.set_external_published(&cache, &root, true);
-            }
-            self.ai.mcp_external_published = publish;
-            self.ai.mcp = Some(handle);
-        }
+        let epoch = self.ai.mcp_epoch;
+        self.ai.mcp_starting = true;
+        let tx = backend.apply_sender();
+        let project = backend.project();
+        let ctx = backend.egui_ctx();
+        backend.runtime_handle().spawn(async move {
+            let outcome: Result<McpHandle, String> =
+                match tokio::spawn(async move { McpHandle::start(bridge, policy).await }).await {
+                    Ok(Ok(handle)) => Ok(handle),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(format!("MCP start task failed: {e}")),
+                };
+            let job: crate::backend::Job = Box::new(move |ws, _backend| {
+                ws.ai.mcp_starting = false;
+                if ws.ai.mcp_epoch != epoch {
+                    return;
+                }
+                match outcome {
+                    Ok(mut handle) => {
+                        if publish {
+                            handle.set_external_published(&cache, &root, true);
+                        }
+                        ws.ai.mcp_external_published = publish;
+                        ws.ai.mcp = Some(handle);
+                        ws.ai.mcp_retry_at = None;
+                    }
+                    Err(e) => {
+                        ws.ai.mcp_retry_at = Some(std::time::Instant::now());
+                        eprintln!("AI MCP server failed to start: {e}");
+                    }
+                }
+            });
+            let _ = tx.send(Msg::Apply(project, job));
+            ctx.request_repaint();
+        });
     }
 
     /// Drains streaming events from an active AI turn on every UI frame.
     pub fn poll_ai(&mut self) {
         let mut finished = false;
+        let mut disconnected = false;
         let mut events = Vec::new();
         if let Some(rx) = &mut self.ai.stream_rx {
-            while let Ok(ev) = rx.try_recv() {
-                if matches!(ev, StreamEvent::Done) {
-                    finished = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if matches!(ev, StreamEvent::Done) {
+                            finished = true;
+                        }
+                        events.push(ev);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    // The turn task (and every sender) is gone without a Done: treat it as one.
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                events.push(ev);
             }
         }
-        if events.is_empty() {
+        if events.is_empty() && !disconnected {
             return;
+        }
+        if disconnected {
+            finished = true;
         }
         for ev in events {
             match ev {
@@ -976,46 +1261,6 @@ impl Workspace {
         .map_err(|e| format!("Could not read `{path}`: {e}"))
     }
 
-    fn ai_search_text(&self, query: &str, case_sensitive: bool) -> String {
-        if query.is_empty() {
-            return "Empty query.".into();
-        }
-        let needle = if case_sensitive {
-            query.to_owned()
-        } else {
-            query.to_lowercase()
-        };
-        let mut paths = Vec::new();
-        collect_tree_paths(&self.info.tree, &mut paths);
-        let mut out = Vec::new();
-        for p in paths {
-            if out.len() >= 60 {
-                break;
-            }
-            let Ok(text) = self.ai_read_live_or_disk(&p) else {
-                continue;
-            };
-            for (idx, line) in text.lines().enumerate() {
-                let hay = if case_sensitive {
-                    line.to_owned()
-                } else {
-                    line.to_lowercase()
-                };
-                if hay.contains(&needle) {
-                    out.push(format!("{p}:{}: {}", idx + 1, line.trim()));
-                    if out.len() >= 60 {
-                        break;
-                    }
-                }
-            }
-        }
-        if out.is_empty() {
-            "No matches found.".into()
-        } else {
-            out.join("\n")
-        }
-    }
-
     /// Saves every unsaved buffer; the first failure is returned after trying them all.
     fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) -> Result<(), String> {
         let mut first_err = Ok(());
@@ -1035,6 +1280,9 @@ impl Workspace {
         };
         let text = ed.doc.text();
         let full = self.info.root.join(path);
+        // A symlinked directory could otherwise stage the atomic temp file outside the project.
+        lemmata_env::fs::may_write(&self.info.root, self.trusted, &full)
+            .map_err(|e| format!("Could not save `{path}`: {e}"))?;
         lemmata_env::fs::write_atomic(&full, text.as_bytes())
             .map_err(|e| format!("Could not save `{path}`: {e}"))?;
         self.buffers.loaded(path, &text);
@@ -1104,6 +1352,10 @@ impl Workspace {
             return Err(format!("Path `{path}` escapes project root."));
         }
         let full = self.info.root.join(path);
+        // Resolve through existing ancestors first: a `figures -> ~/x` symlink must not let the
+        // atomic write stage its temp file outside the project.
+        lemmata_env::fs::may_write(&self.info.root, self.trusted, &full)
+            .map_err(|e| format!("Could not write `{path}`: {e}"))?;
         if full.exists() {
             return Err(format!(
                 "`{path}` already exists; use edit_file to modify existing files."
@@ -1216,8 +1468,24 @@ impl Workspace {
         let Some(ed) = self.editors.get(path) else {
             return Vec::new();
         };
+        let version = ed.doc.version;
+        // The diff is O(document): reuse it while neither the text nor the baseline moved.
+        if let Some(c) = self.ai.hunk_cache.borrow().as_ref()
+            && c.path == path
+            && c.doc_version == version
+            && c.base == *base
+        {
+            return c.hunks.clone();
+        }
         let current = ed.doc.text();
-        hunks::compute(base, &current)
+        let hunks = hunks::compute(base, &current);
+        *self.ai.hunk_cache.borrow_mut() = Some(HunkCache {
+            path: path.to_owned(),
+            doc_version: version,
+            base: base.clone(),
+            hunks: hunks.clone(),
+        });
+        hunks
     }
 
     pub fn ai_keep_hunk(&mut self, path: &str, key: &str) {
@@ -1432,6 +1700,7 @@ impl Workspace {
             }
         });
         rt.spawn(async move {
+            let _done = DoneGuard(fwd_tx.clone());
             let _ = lemmata_ai::run_turn(req, bridge, fwd_tx, cancel_rx).await;
         });
     }
@@ -1864,13 +2133,8 @@ impl Workspace {
                         });
                         if self.ai.changed_tray_open {
                             ui.add_space(4.0);
-                            for (path, base) in &self.ai.pending_edits {
-                                let cur = self
-                                    .editors
-                                    .get(path)
-                                    .map(|e| e.doc.text())
-                                    .unwrap_or_default();
-                                let hs = hunks::compute(base, &cur);
+                            for path in self.ai.pending_edits.keys() {
+                                let hs = self.ai_hunks_for(path);
                                 let added: usize =
                                     hs.iter().map(|h| h.new_text.lines().count()).sum();
                                 let removed: usize =
@@ -2461,7 +2725,7 @@ mod tests {
     #[test]
     fn edit_file_reports_a_failed_disk_write() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let doc = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n";
@@ -2487,5 +2751,112 @@ mod tests {
         let err = res.expect_err("a failed save must not be reported as success");
         assert!(err.contains("main.tex"), "{err}");
         assert_eq!(std::fs::read_to_string(proj.join("main.tex")).unwrap(), doc);
+    }
+
+    #[test]
+    fn create_file_refuses_a_symlinked_directory_escape() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("figures")).unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        // Untrusted: a symlinked directory must not let the write land outside the project.
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, false);
+
+        let err = ws
+            .ai_create_file("figures/escape.tex", "x", &backend)
+            .expect_err("a write through a symlinked directory must be refused");
+        assert!(err.contains("figures/escape.tex"), "{err}");
+        assert!(
+            !outside.join("escape.tex").exists(),
+            "the file was created outside the project"
+        );
+    }
+
+    #[test]
+    fn run_shell_caps_output() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "head -c 1000000 /dev/zero"]);
+        let (status, out, _err, timed_out) =
+            run_shell_capped_with(cmd, std::time::Duration::from_secs(30), 1024).unwrap();
+        assert!(status.success());
+        assert!(!timed_out);
+        assert!(out.contains("output truncated"), "{out:?}");
+        assert!(out.len() < 1200, "cap was {out:?}");
+    }
+
+    #[test]
+    fn run_shell_times_out_and_stops_the_tree() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let start = std::time::Instant::now();
+        let (_status, _out, _err, timed_out) =
+            run_shell_capped_with(cmd, std::time::Duration::from_millis(150), 1024).unwrap();
+        assert!(timed_out);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn mcp_retry_backs_off_after_a_failure() {
+        assert!(mcp_retry_due(None));
+        assert!(!mcp_retry_due(Some(std::time::Instant::now())));
+        assert!(mcp_retry_due(Some(std::time::Instant::now() - MCP_RETRY)));
+    }
+
+    #[test]
+    fn ai_hunks_follow_the_document() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\na\nb\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("a\nb\n", false),
+        );
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+
+        let first = ws.ai_hunks_for("main.tex");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].new_text.contains('b'));
+
+        ws.editors
+            .get_mut("main.tex")
+            .unwrap()
+            .doc
+            .replace_all("a\nc\n");
+        let second = ws.ai_hunks_for("main.tex");
+        assert!(
+            second.iter().any(|h| h.new_text.contains('c')),
+            "the cache must follow the edited document: {second:?}"
+        );
     }
 }

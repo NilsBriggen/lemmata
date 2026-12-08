@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn save_load_and_delete_per_thread_files_atomically() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path();
 
         let mut t1 = thread("t-1", "main.tex", 10, "Verify bound", 100.0);
@@ -1215,7 +1215,7 @@ mod tests {
     #[test]
     fn migrate_legacy_renames_only_when_skipped_is_false() {
         // Case 1: Clean legacy file (`skipped == false`) -> writes per-thread files AND renames.
-        let tmp_clean = tempfile::tempdir().unwrap();
+        let tmp_clean = crate::testing::tempdir().unwrap();
         let root_clean = tmp_clean.path();
         std::fs::create_dir_all(root_clean.join(".lemmata")).unwrap();
         let t1 = thread("leg-1", "main.tex", 3, "Legacy note", 50.0);
@@ -1244,7 +1244,7 @@ mod tests {
 
         // Case 2: Damaged legacy file (`skipped == true`) -> writes valid per-thread files but
         // MUST NOT rename `.lemmata/comments.json` so damaged entries are preserved.
-        let tmp_dmg = tempfile::tempdir().unwrap();
+        let tmp_dmg = crate::testing::tempdir().unwrap();
         let root_dmg = tmp_dmg.path();
         std::fs::create_dir_all(root_dmg.join(".lemmata")).unwrap();
         std::fs::write(
@@ -1271,7 +1271,7 @@ mod tests {
 
     #[test]
     fn load_merges_legacy_only_for_unseen_ids_and_formats_open_markdown() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join(".lemmata")).unwrap();
 
@@ -1339,7 +1339,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_symlinks_are_rejected_for_comment_read_and_write() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path().join("proj");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(root.join(".lemmata")).unwrap();

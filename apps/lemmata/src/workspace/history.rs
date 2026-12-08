@@ -1768,6 +1768,8 @@ impl Workspace {
                         .iter()
                         .flat_map(|s| s.changes.iter().map(|c| c.path.clone()))
                         .filter(|p| hunks::is_text_path(p))
+                        // Snapshot metadata is project-supplied: never join it past the root.
+                        .filter(|p| lemmata_env::fs::inside_rel(p).is_some())
                         .collect();
                     paths.sort();
                     paths.dedup();
@@ -2650,7 +2652,7 @@ mod tests {
     fn rapid_unopened_hunk_rejects_serialize_without_losing_either_change() {
         // BUG-079: two back-to-back hunk rejections on an unopened file must serialize so the
         // second reads the disk text written by the first instead of clobbering it.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let old = "one\ntwo\nthree\nfour\nfive\n";
@@ -2724,7 +2726,7 @@ mod tests {
 
     #[test]
     fn ensure_history_does_not_create_shadow_store_in_untrusted_git_repo() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("cloned-repo");
         std::fs::create_dir_all(proj.join(".git")).unwrap();
         std::fs::write(
@@ -2781,7 +2783,7 @@ mod tests {
         // BUG-077: `reload` on a file removed from disk must keep a dirty editor open as a
         // deleted-file conflict rather than silently calling `drop_tab`, while still dropping
         // clean editors.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2857,7 +2859,7 @@ mod tests {
         // BUG-079: if a file is opened into `ws.editors` while an `UnopenedOp::Write` is waiting
         // in the queue, dequeueing must route through `apply_text` on the open editor instead of
         // overwriting disk behind the editor's back with `expected = None`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2907,7 +2909,7 @@ mod tests {
     #[test]
     fn ov3_history_source_toggle_and_diff_error_retry_controls() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
