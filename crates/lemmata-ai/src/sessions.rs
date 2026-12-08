@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_INSTRUCTION_BYTES: u64 = 64 * 1024;
 const MAX_THREADS_PER_PROJECT: usize = 50;
+/// Thread files above this are skipped instead of parsed at project open.
+const MAX_THREAD_BYTES: u64 = 4 * 1024 * 1024;
 
 pub struct SessionStore {
     dir: PathBuf,
@@ -27,21 +29,26 @@ impl SessionStore {
             return Vec::new();
         };
         // Newest files first by mtime, so only a few are parsed at project open.
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
             .map(|path| {
-                let mtime = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
+                let meta = std::fs::metadata(&path).ok();
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
                     .unwrap_or(std::time::UNIX_EPOCH);
-                (mtime, path)
+                let size = meta.map(|m| m.len()).unwrap_or(0);
+                (mtime, size, path)
             })
+            // A huge or corrupt file must not be read into memory at project open.
+            .filter(|(_, size, _)| *size <= MAX_THREAD_BYTES)
             .collect();
-        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        files.sort_by_key(|(mtime, _, _)| std::cmp::Reverse(*mtime));
         // Twice the cap as margin: mtime can disagree with `updated_unix_secs` (copied files).
         let mut threads = Vec::new();
-        for (_, path) in files {
+        for (_, _, path) in files {
             if threads.len() >= 2 * MAX_THREADS_PER_PROJECT {
                 break;
             }
@@ -67,7 +74,35 @@ impl SessionStore {
         let path = self.dir.join(format!("{}.json", thread.id));
         let json = serde_json::to_vec_pretty(thread)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        lemmata_env::fs::write_atomic(&path, &json).map(|_| ())
+        lemmata_env::fs::write_atomic(&path, &json).map(|_| ())?;
+        self.prune();
+        Ok(())
+    }
+
+    /// Keeps the store at `MAX_THREADS_PER_PROJECT` files (oldest mtime first out), so
+    /// thread files don't grow without bound.
+    fn prune(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+            .filter_map(|path| {
+                std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|mtime| (mtime, path))
+            })
+            .collect();
+        if files.len() <= MAX_THREADS_PER_PROJECT {
+            return;
+        }
+        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        for (_, path) in files.into_iter().skip(MAX_THREADS_PER_PROJECT) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub fn delete(&self, thread_id: &str) {
@@ -149,31 +184,34 @@ mod tests {
     fn list_parses_only_the_newest_files_but_still_returns_fifty_valid_threads() {
         let tmp = tempfile::tempdir().unwrap();
         let store = SessionStore::for_project(tmp.path(), "/tmp/many");
+        std::fs::create_dir_all(&store.dir).unwrap();
         let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-        let set_mtime = |id: &str, secs: u64| {
-            let f = std::fs::File::options()
-                .write(true)
-                .open(store.dir.join(format!("{id}.json")))
-                .unwrap();
+        // Files are seeded directly (not through `save`, which prunes) so `list`'s
+        // parse window is exercised on a large store.
+        let write_thread = |id: &str, updated: u64, secs: u64| {
+            let json = serde_json::to_vec(&Thread::new(id, updated)).unwrap();
+            let path = store.dir.join(format!("{id}.json"));
+            std::fs::write(&path, json).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
             f.set_modified(base + std::time::Duration::from_secs(secs))
                 .unwrap();
         };
         // 200 threads; file i has mtime i and updated_unix_secs i.
         for i in 0..200u64 {
-            let id = format!("t{i}");
-            store.save(&Thread::new(&id, i)).unwrap();
-            set_mtime(&id, i);
+            write_thread(&format!("t{i}"), i, i);
         }
         // Newest file by mtime is corrupt: it must be skipped, not cost a slot.
         std::fs::write(store.dir.join("broken.json"), "{not json").unwrap();
-        set_mtime("broken", 10_000);
+        let f = std::fs::File::options()
+            .write(true)
+            .open(store.dir.join("broken.json"))
+            .unwrap();
+        f.set_modified(base + std::time::Duration::from_secs(10_000))
+            .unwrap();
         // Recently touched file with an older `updated_unix_secs` still sorts by the field.
-        store.save(&Thread::new("touched", 5)).unwrap();
-        set_mtime("touched", 9_000);
-
+        write_thread("touched", 5, 9_000);
         // Oldest mtime: past the parse window, so never read even though its field is newest.
-        store.save(&Thread::new("old-file", 1_000_000)).unwrap();
-        set_mtime("old-file", 0);
+        write_thread("old-file", 1_000_000, 0);
 
         let listed = store.list();
         assert_eq!(listed.len(), MAX_THREADS_PER_PROJECT);
@@ -188,6 +226,35 @@ mod tests {
             !ids.contains(&"touched"),
             "sorted by updated_unix_secs, not mtime"
         );
+    }
+
+    #[test]
+    fn save_prunes_old_threads_and_list_skips_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::for_project(tmp.path(), "/tmp/prune");
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for i in 0..(MAX_THREADS_PER_PROJECT + 5) as u64 {
+            let id = format!("t{i}");
+            store.save(&Thread::new(&id, i)).unwrap();
+            let path = store.dir.join(format!("{id}.json"));
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(base + std::time::Duration::from_secs(i))
+                .unwrap();
+        }
+        let count = std::fs::read_dir(&store.dir).unwrap().count();
+        assert_eq!(count, MAX_THREADS_PER_PROJECT);
+        assert!(!store.dir.join("t0.json").exists(), "oldest pruned");
+        assert!(store.dir.join("t54.json").exists(), "newest kept");
+
+        // A thread file above the size cap is skipped, not parsed.
+        std::fs::write(
+            store.dir.join("huge.json"),
+            vec![b'x'; (MAX_THREAD_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let listed = store.list();
+        assert!(listed.iter().all(|t| t.id != "huge"));
+        assert_eq!(listed.len(), MAX_THREADS_PER_PROJECT);
     }
 
     #[test]

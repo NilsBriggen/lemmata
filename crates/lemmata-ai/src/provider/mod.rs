@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod api;
 pub mod claude;
+mod harness;
 pub mod models;
 
 pub use models::{ModelInfo, immediate_models, list_models};

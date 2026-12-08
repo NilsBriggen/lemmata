@@ -19,6 +19,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// A request line or header line longer than this is refused instead of buffered.
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Concurrent loopback connections; excess ones are dropped immediately.
+const MAX_CONNECTIONS: usize = 16;
 const MAX_FAILED_AUTH: usize = 8;
 const AUTH_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 const READ_TIMEOUT: std::time::Duration =
@@ -71,6 +75,7 @@ impl McpHandle {
         let srv_token = token.clone();
         let srv_policy = policy.clone();
         let failed_auth = Arc::new(Mutex::new((0usize, Instant::now())));
+        let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
 
         tokio::spawn(async move {
             loop {
@@ -78,12 +83,17 @@ impl McpHandle {
                     _ = &mut rx => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
+                        // Backpressure without an unbounded task per connection.
+                        let Ok(permit) = connections.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let b = bridge.clone();
                         let t = srv_token.clone();
                         let p = srv_policy.clone();
                         let f = failed_auth.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, b, &t, p, f).await;
+                            let _permit = permit;
+                            let _ = handle_connection(stream, b, &t, p, f, port).await;
                         });
                     }
                 }
@@ -128,15 +138,22 @@ impl McpHandle {
             token: self.token.clone(),
         };
         let path = dir.join(format!("lemmata-{}-{}.json", desc.pid, self.port));
-        if let Ok(bytes) = serde_json::to_vec(&desc)
-            && lemmata_env::fs::write_atomic(&path, &bytes).is_ok()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if let Ok(bytes) = serde_json::to_vec(&desc) {
+            // Stage beside the target, restrict the temp file to 0600 *before* the rename,
+            // then commit: the token is never world-readable, not even briefly.
+            let written = lemmata_env::fs::stage(&path, &bytes).and_then(|staged| {
+                #[cfg(unix)]
+                let mut staged = staged;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    staged.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                staged.commit()
+            });
+            if written.is_ok() {
+                self.descriptor_path = Some(path);
             }
-            self.descriptor_path = Some(path);
         }
     }
 }
@@ -158,19 +175,23 @@ async fn handle_connection(
     expected_token: &str,
     policy_lock: Arc<RwLock<McpPolicy>>,
     failed_auth: Arc<Mutex<(usize, Instant)>>,
+    port: u16,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.split();
     let mut reader = BufReader::new(read_half);
     // One deadline for reading the whole request, so a stalled client can't hold a task.
     let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
-    let timed = |r: std::result::Result<std::io::Result<usize>, _>| {
-        r.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-    };
 
-    let mut req_line = String::new();
-    if timed(tokio::time::timeout_at(deadline, reader.read_line(&mut req_line)).await)? == 0 {
-        return Ok(());
-    }
+    let req_line = match timed(
+        tokio::time::timeout_at(
+            deadline,
+            read_line_capped(&mut reader, MAX_HEADER_LINE_BYTES),
+        )
+        .await,
+    )? {
+        Some(line) => line,
+        None => return Ok(()),
+    };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 || parts[0] != "POST" || parts[1] != "/mcp" {
         return write_http(&mut write_half, "404 Not Found", r#"{"error":"not found"}"#).await;
@@ -178,22 +199,49 @@ async fn handle_connection(
 
     let mut content_len: usize = 0;
     let mut auth_header = String::new();
+    let mut host = String::new();
+    let mut content_type = String::new();
+    let mut has_origin = false;
     loop {
-        let mut line = String::new();
-        if timed(tokio::time::timeout_at(deadline, reader.read_line(&mut line)).await)? == 0 {
+        let Some(line) = timed(
+            tokio::time::timeout_at(
+                deadline,
+                read_line_capped(&mut reader, MAX_HEADER_LINE_BYTES),
+            )
+            .await,
+        )?
+        else {
             break;
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
+            let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                content_len = v.parse().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = v.trim().to_owned();
+                auth_header = v.to_owned();
+            } else if k.eq_ignore_ascii_case("host") {
+                host = v.to_owned();
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = v.to_owned();
+            } else if k.eq_ignore_ascii_case("origin") {
+                has_origin = true;
             }
         }
+    }
+
+    // DNS-rebinding defence in depth: only a loopback Host is accepted, and browser
+    // pages (which always send Origin on cross-site POSTs) are refused.
+    if !host_is_loopback(&host, port) || has_origin {
+        return write_http(
+            &mut write_half,
+            "403 Forbidden",
+            "{\"error\":\"forbidden\"}",
+        )
+        .await;
     }
 
     let presented = auth_header
@@ -226,6 +274,19 @@ async fn handle_connection(
         };
     }
 
+    if !content_type
+        .split(';')
+        .next()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return write_http(
+            &mut write_half,
+            "415 Unsupported Media Type",
+            r#"{"error":"content-type must be application/json"}"#,
+        )
+        .await;
+    }
+
     if content_len == 0 || content_len > MAX_BODY_BYTES {
         return write_http(
             &mut write_half,
@@ -255,25 +316,67 @@ async fn handle_connection(
         allow_gated: false,
     });
 
-    let resp = dispatch_rpc(rpc, bridge.as_ref(), &policy).await;
-    let payload = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-    write_http(&mut write_half, "200 OK", &payload).await
+    match dispatch_rpc(rpc, bridge.as_ref(), &policy).await {
+        Some(resp) => {
+            let payload = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+            write_http(&mut write_half, "200 OK", &payload).await
+        }
+        // JSON-RPC notifications get no body (MCP expects 202 Accepted).
+        None => write_http(&mut write_half, "202 Accepted", "").await,
+    }
 }
 
-async fn dispatch_rpc(rpc: Value, bridge: &dyn ToolBridge, policy: &McpPolicy) -> Value {
+fn host_is_loopback(host: &str, port: u16) -> bool {
+    let host = host.trim();
+    [format!("127.0.0.1:{port}"), format!("localhost:{port}")]
+        .iter()
+        .any(|expected| host.eq_ignore_ascii_case(expected))
+}
+
+/// Collapses a timeout into an I/O error so the caller can just `?` it.
+fn timed<T>(
+    r: std::result::Result<std::io::Result<T>, tokio::time::error::Elapsed>,
+) -> std::io::Result<T> {
+    r.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+/// Reads one `\n`-terminated line, refusing to buffer more than `limit` bytes: a local
+/// client must not be able to grow the header buffer without bound.
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader.take(limit as u64).read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n >= limit && !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "header line too long",
+        ));
+    }
+    Ok(Some(line))
+}
+
+async fn dispatch_rpc(rpc: Value, bridge: &dyn ToolBridge, policy: &McpPolicy) -> Option<Value> {
+    let has_id = rpc.get("id").is_some();
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
 
     if !policy.enabled && method != "ping" {
-        return json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32001, "message": "AI is disabled for this Lemmata project." }
+        return has_id.then(|| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32001, "message": "AI is disabled for this Lemmata project." }
+            })
         });
     }
 
-    match method {
+    Some(match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -283,7 +386,14 @@ async fn dispatch_rpc(rpc: Value, bridge: &dyn ToolBridge, policy: &McpPolicy) -
                 "serverInfo": { "name": "lemmata", "version": env!("CARGO_PKG_VERSION") }
             }
         }),
-        "notifications/initialized" | "ping" => json!({
+        // A notification must not be answered; with an id it is an (unusual) request.
+        "notifications/initialized" => {
+            if !has_id {
+                return None;
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+        }
+        "ping" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {}
@@ -323,28 +433,28 @@ async fn dispatch_rpc(rpc: Value, bridge: &dyn ToolBridge, policy: &McpPolicy) -
                 policy.allow_shell,
                 policy.allow_gated,
             ) {
-                return json!({
+                return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
                         "content": [{ "type": "text", "text": format!("Tool `{name}` is not allowed under the current Lemmata MCP policy.") }],
                         "isError": true
                     }
-                });
+                }));
             }
             if matches!(name, "edit_file" | "create_file")
                 && let Some(path) = args.get("path").and_then(|v| v.as_str())
                 && crate::tools::is_sensitive_write_path(path)
                 && !policy.allow_gated
             {
-                return json!({
+                return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
                         "content": [{ "type": "text", "text": format!("Writing sensitive path `{path}` requires gated tools to be enabled.") }],
                         "isError": true
                     }
-                });
+                }));
             }
             let call_id = format!("mcp-{id}");
             let (out, _denied) = execute_with_policy(
@@ -374,12 +484,17 @@ async fn dispatch_rpc(rpc: Value, bridge: &dyn ToolBridge, policy: &McpPolicy) -
                 }
             })
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
-    }
+        other => {
+            if !has_id {
+                return None;
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {other}") }
+            })
+        }
+    })
 }
 
 async fn write_http<W: AsyncWriteExt + Unpin>(
@@ -559,6 +674,7 @@ mod tests {
             client
                 .post(&handle.url)
                 .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
                 .body(body.clone())
                 .send()
         };
@@ -587,5 +703,119 @@ mod tests {
         )
         .await;
         assert!(read.is_ok(), "server kept a stalled connection open");
+    }
+
+    #[tokio::test]
+    async fn notifications_get_no_body_and_browser_or_foreign_hosts_are_refused() {
+        let handle = McpHandle::start(Arc::new(DummyBridge), ask_policy())
+            .await
+            .unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::new();
+        let post = |body: Value| {
+            client
+                .post(&handle.url)
+                .header("authorization", format!("Bearer {}", handle.token))
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&body).unwrap())
+        };
+
+        // A JSON-RPC notification must not be answered.
+        let note = post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(note.status(), 202);
+        assert!(note.text().await.unwrap().is_empty());
+
+        // A request still is.
+        let ping = post(json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ping.status(), 200);
+
+        // Missing content-type is refused once authenticated.
+        let no_type = client
+            .post(&handle.url)
+            .header("authorization", format!("Bearer {}", handle.token))
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_type.status(), 415);
+
+        // An Origin header means a browser page: refused (DNS rebinding).
+        let origin = post(json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(origin.status(), 403);
+
+        // Foreign Host header: refused before the token is even looked at.
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(b"POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn published_descriptor_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut handle = McpHandle::start(Arc::new(DummyBridge), ask_policy())
+            .await
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        handle.set_external_published(cache.path(), project.path(), true);
+        let entry = std::fs::read_dir(cache.path().join("mcp"))
+            .unwrap()
+            .flatten()
+            .next()
+            .expect("descriptor written");
+        let mode = std::fs::metadata(entry.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "descriptor must never be world-readable"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_header_lines_are_refused_not_buffered() {
+        let handle = McpHandle::start(Arc::new(DummyBridge), ask_policy())
+            .await
+            .unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(b"POST /mcp HTTP/1.1\r\nX-Big: ")
+            .await
+            .unwrap();
+        // One header line far past the cap, with no newline.
+        sock.write_all(&vec![b'a'; MAX_HEADER_LINE_BYTES + 1024])
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(
+            READ_TIMEOUT + std::time::Duration::from_secs(2),
+            sock.read_to_end(&mut buf),
+        )
+        .await;
+        assert!(
+            read.is_ok(),
+            "server kept buffering an oversized header line"
+        );
+        assert!(buf.is_empty(), "server answered an oversized header line");
     }
 }

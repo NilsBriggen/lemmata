@@ -16,6 +16,12 @@ use tokio::sync::watch;
 
 const MAX_AGENT_STEPS: usize = 12;
 const MAX_BUILD_CALLS_PER_TURN: usize = 3;
+/// One SSE line (or an unterminated fragment) may be at most this long.
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+/// Total bytes accepted from the streams of one turn before it is aborted.
+const MAX_TURN_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Highest `tool_calls[].index` accepted from an OpenAI-compatible server.
+const MAX_TOOL_CALL_INDEX: u64 = 64;
 
 // Connect + idle limits instead of a total one: long replies and slow local models can
 // stream for many minutes, but a connection that stops sending is dead.
@@ -74,6 +80,73 @@ fn step_cap_error() -> Error {
     Error::Provider(format!(
         "Stopped after {MAX_AGENT_STEPS} tool steps. Send a follow-up to let the assistant continue."
     ))
+}
+
+/// Appends a network chunk to the SSE buffer, enforcing the per-line and per-turn caps.
+fn push_stream_bytes(buf: &mut Vec<u8>, turn_bytes: &mut usize, chunk: &[u8]) -> Result<()> {
+    *turn_bytes = turn_bytes.saturating_add(chunk.len());
+    if *turn_bytes > MAX_TURN_STREAM_BYTES {
+        return Err(Error::Provider(format!(
+            "The streamed reply exceeded {} MiB and was aborted.",
+            MAX_TURN_STREAM_BYTES / (1024 * 1024)
+        )));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Fails when an unterminated SSE line grows past the cap (a slow-drip or hostile server).
+fn check_stream_buffer(buf: &[u8]) -> Result<()> {
+    if buf.len() > MAX_SSE_LINE_BYTES {
+        return Err(Error::Provider(
+            "A streamed line exceeded 1 MiB without a newline; aborting.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses streamed tool arguments, failing closed: a malformed non-empty payload is an
+/// error the model must see, never silently `{}` (which would run a different command).
+fn parse_tool_args(name: &str, raw: &str) -> std::result::Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(raw).map_err(|e| {
+        format!("Malformed arguments for tool `{name}`: {e}. The call was not executed.")
+    })
+}
+
+type RawToolCall = (String, String, String);
+
+/// Resolves the slot of a streamed OpenAI tool-call fragment, rejecting absurd indices
+/// and appending a new call when a server omits `index`.
+fn tool_call_slot(
+    tool_calls: &mut Vec<RawToolCall>,
+    index: Option<u64>,
+    starts_new: bool,
+) -> Result<usize> {
+    let idx = match index {
+        Some(i) => {
+            if i > MAX_TOOL_CALL_INDEX {
+                return Err(Error::Provider(format!(
+                    "The server sent tool_calls[].index {i}, which is out of range."
+                )));
+            }
+            i as usize
+        }
+        // Argument-only fragments continue the last call; an id/name starts a new one.
+        None => {
+            if starts_new || tool_calls.is_empty() {
+                tool_calls.len()
+            } else {
+                tool_calls.len() - 1
+            }
+        }
+    };
+    while tool_calls.len() <= idx {
+        tool_calls.push(RawToolCall::default());
+    }
+    Ok(idx)
 }
 
 pub async fn run_api_turn(
@@ -218,12 +291,13 @@ async fn run_anthropic_loop(
 
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
+        let mut turn_bytes = 0usize;
         while let Some(chunk) = stream.next().await {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
             }
             let bytes = chunk.map_err(|e| Error::Provider(format!("Stream error: {e}")))?;
-            buf.extend_from_slice(&bytes);
+            push_stream_bytes(&mut buf, &mut turn_bytes, &bytes)?;
             while let Some(line) = next_line(&mut buf) {
                 let Some(data) = line.strip_prefix("data: ") else {
                     continue;
@@ -296,6 +370,14 @@ async fn run_anthropic_loop(
                     _ => {}
                 }
             }
+            check_stream_buffer(&buf)?;
+        }
+
+        if cur_tool.is_some() {
+            return Err(Error::Provider(
+                "The Anthropic stream ended in the middle of a tool call; the reply is incomplete."
+                    .into(),
+            ));
         }
 
         if tool_uses.is_empty() {
@@ -309,7 +391,39 @@ async fn run_anthropic_loop(
         let mut tool_results = Vec::new();
 
         for (id, name, raw_args) in tool_uses {
-            let args: Value = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
+            let args: Value = match parse_tool_args(&name, &raw_args) {
+                Ok(args) => args,
+                Err(msg) => {
+                    // Fail closed: echo a placeholder block (the protocol requires a
+                    // matching tool_result) but never execute the broken call.
+                    assistant_blocks.push(json!({
+                        "type": "tool_use",
+                        "id": id,
+                        "name": name,
+                        "input": {}
+                    }));
+                    let _ = tx.send(StreamEvent::ToolStarted(ToolCallEntry {
+                        id: id.clone(),
+                        name: name.clone(),
+                        summary: format!("{name} (invalid arguments)"),
+                        args_preview: truncate(&raw_args, 240),
+                        output_preview: String::new(),
+                        status: ToolCallStatus::Running,
+                    }));
+                    let _ = tx.send(StreamEvent::ToolFinished {
+                        id: id.clone(),
+                        status: ToolCallStatus::Error,
+                        output_preview: msg.clone(),
+                    });
+                    tool_results.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": [{ "type": "text", "text": msg }],
+                        "is_error": true
+                    }));
+                    continue;
+                }
+            };
             assistant_blocks.push(json!({
                 "type": "tool_use",
                 "id": id,
@@ -510,12 +624,13 @@ async fn run_openai_loop(
 
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
+        let mut turn_bytes = 0usize;
         while let Some(chunk) = stream.next().await {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
             }
             let bytes = chunk.map_err(|e| Error::Provider(format!("Stream error: {e}")))?;
-            buf.extend_from_slice(&bytes);
+            push_stream_bytes(&mut buf, &mut turn_bytes, &bytes)?;
             while let Some(line) = next_line(&mut buf) {
                 let Some(data) = line.strip_prefix("data: ") else {
                     continue;
@@ -549,10 +664,16 @@ async fn run_openai_loop(
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
-                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        while tool_calls.len() <= idx {
-                            tool_calls.push((String::new(), String::new(), String::new()));
-                        }
+                        let idx = tool_call_slot(
+                            &mut tool_calls,
+                            tc.get("index").and_then(|v| v.as_u64()),
+                            tc.get("id").is_some()
+                                || tc
+                                    .get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .is_some(),
+                        )?;
                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                             tool_calls[idx].0 = id.to_owned();
                         }
@@ -567,6 +688,7 @@ async fn run_openai_loop(
                     }
                 }
             }
+            check_stream_buffer(&buf)?;
         }
 
         if tool_calls.is_empty() {
@@ -601,7 +723,30 @@ async fn run_openai_loop(
             } else {
                 id
             };
-            let args: Value = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
+            let args: Value = match parse_tool_args(&name, &raw_args) {
+                Ok(args) => args,
+                Err(msg) => {
+                    let _ = tx.send(StreamEvent::ToolStarted(ToolCallEntry {
+                        id: cid.clone(),
+                        name: name.clone(),
+                        summary: format!("{name} (invalid arguments)"),
+                        args_preview: truncate(&raw_args, 240),
+                        output_preview: String::new(),
+                        status: ToolCallStatus::Running,
+                    }));
+                    let _ = tx.send(StreamEvent::ToolFinished {
+                        id: cid.clone(),
+                        status: ToolCallStatus::Error,
+                        output_preview: msg.clone(),
+                    });
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": msg
+                    }));
+                    continue;
+                }
+            };
             let summary = summarize_tool(&name, &args);
             let _ = tx.send(StreamEvent::ToolStarted(ToolCallEntry {
                 id: cid.clone(),
@@ -773,12 +918,13 @@ async fn run_gemini_loop(
 
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
+        let mut turn_bytes = 0usize;
         while let Some(chunk) = stream.next().await {
             if *cancel.borrow() {
                 return Err(Error::Cancelled);
             }
             let bytes = chunk.map_err(|e| Error::Provider(format!("Stream error: {e}")))?;
-            buf.extend_from_slice(&bytes);
+            push_stream_bytes(&mut buf, &mut turn_bytes, &bytes)?;
             while let Some(line) = next_line(&mut buf) {
                 let Some(data) = line.strip_prefix("data: ") else {
                     continue;
@@ -819,6 +965,7 @@ async fn run_gemini_loop(
                     }
                 }
             }
+            check_stream_buffer(&buf)?;
         }
 
         if fn_calls.is_empty() {
@@ -1119,5 +1266,91 @@ mod tests {
         assert_eq!(read_all(trickle).await.unwrap().len(), 10);
         let stall = server(vec![b"x".to_vec(); 2], Duration::from_millis(1200)).await;
         assert!(read_all(stall).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_ending_mid_tool_call_fails_the_turn() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"ma\"}}\n\n",
+        );
+        let (res, events) = anthropic_turn(vec![body.as_bytes().to_vec()]).await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("middle of a tool call"), "{err}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolStarted(_))),
+            "an incomplete tool call must not run"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_malformed_tool_arguments_are_not_executed() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\"}\n\n",
+        );
+        let (_res, events) = anthropic_turn(vec![body.as_bytes().to_vec()]).await;
+        let finished: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolFinished {
+                    status,
+                    output_preview,
+                    ..
+                } => Some((*status, output_preview.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(!finished.is_empty());
+        assert!(
+            finished.iter().all(|(s, _)| *s == ToolCallStatus::Error),
+            "malformed arguments must never run: {finished:?}"
+        );
+        assert!(
+            finished.iter().all(|(_, out)| !out.contains("ran:")),
+            "the tool was executed with fallback arguments"
+        );
+    }
+
+    #[tokio::test]
+    async fn unterminated_sse_line_is_capped() {
+        let (res, _) = anthropic_turn(vec![vec![b'a'; MAX_SSE_LINE_BYTES + 1]]).await;
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("1 MiB"), "{err}");
+    }
+
+    #[test]
+    fn tool_call_slots_are_bounded_and_merge_argument_fragments() {
+        let mut calls: Vec<RawToolCall> = Vec::new();
+        // Absurd index from a hostile proxy is rejected instead of allocating.
+        assert!(tool_call_slot(&mut calls, Some(1_000_000_000), true).is_err());
+        // Missing index: an id starts a new call, argument-only fragments merge.
+        let a = tool_call_slot(&mut calls, None, true).unwrap();
+        let b = tool_call_slot(&mut calls, None, false).unwrap();
+        assert_eq!((a, b), (0, 0));
+        let c = tool_call_slot(&mut calls, None, true).unwrap();
+        assert_eq!(c, 1);
+        assert_eq!(calls.len(), 2);
+        // An explicit index still bounds the vector.
+        assert_eq!(tool_call_slot(&mut calls, Some(3), false).unwrap(), 3);
+        assert_eq!(calls.len(), 4);
+    }
+
+    #[test]
+    fn parse_tool_args_fails_closed_on_malformed_json() {
+        assert_eq!(parse_tool_args("read_file", "").unwrap(), json!({}));
+        assert_eq!(parse_tool_args("read_file", "  ").unwrap(), json!({}));
+        assert_eq!(
+            parse_tool_args("read_file", r#"{"path":"a.tex"}"#).unwrap(),
+            json!({ "path": "a.tex" })
+        );
+        let err = parse_tool_args("read_file", r#"{"path":"#).unwrap_err();
+        assert!(
+            err.contains("read_file") && err.contains("not executed"),
+            "{err}"
+        );
     }
 }

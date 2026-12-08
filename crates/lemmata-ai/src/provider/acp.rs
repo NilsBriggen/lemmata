@@ -5,6 +5,7 @@
 //! (`fs/read_text_file`, `fs/write_text_file`, `session/request_permission`) routed directly
 //! through Lemmata's live buffers and attaches Lemmata's loopback HTTP MCP server on `session/new`.
 
+use super::harness;
 use super::{build_system_prompt, format_attachments_text};
 use crate::config::ComposerMode;
 use crate::tools::ToolBridge;
@@ -14,6 +15,7 @@ use crate::types::{
 };
 use crate::{Error, Result};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -42,11 +44,15 @@ pub async fn run_acp_turn(
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Harness(format!("Could not start ACP harness `{bin}`: {e}")))?;
+    // Kills the isolated process group (or job object) on any early `?` return.
+    let mut tree = harness::attach_tree_guard(&child);
+    let stderr_task = child.stderr.take().map(harness::drain_stderr);
 
     let mut stdin = child
         .stdin
@@ -172,9 +178,15 @@ pub async fn run_acp_turn(
         next_id,
     )
     .await;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    prompt_res.map(|_| ())
+    harness::stop(&mut child, tree.as_mut()).await;
+    let tail = harness::stderr_tail(stderr_task).await;
+    match prompt_res {
+        Ok(_) => Ok(()),
+        Err(Error::Harness(msg)) if !tail.is_empty() => {
+            Err(Error::Harness(format!("{msg} (harness stderr: {tail})")))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn send_rpc(stdin: &mut tokio::process::ChildStdin, msg: Value) -> Result<()> {
@@ -196,12 +208,12 @@ async fn read_until_id(
 ) -> Result<Value> {
     loop {
         tokio::select! {
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
+            res = cancel.changed() => {
+                if harness::cancel_requested(res, cancel) {
                     return Err(Error::Cancelled);
                 }
             }
-            line = lines.next_line() => {
+            line = harness::next_line(lines) => {
                 let Some(raw) = line? else {
                     return Err(Error::Harness("ACP harness closed stdout unexpectedly".into()));
                 };
@@ -307,7 +319,18 @@ async fn handle_acp_incoming(
         "fs/read_text_file" => {
             if let Some(req_id) = id {
                 let raw_path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let rel = to_rel_path(&req.project_root, raw_path);
+                let Some(rel) = to_rel_path(&req.project_root, raw_path) else {
+                    send_rpc(
+                        stdin,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32001, "message": "Path is outside the project." }
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                };
                 let out = bridge.execute("read_file", json!({ "path": rel })).await;
                 if out.is_error {
                     send_rpc(
@@ -347,7 +370,18 @@ async fn handle_acp_incoming(
                 } else {
                     let raw_path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
                     let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let rel = to_rel_path(&req.project_root, raw_path);
+                    let Some(rel) = to_rel_path(&req.project_root, raw_path) else {
+                        send_rpc(
+                            stdin,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32001, "message": "Path is outside the project." }
+                            }),
+                        )
+                        .await?;
+                        return Ok(());
+                    };
                     if crate::tools::is_sensitive_write_path(&rel) {
                         let decision = bridge
                             .request_approval(ApprovalRequest {
@@ -436,16 +470,66 @@ async fn handle_acp_incoming(
                 .await?;
             }
         }
-        _ => {}
+        other => {
+            // A request with an id must be answered, or the harness waits forever.
+            if let Some(req_id) = id {
+                send_rpc(
+                    stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": format!("Method not found: {other}") }
+                    }),
+                )
+                .await?;
+            }
+        }
     }
     Ok(())
 }
 
-fn to_rel_path(project_root: &std::path::Path, raw: &str) -> String {
-    let p = std::path::Path::new(raw);
-    if let Ok(stripped) = p.strip_prefix(project_root) {
-        stripped.to_string_lossy().replace('\\', "/")
+/// Maps a path from the harness to a plain project-relative one, rejecting anything that
+/// escapes the project root (the read/write callbacks run without approval).
+fn to_rel_path(project_root: &Path, raw: &str) -> Option<String> {
+    let p = Path::new(raw);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(project_root).ok()?
     } else {
-        raw.replace('\\', "/")
+        p
+    };
+    let mut clean = std::path::PathBuf::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let normalized = clean.to_string_lossy().replace('\\', "/");
+    lemmata_env::fs::inside_rel(&normalized)?;
+    Some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_rel_path;
+    use std::path::Path;
+
+    #[test]
+    fn harness_paths_must_stay_inside_the_project() {
+        let root = Path::new("/home/user/thesis");
+        assert_eq!(
+            to_rel_path(root, "/home/user/thesis/chapters/a.tex").as_deref(),
+            Some("chapters/a.tex")
+        );
+        assert_eq!(to_rel_path(root, "./main.tex").as_deref(), Some("main.tex"));
+        assert_eq!(
+            to_rel_path(root, "figures/plot.pdf").as_deref(),
+            Some("figures/plot.pdf")
+        );
+        assert_eq!(to_rel_path(root, "/etc/passwd"), None);
+        assert_eq!(to_rel_path(root, "../outside.tex"), None);
+        assert_eq!(to_rel_path(root, "a/../../outside.tex"), None);
+        assert_eq!(to_rel_path(root, ""), None);
     }
 }

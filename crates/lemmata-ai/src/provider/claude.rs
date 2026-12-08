@@ -4,11 +4,14 @@
 //! by passing `--mcp-config` with a per-session bearer token and disabling Claude Code's
 //! raw disk file tools (`--disallowedTools Read,Edit,Write,MultiEdit,NotebookEdit`).
 
+use super::harness;
 use super::{build_system_prompt, format_attachments_text};
 use crate::types::{StreamEvent, ToolCallEntry, ToolCallStatus, TurnRequest};
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -33,20 +36,23 @@ pub async fn run_claude_turn(
         format!("{att_text}\n{}", req.user_prompt)
     };
 
-    // Write a temporary MCP config file pointing at Lemmata's authenticated loopback MCP bridge.
-    let mut _mcp_temp: Option<std::path::PathBuf> = None;
+    // Private temp files (0600, removed on drop) for the system prompt and the MCP config
+    // carrying the bearer token: never argv, which is world-readable in /proc.
+    let mut _temps: Vec<PrivateTemp> = Vec::new();
     let mut cmd = Command::new(bin);
     lemmata_env::host(cmd.as_std_mut());
     lemmata_env::proc::isolate(cmd.as_std_mut());
     cmd.current_dir(&req.project_root);
 
     cmd.arg("-p")
-        .arg(&prompt)
         .arg("--output-format")
         .arg("stream-json")
-        .arg("--verbose")
-        .arg("--append-system-prompt")
-        .arg(&system);
+        .arg("--verbose");
+
+    let system_file = PrivateTemp::create("lemmata-system", "txt", system.as_bytes())?;
+    cmd.arg("--append-system-prompt-file")
+        .arg(system_file.path());
+    _temps.push(system_file);
 
     if let Some(sid) = &req.harness_session_id
         && !sid.is_empty()
@@ -78,24 +84,29 @@ pub async fn run_claude_turn(
                 }
             }
         });
-        let path = std::env::temp_dir().join(format!(
-            "lemmata-mcp-{}-{}.json",
-            std::process::id(),
-            token.get(..12).unwrap_or("0")
-        ));
         let bytes = serde_json::to_vec(&cfg)?;
-        write_private_temp(&path, &bytes)?;
-        cmd.arg("--mcp-config").arg(&path);
-        _mcp_temp = Some(path);
+        let mcp_file = PrivateTemp::create("lemmata-mcp", "json", &bytes)?;
+        cmd.arg("--mcp-config").arg(mcp_file.path());
+        _temps.push(mcp_file);
     }
 
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Harness(format!("Could not start `{bin}`: {e}")))?;
+    let mut tree = harness::attach_tree_guard(&child);
+    let stderr_task = child.stderr.take().map(harness::drain_stderr);
+
+    // The prompt goes over stdin, not argv (E2BIG, /proc/<pid>/cmdline).
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+
     let stdout = child
         .stdout
         .take()
@@ -104,13 +115,13 @@ pub async fn run_claude_turn(
 
     let result: Result<()> = loop {
         tokio::select! {
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
-                    let _ = child.kill().await;
+            res = cancel.changed() => {
+                if harness::cancel_requested(res, &cancel) {
+                    harness::stop(&mut child, tree.as_mut()).await;
                     break Err(Error::Cancelled);
                 }
             }
-            line = lines.next_line() => {
+            line = harness::next_line(&mut lines) => {
                 match line {
                     Ok(Some(raw)) => {
                         let trimmed = raw.trim();
@@ -122,24 +133,64 @@ pub async fn run_claude_turn(
                         }
                     }
                     Ok(None) => break Ok(()),
-                    Err(e) => break Err(Error::Harness(format!("Error reading Claude Code output: {e}"))),
+                    Err(e) => break Err(e),
                 }
             }
         }
     };
 
-    if let Some(p) = _mcp_temp {
-        let _ = std::fs::remove_file(p);
+    if result.is_err() {
+        harness::stop(&mut child, tree.as_mut()).await;
+        return result;
     }
 
     let status = child.wait().await;
-    if result.is_ok()
-        && let Ok(st) = status
+    if let Some(g) = tree.as_mut() {
+        g.disarm();
+    }
+    let tail = harness::stderr_tail(stderr_task).await;
+    if let Ok(st) = status
         && !st.success()
     {
-        return Err(Error::Harness(format!("`{bin}` exited with status {st}")));
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(": {tail}")
+        };
+        return Err(Error::Harness(format!(
+            "`{bin}` exited with status {st}{detail}"
+        )));
     }
     result
+}
+
+/// A private (`0600`) temporary file that deletes itself on drop, so early returns
+/// can't leave the MCP bearer token or project instructions behind.
+struct PrivateTemp {
+    path: PathBuf,
+}
+
+impl PrivateTemp {
+    fn create(prefix: &str, ext: &str, bytes: &[u8]) -> std::io::Result<Self> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}.{ext}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        write_private_temp(&path, bytes)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn handle_claude_event(ev: &Value, tx: &UnboundedSender<StreamEvent>) {
@@ -249,4 +300,103 @@ fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AiProfile, ComposerMode, ProviderKind};
+    use crate::types::AutoContext;
+
+    fn request(binary: PathBuf) -> TurnRequest {
+        TurnRequest {
+            profile: AiProfile {
+                id: "t".into(),
+                name: "Test".into(),
+                kind: ProviderKind::ClaudeCode,
+                model: "default".into(),
+                base_url: None,
+                binary: Some(binary.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                env_var: None,
+                allow_shell: false,
+            },
+            api_key: None,
+            mode: ComposerMode::Ask,
+            trusted: true,
+            project_root: std::env::temp_dir(),
+            auto_context: AutoContext::default(),
+            history: Vec::new(),
+            user_prompt: "SECRET_PROMPT_MARKER".into(),
+            attachments: Vec::new(),
+            harness_session_id: None,
+            mcp_url: None,
+            mcp_token: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-claude.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompt_travels_on_stdin_not_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_out = dir.path().join("args.txt");
+        let stdin_out = dir.path().join("stdin.txt");
+        let bin = script(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'; cat > '{}'; echo '{{\"type\":\"result\"}}'",
+                args_out.display(),
+                stdin_out.display()
+            ),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        run_claude_turn(request(bin), tx, cancel).await.unwrap();
+
+        let args = std::fs::read_to_string(args_out).unwrap();
+        assert!(
+            !args.contains("SECRET_PROMPT_MARKER"),
+            "prompt leaked into argv: {args}"
+        );
+        assert!(args.contains("--append-system-prompt-file"));
+        assert_eq!(
+            std::fs::read_to_string(stdin_out).unwrap(),
+            "SECRET_PROMPT_MARKER"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_cancel_sender_stops_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(dir.path(), "sleep 30");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, cancel) = watch::channel(false);
+        drop(cancel_tx);
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_claude_turn(request(bin), tx, cancel),
+        )
+        .await
+        .expect("turn spun after the cancel sender was dropped");
+        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+    }
+
+    #[test]
+    fn private_temp_files_are_removed_on_drop() {
+        let t = PrivateTemp::create("lemmata-test", "tmp", b"secret").unwrap();
+        let path = t.path().to_path_buf();
+        assert!(path.exists());
+        drop(t);
+        assert!(!path.exists());
+    }
 }
