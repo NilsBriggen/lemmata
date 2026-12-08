@@ -2145,7 +2145,7 @@ pub(crate) async fn run_step(
     let program = Path::new(cmd.as_std().get_program())
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let mut child = match cmd.spawn() {
+    let mut child = match lemmata_env::proc::retry_executable_busy(|| cmd.spawn()) {
         Ok(c) => c,
         Err(e) => return Err(Error::SpawnTool(program, e)),
     };
@@ -4034,6 +4034,8 @@ async fn kill_tree_async(pid: Option<u32>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support as tempfile;
+
     /// A test that needs real TeX skips without it, unless LEMMATA_REQUIRE_TEX is set (CI's
     /// TeX job), where skipping would hide a broken install.
     fn tex_missing(what: &str) {
@@ -4091,15 +4093,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_timeout_covers_all_engine_passes() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let script = |name: &str, body: &str| {
             let p = tools.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p), format!("#!/bin/sh\n{body}")).unwrap();
             p
         };
         let latexmk = script("latexmk", "exit 0\n");
@@ -4257,7 +4257,6 @@ mod tests {
     #[cfg(unix)]
     impl Fake {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("main.tex"), "\\documentclass{article}").unwrap();
             let tools = dir.path().join("tools");
@@ -4269,8 +4268,7 @@ mod tests {
             };
             for name in ["latexmk", "pdflatex"] {
                 let p = tools.join(name);
-                std::fs::write(&p, body(name)).unwrap();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                crate::test_support::write_exe(&(p), body(name)).unwrap();
             }
             Fake { dir, tools }
         }
@@ -4742,7 +4740,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cite_in_an_included_chapter_runs_bibtex_from_the_build_folder() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let mut p = Project::open(d.path()).unwrap();
@@ -4762,8 +4759,8 @@ mod tests {
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let bibtex = tools.join("bibtex");
-        std::fs::write(&bibtex, "#!/bin/sh\npwd > cwd\necho \"$@\" > args\n").unwrap();
-        std::fs::set_permissions(&bibtex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(bibtex), "#!/bin/sh\npwd > cwd\necho \"$@\" > args\n")
+            .unwrap();
         let opts = BuildOptions {
             latexmk: &tools,
             bin_dir: Some(&tools),
@@ -4787,15 +4784,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn builds_without_latexmk_when_it_cannot_start() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let script = |name: &str, body: &str| {
             let p = tools.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p), format!("#!/bin/sh\n{body}")).unwrap();
             p
         };
         let latexmk = script(
@@ -4838,15 +4833,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn skip_latexmk_goes_straight_to_the_engine() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let script = |name: &str, body: &str| {
             let p = tools.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p), format!("#!/bin/sh\n{body}")).unwrap();
             p
         };
         let latexmk = script("latexmk", "touch latexmk-ran\nexit 1\n");
@@ -4879,15 +4872,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_latexmk_fallback_goes_on_past_a_failed_pass() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let script = |name: &str, body: &str| {
             let p = tools.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p), format!("#!/bin/sh\n{body}")).unwrap();
             p
         };
         let latexmk = script("latexmk", "exit 1\n");
@@ -4914,7 +4905,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_changed_contents_list_or_a_rerun_request_runs_the_engine_again() {
-        use std::os::unix::fs::PermissionsExt;
         // (what the engine writes to the log, a contents list from an earlier build, passes expected)
         let cases = [
             ("ok", None, 2),
@@ -4928,14 +4918,12 @@ mod tests {
             std::fs::create_dir_all(&tools).unwrap();
             let engine = tools.join("pdflatex");
             // The second pass of the "rerun" case is silent, so it ends the build.
-            std::fs::write(
-                &engine,
+            crate::test_support::write_exe(&(engine),
                 format!(
                     "#!/bin/sh\nout=.lemmata/build\necho x >> passes\nprintf a > $out/main.toc\necho pdf > $out/main.pdf\nif [ $(wc -l < passes) -eq 1 ]; then echo '{log}' > $out/main.log; else echo ok > $out/main.log; fi\n"
                 ),
             )
             .unwrap();
-            std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
             let p = Project::open(d.path()).unwrap();
             assert!(!p.trusted);
             std::fs::create_dir_all(p.outdir_abs()).unwrap();
@@ -4964,7 +4952,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_untrusted_project_is_built_without_latexmk_and_past_errors() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         std::fs::write(d.path().join("latexmkrc"), "").unwrap();
@@ -4972,8 +4959,7 @@ mod tests {
         std::fs::create_dir_all(&tools).unwrap();
         let script = |name: &str, body: &str| {
             let p = tools.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p), format!("#!/bin/sh\n{body}")).unwrap();
             p
         };
         let latexmk = script("latexmk", "touch latexmk-ran\n");
@@ -5208,7 +5194,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn direct_build_resolves_references_and_citations() {
-        use std::os::unix::fs::PermissionsExt;
         let (Ok(pdflatex), Ok(_), true) = (which::which("pdflatex"), which::which("biber"), true)
         else {
             tex_missing("pdflatex or biber");
@@ -5229,8 +5214,7 @@ mod tests {
         }
         copy(&fixture, d.path());
         let latexmk = d.path().join("latexmk-fake");
-        std::fs::write(&latexmk, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&latexmk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(latexmk), "#!/bin/sh\nexit 1\n").unwrap();
         let p = Project::open(d.path()).unwrap();
         let (_tx, rx) = oneshot::channel();
         let bin = pdflatex.parent().unwrap().to_path_buf();
@@ -5271,7 +5255,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn direct_build_is_incremental() {
-        use std::os::unix::fs::PermissionsExt;
         let (Ok(pdflatex), Ok(biber)) = (which::which("pdflatex"), which::which("biber")) else {
             tex_missing("pdflatex, latexmk or biber");
             return;
@@ -5310,8 +5293,8 @@ mod tests {
         let calls = tools.path().join("calls");
         let wrap = |name: &str, real: &Path| {
             let p = tools.path().join(name);
-            std::fs::write(
-                &p,
+            crate::test_support::write_exe(
+                &(p),
                 format!(
                     "#!/bin/sh\necho {name} >> {}\nexec {} \"$@\"\n",
                     calls.display(),
@@ -5319,13 +5302,11 @@ mod tests {
                 ),
             )
             .unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         wrap("pdflatex", &pdflatex);
         wrap("biber", &biber);
         let latexmk = d.path().join("latexmk-fake");
-        std::fs::write(&latexmk, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&latexmk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(latexmk), "#!/bin/sh\nexit 1\n").unwrap();
         age(d.path());
         let mut p = Project::open(d.path()).unwrap();
         // A precompiled preamble is made with pdflatex in the background, which would count too.
@@ -5425,7 +5406,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_bibliography_run_is_not_cached() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let p = Project::open(d.path()).unwrap();
@@ -5435,8 +5415,7 @@ mod tests {
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let biber = tools.join("biber");
-        std::fs::write(&biber, "#!/bin/sh\necho x >> calls\nexit 1\n").unwrap();
-        std::fs::set_permissions(&biber, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(biber), "#!/bin/sh\necho x >> calls\nexit 1\n").unwrap();
         let opts = BuildOptions {
             latexmk: &tools,
             bin_dir: Some(&tools),
@@ -5504,16 +5483,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_latexmk_that_never_reaches_tex_is_explained() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let fake = d.path().join("fake-latexmk");
-        std::fs::write(
-            &fake,
+        crate::test_support::write_exe(
+            &(fake),
             "#!/bin/sh\necho 'perl: command not found' >&2\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true; // these exercise the latexmk path
         let (_tx, rx) = oneshot::channel();
@@ -5620,18 +5597,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_blg_of_a_main_file_in_a_subfolder_is_read() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("src")).unwrap();
         std::fs::write(d.path().join("src/main.tex"), "\\documentclass{article}").unwrap();
         std::fs::write(d.path().join("lemmata.toml"), "main = \"src/main.tex\"\n").unwrap();
         let fake = d.path().join("fake-latexmk");
-        std::fs::write(
-            &fake,
+        crate::test_support::write_exe(&(fake),
             "#!/bin/sh\nout=.lemmata/build\necho x > $out/main.log\nprintf '%s\\n%s\\n%s\\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > $out/main.pdf\necho \"ERROR - BibTeX subsystem: Cannot find 'refs.bib'\" > $out/main.blg\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true; // these exercise the latexmk path
         assert_eq!(p.config.outdir, ".lemmata/build");
@@ -5658,17 +5632,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_file_that_only_starts_like_the_build_folder_keeps_its_location() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         std::fs::write(d.path().join("lemmata.toml"), "outdir = \"build\"\n").unwrap();
         let fake = d.path().join("fake-latexmk");
-        std::fs::write(
-            &fake,
+        crate::test_support::write_exe(&(fake),
             "#!/bin/sh\nprintf './builder.tex:12: Undefined control sequence.\\nl.12 \\\\foo\\n' > build/main.log\necho pdf > build/main.pdf\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true;
         let (_tx, rx) = oneshot::channel();
@@ -5797,12 +5768,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_build_that_ignores_sigterm_is_still_stopped() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         let fake = d.path().join("fake-latexmk");
-        std::fs::write(&fake, "#!/bin/sh\ntrap '' TERM\nsleep 60\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake), "#!/bin/sh\ntrap '' TERM\nsleep 60\n").unwrap();
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true; // these exercise the latexmk path
         p.config.timeout_secs = 1;
@@ -6404,7 +6373,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_2_trusted_vs_untrusted_makeindex_nomencl_and_makeglossaries_lite() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
             d.path().join("main.tex"),
@@ -6416,8 +6384,7 @@ mod tests {
         let log_file = d.path().join("helper-calls.txt");
         let make_tool = |name: &str, body: &str| {
             let p = tools.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p), format!("#!/bin/sh\n{body}")).unwrap();
             p
         };
         let pdf_fixture = d.path().join("fixture.pdf");
@@ -6513,7 +6480,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_3_cancel_preserves_ok_stamp_when_artifacts_intact_and_clears_when_corrupt() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let mut p = Project::open(d.path()).unwrap();
@@ -6525,8 +6491,7 @@ mod tests {
         let pdf_fixture = d.path().join("fixture.pdf");
         std::fs::write(&pdf_fixture, valid_pdf_bytes("cancel")).unwrap();
         let pdflatex = tools.join("pdflatex");
-        std::fs::write(
-            &pdflatex,
+        crate::test_support::write_exe(&(pdflatex),
             format!(
                 "#!/bin/sh\nMODE=$(cat '{}')\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\ncase \"$MODE\" in\n  ok)\n    cp '{}' \"$out/main.pdf\"\n    printf '\\\\relax\\n' > \"$out/main.aux\"\n    printf 'ok\\n' > \"$out/main.log\"\n    exit 0\n    ;;\n  sleep-clean)\n    sleep 10\n    exit 0\n    ;;\n  truncate-then-sleep)\n    : > \"$out/main.pdf\"\n    sleep 10\n    exit 0\n    ;;\nesac\n",
                 mode_file.display(),
@@ -6534,7 +6499,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let opts = BuildOptions {
             latexmk: Path::new("/nonexistent/latexmk"),
@@ -6850,7 +6814,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_6_untrusted_shell_escape_emits_info_note_and_clean_removes_minted_dirs_safely() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         std::fs::write(d.path().join("lemmata.toml"), "shell_escape = true\n").unwrap();
@@ -6859,15 +6822,13 @@ mod tests {
         let pdf_fixture = d.path().join("fixture.pdf");
         std::fs::write(&pdf_fixture, valid_pdf_bytes("shell")).unwrap();
         let pdflatex = tools.join("pdflatex");
-        std::fs::write(
-            &pdflatex,
+        crate::test_support::write_exe(&(pdflatex),
             format!(
                 "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'ok\\n' > \"$out/main.log\"\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\n",
                 pdf_fixture.display()
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut p = Project::open(d.path()).unwrap();
         p.config.fast_preamble = false;
@@ -6927,22 +6888,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_6_and_bd_7_tex_env_vars_reach_engine_and_fls_inputs_filter_stray_parens() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let env_dump = d.path().join("env.txt");
         let pdflatex = tools.join("pdflatex");
-        std::fs::write(
-            &pdflatex,
+        crate::test_support::write_exe(&(pdflatex),
             format!(
                 "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'OUT=%s\\nMPL=%s\\nEL=%s\\nHEL=%s\\n' \"$TEXMF_OUTPUT_DIRECTORY\" \"$max_print_line\" \"$error_line\" \"$half_error_line\" > '{}'\nprintf 'ok\\n' > \"$out/main.log\"\nprintf 'pdf' > \"$out/main.pdf\"\n",
                 env_dump.display(),
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let p = Project::open(d.path()).unwrap();
         let opts = BuildOptions {
@@ -7096,7 +7054,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_9_stem_keyed_last_good_paths_and_survival_across_truncation() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         std::fs::write(d.path().join("slides.tex"), "\\documentclass{beamer}\n").unwrap();
@@ -7131,8 +7088,7 @@ mod tests {
 
         let script = |name: &str| {
             let p = tools.join(name);
-            std::fs::write(
-                &p,
+            crate::test_support::write_exe(&(p),
                 format!(
                     "#!/bin/sh\nMODE=$(cat '{}')\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; -outdir=*) out=${{a#-outdir=}};; esac; done\ncase \"$MODE\" in\n  good)\n    cp '{}' \"$out/main.pdf\"\n    printf 'synctex-v1' > \"$out/main.synctex.gz\"\n    printf '\\\\relax\\n' > \"$out/main.aux\"\n    printf 'ok\\n' > \"$out/main.log\"\n    exit 0\n    ;;\n  truncate-fail)\n    : > \"$out/main.pdf\"\n    printf '! Undefined control sequence.\\nl.1 \\\\boom\\n' > \"$out/main.log\"\n    exit 1\n    ;;\n  partial-fail)\n    cp '{}' \"$out/main.pdf\"\n    printf '! Undefined control sequence.\\nl.1 \\\\boom\\n' > \"$out/main.log\"\n    exit 1\n    ;;\nesac\n",
                     mode_file.display(),
@@ -7141,7 +7097,6 @@ mod tests {
                 ),
             )
             .unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
         let latexmk = script("latexmk");
@@ -7233,7 +7188,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bug_046_skip_latexmk_allows_warm_direct_and_cached_outcome_post_processes() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let tools = d.path().join("tools");
@@ -7241,18 +7195,15 @@ mod tests {
         let pdf_fixture = d.path().join("fixture.pdf");
         std::fs::write(&pdf_fixture, valid_pdf_bytes("bug046")).unwrap();
         let pdflatex = tools.join("pdflatex");
-        std::fs::write(
-            &pdflatex,
+        crate::test_support::write_exe(&(pdflatex),
             format!(
                 "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'LaTeX Warning: Citation `missingkey\\x27 on page 1 undefined on input line 3.\\n' > \"$out/main.log\"\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\n",
                 pdf_fixture.display(),
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
         let fake_latexmk = tools.join("latexmk");
-        std::fs::write(&fake_latexmk, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake_latexmk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake_latexmk), "#!/bin/sh\nexit 1\n").unwrap();
 
         let mut p = Project::open(d.path()).unwrap();
         p.trusted = true;
@@ -7378,7 +7329,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_2_untrusted_never_stamps_stale_ind_and_failing_makeindex_runs_once_per_build() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
             d.path().join("main.tex"),
@@ -7407,8 +7357,7 @@ mod tests {
         let pass_count = d.path().join("passes");
         let mode = d.path().join("idx_mode");
         let pdflatex = tools.join("pdflatex");
-        std::fs::write(
-            &pdflatex,
+        crate::test_support::write_exe(&(pdflatex),
             format!(
                 "#!/bin/sh\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nn=$(cat '{}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{}'\nif [ $n -eq 1 ]; then printf 'LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\\n' > \"$out/main.log\"; else printf 'ok\\n' > \"$out/main.log\"; fi\ncp '{}' \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\nprintf '\\\\indexentry{{foo}}{{1}}\\n' > \"$out/main.idx\"\n",
                 pass_count.display(),
@@ -7417,11 +7366,9 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let makeindex = tools.join("makeindex");
-        std::fs::write(
-            &makeindex,
+        crate::test_support::write_exe(&(makeindex),
             format!(
                 "#!/bin/sh\necho makeindex >> '{}'\nif [ \"$(cat '{}')\" = \"fail\" ]; then exit 1; fi\nprintf 'sorted\\n' > main.ind\n",
                 calls.display(),
@@ -7429,7 +7376,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&makeindex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let opts = BuildOptions {
             latexmk: Path::new("/nonexistent/latexmk"),
@@ -7625,7 +7571,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_9_display_pdf_cached_symlink_safety_and_timeout_limit_message() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let d = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim.txt");
@@ -7686,8 +7632,7 @@ mod tests {
         let tools = d.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let slow = tools.join("pdflatex");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(slow), "#!/bin/sh\nsleep 10\n").unwrap();
         p.trusted = false;
         p.config.timeout_secs = 1;
         let opts = BuildOptions {
@@ -7715,8 +7660,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_9_partial_with_errors_then_fatal_non_truncating_falls_back_to_last_good() {
-        use std::os::unix::fs::PermissionsExt;
-
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let tools = d.path().join("tools");
@@ -7738,8 +7681,7 @@ mod tests {
         );
         for name in ["latexmk", "pdflatex"] {
             let p_tool = tools.join(name);
-            std::fs::write(&p_tool, &script_body).unwrap();
-            std::fs::set_permissions(&p_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_exe(&(p_tool), &script_body).unwrap();
         }
 
         // Exercise BOTH direct_build (untrusted / no latexmk) AND latexmk paths.
@@ -7948,5 +7890,85 @@ mod tests {
         );
         assert!(read_capped(&fifo, 1024).is_empty());
         assert!(read_tail(&fifo, 1024).is_empty());
+    }
+
+    /// A tool the build runs must never write to the process's own stdout/stderr: the CLI's
+    /// `--json` output and the app's logs share them, so a chatty TeX would corrupt both.
+    /// The build runs in a child of this test binary, so its inherited descriptors are
+    /// observable from here.
+    #[cfg(unix)]
+    #[test]
+    fn build_tool_output_never_reaches_the_parents_stdout() {
+        const MARKER: &str = "LEMMATA-TOOL-OUTPUT-LEAK";
+        const CHILD: &str = "LEMMATA_STDOUT_LEAK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "build::tests::build_tool_output_never_reaches_the_parents_stdout",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "the child build failed:\n{stderr}");
+            // Guard against the filter matching nothing, which would make this vacuous.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child ran no test:\n{stdout}"
+            );
+            assert!(
+                !stdout.contains(MARKER),
+                "the tool's stdout leaked into ours:\n{stdout}"
+            );
+            assert!(
+                !stderr.contains(MARKER),
+                "the tool's stderr leaked into ours:\n{stderr}"
+            );
+            return;
+        }
+        // Child: an engine that is loud on both streams but still builds cleanly.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
+            let tools = d.path().join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            crate::test_support::write_exe(
+                &tools.join("pdflatex"),
+                format!(
+                    "#!/bin/sh\necho {MARKER}\necho {MARKER} >&2\nout=.lemmata/build\nfor a in \"$@\"; do case $a in -output-directory=*) out=${{a#-output-directory=}};; esac; done\nprintf 'ok\\n' > \"$out/main.log\"\nprintf 'pdf' > \"$out/main.pdf\"\nprintf '\\\\relax\\n' > \"$out/main.aux\"\n"
+                ),
+            )
+            .unwrap();
+            let p = Project::open(d.path()).unwrap();
+            std::fs::create_dir_all(p.outdir_abs()).unwrap();
+            let opts = BuildOptions {
+                latexmk: Path::new("/nonexistent/latexmk"),
+                bin_dir: Some(&tools),
+                installer: None,
+                miktex: false,
+                perl_dir: None,
+            };
+            let (_tx, mut rx) = oneshot::channel();
+            let out = direct_build(
+                &p,
+                &opts,
+                Duration::from_secs(30),
+                &mut rx,
+                None,
+                false,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.status, Status::Success);
+        });
     }
 }

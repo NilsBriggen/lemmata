@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn latexdiff_methods_require_trust() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -302,7 +302,7 @@ mod tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -323,12 +323,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn latexdiff_git_and_snapshot_return_diff_result_with_lfs_warnings() {
-        use std::os::unix::fs::PermissionsExt;
-
         if which::which("git").is_err() {
             return;
         }
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         let run_git = |args: &[&str]| {
             let st = Command::new("git")
@@ -369,22 +367,18 @@ mod tests {
         let bin = d.path().join("fakebin");
         std::fs::create_dir(&bin).unwrap();
         let fake_latexdiff = bin.join("latexdiff");
-        std::fs::write(
-            &fake_latexdiff,
+        crate::test_support::write_exe(&(fake_latexdiff),
             "#!/bin/sh\nprintf '%% args: %s\\n\\\\documentclass{article}\\n\\\\begin{document}diff\\\\end{document}\\n' \"$*\"\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake_latexdiff, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let fake_latexmk = bin.join("latexmk");
-        std::fs::write(
-            &fake_latexmk,
+        crate::test_support::write_exe(&(fake_latexmk),
             "#!/bin/sh\nmkdir -p .lemmata/build/latexdiff\nprintf '%%PDF-1.4\\n%%%%EOF\\n' > .lemmata/build/latexdiff/diff.pdf\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake_latexmk, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         *shell.detection.lock_safe() = Some(lemmata_tex::Detection {
             bin_dir: Some(bin),

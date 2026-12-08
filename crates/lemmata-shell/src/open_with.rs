@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn folder_is_a_project() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         assert_eq!(
             request_from_args(&args(&["--", "-psn_0_42", "proj"]), p),
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn file_without_config_opens_its_folder() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir(p.join("a")).unwrap();
         fs::write(p.join("a/main.TEX"), "\\documentclass{article}").unwrap();
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn lemmata_toml_above_decides_the_root() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir_all(p.join("thesis/chapters")).unwrap();
         fs::write(p.join("thesis/lemmata.toml"), "").unwrap();
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn tex_root_comment_points_to_a_parent_main() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir_all(p.join("book/ch")).unwrap();
         fs::write(p.join("book/main.tex"), "\\documentclass{book}").unwrap();
@@ -406,7 +406,7 @@ mod tests {
     /// A Windows-1252 comment before the root directive must not stop the scan (`F22`).
     #[test]
     fn tex_root_comment_survives_a_non_utf8_line() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir_all(p.join("book/ch")).unwrap();
         fs::write(p.join("book/main.tex"), "\\documentclass{book}").unwrap();
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn links_open_clone_and_start_projects_and_refuse_anything_else() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir(p.join("proj")).unwrap();
         let open = format!("lemmata://open?path={}", p.join("proj").display());

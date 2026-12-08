@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn preflight_arxiv_and_export_arxiv_with_readme() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         let build = root.join(".lemmata/build");
         std::fs::create_dir_all(&build).unwrap();
@@ -87,7 +87,7 @@ mod tests {
         .unwrap();
         std::fs::write(build.join("main.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)

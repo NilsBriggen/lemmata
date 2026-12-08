@@ -1576,7 +1576,7 @@ mod tests {
 
     #[test]
     fn deletes_in_the_same_millisecond_keep_their_own_batches() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "a");
         touch(d.path(), "b.tex", "b");
         let ids: std::collections::HashSet<String> = ["a.tex", "b.tex"]
@@ -1589,7 +1589,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_nowhere_can_be_deleted_and_a_linked_folder_does_not_stop_a_copy() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "f/a.tex", "a");
         touch(d.path(), "shared/x.png", "x");
         std::os::unix::fs::symlink("../shared", d.path().join("f/figs")).unwrap();
@@ -1652,7 +1652,7 @@ mod tests {
 
     #[test]
     fn plans_moves_and_refuses_clashes_and_cycles() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "");
         touch(d.path(), "chapters/a.tex", "");
         touch(d.path(), "chapters/b.tex", "");
@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn trash_and_restore_round_trip() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "chapters/one.tex", "one");
         touch(d.path(), "chapters/two.tex", "two");
         touch(d.path(), "refs.bib", "bib");
@@ -1709,7 +1709,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_when_the_path_is_taken_again() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "old");
         let batch = trash_into(d.path(), &["a.tex".to_string()]).unwrap();
         touch(d.path(), "a.tex", "new");
@@ -1723,7 +1723,7 @@ mod tests {
 
     #[test]
     fn purge_removes_only_old_batches() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let day = 24 * 60 * 60 * 1000u128;
         let now = 100 * day;
         for id in [now - 8 * day, now - day] {
@@ -1844,7 +1844,7 @@ mod tests {
 
     #[test]
     fn copies_folders_recursively() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("a/b")).unwrap();
         std::fs::write(d.path().join("a/b/x.tex"), "x").unwrap();
         copy_dir(&d.path().join("a"), &d.path().join("copy")).unwrap();
@@ -1860,7 +1860,7 @@ mod tests {
 
     #[test]
     fn ignores_our_own_writes_but_not_other_edits() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let f = root.join("main.tex");
         std::fs::write(&f, "ours").unwrap();
@@ -1879,7 +1879,7 @@ mod tests {
 
     #[test]
     fn reading_a_file_or_folder_is_not_a_change() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("ch")).unwrap();
         std::fs::write(root.join("main.tex"), "a").unwrap();
@@ -1919,7 +1919,7 @@ mod tests {
 
     #[test]
     fn reports_a_deleted_folder_once() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let gone = [root.join("chapters"), root.join("chapters/a.tex")];
         let c = classify(&root, ".lemmata/build", &written(), &gone);
@@ -1929,7 +1929,7 @@ mod tests {
 
     #[test]
     fn skips_hidden_temp_files_and_the_build_folder_by_whole_segment() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         for rel in [
             ".main.tex.lemmata-tmp",
@@ -1962,7 +1962,7 @@ mod tests {
 
     #[test]
     fn git_state_and_shared_comments_are_flagged_not_listed() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let at = |rels: &[&str]| -> Vec<PathBuf> { rels.iter().map(|r| root.join(r)).collect() };
         let c = classify(
@@ -1993,7 +1993,7 @@ mod tests {
 
     #[test]
     fn ignores_git_node_modules_and_the_build_folder_without_touching_disk() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         // None of these exist: a deleted file would otherwise count as removed.
         let all: Vec<PathBuf> = [
@@ -2034,7 +2034,7 @@ mod tests {
 
     #[test]
     fn renaming_a_folder_repoints_main_and_targets() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let mut p = mk_project(d.path());
         assert!(repoint_config(&mut p, "ch", "text"));
         assert_eq!(p.main, Path::new("text/main.tex"));
@@ -2051,7 +2051,7 @@ mod tests {
     /// A save started for one project lands there even after another project opened.
     #[test]
     fn a_save_lands_in_its_own_project() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let (a, b) = (d.path().join("a"), d.path().join("b"));
         touch(&a, "main.tex", "\\documentclass{article}");
         touch(&b, "main.tex", "\\documentclass{article}");
@@ -2081,7 +2081,7 @@ mod tests {
     #[test]
     fn a_move_stands_when_a_reference_cant_be_updated() {
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let r = d.path().join("p");
         touch(&r, "main.tex", "\\documentclass{article}\\input{sub/chap}");
         touch(&r, "intro.tex", "x");
@@ -2115,7 +2115,7 @@ mod tests {
 
     #[test]
     fn case_only_rename_works_and_other_clashes_are_refused() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let r = d.path();
         touch(r, "Intro.tex", "intro");
         rename_on_disk(&r.join("Intro.tex"), &r.join("intro.tex"), "intro.tex").unwrap();
@@ -2170,7 +2170,7 @@ mod tests {
 
     #[test]
     fn replace_writes_nothing_when_one_target_cannot_be_read() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "cat\n");
         let targets = vec![target("a.tex", &[1]), target("missing.tex", &[1])];
         assert!(
@@ -2192,7 +2192,7 @@ mod tests {
 
     #[test]
     fn replace_skips_lines_that_no_longer_match() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "cat\nbird\ncat\n");
         // Line 2 changed since the search, and line 9 is gone.
         let targets = vec![target("a.tex", &[1, 2, 9])];
@@ -2216,7 +2216,7 @@ mod tests {
 
     #[test]
     fn a_failed_trash_move_puts_the_earlier_ones_back() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let r = d.path();
         touch(r, "a.tex", "a");
         touch(r, "c.tex", "c");
@@ -2235,8 +2235,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn purge_in_ignores_symlinked_trash_directory() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let victim = outside.path().join("1000");
         std::fs::create_dir_all(&victim).unwrap();
         std::fs::write(victim.join("important.txt"), "keep").unwrap();
@@ -2249,8 +2249,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn trash_into_and_trash_path_refuse_symlink_escapes() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = proj.path();
         touch(root, "main.tex", "\\documentclass{article}\n");
         let external_file = outside.path().join("important.txt");
@@ -2270,7 +2270,7 @@ mod tests {
         assert!(external_file.is_file());
 
         // 3. Shell::trash_path must also refuse linked_dir/important.txt when untrusted.
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
                 resources: data.path().into(),
@@ -2315,7 +2315,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn is_same_file_handles_unicode_case_fold_and_distinct_files() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let upper = d.path().join("Übung.tex");
         let lower = d.path().join("übung.tex");
         let other = d.path().join("other.tex");

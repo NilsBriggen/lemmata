@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn only_project_folders_can_be_deleted() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::test_support::tempdir().unwrap();
         let project = home.path().join("thesis");
         fs::create_dir_all(project.join("chapters")).unwrap();
         fs::write(project.join("main.tex"), "").unwrap();
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn inspect_zip_refuses_an_archive_with_too_many_entries() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let z = d.path().join("many.zip");
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&z).unwrap());
@@ -746,7 +746,7 @@ mod tests {
 
     #[test]
     fn imports_flat_overleaf_zip() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let z = d.path().join("paper.zip");
         make_zip(
             &z,
@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn strips_single_top_folder_and_macos_junk() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let z = d.path().join("x.zip");
         make_zip(
             &z,
@@ -780,7 +780,7 @@ mod tests {
 
     #[test]
     fn leaves_out_repository_and_lemmata_settings() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let z = d.path().join("x.zip");
         make_zip(
             &z,
@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn refuses_zip_slip() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let z = d.path().join("evil.zip");
         make_zip(&z, &[("main.tex", "x"), ("../evil.tex", "x")]);
         assert!(import_zip(&z, d.path(), "p").is_err());
@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn creates_from_template_without_metadata() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let none = d.path().join("no-online-templates");
         let t = d.path().join("templates/article");
         fs::create_dir_all(&t).unwrap();
@@ -869,7 +869,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_template_creation_rolls_back_and_allows_retry() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let none = d.path().join("none");
         let user = d.path().join("user");
         let bundled = d.path().join("templates");
@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn user_template_saves_lemmata_preview_and_excludes_it_on_create() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let none = d.path().join("none");
         let user = d.path().join("user");
         let proj = d.path().join("paper");
@@ -934,7 +934,7 @@ mod tests {
         assert!(!made.join(META).exists());
 
         // `Shell::save_as_template` automatically picks up a project's cached thumbnail.
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
                 resources: data.path().into(),
@@ -965,7 +965,7 @@ mod tests {
 
     #[test]
     fn template_rollback_preserves_a_destination_created_by_another_process() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let bundled = d.path().join("templates");
         let source = bundled.join("article");
         fs::create_dir_all(&source).unwrap();
@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn template_destination_cannot_be_inside_its_source() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let templates = d.path().join("templates");
         let source = templates.join("article");
         fs::create_dir_all(&source).unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
 
     #[test]
     fn tectonic_replaces_only_the_engine() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
         use_tectonic(d.path()).unwrap();
         let text = fs::read_to_string(d.path().join("lemmata.toml")).unwrap();
@@ -1049,7 +1049,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_template_gets_the_files_of_a_linked_folder_only_when_trusted() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let (user, proj, shared, nested) = (
             d.path().join("user"),
             d.path().join("p"),
@@ -1091,7 +1091,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_as_template_breaks_symlink_cycles_and_caps_depth() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let (user, proj) = (d.path().join("user"), d.path().join("p"));
         fs::create_dir_all(&proj).unwrap();
         fs::write(proj.join("main.tex"), "\\documentclass{article}").unwrap();
@@ -1119,7 +1119,7 @@ mod tests {
 
     #[test]
     fn saves_a_project_as_a_template_and_uses_it() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let none = d.path().join("no-online-templates");
         let (bundled, user, proj) = (
             d.path().join("bundled"),
@@ -1170,7 +1170,7 @@ mod tests {
 
     #[test]
     fn imports_overleaf_bulk_download() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let a = zip_bytes(&[("main.tex", "\\documentclass{article}")]);
         let b = zip_bytes(&[
             ("main.tex", "\\documentclass{article}"),
@@ -1205,7 +1205,7 @@ mod tests {
 
     #[test]
     fn a_failed_bulk_import_rolls_back_earlier_projects() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let good = zip_bytes(&[("main.tex", "\\documentclass{article}")]);
         let bad = zip_bytes(&[("main.txt", "not a TeX file")]);
         let z = d.path().join("bulk.zip");
@@ -1226,7 +1226,7 @@ mod tests {
 
     #[test]
     fn zip_without_tex_is_refused_and_cleaned_up() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let z = d.path().join("photos.zip");
         make_zip(&z, &[("a.png", "png")]);
         let err = import_zip(&z, d.path(), "photos").unwrap_err();
@@ -1244,7 +1244,7 @@ mod tests {
         if !real.exists() {
             return;
         }
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let out = import_zip(&real, d.path(), "x").unwrap();
         assert_eq!(out.len(), 6);
         for p in &out {
@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn templates_from_the_collection_are_listed_and_used_like_bundled_ones() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let online = d.path().join("online");
         fs::create_dir_all(online.join("ieee")).unwrap();
         fs::write(

@@ -579,8 +579,8 @@ mod tests {
     use crate::Dirs;
     use std::sync::Barrier;
 
-    fn test_shell() -> (tempfile::TempDir, Arc<Shell>) {
-        let tmp = tempfile::tempdir().unwrap();
+    fn test_shell() -> (crate::test_support::TempDir, Arc<Shell>) {
+        let tmp = crate::test_support::tempdir().unwrap();
         let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let dirs = Dirs {
             resources,
@@ -619,7 +619,7 @@ mod tests {
         // WR-8: Window A deletes "beta"; Window B (with stale memory) adds "gamma".
         // Re-reading + applying explicit add/remove deltas must keep "alpha" and "gamma"
         // without resurrecting "beta", stored sorted UTF-8 LF 1 word/line.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let data = tmp.path().join("data");
         let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let make_shell = || {

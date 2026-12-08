@@ -432,7 +432,7 @@ mod tests {
     fn a_failed_swap_puts_the_old_app_back_or_says_where_it_is() {
         use std::cell::Cell;
         use std::path::Path;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let (app, new, old) = (
             d.path().join("Lemmata.app"),
             d.path().join("new.app"),
@@ -598,8 +598,8 @@ mod tests {
     #[test]
     fn put_in_place_ignores_planted_predictable_symlink_and_sets_0755() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let victim = outside.path().join("victim");
         std::fs::write(&victim, "keep").unwrap();
         let target = dir.path().join("Lemmata.AppImage");

@@ -267,20 +267,9 @@ fn run_with_limit(
     lemmata_env::proc::isolate(&mut cmd);
     // A binary that was just written (an updated formatter, or a test's fake one) can be held
     // open for writing by a child another thread forked meanwhile: exec then fails with
-    // ETXTBSY until that child execs or exits. Retry briefly instead of failing.
-    let mut child = {
-        let mut tries = 0;
-        loop {
-            match cmd.spawn() {
-                Ok(child) => break child,
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => return Err(format!("Could not start the formatter: {e}")),
-            }
-        }
-    };
+    // ETXTBSY until that child execs or exits. `retry_executable_busy` retries briefly.
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
+        .map_err(|e| format!("Could not start the formatter: {e}"))?;
     let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
@@ -487,7 +476,7 @@ mod tests {
 
     #[test]
     fn project_scan_skips_build_and_hidden_folders() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path();
         for (rel, text) in [
             ("main.tex", "\\documentclass{article}\n% TODO one\n"),
@@ -578,7 +567,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_kills_grandchild_process_group_on_timeout() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
         let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
         let mut cmd = Command::new("sh");
@@ -613,13 +602,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn format_with_isolates_cwd_when_untrusted_and_uses_root_when_trusted() {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = tempfile::tempdir().unwrap();
+        let bin = crate::test_support::tempdir().unwrap();
         let fake_fmt = bin.path().join("tex-fmt");
-        std::fs::write(&fake_fmt, "#!/bin/sh\npwd\n").unwrap();
-        std::fs::set_permissions(&fake_fmt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake_fmt), "#!/bin/sh\npwd\n").unwrap();
 
-        let proj = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
         let proj_real = std::fs::canonicalize(proj.path()).unwrap();
 
         let untrusted_cwd = format_with(Some(bin.path()), None, "hi", "  ").unwrap();
@@ -644,8 +631,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn scan_project_blocks_untrusted_external_symlinks() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         std::fs::write(
             outside.path().join("secret.tex"),
             "% TODO external secret\n",
@@ -690,7 +677,7 @@ mod tests {
             true
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let pid_file = dir.path().join("detached.pid");
         // Leader writes stdout, spawns a detached grandchild that inherits stdout/stderr, and exits 0.
         let script = format!(

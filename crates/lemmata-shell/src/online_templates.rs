@@ -493,7 +493,7 @@ mod tests {
     async fn a_failed_file_leaves_the_old_template_untouched() {
         let _guard = ENV.lock().await;
         for had_old in [true, false] {
-            let d = tempfile::tempdir().unwrap();
+            let d = crate::test_support::tempdir().unwrap();
             let cache = d.path();
             if had_old {
                 std::fs::create_dir_all(cache.join("ieee")).unwrap();
@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_failed_restore_preserves_the_backup_and_both_errors() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let cache = d.path().join("cache");
         let staging = d.path().join("staging");
         std::fs::create_dir_all(cache.join("ieee")).unwrap();
@@ -548,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn verified_files_commit_the_staged_template() {
         let _guard = ENV.lock().await;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let cache = d.path();
         std::fs::create_dir_all(cache.join("ieee")).unwrap();
         std::fs::write(cache.join("ieee/main.tex"), "old").unwrap();
@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn fetches_only_what_changed_and_tidies_the_rest() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let cache = d.path();
         let entries = parse(
             index(&[file("main.tex", b"new"), file("refs.bib", b"bib")].join(",")).as_bytes(),
@@ -649,7 +649,7 @@ mod tests {
         // BUG-126: verify download/refresh completes cleanly under Tokio while concurrent async
         // tasks make progress without being starved by blocking FS/SHA-256 operations.
         let _guard = ENV.lock().await;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let cache = d.path();
         let base = serve(index(
             &[file("main.tex", b"new"), file("refs.bib", b"bib")].join(","),

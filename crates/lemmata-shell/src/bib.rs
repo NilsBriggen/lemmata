@@ -848,7 +848,7 @@ mod link_tests {
 mod zotero_link_in_an_included_file_tests {
     #[test]
     fn the_bibliography_can_be_declared_in_an_included_file() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().join("p");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -890,7 +890,7 @@ mod phase4_tests {
 
     #[test]
     fn bib_remove_entries_groups_by_file_descending_and_records_written() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -909,7 +909,7 @@ mod phase4_tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)
@@ -945,7 +945,7 @@ mod phase4_tests {
 
     #[test]
     fn bib_merge_duplicates_merges_fields_rewrites_cites_and_aborts_on_tex_failure() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::create_dir_all(root.join("chapters")).unwrap();
         std::fs::write(
@@ -964,7 +964,7 @@ mod phase4_tests {
         std::fs::write(root.join("refs.bib"), refs_orig).unwrap();
         std::fs::write(root.join("extra.bib"), extra_orig).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)
@@ -1046,7 +1046,7 @@ mod phase4_tests {
 
     #[test]
     fn zotero_collection_sync_sha256_large_warning_and_bug_128_project_switch() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let proj_a = d.path().join("proj-a");
         let proj_b = d.path().join("proj-b");
         std::fs::create_dir_all(&proj_a).unwrap();
@@ -1062,7 +1062,7 @@ mod phase4_tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, proj_a.to_string_lossy().into_owned(), true)
@@ -1130,8 +1130,8 @@ mod phase4_tests {
 mod first_citation_tests {
     use super::*;
 
-    fn opened(main: &str) -> (tempfile::TempDir, std::path::PathBuf, Shell) {
-        let d = tempfile::tempdir().unwrap();
+    fn opened(main: &str) -> (crate::test_support::TempDir, std::path::PathBuf, Shell) {
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), main).unwrap();
         let dirs = crate::Dirs {

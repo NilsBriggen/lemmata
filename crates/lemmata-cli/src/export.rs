@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn run_preflight_blocks_on_errors_and_passes_warnings_unless_strict() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("main.tex"),
             "\\documentclass{article}\n\\begin{document}\n% TODO check\nHi\n\\end{document}\n",

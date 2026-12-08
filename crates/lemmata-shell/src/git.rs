@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn git_share_comments_rewrites_gitignore_and_requires_trust() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -180,7 +180,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join(".gitignore"), ".lemmata/\n*.aux\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
 
         // Untrusted project refuses Git operations.
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn bug_129_git_and_history_share_single_git_lock() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -215,7 +215,7 @@ mod tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)

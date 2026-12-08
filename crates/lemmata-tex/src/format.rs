@@ -801,6 +801,8 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support as tempfile;
+
     /// stop_background ends a background run at once, not at its time limit; without a stop,
     /// the run goes on (a dropped switch isn't a stop).
     #[cfg(unix)]
@@ -1078,11 +1080,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_background_async_waits_for_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
         let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
         let fake = d.path().join("fake-pdflatex");
-        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake), "#!/bin/sh\nsleep 30\n").unwrap();
         let tree = lemmata_project::tree(&p.root, &p.config.outdir);
         spawn_with_tree(p.clone(), fake, None, Duration::from_secs(60), &tree);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1125,12 +1125,11 @@ mod tests {
     async fn make_offloads_blocking_fs_and_cleans_up_temp_dirs() {
         // BUG-126: `make` runs blocking FS/tree-snapshot steps via `spawn_blocking` and leaves no
         // stray `tmp/` or `check/` directories after completion.
-        use std::os::unix::fs::PermissionsExt;
+
         let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
         let fake = d.path().join("fake-pdflatex");
         // Exit non-zero immediately so `make` runs prep, ini, post_ini, and final key write.
-        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake), "#!/bin/sh\nexit 1\n").unwrap();
         let tree = lemmata_project::tree(&p.root, &p.config.outdir);
         spawn_with_tree(
             p.clone(),

@@ -1635,7 +1635,7 @@ mod tests {
 
     #[test]
     fn watch_ignores_only_the_configured_output_tree() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let root = tmp.path();
         for name in [
             "build/main.pdf",
@@ -1716,7 +1716,7 @@ mod tests {
     /// while ignoring build artifacts written to the project root.
     #[test]
     fn watch_handles_root_outdir_without_ignoring_sources_or_looping_on_artifacts() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let root = tmp.path();
         for name in [
             "main.tex",
@@ -1801,7 +1801,7 @@ mod tests {
     /// and nested subdirectories without creating a shadow store.
     #[test]
     fn enclosing_git_repo_returns_untrusted_repo_error() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert!(matches!(
@@ -1917,7 +1917,7 @@ mod tests {
 
     #[test]
     fn resolve_targets_selects_named_and_all_configured_targets() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("paper.tex"),
             "\\documentclass{article}\n\\begin{document}Paper\\end{document}\n",
@@ -1958,7 +1958,7 @@ mod tests {
 
     #[test]
     fn new_and_init_commands_create_projects_safely() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         // `lemmata new --list` succeeds.
         new_cmd(None, None, true, false).unwrap();
 
@@ -1992,7 +1992,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn formatter_timeout_kills_grandchild_process_group() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let pidfile = tmp.path().join("grandchild.pid");
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c").arg(format!(
@@ -2031,7 +2031,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn host_path_filtering_skips_appimage_formatter_entries() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let appdir = tmp.path().join("appdir");
         let app_bin = appdir.join("usr/bin");
         let host_bin = tmp.path().join("host-bin");
@@ -2065,7 +2065,7 @@ mod tests {
     async fn ctrl_c_stops_the_running_tex_process() {
         use std::os::unix::fs::PermissionsExt;
         let _turn = BUILDS.lock().await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let (proj, bin) = (tmp.path().join("proj"), tmp.path().join("bin"));
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
@@ -2120,7 +2120,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _turn = BUILDS.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let proj = tmp.path().join("proj");
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&proj).unwrap();
@@ -2248,5 +2248,49 @@ printf 'PWD %s\nINPUT %s\n' "$PWD" "$tex" > "$outdir/$stem.fls"
                 }
             })
             .await;
+    }
+}
+
+/// Helpers shared by the crate's inline test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use ::tempfile::*;
+
+    /// Test directories still on disk, removed when the test binary exits.
+    static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn remove_kept() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for path in kept.drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// A temporary directory that lives until the test binary exits.
+    ///
+    /// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory
+    /// when it starts, and exits fatally if a directory entry vanishes between listing it and
+    /// looking it up. Tests run in parallel and drop their temporary directories all the
+    /// time, so a TeX run in one test would die when another test's directory disappeared.
+    /// Keeping the directories until exit leaves nothing to vanish; an `atexit` handler
+    /// removes them at the end.
+    pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only touches a static list and the filesystem, and runs
+            // after the test harness has joined every test thread.
+            unsafe {
+                atexit(remove_kept);
+            }
+        });
+        let mut dir = ::tempfile::tempdir()?;
+        dir.disable_cleanup(true);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.path().to_path_buf());
+        Ok(dir)
     }
 }

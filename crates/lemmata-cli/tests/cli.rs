@@ -50,8 +50,8 @@ fn can_build() -> bool {
 }
 
 /// A writable copy of the fixture: builds write into the project folder.
-fn article_copy() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn article_copy() -> crate::test_support::TempDir {
+    let dir = crate::test_support::tempdir().unwrap();
     copy_dir(&fixture(), dir.path());
     dir
 }
@@ -197,7 +197,7 @@ fn export_zips_sources_but_not_build_output() {
     let d = article_copy();
     fs::create_dir_all(d.path().join(".lemmata/build")).unwrap();
     fs::write(d.path().join(".lemmata/build/main.pdf"), b"%PDF-1.5").unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = crate::test_support::tempdir().unwrap();
     let zip = out.path().join("project.zip");
 
     let o = lemmata(&["export", arg(d.path()), "--zip", zip.to_str().unwrap()]);
@@ -287,7 +287,7 @@ fn an_unchanged_project_reports_its_pdf_as_up_to_date() {
     if !can_build() {
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::test_support::tempdir().unwrap();
     fs::write(
         d.path().join("main.tex"),
         "\\documentclass{article}\\begin{document}Hi\\end{document}\n",
@@ -354,7 +354,7 @@ fn export_arxiv_builds_and_zips_what_the_build_used() {
     let main = d.path().join("main.tex");
     let src = fs::read_to_string(&main).unwrap();
     fs::write(&main, format!("% private note\n{src}")).unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = crate::test_support::tempdir().unwrap();
     let zip = out.path().join("arxiv.zip");
 
     let o = lemmata(&["export", arg(d.path()), "--arxiv", zip.to_str().unwrap()]);
@@ -396,7 +396,7 @@ fn export_arxiv_flatten_merges_the_inputs() {
         return;
     }
     let d = article_copy();
-    let out = tempfile::tempdir().unwrap();
+    let out = crate::test_support::tempdir().unwrap();
     let zip = out.path().join("flat.zip");
 
     let o = lemmata(&[
@@ -436,7 +436,7 @@ fn export_arxiv_refuses_a_document_that_does_not_build() {
     let d = article_copy();
     let method = d.path().join("chapters/method.tex");
     fs::write(&method, "\\undefinedcommand\n").unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = crate::test_support::tempdir().unwrap();
     let zip = out.path().join("bad.zip");
 
     let o = lemmata(&["export", arg(d.path()), "--arxiv", zip.to_str().unwrap()]);
@@ -471,7 +471,7 @@ fn export_arxiv_refuses_a_document_that_does_not_build() {
 fn watch_ignores_its_visible_build_folder() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::test_support::tempdir().unwrap();
     let project = tmp.path().join("project");
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&project).unwrap();
@@ -558,7 +558,7 @@ fn history_cli_persists_registry_and_does_not_shadow_untrusted_git_repo() {
     if !tool_runs("git") {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::test_support::tempdir().unwrap();
     let data = tmp.path().join("xdg-data");
     let home = tmp.path().join("home");
     fs::create_dir_all(&data).unwrap();
@@ -626,7 +626,7 @@ fn history_cli_persists_registry_and_does_not_shadow_untrusted_git_repo() {
 #[cfg(unix)]
 #[test]
 fn trust_flag_is_honored_by_bib_and_export() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::test_support::tempdir().unwrap();
     let proj = tmp.path().join("proj");
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&proj).unwrap();
@@ -681,7 +681,7 @@ fn trust_flag_is_honored_by_bib_and_export() {
 fn format_cli_accepts_dot_slash_and_rejects_non_utf8_output() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::test_support::tempdir().unwrap();
     let proj = tmp.path().join("proj");
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&proj).unwrap();
@@ -734,4 +734,46 @@ fn format_cli_accepts_dot_slash_and_rejects_non_utf8_output() {
         fs::read_to_string(proj.join("main.tex")).unwrap(),
         formatted
     );
+}
+
+/// Helpers shared by this integration test.
+mod test_support {
+    pub(crate) use ::tempfile::*;
+
+    /// Test directories still on disk, removed when the test binary exits.
+    static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn remove_kept() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for path in kept.drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// A temporary directory that lives until the test binary exits.
+    ///
+    /// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory
+    /// when it starts, and exits fatally if a directory entry vanishes between listing it and
+    /// looking it up. The tests here run real builds in parallel with tests that drop their
+    /// directories, so keeping them until exit leaves nothing to vanish; an `atexit` handler
+    /// removes them at the end.
+    pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only touches a static list and the filesystem, and runs
+            // after the test harness has joined every test thread.
+            unsafe {
+                atexit(remove_kept);
+            }
+        });
+        let mut dir = ::tempfile::tempdir()?;
+        dir.disable_cleanup(true);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.path().to_path_buf());
+        Ok(dir)
+    }
 }

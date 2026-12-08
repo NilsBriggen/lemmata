@@ -253,7 +253,7 @@ mod tests {
     fn slugs_and_unique_names() {
         assert_eq!(slug("My Plot (final)"), "my-plot-final");
         assert_eq!(slug("ü"), "figure");
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(d.path().join("a.png"), "").unwrap();
         assert!(unique(d.path(), "a", "png").ends_with("a-2.png"));
         assert!(unique(d.path(), "b", "png").ends_with("b.png"));
@@ -300,8 +300,8 @@ mod tests {
     /// ED-3: `Shell::has_package` follows `\input` / `.sty` / `.cls` and preserves `beamer` -> `graphicx`.
     #[test]
     fn shell_has_package_follows_inputs_sty_cls_and_beamer() {
-        let proj = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(proj.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -346,8 +346,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unique_and_save_pasted_image_skip_broken_symlinks_and_avoid_toctou() {
-        let proj = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(proj.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let figs = root.join("figures");

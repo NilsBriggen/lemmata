@@ -1212,8 +1212,8 @@ mod tests {
         );
     }
 
-    fn setup_overleaf_local_pair() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-        let d = tempfile::tempdir().unwrap();
+    fn setup_overleaf_local_pair() -> (crate::test_support::TempDir, PathBuf, PathBuf, PathBuf) {
+        let d = crate::test_support::tempdir().unwrap();
         let remote = d.path().join("remote.git");
         let local = d.path().join("local");
         let peer = d.path().join("peer");

@@ -1708,14 +1708,14 @@ mod tests {
     /// A latin1 document opens, and its saves stay latin1: no false conflict, no re-encoding.
     #[test]
     fn a_windows_1252_file_reads_and_saves_as_it_is() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path();
         std::fs::write(
             root.join("main.tex"),
             b"\\documentclass{article}\n% Gr\xfc\xdfe \x80\n",
         )
         .unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1754,14 +1754,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_read_text_refuses_external_symlink() {
-        let d = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let secret = outside.path().join("secret.tex");
         std::fs::write(&secret, "SECRET\n").unwrap();
         std::os::unix::fs::symlink(&secret, root.join("notes.tex")).unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -1777,7 +1777,7 @@ mod tests {
     /// A latin1 thesis: its chapters are still used, and a rename keeps them latin1.
     #[test]
     fn project_wide_readers_and_renames_handle_windows_1252_files() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path();
         std::fs::write(
             root.join("main.tex"),
@@ -1785,7 +1785,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("ch.tex"), b"\\label{sec:a} Gr\xfc\xdfe\n").unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1819,11 +1819,11 @@ mod tests {
     /// stays latin1 for the next one.
     #[test]
     fn a_latin1_file_stays_latin1_through_saves() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), b"\\documentclass{article}\n").unwrap();
         std::fs::write(root.join("ch.tex"), b"Gr\xfc\xdfe\n").unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1851,7 +1851,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_each_source_once_and_keeps_one_snapshot() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::create_dir(d.path().join("chapters")).unwrap();
         std::fs::write(
             d.path().join("main.tex"),
@@ -1895,7 +1895,7 @@ mod tests {
 
     #[test]
     fn a_thumbnail_is_found_under_any_spelling_of_its_folder() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let project = d.path().join("paper");
         std::fs::create_dir(&project).unwrap();
         let dirs = crate::Dirs {
@@ -1921,7 +1921,7 @@ mod tests {
 
     #[test]
     fn add_package_conflicts_preserve_the_external_version() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
@@ -1955,7 +1955,7 @@ mod tests {
     fn add_package_write_failure_preserves_the_original_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let original = "\\documentclass{article}\n";
         std::fs::write(d.path().join("main.tex"), original).unwrap();
         let shell = crate::Shell::new(
@@ -1982,7 +1982,7 @@ mod tests {
 
     #[test]
     fn add_package_inserts_after_documentclass_and_keeps_the_final_newline() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
@@ -2005,7 +2005,7 @@ mod tests {
 
     #[test]
     fn an_older_open_cannot_replace_a_newer_project() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         for name in ["a", "b"] {
             let root = d.path().join(name);
             std::fs::create_dir(&root).unwrap();
@@ -2038,8 +2038,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_restricted_project_writes_through_no_link_out_of_it() {
-        let d = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let victim = outside.path().join("victim");
@@ -2048,7 +2048,7 @@ mod tests {
         let toml = outside.path().join("settings.toml");
         std::fs::write(&toml, "# mine\n").unwrap();
         std::os::unix::fs::symlink(&toml, root.join("lemmata.toml")).unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -2106,8 +2106,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_symlinks_blocked_across_analysis_bib_cache_and_shell_ops() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(proj.path()).unwrap();
 
         let secret_bib = outside.path().join("secret.bib");
@@ -2133,7 +2133,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("target.tex"), "local target\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
                 resources: data.path().into(),
@@ -2287,8 +2287,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn set_config_failed_save_does_not_mutate_in_memory_project() {
-        let d = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         std::fs::write(root.join("other.tex"), "\\documentclass{article}\n").unwrap();
@@ -2296,7 +2296,7 @@ mod tests {
         std::fs::write(&ext_toml, "# external\n").unwrap();
         std::os::unix::fs::symlink(&ext_toml, root.join("lemmata.toml")).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2317,7 +2317,7 @@ mod tests {
     /// BUG-045: `clean_build` waits for `build_lock` before deleting build artifacts.
     #[test]
     fn clean_build_waits_for_in_flight_build_lock() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let outdir = root.join(".lemmata/build");
@@ -2325,7 +2325,7 @@ mod tests {
         let aux = outdir.join("main.aux");
         std::fs::write(&aux, "\\relax\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = std::sync::Arc::new(test_shell(data.path()));
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2362,8 +2362,8 @@ mod tests {
     /// and multi-line `\usepackage[...]{...}`.
     #[test]
     fn add_package_rejects_empty_and_handles_multiline_commands() {
-        let d = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
 
         let multiline_cls = "\
@@ -2431,7 +2431,7 @@ Hi
     /// BD-5: `lemmata.toml` > `% !TeX program` > `Engine::Pdflatex`, plus `resolve_root_for`.
     #[test]
     fn magic_engine_precedence_and_root_resolution() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::create_dir_all(root.join("chapters")).unwrap();
         std::fs::write(
@@ -2445,7 +2445,7 @@ Hi
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2511,7 +2511,7 @@ Hi
     #[test]
     fn read_pdf_and_synctex_fall_back_to_last_good_and_escape_sty() {
         let bp = |pt: f64| (pt * 65781.76).round() as i64;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         let build = root.join(".lemmata/build");
         std::fs::create_dir_all(root.join("chapters")).unwrap();
@@ -2557,7 +2557,7 @@ Hi
         );
         std::fs::write(build.join("main.last-good.synctex"), synctex_text).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2611,9 +2611,7 @@ Hi
     #[cfg(unix)]
     #[test]
     fn untrusted_build_keeps_shell_escape_for_lemmata_tex_reporting() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -2627,8 +2625,7 @@ Hi
         let args_file = d.path().join("pdflatex-args.txt");
         let fake_pdflatex = bin.join("pdflatex");
         let pdf_payload = String::from_utf8(valid_pdf_bytes("built")).unwrap();
-        std::fs::write(
-            &fake_pdflatex,
+        crate::test_support::write_exe(&(fake_pdflatex),
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmkdir -p .lemmata/build\nprintf '%s' '{}' > .lemmata/build/main.pdf\nprintf 'Output written on main.pdf.\\n' > .lemmata/build/main.log\nexit 0\n",
                 args_file.display(),
@@ -2636,9 +2633,8 @@ Hi
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         *shell.detection.lock().unwrap() = Some(lemmata_tex::Detection {
             bin_dir: Some(bin),
@@ -2683,7 +2679,7 @@ Hi
     /// and `history_enable` refuses without creating a shadow `.lemmata/history` store.
     #[test]
     fn untrusted_git_repo_history_status_and_enable_never_create_shadow_store() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(
@@ -2692,7 +2688,7 @@ Hi
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2716,7 +2712,7 @@ Hi
     /// never overriding an explicit `engine` in `lemmata.toml`.
     #[test]
     fn sync_magic_engine_emits_event_and_respects_lemmata_toml() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -2724,7 +2720,7 @@ Hi
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_events = events.clone();
         let dirs = crate::Dirs {
@@ -2794,5 +2790,70 @@ Hi
             super::thumbnail_key("/tmp/project-a"),
             super::thumbnail_key("/tmp/project-b")
         );
+    }
+}
+
+/// Helpers shared by the crate's inline test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write;
+    use std::path::Path;
+
+    pub(crate) use ::tempfile::*;
+
+    /// Writes a fake executable, flushes it to disk and closes it, then makes it executable.
+    ///
+    /// Closing before the chmod keeps the ETXTBSY window small: a child forked by another
+    /// test thread while the write handle is open would inherit it, and exec of the file
+    /// would fail until that child execs or exits.
+    pub(crate) fn write_exe(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(contents.as_ref())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    /// Test directories still on disk, removed when the test binary exits.
+    static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn remove_kept() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for path in kept.drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// A temporary directory that lives until the test binary exits.
+    ///
+    /// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory
+    /// when it starts, and exits fatally if a directory entry vanishes between listing it and
+    /// looking it up. Tests run in parallel and drop their temporary directories all the
+    /// time, so a TeX run in one test would die when another test's directory disappeared.
+    /// Keeping the directories until exit leaves nothing to vanish; an `atexit` handler
+    /// removes them at the end.
+    pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only touches a static list and the filesystem, and runs
+            // after the test harness has joined every test thread.
+            unsafe {
+                atexit(remove_kept);
+            }
+        });
+        let mut dir = ::tempfile::tempdir()?;
+        dir.disable_cleanup(true);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.path().to_path_buf());
+        Ok(dir)
     }
 }

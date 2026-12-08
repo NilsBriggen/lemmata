@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn a_rejected_synctex_file_is_not_parsed_again_when_size_and_mtime_match() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let pdf = d.path().join("main.pdf");
         let file = d.path().join("main.synctex");
         let good = format!(
@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_synctex_gz_falls_through_to_the_plain_file() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let pdf = d.path().join("main.pdf");
         let good = format!(
             "SyncTeX Version:1\nInput:1:{d}/main.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n{{1\n[1,1:0,10000000:20000000,500000,100000\n(1,1:0,10000000:20000000,500000,100000\nx1,10:1000000,10000000\n)\n]\n}}1\nPostamble:\nCount:1\n",
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn the_cache_keeps_a_few_files_and_respects_its_budgets() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let good = format!(
             "SyncTeX Version:1\nInput:1:{d}/main.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n{{1\n[1,1:0,10000000:20000000,500000,100000\n(1,1:0,10000000:20000000,500000,100000\nx1,10:1000000,10000000\n)\n]\n}}1\nPostamble:\nCount:1\n",
             d = d.path().display()
@@ -722,7 +722,7 @@ mod tests {
     fn cache_invalidates_on_same_mtime_different_size_and_blocks_stale_race() {
         // BUG-057: same-second rebuild with different file length must invalidate the cache,
         // and a concurrent `forget` or newer commit during parsing must prevent stale overwrite.
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let pdf = d.path().join("main.pdf");
         let file = d.path().join("main.synctex");
         let v1 = format!(
@@ -792,7 +792,7 @@ mod tests {
 
     #[test]
     fn a_pdf_without_position_data_says_so() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let pdf = d.path().join("main.pdf");
         std::fs::write(&pdf, "%PDF").unwrap();
         let e = backward(Path::new("synctex"), &pdf, d.path(), 1, 10.0, 10.0).unwrap_err();
@@ -877,7 +877,7 @@ mod tests {
         // BD-12: when `.synctex.gz` sits in `.lemmata/build`, relative source inputs resolve
         // against `project_root`, generated files resolve directly to `synctex_dir` without
         // probing `project_root`, and build-only `.tex` files fall back to `synctex_dir`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let root = dir.path();
         let build = root.join(".lemmata").join("build");
         std::fs::create_dir_all(root.join("chapters")).unwrap();
@@ -983,11 +983,11 @@ mod tests {
     fn relative_input_symlink_escaping_project_root_is_not_resolved_to_root() {
         // BD-12 + may_read sandbox safety: a symlink inside `project_root` pointing outside
         // must not pass the `project_root` resolution check.
-        let outside = tempfile::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let secret = outside.path().join("secret.tex");
         std::fs::write(&secret, "secret").unwrap();
 
-        let proj = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
         let root = proj.path();
         let build = root.join(".lemmata/build");
         std::fs::create_dir_all(&build).unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
 
     #[test]
     fn tags_for_case_tolerant_matching_for_windows_and_macos() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let text = format!(
             "SyncTeX Version:1\n\
              Input:1:C:/Users/Alice/Proj/./Chapters/Intro.tex\n\
@@ -1057,7 +1057,7 @@ mod tests {
     fn records_outside_sheets_do_not_corrupt_previous_sheet() {
         // BUG-058: stray node records before `{1`, between `}1` and `{2}`, or after `}2`
         // (such as SyncTeX XObject form nodes) must be ignored instead of overwriting `s.first`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let main = dir.path().join("main.tex");
         let text = format!(
             "SyncTeX Version:1\n\
@@ -1126,7 +1126,7 @@ mod tests {
         // 1. Wrapped paragraph line returns ALL boxes on the page.
         // 2. Enclosing math/tabular `fallback_line` (\end{align}) beats closer unrelated lines.
         // 3. Beamer overlays preserve `preferred_page` when present and return all pages otherwise.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let slides = dir.path().join("slides.tex");
         let text = format!(
             "SyncTeX Version:1\n\
@@ -1235,7 +1235,7 @@ mod tests {
     fn descend_2d_tie_breaking_picks_right_column_in_twocolumn_layout() {
         // BD-11 Part A: two columns at identical vertical spans inside a page VBox must use
         // horizontal `secondary` distance to break vertical `primary` ties.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let paper = dir.path().join("paper.tex");
         let text = format!(
             "SyncTeX Version:1\n\
@@ -1295,8 +1295,8 @@ mod tests {
     fn backward_preferring_escapes_beamer_sty_via_parent_walk_or_24pt_leaf() {
         // BD-11 Part A: escaping `.sty` macro wrappers via (1) parent box walk, (2) nearest
         // project-file leaf within 24pt, and (3) falling back to `.sty` beyond 24pt.
-        let dir = tempfile::tempdir().unwrap();
-        let texmf = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
+        let texmf = crate::test_support::tempdir().unwrap();
         let slides = dir.path().join("slides.tex");
         let beamer_sty = texmf.path().join("beamerbaseframe.sty");
         let text = format!(
@@ -1391,7 +1391,7 @@ mod tests {
     fn descend_2d_tie_breaking_works_horizontally_and_public_forget_evicts_global_cache() {
         // Verify `along_h = true` 2D tie-breaking inside an HBox (stacked math/sub-boxes at
         // identical `h` with different `v`), plus public `forget(&pdf)` and `forget_all()`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let main = dir.path().join("main.tex");
         let text_v1 = format!(
             "SyncTeX Version:1\n\
@@ -1489,7 +1489,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tags_for_case_tolerant_handles_unicode_and_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let real_dir = dir.path().join("real");
         std::fs::create_dir_all(&real_dir).unwrap();
         let real_file = real_dir.join("Übung.tex");
@@ -1582,7 +1582,11 @@ c & d
             .current_dir(dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "pdflatex failed");
+        assert!(
+            out.status.success(),
+            "pdflatex failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         dir.join("main.pdf")
     }
 
@@ -1844,7 +1848,7 @@ c & d
     fn gzip_bomb_synctex_is_bounded_and_rejected() {
         // BUG-005: a small .synctex.gz decompressing to multi-MB without newlines must be rejected
         // promptly without OOMing.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let gz_path = dir.path().join("bomb.synctex.gz");
         {
             let f = std::fs::File::create(&gz_path).unwrap();
@@ -1891,7 +1895,7 @@ c & d
 
     #[test]
     fn rejected_gzip_bomb_never_falls_back_to_external_synctex_cli() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let pdf = dir.path().join("bomb.pdf");
         std::fs::write(&pdf, "%PDF").unwrap();
         let gz_path = dir.path().join("bomb.synctex.gz");
@@ -1990,7 +1994,7 @@ c & d
     #[test]
     fn non_regular_synctex_files_are_refused_without_blocking() {
         // BUG-005: FIFOs and /dev/zero symlinks must never hang, loop forever, or spawn CLI.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let pdf_fifo = dir.path().join("fifo.pdf");
         std::fs::write(&pdf_fifo, "%PDF").unwrap();
         let fifo = dir.path().join("fifo.synctex");
@@ -2047,5 +2051,49 @@ c & d
             LoadResult::Rejected
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
+
+/// Helpers shared by the crate's inline test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use ::tempfile::*;
+
+    /// Test directories still on disk, removed when the test binary exits.
+    static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn remove_kept() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for path in kept.drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// A temporary directory that lives until the test binary exits.
+    ///
+    /// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory
+    /// when it starts, and exits fatally if a directory entry vanishes between listing it and
+    /// looking it up. Tests run in parallel and drop their temporary directories all the
+    /// time, so a TeX run in one test would die when another test's directory disappeared.
+    /// Keeping the directories until exit leaves nothing to vanish; an `atexit` handler
+    /// removes them at the end.
+    pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only touches a static list and the filesystem, and runs
+            // after the test harness has joined every test thread.
+            unsafe {
+                atexit(remove_kept);
+            }
+        });
+        let mut dir = ::tempfile::tempdir()?;
+        dir.disable_cleanup(true);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.path().to_path_buf());
+        Ok(dir)
     }
 }

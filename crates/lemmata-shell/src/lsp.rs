@@ -265,8 +265,7 @@ pub async fn start(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let mut child = cmd
-        .spawn()
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| format!("Could not start texlab: {e}"))?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
@@ -381,8 +380,8 @@ mod tests {
             return;
         }
         for trusted in [false, true] {
-            let d = tempfile::tempdir().unwrap();
-            let data = tempfile::tempdir().unwrap();
+            let d = crate::test_support::tempdir().unwrap();
+            let data = crate::test_support::tempdir().unwrap();
             let marker = d.path().join("marker");
             let main = "\\documentclass{article}\\begin{document}x\\end{document}\n";
             std::fs::write(d.path().join("main.tex"), main).unwrap();
@@ -433,7 +432,7 @@ mod tests {
     #[test]
     #[ignore]
     fn downloads_and_verifies_texlab() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let bin = install_texlab(dir.path()).unwrap();
         assert!(bin.is_file());
         assert!(find_texlab(dir.path()).is_some());
@@ -482,7 +481,7 @@ mod tests {
     /// cleaned `lemmata_env::host_path()` entries.
     #[test]
     fn latexmk_stub_is_atomic_under_concurrency_and_texlab_path_preserves_order() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let data = std::sync::Arc::new(d.path().to_path_buf());
         let handles: Vec<_> = (0..8)
             .map(|_| {
