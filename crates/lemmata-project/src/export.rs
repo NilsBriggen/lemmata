@@ -263,8 +263,11 @@ pub fn zip_project(p: &Project, dest: &Path, with_pdf: bool) -> Result<usize, St
     let mut zip = zip::ZipWriter::new(file);
     let dest_rel = dest_rel_in_project(&p.root, &destination.path);
     let mut count = 0;
+    // Names are compared case-insensitively: `Fig.png` and `fig.png` both in one zip overwrite
+    // each other when extracted on a case-insensitive filesystem.
+    let mut added: std::collections::HashSet<String> = std::collections::HashSet::new();
     for rel in project_files(&p.root, &p.config.outdir) {
-        if dest_rel.as_deref() == Some(rel.as_str()) {
+        if dest_rel.as_deref() == Some(rel.as_str()) || !added.insert(rel.to_lowercase()) {
             continue;
         }
         let Some(bytes) = export_bytes(p, &rel)? else {
@@ -281,8 +284,10 @@ pub fn zip_project(p: &Project, dest: &Path, with_pdf: bool) -> Result<usize, St
         let name = pdf_path
             .file_name()
             .map_or("main.pdf".into(), |n| n.to_string_lossy().into_owned());
-        add(&mut zip, name, &pdf, mtime(&pdf_path))?;
-        count += 1;
+        if added.insert(name.to_lowercase()) {
+            add(&mut zip, name, &pdf, mtime(&pdf_path))?;
+            count += 1;
+        }
     }
     let file = zip.finish().map_err(io)?;
     file.sync_all().map_err(io)?;
@@ -401,7 +406,16 @@ impl Flattener<'_> {
     fn expand(&mut self, text: &str, base: &Path) -> Result<String, String> {
         let mut out = String::with_capacity(text.len());
         let mut scanner = crate::CodeScanner::default();
-        for line in text.lines() {
+        // Line by line with the original terminators kept: a flattened file must not turn CRLF
+        // into LF, gain a final newline or lose a trailing blank line.
+        for raw in text.split_inclusive('\n') {
+            let (line, eol) = match raw.strip_suffix('\n') {
+                Some(l) => match l.strip_suffix('\r') {
+                    Some(l) => (l, "\r\n"),
+                    None => (l, "\n"),
+                },
+                None => (raw, ""),
+            };
             let (masked, cut) = scanner.scan_line(line);
             let code = masked.as_ref();
             let live_raw = &line[..cut.unwrap_or(line.len())];
@@ -420,7 +434,7 @@ impl Flattener<'_> {
                 }
             }
             out.push_str(&line[i..]);
-            out.push('\n');
+            out.push_str(eol);
         }
         Ok(out)
     }
@@ -1581,6 +1595,8 @@ pub fn zip_arxiv_with(p: &Project, dest: &Path, opts: ArxivOptions) -> Result<us
     let dest_rel = dest_rel_in_project(&p.root, &destination.path);
     let mut zip = zip::ZipWriter::new(file);
     let mut count = 0;
+    // `Fig.png` and `fig.png` would overwrite each other on extraction: keep the first only.
+    let mut added: std::collections::HashSet<String> = std::collections::HashSet::new();
     for rel in &files {
         if flat.as_ref().is_some_and(|f| f.inlined.contains(rel)) {
             continue;
@@ -1592,6 +1608,9 @@ pub fn zip_arxiv_with(p: &Project, dest: &Path, opts: ArxivOptions) -> Result<us
             continue;
         }
         if opts.include_readme && name.eq_ignore_ascii_case("00README.json") {
+            continue;
+        }
+        if !added.insert(name.to_lowercase()) {
             continue;
         }
         let bytes = match &flat {
@@ -1930,6 +1949,14 @@ mod tests {
 
     fn text(files: &[(&str, &str)]) -> String {
         run(files, None).unwrap().text
+    }
+
+    #[test]
+    fn flatten_keeps_line_endings_and_a_missing_final_newline() {
+        // CRLF stays CRLF, and a file without a final newline doesn't gain one (`F23`).
+        assert_eq!(text(&[("main.tex", "a\r\nb\r\n")]), "a\r\nb\r\n");
+        assert_eq!(text(&[("main.tex", "a\nb")]), "a\nb");
+        assert_eq!(text(&[("main.tex", "a\n\n")]), "a\n\n");
     }
 
     #[test]

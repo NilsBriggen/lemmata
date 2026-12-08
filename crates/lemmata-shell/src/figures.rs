@@ -140,7 +140,13 @@ impl Shell {
     /// implicitly via `beamer` -> `graphicx`, `ED-3`).
     pub fn has_package(&self, package: String) -> CmdResult<bool> {
         let p = project(self)?;
-        let text = lemmata_env::fs::read_text(p.main_abs()).map_err(err)?;
+        let text = lemmata_env::fs::read_project_text(
+            &p.root,
+            p.trusted,
+            &p.main,
+            lemmata_env::fs::TEXT_LIMIT,
+        )
+        .map_err(err)?;
         if text_has_package(&text, &package) {
             return Ok(true);
         }

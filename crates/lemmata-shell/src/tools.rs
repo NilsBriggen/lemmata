@@ -265,9 +265,22 @@ fn run_with_limit(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     lemmata_env::proc::isolate(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start the formatter: {e}"))?;
+    // A binary that was just written (an updated formatter, or a test's fake one) can be held
+    // open for writing by a child another thread forked meanwhile: exec then fails with
+    // ETXTBSY until that child execs or exits. Retry briefly instead of failing.
+    let mut child = {
+        let mut tries = 0;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(format!("Could not start the formatter: {e}")),
+            }
+        }
+    };
     let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");

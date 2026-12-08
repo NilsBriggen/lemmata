@@ -210,6 +210,18 @@ pub fn shell_unsafe(s: &str) -> bool {
     shell_unsafe_for(s, cfg!(windows))
 }
 
+/// True when the `\` at `backslash_pos` starts a real LaTeX command: an even number of
+/// backslashes precedes it. So `\\section` (a line break, then the word "section") is not a
+/// command, while `\\\section` is (`BUG-143`).
+pub(crate) fn is_real_command(line: &str, backslash_pos: usize) -> bool {
+    let preceding = line.as_bytes()[..backslash_pos]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    preceding % 2 == 0
+}
+
 fn shell_unsafe_for(s: &str, windows: bool) -> bool {
     let bad_backslash = if windows {
         s.ends_with('\\')
@@ -302,6 +314,15 @@ impl Project {
     }
 
     pub fn open_with_tree(root: impl AsRef<Path>) -> Result<(Project, Vec<Entry>)> {
+        Self::open_with_tree_trusted(root, false)
+    }
+
+    /// [`open_with_tree`](Self::open_with_tree), walking the tree once for a project the user
+    /// already trusts (so a symlink's target size and kind are resolved from the start).
+    pub fn open_with_tree_trusted(
+        root: impl AsRef<Path>,
+        trusted: bool,
+    ) -> Result<(Project, Vec<Entry>)> {
         let root = root.as_ref();
         if !root.is_dir() {
             return Err(Error::NotADirectory(root.to_path_buf()));
@@ -319,7 +340,7 @@ impl Project {
         if !valid_outdir(&config.figures_dir) {
             config.figures_dir = "figures".into();
         }
-        let entries = tree(&root, &config.outdir);
+        let entries = tree_with_trust(&root, &config.outdir, trusted);
         let main_candidates = find_main_candidates(&root, &entries);
         let main = match &config.main {
             Some(m) => {
@@ -348,7 +369,7 @@ impl Project {
                 config,
                 main,
                 main_candidates,
-                trusted: false,
+                trusted,
             },
             entries,
         ))
@@ -477,9 +498,24 @@ fn strip_verbatim(path: &str) -> String {
 
 fn read_config(root: &Path) -> Result<Config> {
     let path = root.join(CONFIG_FILE);
-    match lemmata_env::fs::read_to_string(&path) {
+    // At open time the project is untrusted by definition: only in-project content is read, so
+    // a `lemmata.toml` link pointing outside it is not followed. The project still opens with
+    // the defaults; saving its settings then fails on the write side (see `may_write`).
+    match lemmata_env::fs::read_project_text(
+        root,
+        false,
+        Path::new(CONFIG_FILE),
+        lemmata_env::fs::TEXT_LIMIT,
+    ) {
         Ok(text) => Ok(toml::from_str(&text)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(Config::default())
+        }
         Err(source) => Err(Error::Io { path, source }),
     }
 }
@@ -865,12 +901,17 @@ pub fn detect_bib_style(project: &Project) -> BibStyle {
     BibStyle::Bibtex
 }
 
+/// Masks comments, verbatim and URLs like `CodeScanner`, keeping the length of `text` exactly
+/// (line endings included), so offsets into the result are offsets into `text`.
 fn mask_lines(text: &str) -> String {
     let mut scanner = CodeScanner::default();
-    text.lines()
-        .map(|l| scanner.mask_line(l).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(text.len());
+    for raw in text.split_inclusive('\n') {
+        let body = raw.trim_end_matches(['\r', '\n']);
+        out.push_str(&scanner.mask_line(body));
+        out.push_str(&raw[body.len()..]);
+    }
+    out
 }
 
 /// The preamble of `text` before the first uncommented `\begin{document}`, or all of `text` if no
@@ -889,38 +930,193 @@ fn preamble_or_all(text: &str) -> &str {
     text
 }
 
-fn has_biblatex_command(masked: &str) -> bool {
-    let bytes = masked.as_bytes();
-    let mut i = 0;
-    while let Some(rel) = masked[i..].find('\\') {
-        let bs = i + rel;
-        let preceding = bytes[..bs]
-            .iter()
-            .rev()
-            .take_while(|&&b| b == b'\\')
-            .count();
-        if preceding % 2 == 1 {
-            i = bs + 1;
-            continue;
-        }
-        let rest = &masked[bs + 1..];
-        let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-        let name = &rest[..name_len];
-        let after = &rest[name_len..];
-        match name {
-            "addbibresource" => return true,
-            "usepackage" | "RequirePackage" => {
-                if let Some(pkgs) = braced(skip_optional(after))
-                    && pkgs.split(',').any(|p| p.trim() == "biblatex")
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        i = bs + 1 + name_len;
+/// What a preamble walk meets, in reading order.
+enum PreambleItem<'a> {
+    /// The file's own text between commands (masked, but at the original offsets).
+    Text(&'a str),
+    /// A command: its name, the rest of the line after it, and its own source text
+    /// (`\name`, or `\name*`).
+    Command {
+        name: &'a str,
+        after: &'a str,
+        raw: &'a str,
+    },
+}
+
+/// Whether a visit stops the walk.
+enum Visit {
+    Continue,
+    Stop,
+}
+
+/// Walks `main_text`'s preamble and every project file it loads (`\input`/`\include`,
+/// `\usepackage` `.sty`, `\documentclass` `.cls`), in reading order, each file once and at
+/// most eight levels deep. `read` returns a project file's text, so callers can read from disk
+/// or from a snapshot. `visit` sees each file's text interleaved with its commands, and the
+/// depth of the file it came from (0 for the main file, 1 for what it loads, ...).
+fn walk_preamble(
+    project: &Project,
+    main_text: &str,
+    mut read: impl FnMut(&Path) -> Option<String>,
+    mut visit: impl FnMut(PreambleItem<'_>, usize) -> Visit,
+) {
+    let main_dir = project
+        .main
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::from([project.main.clone()]);
+
+    fn clean_rel(p: PathBuf) -> PathBuf {
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect()
     }
-    false
+
+    fn append_ext(p: &Path, ext: &str) -> PathBuf {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(".");
+        s.push(ext);
+        PathBuf::from(s)
+    }
+
+    /// Reads the first of `bases` (with `ext` tried first) that exists, then walks it.
+    /// Returns whether the walk stopped.
+    fn follow(
+        bases: [PathBuf; 3],
+        ext: &str,
+        main_dir: &Path,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        depth: usize,
+        read: &mut impl FnMut(&Path) -> Option<String>,
+        visit: &mut impl FnMut(PreambleItem<'_>, usize) -> Visit,
+    ) -> bool {
+        let found = bases.into_iter().map(clean_rel).find_map(|p| {
+            let mut cands = Vec::with_capacity(2);
+            if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case(ext)) {
+                cands.push(append_ext(&p, ext));
+            }
+            cands.push(p);
+            cands
+                .into_iter()
+                .find_map(|c| read(&c).map(|body| (c, body)))
+        });
+        let Some((child, body)) = found else {
+            return false;
+        };
+        if !seen.insert(child.clone()) {
+            return false;
+        }
+        let next_base = child.parent().map(Path::to_path_buf).unwrap_or_default();
+        recurse(&body, &next_base, main_dir, seen, depth + 1, read, visit)
+    }
+
+    fn recurse(
+        text: &str,
+        base: &Path,
+        main_dir: &Path,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        depth: usize,
+        read: &mut impl FnMut(&Path) -> Option<String>,
+        visit: &mut impl FnMut(PreambleItem<'_>, usize) -> Visit,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let masked = mask_lines(text);
+        let mut cursor = 0;
+        let mut i = 0;
+        while let Some(rel_pos) = masked[i..].find('\\') {
+            let bs = i + rel_pos;
+            i = bs + 1;
+            // `\\section` after a line break is not a command (`BUG-143`).
+            if !is_real_command(&masked, bs) {
+                continue;
+            }
+            let rest = &masked[bs + 1..];
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            let name = &rest[..name_len];
+            let after = rest[name_len..].trim_start_matches('*');
+            let cmd_end = bs + 1 + name_len + (rest[name_len..].len() - after.len());
+            i = cmd_end;
+            if matches!(
+                visit(PreambleItem::Text(&text[cursor..bs]), depth),
+                Visit::Stop
+            ) || matches!(
+                visit(
+                    PreambleItem::Command {
+                        name,
+                        after,
+                        raw: &text[bs..cmd_end],
+                    },
+                    depth
+                ),
+                Visit::Stop
+            ) {
+                return true;
+            }
+            cursor = cmd_end;
+            let (bases, ext) = match name {
+                "usepackage" | "RequirePackage" | "RequirePackageWithOptions" => {
+                    let Some(pkgs) = braced(skip_optional(after)) else {
+                        continue;
+                    };
+                    for pkg in pkgs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let p = Path::new(pkg);
+                        let bases = [main_dir.join(p), p.to_path_buf(), base.join(p)];
+                        if follow(bases, "sty", main_dir, seen, depth, &mut *read, &mut *visit) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                "documentclass" | "LoadClass" | "LoadClassWithOptions" => {
+                    let Some(cls) = braced(skip_optional(after)) else {
+                        continue;
+                    };
+                    let p = Path::new(cls.trim());
+                    if cls.trim().is_empty() {
+                        continue;
+                    }
+                    ([main_dir.join(p), p.to_path_buf(), base.join(p)], "cls")
+                }
+                _ => {
+                    let Some(target) = include_target(name, after) else {
+                        continue;
+                    };
+                    let p = Path::new(target.trim());
+                    let bases = if name == "subimport" {
+                        [base.join(p), main_dir.join(p), p.to_path_buf()]
+                    } else {
+                        [main_dir.join(p), p.to_path_buf(), base.join(p)]
+                    };
+                    (bases, "tex")
+                }
+            };
+            if follow(bases, ext, main_dir, seen, depth, &mut *read, &mut *visit) {
+                return true;
+            }
+        }
+        matches!(
+            visit(PreambleItem::Text(&text[cursor..]), depth),
+            Visit::Stop
+        )
+    }
+
+    recurse(
+        main_text, &main_dir, &main_dir, &mut seen, 0, &mut read, &mut visit,
+    );
+}
+
+/// A project file's text from disk, if it may be read.
+fn preamble_file(project: &Project, rel: &Path) -> Option<String> {
+    lemmata_env::fs::read_project_text(
+        &project.root,
+        project.trusted,
+        rel,
+        lemmata_env::fs::TEXT_LIMIT,
+    )
+    .ok()
 }
 
 fn preamble_uses_biblatex(project: &Project) -> bool {
@@ -932,143 +1128,29 @@ fn preamble_uses_biblatex(project: &Project) -> bool {
     ) else {
         return false;
     };
-    let main_dir = project
-        .main
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(project.main.clone());
-
-    fn scan_preamble_file(
-        project: &Project,
-        text: &str,
-        base: &Path,
-        main_dir: &Path,
-        seen: &mut std::collections::HashSet<PathBuf>,
-        depth: usize,
-    ) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        let masked = mask_lines(text);
-        if has_biblatex_command(&masked) {
-            return true;
-        }
-        let clean_rel = |p: PathBuf| -> PathBuf {
-            p.components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect()
-        };
-        let append_ext = |p: &Path, ext: &str| -> PathBuf {
-            let mut s = p.as_os_str().to_os_string();
-            s.push(".");
-            s.push(ext);
-            PathBuf::from(s)
-        };
-        let read_if_file = |rel: &Path| -> Option<String> {
-            lemmata_env::fs::read_project_text(
-                &project.root,
-                project.trusted,
-                rel,
-                lemmata_env::fs::TEXT_LIMIT,
-            )
-            .ok()
-        };
-        let bytes = masked.as_bytes();
-        let mut i = 0;
-        while let Some(rel_pos) = masked[i..].find('\\') {
-            let bs = i + rel_pos;
-            let preceding = bytes[..bs]
-                .iter()
-                .rev()
-                .take_while(|&&b| b == b'\\')
-                .count();
-            if preceding % 2 == 1 {
-                i = bs + 1;
-                continue;
-            }
-            let rest = &masked[bs + 1..];
-            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-            let name = &rest[..name_len];
-            let after = rest[name_len..].trim_start_matches('*');
-            i = bs + 1 + name_len;
-            if name == "usepackage" || name == "RequirePackage" {
-                if let Some(pkgs) = braced(skip_optional(after)) {
-                    for pkg in pkgs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        let raw = Path::new(pkg);
-                        let found = [main_dir.join(raw), raw.to_path_buf()]
-                            .into_iter()
-                            .map(clean_rel)
-                            .find_map(|p| {
-                                let mut cands = Vec::with_capacity(2);
-                                if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty")) {
-                                    cands.push(append_ext(&p, "sty"));
-                                }
-                                cands.push(p);
-                                cands
-                                    .into_iter()
-                                    .find_map(|c| read_if_file(&c).map(|body| (c, body)))
-                            });
-                        if let Some((child, body)) = found
-                            && seen.insert(child.clone())
-                        {
-                            let next_base =
-                                child.parent().map(Path::to_path_buf).unwrap_or_default();
-                            if scan_preamble_file(
-                                project,
-                                &body,
-                                &next_base,
-                                main_dir,
-                                seen,
-                                depth + 1,
-                            ) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(target) = include_target(name, after) {
-                let raw = Path::new(target.trim());
-                let bases: [&Path; 3] = if name == "subimport" {
-                    [base, main_dir, Path::new("")]
-                } else {
-                    [main_dir, Path::new(""), base]
-                };
-                let found = bases
-                    .into_iter()
-                    .map(|b| clean_rel(b.join(raw)))
-                    .find_map(|p| {
-                        let mut cands = Vec::with_capacity(2);
-                        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex")) {
-                            cands.push(append_ext(&p, "tex"));
-                        }
-                        cands.push(p);
-                        cands
-                            .into_iter()
-                            .find_map(|c| read_if_file(&c).map(|body| (c, body)))
-                    });
-                if let Some((child, body)) = found
-                    && seen.insert(child.clone())
-                {
-                    let next_base = child.parent().map(Path::to_path_buf).unwrap_or_default();
-                    if scan_preamble_file(project, &body, &next_base, main_dir, seen, depth + 1) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    scan_preamble_file(
+    let mut found = false;
+    walk_preamble(
         project,
         preamble_or_all(&main_text),
-        &main_dir,
-        &main_dir,
-        &mut seen,
-        0,
-    )
+        |rel| preamble_file(project, rel),
+        |item, _| {
+            if let PreambleItem::Command { name, after, .. } = item {
+                match name {
+                    "addbibresource" => found = true,
+                    "usepackage" | "RequirePackage" => {
+                        if let Some(pkgs) = braced(skip_optional(after))
+                            && pkgs.split(',').any(|p| p.trim() == "biblatex")
+                        {
+                            found = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if found { Visit::Stop } else { Visit::Continue }
+        },
+    );
+    found
 }
 
 /// Collects all package names loaded across `project`'s preamble (`ED-3`), recursively following
@@ -1083,194 +1165,34 @@ pub fn loaded_packages(project: &Project) -> Vec<String> {
     ) else {
         return Vec::new();
     };
-    let main_dir = project
-        .main
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(project.main.clone());
     let mut pkgs = std::collections::BTreeSet::new();
-
-    fn walk_preamble(
-        project: &Project,
-        text: &str,
-        base: &Path,
-        main_dir: &Path,
-        seen: &mut std::collections::HashSet<PathBuf>,
-        pkgs: &mut std::collections::BTreeSet<String>,
-        depth: usize,
-    ) {
-        if depth > 8 {
-            return;
-        }
-        let masked = mask_lines(text);
-        let clean_rel = |p: PathBuf| -> PathBuf {
-            p.components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect()
-        };
-        let append_ext = |p: &Path, ext: &str| -> PathBuf {
-            let mut s = p.as_os_str().to_os_string();
-            s.push(".");
-            s.push(ext);
-            PathBuf::from(s)
-        };
-        let read_if_file = |rel: &Path| -> Option<String> {
-            lemmata_env::fs::read_project_text(
-                &project.root,
-                project.trusted,
-                rel,
-                lemmata_env::fs::TEXT_LIMIT,
-            )
-            .ok()
-        };
-        let bytes = masked.as_bytes();
-        let mut i = 0;
-        while let Some(rel_pos) = masked[i..].find('\\') {
-            let bs = i + rel_pos;
-            let preceding = bytes[..bs]
-                .iter()
-                .rev()
-                .take_while(|&&b| b == b'\\')
-                .count();
-            if preceding % 2 == 1 {
-                i = bs + 1;
-                continue;
-            }
-            let rest = &masked[bs + 1..];
-            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-            let name = &rest[..name_len];
-            let after = rest[name_len..].trim_start_matches('*');
-            i = bs + 1 + name_len;
-            match name {
-                "usepackage" | "RequirePackage" | "RequirePackageWithOptions" => {
-                    if let Some(list) = braced(skip_optional(after)) {
-                        for pkg in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            pkgs.insert(pkg.to_owned());
-                            let raw = Path::new(pkg);
-                            let found = [main_dir.join(raw), raw.to_path_buf(), base.join(raw)]
-                                .into_iter()
-                                .map(clean_rel)
-                                .find_map(|p| {
-                                    let mut cands = Vec::with_capacity(2);
-                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty"))
-                                    {
-                                        cands.push(append_ext(&p, "sty"));
-                                    }
-                                    cands.push(p);
-                                    cands
-                                        .into_iter()
-                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
-                                });
-                            if let Some((child, body)) = found
-                                && seen.insert(child.clone())
-                            {
-                                let next_base =
-                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
-                                walk_preamble(
-                                    project,
-                                    &body,
-                                    &next_base,
-                                    main_dir,
-                                    seen,
-                                    pkgs,
-                                    depth + 1,
-                                );
-                            }
-                        }
-                    }
-                }
-                "documentclass" | "LoadClass" | "LoadClassWithOptions" => {
-                    if let Some(cls) = braced(skip_optional(after)) {
-                        let cls = cls.trim();
-                        if !cls.is_empty() {
-                            pkgs.insert(cls.to_owned());
-                            let raw = Path::new(cls);
-                            let found = [main_dir.join(raw), raw.to_path_buf(), base.join(raw)]
-                                .into_iter()
-                                .map(clean_rel)
-                                .find_map(|p| {
-                                    let mut cands = Vec::with_capacity(2);
-                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("cls"))
-                                    {
-                                        cands.push(append_ext(&p, "cls"));
-                                    }
-                                    cands.push(p);
-                                    cands
-                                        .into_iter()
-                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
-                                });
-                            if let Some((child, body)) = found
-                                && seen.insert(child.clone())
-                            {
-                                let next_base =
-                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
-                                walk_preamble(
-                                    project,
-                                    &body,
-                                    &next_base,
-                                    main_dir,
-                                    seen,
-                                    pkgs,
-                                    depth + 1,
-                                );
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(target) = include_target(name, after) {
-                        let raw = Path::new(target.trim());
-                        let bases: [&Path; 3] = if name == "subimport" {
-                            [base, main_dir, Path::new("")]
-                        } else {
-                            [main_dir, Path::new(""), base]
-                        };
-                        let found =
-                            bases
-                                .into_iter()
-                                .map(|b| clean_rel(b.join(raw)))
-                                .find_map(|p| {
-                                    let mut cands = Vec::with_capacity(2);
-                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex"))
-                                    {
-                                        cands.push(append_ext(&p, "tex"));
-                                    }
-                                    cands.push(p);
-                                    cands
-                                        .into_iter()
-                                        .find_map(|c| read_if_file(&c).map(|body| (c, body)))
-                                });
-                        if let Some((child, body)) = found
-                            && seen.insert(child.clone())
-                        {
-                            let next_base =
-                                child.parent().map(Path::to_path_buf).unwrap_or_default();
-                            walk_preamble(
-                                project,
-                                &body,
-                                &next_base,
-                                main_dir,
-                                seen,
-                                pkgs,
-                                depth + 1,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     walk_preamble(
         project,
         preamble_or_all(&main_text),
-        &main_dir,
-        &main_dir,
-        &mut seen,
-        &mut pkgs,
-        0,
+        |rel| preamble_file(project, rel),
+        |item, _| {
+            if let PreambleItem::Command { name, after, .. } = item {
+                match name {
+                    "usepackage" | "RequirePackage" | "RequirePackageWithOptions" => {
+                        if let Some(list) = braced(skip_optional(after)) {
+                            for pkg in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                pkgs.insert(pkg.to_owned());
+                            }
+                        }
+                    }
+                    "documentclass" | "LoadClass" | "LoadClassWithOptions" => {
+                        if let Some(cls) = braced(skip_optional(after)) {
+                            let cls = cls.trim();
+                            if !cls.is_empty() {
+                                pkgs.insert(cls.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Visit::Continue
+        },
     );
     pkgs.into_iter().collect()
 }
@@ -1527,135 +1449,31 @@ fn preamble_slice(text: &str) -> &str {
     ""
 }
 
-/// The text the maths previews read macros from: files the main file's preamble `\input`s
-/// (recursively) and local `.sty` packages loaded via `\usepackage`, then the preamble itself,
-/// so the main file's own definitions win.
+/// The text the maths previews read macros from: every file the main file's preamble `\input`s
+/// (recursively) or `.sty`/`.cls` it loads, expanded in reading order, and then the preamble
+/// itself. Included files come first so the main file's own definitions win, and the main
+/// preamble stays the text's suffix (the app splits it off to swap in unsaved edits).
 fn macro_text(project: &Project, sources: &Sources) -> String {
     let Some(main) = sources.get(&project.main) else {
         return String::new();
     };
     let preamble = preamble_slice(main);
-    let main_dir = project
-        .main
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
     let mut out = String::new();
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(project.main.clone());
-
-    fn collect_from(
-        text: &str,
-        base: &Path,
-        main_dir: &Path,
-        sources: &Sources,
-        seen: &mut std::collections::HashSet<PathBuf>,
-        out: &mut String,
-        depth: usize,
-    ) {
-        if depth > 8 {
-            return;
-        }
-        let mut scanner = CodeScanner::default();
-        for line in text.lines() {
-            let masked = scanner.mask_line(line);
-            let mut rest = masked.as_ref();
-            while let Some(pos) = rest.find('\\') {
-                rest = &rest[pos + 1..];
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphabetic())
-                    .collect();
-                let after = rest[name.len()..].trim_start_matches('*');
-                let clean_rel = |p: PathBuf| -> PathBuf {
-                    p.components()
-                        .filter(|c| !matches!(c, std::path::Component::CurDir))
-                        .collect()
-                };
-                let append_ext = |p: &Path, ext: &str| -> PathBuf {
-                    let mut s = p.as_os_str().to_os_string();
-                    s.push(".");
-                    s.push(ext);
-                    PathBuf::from(s)
-                };
-                if name == "usepackage" || name == "RequirePackage" {
-                    if let Some(pkgs) = braced(skip_optional(after)) {
-                        for pkg in pkgs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            let raw = Path::new(pkg);
-                            // Allow dotted package names (`my.macros` -> `my.macros.sty`, `BUG-142`).
-                            let resolved = [main_dir.join(raw), raw.to_path_buf()]
-                                .into_iter()
-                                .map(clean_rel)
-                                .find_map(|p| {
-                                    if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("sty"))
-                                    {
-                                        let with_sty = append_ext(&p, "sty");
-                                        if sources.contains_key(&with_sty) {
-                                            return Some(with_sty);
-                                        }
-                                    }
-                                    sources.contains_key(&p).then_some(p)
-                                });
-                            if let Some(child) = resolved
-                                && seen.insert(child.clone())
-                                && let Some(body) = sources.get(&child)
-                            {
-                                let next_base =
-                                    child.parent().map(Path::to_path_buf).unwrap_or_default();
-                                collect_from(
-                                    body,
-                                    &next_base,
-                                    main_dir,
-                                    sources,
-                                    seen,
-                                    out,
-                                    depth + 1,
-                                );
-                                out.push_str(body);
-                                out.push('\n');
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(target) = include_target(&name, after) {
-                    let target = target.trim();
-                    let raw = Path::new(target);
-                    let bases: Vec<&Path> = if name == "subimport" {
-                        vec![base, main_dir, Path::new("")]
-                    } else {
-                        vec![main_dir, Path::new(""), base]
-                    };
-                    // Allow dotted filenames (`macros.v2` -> `macros.v2.tex`, `BUG-142`).
-                    let resolved =
-                        bases
-                            .into_iter()
-                            .map(|b| clean_rel(b.join(raw)))
-                            .find_map(|p| {
-                                if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("tex")) {
-                                    let with_tex = append_ext(&p, "tex");
-                                    if sources.contains_key(&with_tex) {
-                                        return Some(with_tex);
-                                    }
-                                }
-                                sources.contains_key(&p).then_some(p)
-                            });
-                    if let Some(child) = resolved
-                        && seen.insert(child.clone())
-                        && let Some(body) = sources.get(&child)
-                    {
-                        let next_base = child.parent().map(Path::to_path_buf).unwrap_or_default();
-                        collect_from(body, &next_base, main_dir, sources, seen, out, depth + 1);
-                        out.push_str(body);
-                        out.push('\n');
+    walk_preamble(
+        project,
+        preamble,
+        |rel| sources.get(rel).cloned(),
+        |item, depth| {
+            // The preamble is appended whole below: emit only what the includes expand to.
+            if depth > 0 {
+                match item {
+                    PreambleItem::Text(text) | PreambleItem::Command { raw: text, .. } => {
+                        out.push_str(text);
                     }
                 }
             }
-        }
-    }
-
-    collect_from(
-        preamble, &main_dir, &main_dir, sources, &mut seen, &mut out, 0,
+            Visit::Continue
+        },
     );
     out.push_str(preamble);
     out
@@ -1775,10 +1593,16 @@ impl Walk<'_> {
     }
 
     fn line(&mut self, root: &Path, file: &str, i: usize, raw: &str, code: &str, depth: usize) {
-        let mut rest = code;
         let mut counted = false;
-        while let Some(pos) = rest.find('\\') {
-            rest = &rest[pos + 1..];
+        let mut at = 0;
+        while let Some(pos) = code[at..].find('\\') {
+            let bs = at + pos;
+            at = bs + 1;
+            // `\\section{X}` after a line break is not a section (`BUG-143`).
+            if !is_real_command(code, bs) {
+                continue;
+            }
+            let rest = &code[bs + 1..];
             let name: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphabetic())
@@ -1865,9 +1689,16 @@ pub fn included_chapters(main: &str) -> Vec<String> {
     let mut scanner = CodeScanner::default();
     for raw in main.lines() {
         let masked = scanner.mask_line(raw);
-        let mut rest = masked.as_ref();
-        while let Some(pos) = rest.find('\\') {
-            rest = &rest[pos + 1..];
+        let line = masked.as_ref();
+        let mut at = 0;
+        while let Some(pos) = line[at..].find('\\') {
+            let bs = at + pos;
+            at = bs + 1;
+            // `\\include{a}` after a line break is not an include (`BUG-143`).
+            if !is_real_command(line, bs) {
+                continue;
+            }
+            let rest = &line[bs + 1..];
             let name: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
             if name == "include"
                 && let Some(t) = braced(&rest[name.len()..])
@@ -2341,6 +2172,58 @@ mod tests {
         assert!(!a.macro_text.contains("\\late"));
     }
 
+    /// Expanded in reading order, not deepest-first: a definition after an `\input` wins over the
+    /// included file's, and an included file's text comes before what it includes (`F11`).
+    #[test]
+    fn macro_text_expands_includes_in_source_order() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\def\\X{one}\n\\input{b}\n\\def\\X{three}\n\\begin{document}\n\\end{document}\n",
+        );
+        write(d.path(), "b.tex", "\\def\\X{two}\n\\input{c}\n");
+        write(d.path(), "c.tex", "\\def\\X{two-and-a-half}\n");
+        let p = Project::open(d.path()).unwrap();
+        let a = analyze(&p, &tree(&p.root, &p.config.outdir));
+        let two = a.macro_text.find("\\def\\X{two}").unwrap();
+        let half = a.macro_text.find("\\def\\X{two-and-a-half}").unwrap();
+        assert!(two < half, "{}", a.macro_text);
+        let last = a.macro_text.rfind("\\def\\X").unwrap();
+        assert!(
+            a.macro_text[last..].starts_with("\\def\\X{three}"),
+            "{}",
+            a.macro_text
+        );
+    }
+
+    /// The app swaps unsaved edits into the main preamble by splitting `macro_text` at the
+    /// preamble's text (a suffix), so `\input`ed files must expand before it, never inside it.
+    #[test]
+    fn macro_text_keeps_the_main_preamble_as_its_suffix() {
+        let d = tempfile::tempdir().unwrap();
+        let preamble = "\\documentclass{article}\n\\input{b}\n\\newcommand{\\mine}{m}\n";
+        write(
+            d.path(),
+            "main.tex",
+            &format!("{preamble}\\begin{{document}}\n\\end{{document}}\n"),
+        );
+        write(
+            d.path(),
+            "b.tex",
+            "\\newcommand{\\R}{\\mathbb{R}}\n\\input{c}\n",
+        );
+        write(d.path(), "c.tex", "\\newcommand{\\S}{S}\n");
+        let p = Project::open(d.path()).unwrap();
+        let a = analyze(&p, &tree(&p.root, &p.config.outdir));
+        assert!(
+            a.macro_text.ends_with(preamble),
+            "the main preamble is not the suffix: {}",
+            a.macro_text
+        );
+        assert!(a.macro_text.contains("\\R") && a.macro_text.contains("\\S"));
+    }
+
     #[test]
     fn outline_handles_paragraphs_frames_and_imports() {
         let d = tempfile::tempdir().unwrap();
@@ -2787,6 +2670,31 @@ mod tests {
     fn the_chapters_a_main_file_includes_are_listed_once() {
         let main = "\\include{a}\n% \\include{b}\n\\include{chapters/c} \\input{d} \\include{a}\n";
         assert_eq!(included_chapters(main), ["a", "chapters/c"]);
+    }
+
+    /// `\\include{a}` is a line break followed by the word "include", not a chapter (`BUG-143`).
+    #[test]
+    fn escaped_line_breaks_are_not_includes() {
+        let main = "\\\\include{a}\n\\\\\\include{b}\n\\include{c}\n";
+        assert_eq!(included_chapters(main), ["b", "c"]);
+    }
+
+    /// The same rule in the outline: `\\section{X}` after a line break is not a heading.
+    #[test]
+    fn escaped_section_is_not_a_heading() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\\\section{Not}\n\\section{Yes}\n\\end{document}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+        let titles: Vec<_> = outline(&p)
+            .headings
+            .iter()
+            .map(|h| h.title.clone())
+            .collect();
+        assert_eq!(titles, ["Yes"]);
     }
 
     #[test]

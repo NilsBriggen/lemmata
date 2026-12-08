@@ -100,33 +100,42 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// The value of a `% !TeX root = …` line.
+fn tex_root_value(line: &str) -> Option<&str> {
+    let rest = line
+        .trim_start()
+        .strip_prefix('%')?
+        .trim_start()
+        .strip_prefix('!')?;
+    let rest = rest.trim_start();
+    // ASCII-only prefix, so slicing at its length is safe.
+    let rest = rest
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("tex root"))
+        .map(|_| &rest[8..])?;
+    let value = rest.trim_start().strip_prefix('=')?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
 /// The main file named by a `% !TeX root = ../main.tex` comment, if it exists.
 fn magic_root(file: &Path) -> Option<PathBuf> {
     use std::io::{BufRead, Read};
     // Only the top of the file: a big .bib or .sty needn't be read through.
     let head = std::fs::File::open(file).ok()?.take(16 << 10);
-    let lines = std::io::BufReader::new(head).lines();
-    lines
-        .take(MAGIC_LINES)
-        .map_while(Result::ok)
-        .find_map(|line| {
-            let rest = line
-                .trim_start()
-                .strip_prefix('%')?
-                .trim_start()
-                .strip_prefix('!')?;
-            let rest = rest.trim_start();
-            // ASCII-only prefix, so slicing at its length is safe.
-            let rest = rest
-                .get(..8)
-                .filter(|p| p.eq_ignore_ascii_case("tex root"))
-                .map(|_| &rest[8..])?;
-            let value = rest.trim_start().strip_prefix('=')?.trim();
-            if value.is_empty() {
-                return None;
-            }
-            Some(normalize(&file.parent()?.join(value)))
-        })
+    let mut reader = std::io::BufReader::new(head);
+    let mut buf = Vec::new();
+    // Bytes, not `lines()`: a Windows-1252 comment before the directive must not stop the scan.
+    for _ in 0..MAGIC_LINES {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).ok()? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if let Some(value) = tex_root_value(line.trim_end_matches(['\r', '\n'])) {
+            return Some(normalize(&file.parent()?.join(value)));
+        }
+    }
+    None
 }
 
 /// Whether `dir` is too broad (filesystem root or the user's home folder / an ancestor of it)
@@ -179,6 +188,10 @@ fn project_root_of(file: &Path) -> PathBuf {
 
 fn target_from_path(path: &Path) -> Option<OpenTarget> {
     if path.is_dir() {
+        // A web link (or a stray argument) must not adopt `/` or the home folder as a project.
+        if is_too_broad_root(path) {
+            return None;
+        }
         return Some(OpenTarget {
             project_root: path.to_path_buf(),
             file: None,
@@ -387,6 +400,39 @@ mod tests {
         assert_eq!(
             request_from_args(&args(&["book/ch/c.tex"]), p),
             at(&p.join("book/ch"), Some("c.tex"))
+        );
+    }
+
+    /// A Windows-1252 comment before the root directive must not stop the scan (`F22`).
+    #[test]
+    fn tex_root_comment_survives_a_non_utf8_line() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        fs::create_dir_all(p.join("book/ch")).unwrap();
+        fs::write(p.join("book/main.tex"), "\\documentclass{book}").unwrap();
+        fs::write(
+            p.join("book/ch/a.tex"),
+            b"% Gr\xfc\xdfe\n% !TeX root = ../main.tex\ntext",
+        )
+        .unwrap();
+        assert_eq!(
+            request_from_args(&args(&["book/ch/a.tex"]), p),
+            at(&p.join("book"), Some("ch/a.tex"))
+        );
+    }
+
+    /// A link must not adopt the home folder or a filesystem root as a project (`F21`).
+    #[test]
+    fn a_directory_target_that_is_too_broad_is_refused() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home) = home.filter(|h| h.is_dir()) {
+            assert_eq!(target_from_path(&home), None);
+        }
+        assert_eq!(
+            target_from_path(Path::new(std::path::MAIN_SEPARATOR_STR)),
+            None
         );
     }
 

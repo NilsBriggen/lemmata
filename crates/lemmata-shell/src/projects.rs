@@ -432,7 +432,12 @@ fn open_zip(zip_path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
     zip::ZipArchive::new(file).map_err(|e| format!("This isn't a valid zip file: {e}"))
 }
 
-fn entry_names<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<String> {
+/// Every file name in the archive, refused past [`MAX_FILES`]: a crafted zip with millions of
+/// entries must not be materialised just because the Import dialog looked at it.
+fn entry_names<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Vec<String>, String> {
+    if archive.len() > MAX_FILES {
+        return Err(too_many_files());
+    }
     let mut names = Vec::new();
     for i in 0..archive.len() {
         let Ok(e) = archive.by_index(i) else { continue };
@@ -445,7 +450,7 @@ fn entry_names<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<String> 
             names.push(n.to_string());
         }
     }
-    names
+    Ok(names)
 }
 
 fn stem(name: &str) -> String {
@@ -459,7 +464,7 @@ fn stem(name: &str) -> String {
 /// What a zip contains, so the import dialog can show it first.
 pub fn inspect_zip(zip_path: &Path) -> Result<ZipInfo, String> {
     let mut archive = open_zip(zip_path)?;
-    let names = entry_names(&mut archive);
+    let names = entry_names(&mut archive)?;
     let bulk = !names.is_empty() && names.iter().all(|n| n.to_lowercase().ends_with(".zip"));
     let projects = if bulk {
         names.iter().map(|n| stem(n)).collect()
@@ -554,6 +559,10 @@ impl Default for Budget {
 
 fn too_big() -> String {
     "This zip unpacks to more than 4 GB, so it wasn't imported.".into()
+}
+
+fn too_many_files() -> String {
+    format!("This zip has more than {MAX_FILES} files, so it wasn't imported.")
 }
 
 /// `parent/name`, or `parent/name (2)` etc. if taken.
@@ -717,6 +726,22 @@ mod tests {
             w.write_all(body.as_bytes()).unwrap();
         }
         w.finish().unwrap();
+    }
+
+    #[test]
+    fn inspect_zip_refuses_an_archive_with_too_many_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let z = d.path().join("many.zip");
+        {
+            let mut w = zip::ZipWriter::new(fs::File::create(&z).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..=MAX_FILES {
+                w.start_file(format!("f{i}"), opts).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let e = inspect_zip(&z).unwrap_err();
+        assert!(e.contains("more than"), "{e}");
     }
 
     #[test]

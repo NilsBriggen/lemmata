@@ -23,6 +23,15 @@ pub(crate) fn safe_rel(rel: &str) -> CmdResult<PathBuf> {
 }
 
 pub(crate) fn text_files(project: &lemmata_project::Project) -> Vec<String> {
+    text_files_in(&lemmata_project::tree_with_trust(
+        &project.root,
+        &project.config.outdir,
+        project.trusted,
+    ))
+}
+
+/// [`text_files`] for a tree the caller already walked.
+fn text_files_in(entries: &[lemmata_project::Entry]) -> Vec<String> {
     fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
         for e in entries {
             if e.is_dir {
@@ -37,10 +46,7 @@ pub(crate) fn text_files(project: &lemmata_project::Project) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(
-        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
-        &mut out,
-    );
+    walk(entries, &mut out);
     out
 }
 
@@ -85,23 +91,48 @@ pub struct FileMatches {
 }
 
 pub fn search_in(text: &str, re: &Regex) -> Vec<LineMatch> {
-    let char_at = |line: &str, byte: usize| line[..byte].chars().count();
-    text.lines()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            let ranges: Vec<_> = re
-                .find_iter(line)
-                .filter(|m| !m.is_empty())
-                .map(|m| (char_at(line, m.start()), char_at(line, m.end())))
-                .collect();
-            (!ranges.is_empty()).then(|| LineMatch {
+    search_in_capped(text, re, usize::MAX).0
+}
+
+/// [`search_in`] that stops after `cap` matching lines, returning them and whether the cap cut
+/// the search short. Character offsets are computed in one forward pass per line, so a broad
+/// pattern on a very long line costs one pass over the line, not one pass per match, and a
+/// capped search never allocates more than `cap` ranges.
+pub fn search_in_capped(text: &str, re: &Regex, cap: usize) -> (Vec<LineMatch>, bool) {
+    let mut out: Vec<LineMatch> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if out.len() >= cap {
+            return (out, true);
+        }
+        let mut ranges = Vec::new();
+        let mut chars_before = 0usize;
+        let mut byte_cursor = 0usize;
+        let mut cut = false;
+        for m in re.find_iter(line).filter(|m| !m.is_empty()) {
+            chars_before += line[byte_cursor..m.start()].chars().count();
+            let start = chars_before;
+            let len = line[m.start()..m.end()].chars().count();
+            ranges.push((start, start + len));
+            chars_before += len;
+            byte_cursor = m.end();
+            if out.len() + ranges.len() >= cap {
+                cut = true;
+                break;
+            }
+        }
+        if !ranges.is_empty() {
+            out.push(LineMatch {
                 line: i as u32 + 1,
                 text: line.to_string(),
                 ranges,
                 replaced: None,
-            })
-        })
-        .collect()
+            });
+        }
+        if cut {
+            return (out, true);
+        }
+    }
+    (out, false)
 }
 
 /// The text of one line after replacing every match in it.
@@ -182,7 +213,8 @@ impl Shell {
             let Ok(text) = lemmata_env::fs::read_text(&abs) else {
                 continue;
             };
-            let mut matches = search_in(&text, &re);
+            let (mut matches, truncated) =
+                search_in_capped(&text, &re, MAX_MATCHES.saturating_sub(total));
             if let Some(r) = &replacement {
                 for m in &mut matches {
                     m.replaced = Some(replace_line(&m.text, &re, r, options.regex));
@@ -193,7 +225,7 @@ impl Shell {
             }
             total += matches.len();
             out.push(FileMatches { path: rel, matches });
-            if total >= MAX_MATCHES {
+            if truncated || total >= MAX_MATCHES {
                 break;
             }
         }
@@ -249,9 +281,15 @@ fn replace_across(
     let mut count = 0;
     let mut writes = Vec::new();
     for (rel, lines) in by_file {
-        let path = p.root.join(safe_rel(&rel)?);
-        let text =
-            lemmata_env::fs::read_text(&path).map_err(|e| format!("Could not read {rel}: {e}"))?;
+        let target = safe_rel(&rel)?;
+        let path = p.root.join(&target);
+        let text = lemmata_env::fs::read_project_text(
+            &p.root,
+            p.trusted,
+            &target,
+            lemmata_env::fs::TEXT_LIMIT,
+        )
+        .map_err(|e| format!("Could not read {rel}: {e}"))?;
         let (new, n) = replace_on_lines(&text, re, replacement, regex_mode, &lines);
         if n > 0 {
             writes.push((path, new));
@@ -280,13 +318,32 @@ fn write_all_atomic(
             .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
         staged.push((s, hash_bytes(&bytes)));
     }
+    // Commit one by one, remembering what each file held, so a failure halfway puts the files
+    // already written back instead of leaving the caller told nothing changed.
+    let mut committed: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     for (s, hash) in staged {
         let shown = s.target().display().to_string();
-        let target = s
-            .commit()
-            .map_err(|e| format!("Could not save {shown}: {e}"))?;
-        if let Some(w) = written {
-            w.lock_safe().insert(target, hash);
+        let before = lemmata_env::fs::read(s.target()).ok();
+        match s.commit() {
+            Ok(target) => {
+                if let Some(w) = written {
+                    w.lock_safe().insert(target.clone(), hash);
+                }
+                committed.push((target, before));
+            }
+            Err(e) => {
+                for (path, before) in committed.into_iter().rev() {
+                    if let Some(bytes) = before
+                        && let Ok(s) = lemmata_env::fs::stage(&path, &bytes)
+                    {
+                        let _ = s.commit();
+                    }
+                    if let Some(w) = written {
+                        w.lock_safe().remove(&path);
+                    }
+                }
+                return Err(format!("Could not save {shown}: {e}"));
+            }
         }
     }
     Ok(())
@@ -349,9 +406,15 @@ impl Shell {
         let mut changed = Vec::new();
         let mut writes = Vec::new();
         for f in files {
-            let path = p.root.join(safe_rel(&f)?);
-            let text = lemmata_env::fs::read_text(&path)
-                .map_err(|e| format!("Could not read {f}: {e}"))?;
+            let target = safe_rel(&f)?;
+            let path = p.root.join(&target);
+            let text = lemmata_env::fs::read_project_text(
+                &p.root,
+                p.trusted,
+                &target,
+                lemmata_env::fs::TEXT_LIMIT,
+            )
+            .map_err(|e| format!("Could not read {f}: {e}"))?;
             let (out, n) = rename_in_text(&f, &text, f.ends_with(".bib"), kind, &old, &new);
             if n > 0 {
                 writes.push((path, out));
@@ -486,14 +549,14 @@ impl Shell {
     /// A project file's bytes, for the image and PDF viewers.
     pub fn read_binary(&self, path: String) -> CmdResult<Vec<u8>> {
         let p = project(self)?;
-        let full = p.root.join(safe_rel(&path)?);
-        let size = std::fs::metadata(&full)
-            .map_err(|e| format!("Could not open {path}: {e}"))?
-            .len();
-        if size > MAX_BINARY {
-            return Err(format!("{path} is too large to preview."));
+        let rel = safe_rel(&path)?;
+        match lemmata_env::fs::read_project_bytes(&p.root, p.trusted, &rel, MAX_BINARY) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(format!("{path} is too large to preview."))
+            }
+            Err(e) => Err(format!("Could not open {path}: {e}")),
         }
-        lemmata_env::fs::read(&full).map_err(|e| format!("Could not open {path}: {e}"))
     }
 
     /// Moves a file or folder to the system trash, so it can be recovered.
@@ -572,12 +635,11 @@ fn bib_list_regex() -> &'static Regex {
     &RE
 }
 
-fn rewrite_target(item: &str, from: &str, to: &str) -> Option<String> {
+fn rewrite_target(item: &str, from: &str, to: &str, names: &[String]) -> Option<String> {
     let (dot, clean) = match item.strip_prefix("./") {
         Some(rest) => ("./", rest),
         None => ("", item),
     };
-    let names = reference_names(from);
     let replaced = if clean == from {
         to.to_string()
     } else if names.iter().skip(1).any(|n| n == clean) {
@@ -589,7 +651,7 @@ fn rewrite_target(item: &str, from: &str, to: &str) -> Option<String> {
     Some(format!("{dot}{replaced}"))
 }
 
-fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
+fn matches_reference_line(line: &str, re: &Regex, from: &str, names: &[String]) -> bool {
     if re.is_match(line) {
         return true;
     }
@@ -602,7 +664,7 @@ fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
         } else {
             format!("{dir}/{file}")
         };
-        if rewrite_target(&joined, from, from).is_some() {
+        if rewrite_target(&joined, from, from, names).is_some() {
             return true;
         }
     }
@@ -610,7 +672,7 @@ fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
     for c in bib.captures_iter(line) {
         if c[2]
             .split(',')
-            .any(|part| rewrite_target(part.trim(), from, from).is_some())
+            .any(|part| rewrite_target(part.trim(), from, from, names).is_some())
         {
             return true;
         }
@@ -623,6 +685,7 @@ impl Shell {
     pub fn find_references(&self, path: String) -> CmdResult<Vec<Reference>> {
         let p = project(self)?;
         let re = reference_regex(&path);
+        let names = reference_names(&path);
         let mut out = Vec::new();
         for rel in text_files(&p) {
             let abs = p.root.join(&rel);
@@ -633,7 +696,7 @@ impl Shell {
                 continue;
             };
             for (i, line) in text.lines().enumerate() {
-                if matches_reference_line(line, &re, &path) {
+                if matches_reference_line(line, &re, &path, &names) {
                     out.push(Reference {
                         file: rel.clone(),
                         line: i as u32 + 1,
@@ -647,7 +710,24 @@ impl Shell {
 }
 
 pub fn rewrite_references(text: &str, from: &str, to: &str) -> String {
-    let re = reference_regex(from);
+    rewrite_references_with(
+        text,
+        from,
+        to,
+        &reference_regex(from),
+        &reference_names(from),
+    )
+}
+
+/// [`rewrite_references`] with the `from` regex and names already compiled, for a caller that
+/// rewrites many files for one rename.
+fn rewrite_references_with(
+    text: &str,
+    from: &str,
+    to: &str,
+    re: &Regex,
+    names: &[String],
+) -> String {
     let step1 = re.replace_all(text, |c: &regex::Captures| {
         // Keep the reader's style: with or without the extension.
         let new = if c[3] == *from {
@@ -679,7 +759,7 @@ pub fn rewrite_references(text: &str, from: &str, to: &str) -> String {
         } else {
             format!("{dir}/{file}")
         };
-        if let Some(updated) = rewrite_target(&joined, from, to) {
+        if let Some(updated) = rewrite_target(&joined, from, to, names) {
             let (new_dir, new_file) = match updated.rsplit_once('/') {
                 Some((d, f)) => (
                     if had_slash && !d.is_empty() {
@@ -705,7 +785,7 @@ pub fn rewrite_references(text: &str, from: &str, to: &str) -> String {
                 let lead = &part[..part.len() - part.trim_start().len()];
                 let trail = &part[part.trim_end().len()..];
                 let core = part.trim();
-                if let Some(updated) = rewrite_target(core, from, to) {
+                if let Some(updated) = rewrite_target(core, from, to, names) {
                     changed = true;
                     format!("{lead}{updated}{trail}")
                 } else {
@@ -779,6 +859,8 @@ fn rename_one(
     }
     let mut updated = 0;
     if update_references {
+        let re = reference_regex(from);
+        let names = reference_names(from);
         for rel in text_files(p) {
             let path = p.root.join(&rel);
             if !lemmata_env::fs::may_read(&p.root, p.trusted, &path) {
@@ -787,7 +869,7 @@ fn rename_one(
             let Ok(text) = lemmata_env::fs::read_text(&path) else {
                 continue;
             };
-            let new = rewrite_references(&text, from, to);
+            let new = rewrite_references_with(&text, from, to, &re, &names);
             if new != text && write_all_atomic(p, &[(path, new)], Some(&state.written)).is_ok() {
                 updated += 1;
             }
@@ -1202,7 +1284,9 @@ impl Shell {
     /// bibliographies and packages left behind. The main file never counts.
     pub fn unused_files(&self) -> CmdResult<Vec<String>> {
         let p = project(self)?;
-        let sources: Vec<String> = text_files(&p)
+        // One walk for both the sources and the file list.
+        let tree = lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted);
+        let sources: Vec<String> = text_files_in(&tree)
             .iter()
             .filter_map(|rel| {
                 let abs = p.root.join(rel);
@@ -1212,7 +1296,7 @@ impl Shell {
             })
             .collect();
         let main = p.main.to_string_lossy().replace('\\', "/");
-        let mut unused = unused_in(&all_files(&p), &sources, &main);
+        let mut unused = unused_in(&all_files_in(&tree), &sources, &main);
         // The main files of the other build targets are not referred to by name, and still used.
         unused.retain(|f| {
             !p.config
@@ -1228,7 +1312,8 @@ const CANDIDATE_EXTS: &[&str] = &[
     "tex", "bib", "sty", "cls", "png", "jpg", "jpeg", "pdf", "eps", "svg", "tikz",
 ];
 
-fn all_files(project: &lemmata_project::Project) -> Vec<String> {
+/// Every file of a tree the caller already walked.
+fn all_files_in(entries: &[lemmata_project::Entry]) -> Vec<String> {
     fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
         for e in entries {
             if e.is_dir {
@@ -1239,10 +1324,7 @@ fn all_files(project: &lemmata_project::Project) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(
-        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
-        &mut out,
-    );
+    walk(entries, &mut out);
     out
 }
 
@@ -1702,6 +1784,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(search_in("a.b axb xa.b", &re)[0].ranges, vec![(0, 3)]);
+    }
+
+    /// A broad pattern on a long line is bounded by the cap: ranges stop at it, and the
+    /// offsets stay character offsets, not byte ones.
+    #[test]
+    fn capped_search_bounds_ranges_on_a_long_line() {
+        let re = regex::Regex::new("ä").unwrap();
+        let line = "ä".repeat(50_000);
+        let (m, truncated) = search_in_capped(&line, &re, 10);
+        assert!(truncated);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].ranges.len(), 10);
+        assert_eq!(m[0].ranges[9], (9, 10));
+        // Uncapped, every match is found and the offsets are still characters.
+        let all = search_in(&line, &re);
+        assert_eq!(all[0].ranges.len(), 50_000);
+        assert_eq!(all[0].ranges[49_999], (49_999, 50_000));
+        // The cap stops after that many matching lines.
+        let (m, truncated) = search_in_capped("x\nx\nx", &regex::Regex::new("x").unwrap(), 2);
+        assert_eq!(m.len(), 2);
+        assert!(truncated);
     }
 
     #[test]
@@ -2252,13 +2355,15 @@ mod tests {
         assert!(matches_reference_line(
             r"\import{chapters/}{a}",
             &re,
-            "chapters/a.tex"
+            "chapters/a.tex",
+            &reference_names("chapters/a.tex")
         ));
         let re_bib = reference_regex("refs.bib");
         assert!(matches_reference_line(
             r"\bibliography{other, refs}",
             &re_bib,
-            "refs.bib"
+            "refs.bib",
+            &reference_names("refs.bib")
         ));
     }
 }

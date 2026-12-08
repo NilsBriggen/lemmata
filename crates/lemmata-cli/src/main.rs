@@ -1238,8 +1238,21 @@ fn run_formatter_command(
     input: &[u8],
     timeout: std::time::Duration,
 ) -> anyhow::Result<Vec<u8>> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::process::Stdio;
+
+    // The most of a formatter's output that is kept: a runaway formatter must not exhaust memory.
+    const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+    fn read_capped(reader: impl std::io::Read, limit: u64) -> (Vec<u8>, bool) {
+        let mut buf = Vec::new();
+        let _ = reader.take(limit.saturating_add(1)).read_to_end(&mut buf);
+        if buf.len() as u64 > limit {
+            buf.truncate(limit as usize);
+            (buf, true)
+        } else {
+            (buf, false)
+        }
+    }
 
     lemmata_env::host(&mut cmd);
     lemmata_env::proc::isolate(&mut cmd)
@@ -1254,20 +1267,14 @@ fn run_formatter_command(
             let _ = stdin.write_all(&input);
         })
     });
-    let out_reader = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
-    let err_reader = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
+    let out_reader = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_capped(s, MAX_OUTPUT)));
+    let err_reader = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_capped(s, MAX_OUTPUT)));
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         if let Some(st) = child.try_wait()? {
@@ -1292,12 +1299,48 @@ fn run_formatter_command(
     if let Some(t) = writer {
         let _ = t.join();
     }
-    let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
-    let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stdout, truncated) = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, _) = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    if truncated {
+        bail!("The formatter output exceeded the 16 MB limit and was stopped.");
+    }
     if !status.success() {
         bail!("{}", plain(String::from_utf8_lossy(&stderr).trim()));
     }
     Ok(stdout)
+}
+
+/// An empty temporary working directory removed on drop, so the formatter never reads
+/// `localSettings.yaml` or `tex-fmt.toml` from an untrusted project or the user's CWD.
+struct IsolatedDir(Option<PathBuf>);
+
+impl IsolatedDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(".lemmata-fmt-{pid}-{n}"));
+            if std::fs::create_dir(&dir).is_ok() {
+                return Self(Some(dir));
+            }
+        }
+        Self(None)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone().unwrap_or_else(std::env::temp_dir)
+    }
+}
+
+impl Drop for IsolatedDir {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 fn format_cmd(
@@ -1328,13 +1371,21 @@ fn format_cmd(
             .ok_or_else(|| anyhow::anyhow!("--indent must be 1..=8 or \"tab\""))?;
         " ".repeat(n)
     };
+    // The formatter reads its settings from its working directory: the project only when the
+    // user trusts it, else an empty folder, never wherever `lemmata` happened to be run.
+    let isolated = (!project.trusted).then(IsolatedDir::new);
+    let cwd = match &isolated {
+        Some(iso) => iso.path(),
+        None => project.root.clone(),
+    };
     let det = lemmata_tex::detect(&[]);
     let bin_dir = det.bin_dir.as_deref();
     let cmd = if unit != "\t"
         && let Some(bin) = find_formatter("tex-fmt", bin_dir)
     {
         let mut c = Command::new(bin);
-        c.args(["--stdin", "--tabsize", &unit.len().to_string()]);
+        c.current_dir(&cwd)
+            .args(["--stdin", "--tabsize", &unit.len().to_string()]);
         c
     } else if let Some(bin) = find_formatter("latexindent", bin_dir) {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -1344,7 +1395,8 @@ fn format_cmd(
             format!("'{unit}'")
         };
         let mut c = Command::new(bin);
-        c.args(["-g", null, &format!("-y=defaultIndent: {y}"), "-"]);
+        c.current_dir(&cwd)
+            .args(["-g", null, &format!("-y=defaultIndent: {y}"), "-"]);
         c
     } else {
         bail!("Formatting needs tex-fmt or latexindent.");

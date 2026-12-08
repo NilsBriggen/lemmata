@@ -96,7 +96,14 @@ impl Shell {
                 .map(|e| e.entry.key)
                 .collect();
         let free = lemmata_bib::manage::free_key(&key, &taken);
-        let text = text.replacen(&format!("{{{key},"), &format!("{{{free},"), 1);
+        // Rename the entry's real key (it may be `@misc{ key,` or spaced), not a `{key,` that
+        // could sit inside a field value.
+        let found = lemmata_bib::manage::scan(&text)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "The entry couldn't be read back: it holds no entry.".to_string())?;
+        let text = lemmata_bib::manage::rename_entry(&text, &found.key, found.line, &free)
+            .map_err(|e| format!("The entry couldn't be read back: {e}"))?;
         lemmata_bib::parse_bib(&text)
             .map_err(|e| format!("The entry couldn't be read back: {e}"))?;
         append_and_record(self, &p, &p.root.join(&norm_file), &text)?;
@@ -1195,6 +1202,47 @@ mod first_citation_tests {
             shell
                 .bib_add_manual("@misc{a b,}".into(), "a b".into(), "refs.bib".into())
                 .is_err()
+        );
+    }
+
+    /// A hand-made entry's real key is renamed: `@misc{ key,` kept its key with a literal
+    /// `{key,` replace, and a `{key,` inside a field value was the one touched (`F17`).
+    #[test]
+    fn a_manual_entry_renames_its_real_key_not_a_field_value() {
+        let (_d, root, shell) =
+            opened("\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n");
+        // Takes `key`, so the next one must get a free variant of it.
+        shell
+            .bib_add_manual(
+                "@misc{key,\n  title = {T},\n}\n".into(),
+                "key".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        // Spaced key, now taken: it must still be renamed.
+        let a = shell
+            .bib_add_manual(
+                "@misc{ key,\n  title = {U},\n}\n".into(),
+                "key".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert_eq!(a.key, "keya");
+        let bib = std::fs::read_to_string(root.join("refs.bib")).unwrap();
+        assert!(bib.contains("keya,"), "the spaced key was renamed: {bib}");
+        // A field value that looks like `{key,` is not the key.
+        let b = shell
+            .bib_add_manual(
+                "@misc{other,\n  note = {key, not a key},\n}\n".into(),
+                "other".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert_eq!(b.key, "other");
+        let bib = std::fs::read_to_string(root.join("refs.bib")).unwrap();
+        assert!(
+            bib.contains("note = {key, not a key}"),
+            "the field value was left alone: {bib}"
         );
     }
 

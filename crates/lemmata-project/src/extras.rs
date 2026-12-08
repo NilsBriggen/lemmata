@@ -1,7 +1,10 @@
 //! Project-wide scans the editor asks for: labels (for `\ref` completion)
 //! and the detailed word count.
 
-use super::{CodeScanner, Entry, Project, braced, include_target, skip_optional, tree_with_trust};
+use super::{
+    CodeScanner, Entry, Project, braced, include_target, is_real_command, skip_optional,
+    tree_with_trust,
+};
 use crate::prose;
 use regex::Regex;
 use serde::Serialize;
@@ -154,6 +157,10 @@ pub(crate) fn labels_with(
         let mut section: Option<(String, String, usize)> = None;
         for m in TOKEN.captures_iter(&code) {
             let whole = m.get(0).unwrap();
+            // `\\label{x}` after a line break is not a label (`BUG-143`).
+            if !is_real_command(&code, whole.start()) {
+                continue;
+            }
             if let (Some(kind), Some(name)) = (m.get(1), m.get(2)) {
                 if kind.as_str() == "begin" {
                     stack.push(Open {
@@ -466,9 +473,15 @@ impl Counter {
 /// Every file included on this line, tagged with whether it came from `\subimport`.
 fn includes(code: &str) -> Vec<(bool, String)> {
     let mut out = Vec::new();
-    let mut rest = code;
-    while let Some(pos) = rest.find('\\') {
-        rest = &rest[pos + 1..];
+    let mut at = 0;
+    while let Some(pos) = code[at..].find('\\') {
+        let bs = at + pos;
+        at = bs + 1;
+        // `\\input{x}` after a line break is not an include (`BUG-143`).
+        if !is_real_command(code, bs) {
+            continue;
+        }
+        let rest = &code[bs + 1..];
         let name: String = rest
             .chars()
             .take_while(|c| c.is_ascii_alphabetic())
@@ -530,6 +543,32 @@ mod tests {
         assert_eq!(l[0].line, 1);
         assert_eq!(l[2].env, "section");
         assert_eq!(l[2].snippet, "A");
+    }
+
+    /// `\\label{x}` (a line break, then the word "label") is not a label, and the same for
+    /// `\\begin`/`\\input` (`BUG-143`).
+    #[test]
+    fn escaped_line_breaks_are_not_labels_envs_or_includes() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\\\begin{equation}\n\\\\label{fake}\n\\label{real}\n\\end{document}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+        let l = labels(&p);
+        assert_eq!(
+            l.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(),
+            ["real"]
+        );
+        assert_eq!(
+            l[0].env, "",
+            "the escaped \\begin must not open an environment"
+        );
+        assert_eq!(
+            includes("\\\\input{x} \\input{y}"),
+            [(false, "y".to_string())]
+        );
     }
 
     #[test]

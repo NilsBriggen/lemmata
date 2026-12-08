@@ -2,7 +2,7 @@
 //! they are used, and renaming one everywhere. This works without texlab, so
 //! "go to label" and "rename" are there even when the language server isn't.
 
-use super::{CodeScanner, Entry, Project, tree_with_trust};
+use super::{CodeScanner, Entry, Project, is_real_command, tree_with_trust};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -56,17 +56,6 @@ static CITE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BIB_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*@([A-Za-z]+)\s*[{(]\s*([^,\s{}()]+)\s*,").unwrap());
-
-/// True when the `\` at `backslash_pos` starts a real LaTeX command (an odd number of consecutive
-/// backslashes ending at `backslash_pos`), so `\\label{x}` after a line break is ignored (`BUG-143`).
-fn is_real_command(line: &str, backslash_pos: usize) -> bool {
-    let preceding = line.as_bytes()[..backslash_pos]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == b'\\')
-        .count();
-    preceding % 2 == 0
-}
 
 /// Non-citation macros whose name contains `cite` (`BUG-143`).
 fn is_non_cite_macro(name: &str) -> bool {

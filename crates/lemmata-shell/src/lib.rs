@@ -491,13 +491,7 @@ impl Shell {
             return Err("A newer project open superseded this one.".into());
         }
         lemmata_synctex::forget_all();
-        let (mut project, tree) = Project::open_with_tree(&path).map_err(err)?;
-        project.trusted = trusted;
-        let tree = if trusted {
-            lemmata_project::tree_with_trust(&project.root, &project.config.outdir, true)
-        } else {
-            tree
-        };
+        let (project, tree) = Project::open_with_tree_trusted(&path, trusted).map_err(err)?;
         let analysis = analysis_of(&project, tree);
         if self.current_project() != generation {
             return Err("A newer project open superseded this one.".into());
@@ -587,37 +581,55 @@ impl Shell {
 
     pub fn project_info_cmd(&self) -> CmdResult<ProjectInfo> {
         let _ = self.sync_magic_engine();
-        let guard = self.project.lock_safe();
-        guard
-            .as_ref()
-            .map(project_info)
-            .ok_or_else(|| "No project is open.".into())
+        // Clone under the lock, but walk the tree after releasing it: a big project must not
+        // block every other command (saves, builds) while its tree is read.
+        let p = project(self)?;
+        Ok(project_info(&p))
     }
 
     pub fn set_config(&self, config: Config) -> CmdResult<ProjectInfo> {
-        let mut guard = self.project.lock_safe();
-        let p = guard.as_mut().ok_or("No project is open.")?;
-        if !lemmata_project::valid_outdir(&config.outdir) {
-            return Err("The build folder must stay inside the project.".into());
-        }
-        if !lemmata_project::valid_outdir(&config.figures_dir) {
-            return Err("The figures folder must stay inside the project.".into());
-        }
-        // Mutate and persist a clone first so a failed `save_config()` never mutates in-memory state (`BUG-044`).
-        let mut candidate = p.clone();
-        if let Some(main) = &config.main {
-            let main_path = PathBuf::from(main);
-            if !lemmata_project::main_inside(&candidate.root, &main_path) {
-                return Err(format!(
-                    "The main file {main} does not exist inside the project."
-                ));
+        let (p, old_outdir) = {
+            let mut guard = self.project.lock_safe();
+            let p = guard.as_mut().ok_or("No project is open.")?;
+            if !lemmata_project::valid_outdir(&config.outdir) {
+                return Err("The build folder must stay inside the project.".into());
             }
-            candidate.main = main_path;
+            if !lemmata_project::valid_outdir(&config.figures_dir) {
+                return Err("The figures folder must stay inside the project.".into());
+            }
+            // Mutate and persist a clone first so a failed `save_config()` never mutates in-memory state (`BUG-044`).
+            let mut candidate = p.clone();
+            if let Some(main) = &config.main {
+                let main_path = PathBuf::from(main);
+                if !lemmata_project::main_inside(&candidate.root, &main_path) {
+                    return Err(format!(
+                        "The main file {main} does not exist inside the project."
+                    ));
+                }
+                candidate.main = main_path;
+            }
+            candidate.config = config;
+            candidate.save_config().map_err(err)?;
+            let old_outdir = p.config.outdir.clone();
+            *p = candidate;
+            (p.clone(), old_outdir)
+        };
+        // The watcher's build-folder filter is fixed when it starts: after an outdir change it
+        // would report artifacts in the new folder as outside edits (full rescan, buffer reloads).
+        if p.config.outdir != old_outdir {
+            let sink = self.sink.clone();
+            let generation = self.current_project();
+            let watcher_sink: Sink =
+                Arc::new(move |event| sink(Event::Project(generation, Box::new(event))));
+            *self.watcher.lock_safe() = files::watch(
+                watcher_sink,
+                p.root.clone(),
+                p.config.outdir.clone(),
+                self.written.clone(),
+            )
+            .ok();
         }
-        candidate.config = config;
-        candidate.save_config().map_err(err)?;
-        *p = candidate;
-        Ok(project_info(p))
+        Ok(project_info(&p))
     }
 
     /// Re-evaluates `% !TeX program` under `BD-5` precedence (`lemmata.toml` > `% !TeX program` >
@@ -670,21 +682,32 @@ fn resolve(state: &Shell, rel: &str) -> CmdResult<PathBuf> {
     Ok(root.join(files::safe_rel(rel)?))
 }
 
+/// The open project's root and trust, cloned so the lock is released before any file work.
+fn project_root(state: &Shell) -> CmdResult<(PathBuf, bool)> {
+    let guard = state.project.lock_safe();
+    let p = guard.as_ref().ok_or("No project is open.")?;
+    Ok((p.root.clone(), p.trusted))
+}
+
 impl Shell {
     pub fn read_text(&self, path: String) -> CmdResult<String> {
         // A data file of hundreds of megabytes would make the editor unusable, not editable.
         const MAX_TEXT: u64 = 32 * 1024 * 1024;
-        let abs = resolve(self, &path)?;
-        if std::fs::metadata(&abs).is_ok_and(|m| m.len() > MAX_TEXT) {
-            return Err(format!(
-                "{path} is larger than 32 MB, too large to edit here. Open it in another program."
-            ));
-        }
-        let bytes =
-            lemmata_env::fs::read(&abs).map_err(|e| format!("Could not open {path}: {e}"))?;
+        let (root, trusted) = project_root(self)?;
+        let rel = files::safe_rel(&path)?;
+        // Same sandbox as the write path: in an untrusted project a link out of it is refused.
+        let bytes = match lemmata_env::fs::read_project_bytes(&root, trusted, &rel, MAX_TEXT) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(format!(
+                    "{path} is larger than 32 MB, too large to edit here. Open it in another program."
+                ));
+            }
+            Err(e) => return Err(format!("Could not open {path}: {e}")),
+        };
         let (text, latin1) = lemmata_env::fs::decode_text(bytes);
         if latin1 {
-            self.latin1.lock_safe().insert(abs);
+            self.latin1.lock_safe().insert(root.join(rel));
         }
         Ok(text)
     }
@@ -1295,7 +1318,10 @@ fn existing_thumbnail_bytes(state: &Shell, root: &Path) -> Option<Vec<u8>> {
 impl Shell {
     /// Stores page 1 of a project's PDF, rendered by the frontend, for the library.
     pub fn save_thumbnail(&self, root: &str, png: &[u8]) -> CmdResult<()> {
-        std::fs::write(thumbnail_path(self, root)?, png).map_err(err)
+        // Atomic: a crash mid-write must not leave a truncated PNG shown as a broken preview.
+        lemmata_env::fs::write_atomic(&thumbnail_path(self, root)?, png)
+            .map(|_| ())
+            .map_err(err)
     }
 
     pub fn load_thumbnail(&self, root: String) -> CmdResult<Vec<u8>> {
@@ -1335,16 +1361,17 @@ impl Shell {
         let thumb = thumbnail_path(self, &path);
         // Windows refuses while a process still has a file in the folder open: the language server
         // was only just told to quit, and virus scanners and the indexer open new files for a moment.
+        // About two seconds in all: this runs on an app thread, and the UI can retry.
         let mut tries = 0;
         while let Err(e) = trash::delete(&dir) {
             tries += 1;
-            if tries == 100 {
+            if tries == 20 {
                 return Err(format!(
-                    "Could not move {} to the trash: {e}",
+                    "Could not move {} to the trash: {e}. Close any program using it and try again.",
                     dir.display()
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if let Ok(thumb) = thumb {
             let _ = std::fs::remove_file(thumb);
@@ -1531,7 +1558,10 @@ impl Shell {
             .lsp_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        if let Some(old) = self.lsp.lock().await.take() {
+        // Take the server and release the lock before waiting for it to die: stopping texlab
+        // must not block `lsp_send` or `lsp_stop`.
+        let old = self.lsp.lock().await.take();
+        if let Some(old) = old {
             old.stop().await;
         }
         if self.current_project() != project {
@@ -1718,6 +1748,30 @@ mod tests {
             )
             .unwrap_err();
         assert!(e.contains("Windows-1252"), "{e}");
+    }
+
+    /// A link in an untrusted project that points out of it is not read, like the write path.
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_read_text_refuses_external_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let secret = outside.path().join("secret.tex");
+        std::fs::write(&secret, "SECRET\n").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("notes.tex")).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let e = shell.read_text("notes.tex".into()).unwrap_err();
+        assert!(e.contains("outside the project"), "{e}");
+        assert!(shell.read_binary("notes.tex".into()).is_err());
+        // A trusted project may read through the link.
+        shell.set_trusted(true);
+        assert_eq!(shell.read_text("notes.tex".into()).unwrap(), "SECRET\n");
     }
 
     /// A latin1 thesis: its chapters are still used, and a rename keeps them latin1.
