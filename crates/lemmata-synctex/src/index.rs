@@ -91,15 +91,83 @@ struct Sheet {
     end: usize,
 }
 
+/// Per-(tag, line) box lists, packed into one sorted array instead of a
+/// `HashMap` of `Vec`s: a thesis index holds many small line entries, and the
+/// map overhead was most of the resident memory.
+#[derive(Debug, Default)]
+struct LineIndex {
+    /// Sorted by key; entry `i`'s boxes are `boxes[keys[i].1]`.
+    keys: Vec<((u32, u32), std::ops::Range<u32>)>,
+    /// Concatenated, sorted and deduplicated box indices.
+    boxes: Vec<u32>,
+}
+
+impl LineIndex {
+    fn from_pairs(mut pairs: Vec<((u32, u32), u32)>) -> Self {
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut keys: Vec<((u32, u32), std::ops::Range<u32>)> = Vec::new();
+        let mut boxes: Vec<u32> = Vec::with_capacity(pairs.len());
+        for (key, b) in pairs {
+            match keys.last_mut() {
+                Some((k, range)) if *k == key => {
+                    boxes.push(b);
+                    range.end = boxes.len() as u32;
+                }
+                _ => {
+                    let start = boxes.len() as u32;
+                    boxes.push(b);
+                    keys.push((key, start..start + 1));
+                }
+            }
+        }
+        Self { keys, boxes }
+    }
+
+    fn get(&self, key: (u32, u32)) -> &[u32] {
+        match self.keys.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(i) => {
+                let r = self.keys[i].1.clone();
+                &self.boxes[r.start as usize..r.end as usize]
+            }
+            Err(_) => &[],
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.keys.iter().map(|(k, _)| *k)
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.keys.capacity() * std::mem::size_of::<((u32, u32), std::ops::Range<u32>)>()
+            + self.boxes.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
 #[derive(Debug)]
 pub struct Index {
     nodes: Vec<Node>,
     sheets: Vec<Sheet>,
     /// For each (input tag, line): the boxes that are on that line or hold a
     /// node of it, in document order.
-    by_line: HashMap<(u32, u32), Vec<u32>>,
+    by_line: LineIndex,
     /// (tag, path); relative paths are resolved against project_root or synctex_dir.
     inputs: Vec<(u32, PathBuf)>,
+}
+
+impl Index {
+    /// Rough resident size of the parsed index, for the cache budget.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<Node>()
+            + self.sheets.capacity() * std::mem::size_of::<Sheet>()
+            + self.by_line.approx_bytes()
+            + self.inputs.capacity() * std::mem::size_of::<(u32, PathBuf)>()
+            + self
+                .inputs
+                .iter()
+                .map(|(_, p)| p.as_os_str().len())
+                .sum::<usize>()
+    }
 }
 
 /// Generated TeX build output extensions that live in `synctex_dir` (e.g. `.lemmata/build`)
@@ -482,7 +550,7 @@ impl Index {
         if let Some(s) = sheets.last_mut().filter(|s| s.end == usize::MAX) {
             s.end = nodes.len();
         }
-        let mut by_line: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut pairs: Vec<((u32, u32), u32)> = Vec::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             let boxed = if matches!(n.kind, Kind::VBox | Kind::HBox) {
                 i as u32
@@ -490,13 +558,10 @@ impl Index {
                 n.parent
             };
             if n.line > 0 && boxed != NONE {
-                by_line.entry((n.tag, n.line)).or_default().push(boxed);
+                pairs.push(((n.tag, n.line), boxed));
             }
         }
-        for v in by_line.values_mut() {
-            v.sort_unstable();
-            v.dedup();
-        }
+        let by_line = LineIndex::from_pairs(pairs);
         Ok(Index {
             nodes,
             sheets,
@@ -568,7 +633,7 @@ impl Index {
             .by_line
             .keys()
             .filter(|(t, _)| tags.contains(t))
-            .map(|&(_, l)| l)
+            .map(|(_, l)| l)
             .collect();
         // Nearest line with a hit, a later one if two are equally far (like synctex).
         lines.sort_unstable_by_key(|&l| (l.abs_diff(line), l < line));
@@ -588,8 +653,7 @@ impl Index {
         let mut out = Vec::new();
         let mut boxes: Vec<u32> = tags
             .iter()
-            .filter_map(|&t| self.by_line.get(&(t, line)))
-            .flatten()
+            .flat_map(|&t| self.by_line.get((t, line)))
             .copied()
             .collect();
         boxes.sort_unstable();

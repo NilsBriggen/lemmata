@@ -141,6 +141,29 @@ fn passwords_in_urls_are_hidden() {
 }
 
 #[test]
+fn tokens_in_query_strings_and_scp_remotes_are_hidden() {
+    // Query-string tokens.
+    assert_eq!(
+        tidy("https://h/x?token=abc123&a=1"),
+        "https://h/x?token=***&a=1"
+    );
+    let t = tidy("https://h/x?access_token=abc123&password=hunter2");
+    assert!(!t.contains("abc123") && !t.contains("hunter2"), "{t}");
+
+    // scp-style remotes: `user:token@host:path`.
+    let t = tidy("fatal: could not read from 'user:tok3n@host.example:thesis.git'");
+    assert!(
+        !t.contains("tok3n") && t.contains("user:***@host.example:thesis.git"),
+        "{t}"
+    );
+    // A plain scp user (no secret) is left alone.
+    assert_eq!(
+        tidy("git@github.com:you/thesis.git"),
+        "git@github.com:you/thesis.git"
+    );
+}
+
+#[test]
 fn plain_folder_is_not_a_repo() {
     isolate();
     let d = tempfile::tempdir().unwrap();
@@ -399,6 +422,30 @@ fn auth_failures_get_a_hint() {
         !net_error("fatal: repository not found")
             .to_string()
             .contains("credential manager")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn huge_output_is_capped() {
+    isolate();
+    let o = exec(
+        &find_git().unwrap(),
+        None,
+        &["-c", "alias.big=!head -c 17000000 /dev/zero", "big"],
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(o.ok);
+    assert!(
+        o.stdout.ends_with("… (output truncated)"),
+        "len {}",
+        o.stdout.len()
+    );
+    assert!(
+        o.stdout.len() <= MAX_DRAIN_BYTES as usize + 32,
+        "len {}",
+        o.stdout.len()
     );
 }
 

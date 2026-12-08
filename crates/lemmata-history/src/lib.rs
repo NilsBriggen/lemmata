@@ -13,8 +13,10 @@ pub use latexdiff::{
 };
 
 use serde::Serialize;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 pub const SNAPSHOT_REF: &str = "refs/lemmata/snapshots";
 /// Renamed snapshots keep their new label as a git note under this ref.
@@ -149,6 +151,48 @@ fn no_window(c: &mut Command) {
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let _ = c;
+}
+
+/// How long one git call may take before its whole process tree is stopped.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `cmd` with captured output, killing its process tree after `timeout`.
+/// `None` means it was stopped; the caller decides how to report that.
+fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    lemmata_env::proc::isolate(cmd);
+    let mut child = cmd.spawn()?;
+    let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.read_to_end(&mut v);
+            v
+        })
+    };
+    let (so, se) = (
+        drain(Box::new(child.stdout.take().unwrap())),
+        drain(Box::new(child.stderr.take().unwrap())),
+    );
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > timeout {
+            guard.kill_child(&mut child, Duration::from_secs(2));
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    guard.disarm();
+    Ok(Some(Output {
+        status,
+        stdout: so.join().unwrap_or_default(),
+        stderr: se.join().unwrap_or_default(),
+    }))
 }
 
 /// Whether `root` is inside a git repository, judged by a `.git` entry (a
@@ -307,7 +351,10 @@ pub fn working_status(root: &Path) -> Vec<FileStatus> {
                     .args(&guard)
                     .args(args);
                 no_window(&mut c);
-                c.output().ok().filter(|o| o.status.success())
+                output_with_timeout(&mut c, GIT_TIMEOUT)
+                    .ok()
+                    .flatten()
+                    .filter(|o| o.status.success())
             };
             let Some(rev) = run(&["rev-parse", "--show-prefix", "--absolute-git-dir"]) else {
                 cache.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
@@ -347,7 +394,10 @@ pub fn working_status(root: &Path) -> Vec<FileStatus> {
             .args(&guard)
             .args(args);
         no_window(&mut c);
-        c.output().ok().filter(|o| o.status.success())
+        output_with_timeout(&mut c, GIT_TIMEOUT)
+            .ok()
+            .flatten()
+            .filter(|o| o.status.success())
     };
     let Some(out) = run(&[
         "status",
@@ -675,7 +725,12 @@ impl History {
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
-        let out = check(self.cmd().args(args).output()?)?;
+        let Some(out) = output_with_timeout(self.cmd().args(args), GIT_TIMEOUT)? else {
+            return Err(Error::Git(
+                "Git didn't finish in time and was stopped.".into(),
+            ));
+        };
+        let out = check(out)?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -746,10 +801,15 @@ impl History {
     fn bytes_at(&self, id: &str, path: &str) -> Result<Option<Vec<u8>>> {
         let id = valid_rev(id)?;
         // `./` is relative to the project folder, which is where `cmd` runs.
-        let o = self
-            .cmd()
-            .args(["show", &format!("{id}:./{path}")])
-            .output()?;
+        let Some(o) = output_with_timeout(
+            self.cmd().args(["show", &format!("{id}:./{path}")]),
+            GIT_TIMEOUT,
+        )?
+        else {
+            return Err(Error::Git(
+                "Git didn't finish in time and was stopped.".into(),
+            ));
+        };
         if o.status.success() {
             return Ok(Some(o.stdout));
         }
@@ -762,6 +822,67 @@ impl History {
         Err(Error::Git(
             String::from_utf8_lossy(&o.stderr).trim().to_string(),
         ))
+    }
+
+    /// Reads several files from one snapshot through a single `git cat-file --batch`.
+    /// Blobs come from the stream; a missing path or a submodule commit falls back to
+    /// [`Self::bytes_at`], which decides what it means.
+    fn bytes_many(
+        &self,
+        id: &str,
+        paths: &[String],
+    ) -> Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
+        let id = valid_rev(id)?;
+        let mut map = std::collections::HashMap::with_capacity(paths.len());
+        if paths.is_empty() {
+            return Ok(map);
+        }
+        let mut child = self
+            .cmd()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        for path in paths {
+            // `cat-file --batch` reads line-oriented requests, so a name with a line
+            // break can't go through it.
+            if path.contains(['\n', '\r']) {
+                map.insert(path.clone(), self.bytes_at(id, path)?);
+                continue;
+            }
+            // One request at a time: the response is read before the next path is
+            // written, so neither pipe can fill up and deadlock.
+            writeln!(stdin, "{id}:./{path}")?;
+            stdin.flush()?;
+            let mut header = String::new();
+            out.read_line(&mut header)?;
+            let mut fields = header.split_whitespace();
+            let _oid = fields.next();
+            let kind = fields.next();
+            let size = fields.next().and_then(|s| s.parse::<usize>().ok());
+            match (kind, size) {
+                (Some(kind), Some(size)) => {
+                    let mut buf = vec![0u8; size];
+                    out.read_exact(&mut buf)?;
+                    let mut nl = [0u8; 1];
+                    out.read_exact(&mut nl)?;
+                    if kind == "blob" {
+                        map.insert(path.clone(), Some(buf));
+                    } else {
+                        map.insert(path.clone(), self.bytes_at(id, path)?);
+                    }
+                }
+                _ => {
+                    map.insert(path.clone(), self.bytes_at(id, path)?);
+                }
+            }
+        }
+        drop(stdin);
+        let _ = child.wait();
+        Ok(map)
     }
 
     /// A file's contents in a snapshot, or `None` if it didn't exist then.
@@ -855,12 +976,16 @@ impl History {
             wanted.iter().cloned().collect()
         };
         let mut changed = 0;
-        for path in &candidates {
-            if !wanted.contains(path.as_str()) {
-                continue;
-            }
+        let needed: Vec<String> = candidates
+            .iter()
+            .filter(|p| wanted.contains(p.as_str()))
+            .cloned()
+            .collect();
+        // One `cat-file --batch` for all of them instead of a `git show` per file.
+        let wants = self.bytes_many(id, &needed)?;
+        for path in &needed {
             let now = lemmata_env::fs::read(self.root.join(path)).ok();
-            let want = self.bytes_at(id, path)?;
+            let want = wants.get(path).cloned().flatten();
             if now != want {
                 self.write_back(path, want)?;
                 changed += 1;
@@ -1110,6 +1235,17 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_git_call_is_stopped_after_the_deadline() {
+        let mut c = Command::new("sleep");
+        c.arg("20");
+        let start = Instant::now();
+        let out = output_with_timeout(&mut c, Duration::from_millis(200)).unwrap();
+        assert!(out.is_none(), "the child should have been stopped");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     fn git(root: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

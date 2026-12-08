@@ -11,10 +11,11 @@ mod index;
 
 use index::Index;
 use serde::Serialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -213,19 +214,37 @@ struct CacheKey {
 struct CacheEntry {
     key: CacheKey,
     result: LoadResult,
+    /// Approximate resident bytes of `result`, for the cache budget.
+    bytes: usize,
 }
+
+/// How many parsed files the cache keeps (the main PDF plus a diff/last-good tab).
+const CACHE_ENTRIES: usize = 4;
+/// Rough cap on the memory the cached indexes may keep resident.
+const CACHE_BYTES: usize = 256 << 20;
 
 struct CacheState {
     generation: u64,
-    entry: Option<CacheEntry>,
+    /// Most recently used first.
+    entries: Vec<CacheEntry>,
 }
 
 impl CacheState {
     const fn new() -> Self {
         Self {
             generation: 0,
-            entry: None,
+            entries: Vec::new(),
         }
+    }
+
+    /// Drops the least recently used entries beyond the count and byte budgets.
+    fn trim(&mut self) {
+        self.entries.truncate(CACHE_ENTRIES);
+        let mut total = 0usize;
+        self.entries.retain(|e| {
+            total = total.saturating_add(e.bytes);
+            total <= CACHE_BYTES
+        });
     }
 }
 
@@ -246,26 +265,23 @@ pub fn forget_all() {
 fn forget_in(cache: &Mutex<CacheState>, pdf: &Path) {
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     guard.generation = guard.generation.wrapping_add(1);
-    let matches = guard.entry.as_ref().is_some_and(|e| {
+    let candidates = [
+        pdf.to_path_buf(),
+        pdf.with_extension("synctex.gz"),
+        pdf.with_extension("synctex"),
+    ];
+    guard.entries.retain(|e| {
         let entry_norm = normalize(&e.key.path.to_string_lossy());
-        let candidates = [
-            pdf.to_path_buf(),
-            pdf.with_extension("synctex.gz"),
-            pdf.with_extension("synctex"),
-        ];
-        candidates
+        !candidates
             .iter()
             .any(|c| e.key.path == *c || entry_norm == normalize(&c.to_string_lossy()))
     });
-    if matches {
-        guard.entry = None;
-    }
 }
 
 fn forget_all_in(cache: &Mutex<CacheState>) {
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     guard.generation = guard.generation.wrapping_add(1);
-    guard.entry = None;
+    guard.entries.clear();
 }
 
 /// The parsed synctex file of `pdf`, re-read when its path, project root, file length, or mtime
@@ -282,7 +298,7 @@ fn load_in_with(
     cache: &Mutex<CacheState>,
     pdf: &Path,
     project_root: &Path,
-    parse: impl FnOnce(&Path, &Path) -> LoadResult,
+    parse: impl Fn(&Path, &Path) -> LoadResult,
 ) -> LoadResult {
     for path in [
         pdf.with_extension("synctex.gz"),
@@ -305,11 +321,16 @@ fn load_in_with(
             mtime,
         };
         let start_gen = {
-            let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.entry.as_ref()
-                && entry.key == key
-            {
-                return entry.result.clone();
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = guard.entries.iter().position(|e| e.key == key) {
+                let entry = guard.entries.remove(i);
+                let result = entry.result.clone();
+                guard.entries.insert(0, entry);
+                // A corrupt/unsupported file must not shadow the next candidate.
+                if matches!(result, LoadResult::MissingOrUnsupported) {
+                    continue;
+                }
+                return result;
             }
             guard.generation
         };
@@ -319,11 +340,24 @@ fn load_in_with(
             let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.generation == start_gen {
                 guard.generation = guard.generation.wrapping_add(1);
-                guard.entry = Some(CacheEntry {
-                    key,
-                    result: res.clone(),
-                });
+                let bytes = match &res {
+                    LoadResult::Loaded(idx) => idx.approx_bytes(),
+                    _ => 0,
+                };
+                guard.entries.retain(|e| e.key != key);
+                guard.entries.insert(
+                    0,
+                    CacheEntry {
+                        key,
+                        result: res.clone(),
+                        bytes,
+                    },
+                );
+                guard.trim();
             }
+        }
+        if matches!(res, LoadResult::MissingOrUnsupported) {
+            continue;
         }
         return res;
     }
@@ -386,7 +420,13 @@ fn run(synctex: &Path, args: &[&str]) -> Result<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd.output()?;
+    // The CLI is only a fallback; a hung binary or a wrapper stuck on a network
+    // TeX install must not block the worker that asked for the sync point.
+    let Some(out) = output_with_timeout(&mut cmd, CLI_TIMEOUT)? else {
+        return Err(Error::Failed(
+            "synctex did not answer in time and was stopped.".into(),
+        ));
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() && !stdout.contains("SyncTeX result begin") {
         return Err(Error::Failed(
@@ -394,6 +434,48 @@ fn run(synctex: &Path, args: &[&str]) -> Result<String> {
         ));
     }
     Ok(stdout)
+}
+
+/// How long the external `synctex` CLI may take before it is stopped.
+const CLI_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs `cmd` with captured output, killing its process tree after `timeout`.
+/// `None` means it was stopped; the caller decides how to report that.
+fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    lemmata_env::proc::isolate(cmd);
+    let mut child = cmd.spawn()?;
+    let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.read_to_end(&mut v);
+            v
+        })
+    };
+    let (so, se) = (
+        drain(Box::new(child.stdout.take().unwrap())),
+        drain(Box::new(child.stderr.take().unwrap())),
+    );
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > timeout {
+            guard.kill_child(&mut child, Duration::from_secs(2));
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    guard.disarm();
+    Ok(Some(Output {
+        status,
+        stdout: so.join().unwrap_or_default(),
+        stderr: se.join().unwrap_or_default(),
+    }))
 }
 
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -556,8 +638,8 @@ mod tests {
             cache
                 .lock()
                 .unwrap()
-                .entry
-                .as_ref()
+                .entries
+                .first()
                 .is_some_and(|c| matches!(c.result, LoadResult::MissingOrUnsupported))
         );
         assert!(matches!(
@@ -570,6 +652,70 @@ mod tests {
             load_in(&cache, &pdf, d.path()),
             LoadResult::Loaded(_)
         ));
+    }
+
+    #[test]
+    fn a_corrupt_synctex_gz_falls_through_to_the_plain_file() {
+        let d = tempfile::tempdir().unwrap();
+        let pdf = d.path().join("main.pdf");
+        let good = format!(
+            "SyncTeX Version:1\nInput:1:{d}/main.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n{{1\n[1,1:0,10000000:20000000,500000,100000\n(1,1:0,10000000:20000000,500000,100000\nx1,10:1000000,10000000\n)\n]\n}}1\nPostamble:\nCount:1\n",
+            d = d.path().display()
+        );
+        std::fs::write(pdf.with_extension("synctex"), &good).unwrap();
+        // Not gzip, and not valid synctex text either: it must not shadow the good file.
+        std::fs::write(pdf.with_extension("synctex.gz"), b"not a synctex file").unwrap();
+        let cache = Mutex::new(CacheState::new());
+        let idx = unwrap_loaded(load_in(&cache, &pdf, d.path()));
+        assert_eq!(idx.backward(1, 15.0, 152.0).unwrap().line, 10);
+    }
+
+    #[test]
+    fn the_cache_keeps_a_few_files_and_respects_its_budgets() {
+        let d = tempfile::tempdir().unwrap();
+        let good = format!(
+            "SyncTeX Version:1\nInput:1:{d}/main.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n{{1\n[1,1:0,10000000:20000000,500000,100000\n(1,1:0,10000000:20000000,500000,100000\nx1,10:1000000,10000000\n)\n]\n}}1\nPostamble:\nCount:1\n",
+            d = d.path().display()
+        );
+        let (a, b) = (d.path().join("a.pdf"), d.path().join("b.pdf"));
+        for pdf in [&a, &b] {
+            std::fs::write(pdf.with_extension("synctex"), &good).unwrap();
+        }
+        let cache = Mutex::new(CacheState::new());
+        let calls = std::cell::Cell::new(0);
+        let parse = |p: &Path, root: &Path| {
+            calls.set(calls.get() + 1);
+            parse_file(p, root)
+        };
+        // Alternating between two PDFs must not re-parse on every call.
+        for pdf in [&a, &b, &a, &b] {
+            let _ = load_in_with(&cache, pdf, d.path(), parse);
+        }
+        assert_eq!(calls.get(), 2, "each file is parsed once");
+        assert!(!cache.lock().unwrap().entries.is_empty());
+
+        // Count and byte budgets drop the least recently used entries.
+        let entry = |bytes: usize| CacheEntry {
+            key: CacheKey {
+                path: PathBuf::from("x"),
+                project_root: PathBuf::new(),
+                len: 0,
+                mtime: SystemTime::UNIX_EPOCH,
+            },
+            result: LoadResult::MissingOrUnsupported,
+            bytes,
+        };
+        let mut state = CacheState::new();
+        for _ in 0..CACHE_ENTRIES + 2 {
+            state.entries.insert(0, entry(0));
+        }
+        state.trim();
+        assert_eq!(state.entries.len(), CACHE_ENTRIES);
+        let mut state = CacheState::new();
+        state.entries.insert(0, entry(CACHE_BYTES));
+        state.entries.insert(0, entry(1));
+        state.trim();
+        assert_eq!(state.entries.len(), 1, "the byte budget evicts the oldest");
     }
 
     #[test]
@@ -608,7 +754,7 @@ mod tests {
 
         // `forget` for a different PDF does not drop `main.pdf`'s cached entry.
         forget_in(&cache, &d.path().join("other.pdf"));
-        assert!(cache.lock().unwrap().entry.is_some());
+        assert!(!cache.lock().unwrap().entries.is_empty());
 
         // Generation race: Thread A starts parsing while `forget` runs concurrently.
         // Thread A's parse result must NOT be written back into the cache.
@@ -620,7 +766,7 @@ mod tests {
         });
         assert!(matches!(res, LoadResult::Loaded(_)));
         assert!(
-            cache.lock().unwrap().entry.is_none(),
+            cache.lock().unwrap().entries.is_empty(),
             "stale parse committed into cache despite concurrent forget()"
         );
 

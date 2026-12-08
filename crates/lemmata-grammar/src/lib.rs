@@ -205,26 +205,99 @@ fn unreachable(url: &str, e: &reqwest::Error) -> String {
     }
 }
 
+/// LanguageTool's `/v2/check` accepts at most 20 000 characters per request.
+const MAX_CHECK_CHARS: usize = 20_000;
+
+/// Splits `text` into pieces of at most [`MAX_CHECK_CHARS`] bytes, preferring a
+/// paragraph, then line, sentence or word break near the limit. Returns each
+/// piece with its start offset in UTF-16 code units (LanguageTool's offsets).
+fn chunks(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut start_u16 = 0;
+    while start < text.len() {
+        let remaining = &text[start..];
+        if remaining.len() <= MAX_CHECK_CHARS {
+            out.push((start_u16, remaining));
+            break;
+        }
+        let mut end = start + MAX_CHECK_CHARS;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &text[start..end];
+        let cut = window
+            .rfind("\n\n")
+            .map(|i| i + 2)
+            .or_else(|| window.rfind('\n').map(|i| i + 1))
+            .or_else(|| window.rfind(['.', '!', '?']).map(|i| i + 1))
+            .or_else(|| window.rfind(char::is_whitespace).map(|i| i + 1))
+            // No break in the second half: keep the full window rather than a tiny piece.
+            .filter(|c| *c > MAX_CHECK_CHARS / 2)
+            .unwrap_or(window.len());
+        let piece = &text[start..start + cut];
+        out.push((start_u16, piece));
+        start_u16 += piece.encode_utf16().count();
+        start += cut;
+    }
+    out
+}
+
+/// Plain http:// to another machine sends the manuscript unencrypted; warn on stderr.
+fn warn_plaintext(url: &str) {
+    let Ok(u) = reqwest::Url::parse(url.trim()) else {
+        return;
+    };
+    if u.scheme() != "http" {
+        return;
+    }
+    let Some(host) = u.host_str() else {
+        return;
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        eprintln!(
+            "LanguageTool at {url} is plain http:// on another machine: your text is sent unencrypted. Use https:// or a local server."
+        );
+    }
+}
+
 /// Checks `text` (plain prose) in `language` (en-US, de-DE, fr, ...).
 pub async fn check(url: &str, language: &str, text: &str) -> Result<Vec<Match>, String> {
-    let res = client()?
-        .post(endpoint(url, "/v2/check")?)
-        // Spelling is the spell checker's job.
-        .form(&[
-            ("text", text),
-            ("language", language),
-            ("disabledCategories", "TYPOS"),
-        ])
-        .send()
-        .await
-        .map_err(|e| unreachable(url, &e))?;
-    let status = res.status();
-    let body = read_body_limited(res, MAX_RESPONSE_BYTES).await?;
-    if !status.is_success() {
-        let detail = body.lines().next().unwrap_or("").trim();
-        return Err(format!("LanguageTool answered {status}: {detail}"));
+    warn_plaintext(url);
+    if text.is_empty() {
+        return Ok(Vec::new());
     }
-    parse(&body)
+    let ep = endpoint(url, "/v2/check")?;
+    let mut all = Vec::new();
+    for (start_u16, piece) in chunks(text) {
+        let res = client()?
+            .post(ep.clone())
+            // Spelling is the spell checker's job.
+            .form(&[
+                ("text", piece),
+                ("language", language),
+                ("disabledCategories", "TYPOS"),
+            ])
+            .send()
+            .await
+            .map_err(|e| unreachable(url, &e))?;
+        let status = res.status();
+        let body = read_body_limited(res, MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            let detail = body.lines().next().unwrap_or("").trim();
+            return Err(format!("LanguageTool answered {status}: {detail}"));
+        }
+        let mut matches = parse(&body)?;
+        for m in &mut matches {
+            m.offset += start_u16;
+        }
+        all.extend(matches);
+    }
+    Ok(all)
 }
 
 /// Ok when a LanguageTool server answers at `url` with a JSON array on `/v2/languages`.
@@ -318,6 +391,26 @@ mod tests {
         }
         assert_eq!(lt_language("off"), None);
         assert_eq!(lt_language("zz"), None);
+    }
+
+    #[test]
+    fn chunks_long_text_without_splitting_characters() {
+        // Paragraphs bigger than half the limit, with a multi-byte char at the edge.
+        let para = format!("{}ü. ", "wort ".repeat(3000));
+        let text = format!("{para}\n\n{para}\n\n{para}");
+        assert!(text.len() > 2 * MAX_CHECK_CHARS);
+        let parts = chunks(&text);
+        assert!(parts.len() >= 2);
+        let mut rebuilt = String::new();
+        let mut u16 = 0;
+        for (start_u16, piece) in &parts {
+            assert_eq!(*start_u16, u16, "offsets are UTF-16 code units");
+            assert!(!piece.is_empty());
+            assert!(piece.len() <= MAX_CHECK_CHARS);
+            u16 += piece.encode_utf16().count();
+            rebuilt.push_str(piece);
+        }
+        assert_eq!(rebuilt, text, "every byte is checked exactly once");
     }
 
     #[tokio::test]
