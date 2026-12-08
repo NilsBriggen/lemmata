@@ -1096,6 +1096,7 @@ fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
             .project
             .as_ref()
             .unwrap()
+            .spelling
             .checks
             .spell
             .lang
@@ -1124,6 +1125,7 @@ fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
             .project
             .as_mut()
             .unwrap()
+            .spelling
             .checks
             .spell
             .bad("brwon")
@@ -1133,6 +1135,7 @@ fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
             .project
             .as_mut()
             .unwrap()
+            .spelling
             .checks
             .spell
             .bad("quick")
@@ -1142,6 +1145,7 @@ fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
         .project
         .as_mut()
         .unwrap()
+        .spelling
         .checks
         .spell
         .add("brwon");
@@ -1150,6 +1154,7 @@ fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
             .project
             .as_mut()
             .unwrap()
+            .spelling
             .checks
             .spell
             .bad("brwon")
@@ -2133,6 +2138,7 @@ fn the_palette_quick_open_sheets_and_presenting() {
             .project
             .as_ref()
             .unwrap()
+            .presenting
             .presentation
             .as_ref()
             .is_some_and(|p| p.rendered())
@@ -2185,7 +2191,15 @@ fn the_palette_quick_open_sheets_and_presenting() {
         .unwrap();
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
-    assert!(h.state().project.as_ref().unwrap().presentation.is_none());
+    assert!(
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .presenting
+            .presentation
+            .is_none()
+    );
 }
 
 /// A three-frame Beamer talk built with pdflatex, for the presenter view's picture.

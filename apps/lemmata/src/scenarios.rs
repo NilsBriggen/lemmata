@@ -606,7 +606,10 @@ fn esc_at_once_leaves_a_presentation_cleanly() {
     ws_mut(&mut h).0.present(&ctx);
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(ws(&h).presentation.is_none(), "the presentation ended");
+    assert!(
+        ws(&h).presenting.presentation.is_none(),
+        "the presentation ended"
+    );
     assert_ok(&h, "after leaving a presentation");
 }
 

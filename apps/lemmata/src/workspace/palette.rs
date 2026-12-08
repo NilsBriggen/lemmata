@@ -1040,7 +1040,7 @@ impl Workspace {
                             }
                         },
                         search_extra: String::new(),
-                        mru_rank: self.recent_commands.iter().position(|r| r == id),
+                        mru_rank: self.nav.recent_commands.iter().position(|r| r == id),
                         icon: None,
                         cmd: Cmd::Command(id),
                     })
@@ -1062,7 +1062,7 @@ impl Workspace {
                     // BUG-209: include viewer files (images & PDFs) alongside text files in Quick Open.
                     .filter(|p| tree::is_text_file(p) || tree::is_viewer_file(p))
                     .map(|p| {
-                        let mru_rank = self.recent_files.iter().position(|r| r == &p);
+                        let mru_rank = self.nav.recent_files.iter().position(|r| r == &p);
                         let icon = Some(if tree::is_viewer_file(&p) {
                             icons::FILE_IMAGE
                         } else {
@@ -1137,10 +1137,11 @@ impl Workspace {
                 out
             }
             Kind::Projects => {
-                // OV-11: purely in-memory from `self.recent_projects` — ZERO `fs::exists()` / `stat()`.
+                // OV-11: purely in-memory from `self.nav.projects` — ZERO `fs::exists()` / `stat()`.
                 let cur = norm_project_path(&self.root);
                 let mut seen = HashSet::new();
-                self.recent_projects
+                self.nav
+                    .projects
                     .iter()
                     .filter(|r| !r.path.is_empty())
                     .filter(|r| {
@@ -1197,7 +1198,7 @@ impl Workspace {
                 None
             }
             Some(Cmd::Open(path)) => {
-                self.record_recent_file(&path);
+                self.nav.record_recent_file(&path);
                 self.open_file(backend, &path);
                 None
             }
@@ -1214,7 +1215,7 @@ impl Workspace {
                 None
             }
             Some(Cmd::SwitchProject(path)) => {
-                self.pending_switch_project = Some(path);
+                self.nav.pending_switch_project = Some(path);
                 None
             }
             Some(Cmd::Wrap(name)) => {
@@ -1227,7 +1228,7 @@ impl Workspace {
                 None
             }
             Some(Cmd::Command(id)) => {
-                self.record_recent_command(id);
+                self.nav.record_recent_command(id);
                 self.run_command(ctx, id, backend, settings)
             }
         }
@@ -1632,7 +1633,7 @@ mod tests {
         }];
         // Include current project (must be excluded) and a non-existent remote path (proving zero stat).
         let unmounted = "/nonexistent-nfs-mount-for-ov11/other-thesis".to_owned();
-        ws.recent_projects = vec![
+        ws.nav.projects = vec![
             crate::store::Recent {
                 path: ws.root.clone(),
                 last_opened: 2.0,
@@ -1713,7 +1714,7 @@ mod tests {
         assert!(h.query_by_label("paper").is_none());
         h.key_press(Key::Enter);
         h.run_steps(2);
-        assert_eq!(h.state().0.pending_switch_project, Some(unmounted));
+        assert_eq!(h.state().0.nav.pending_switch_project, Some(unmounted));
 
         // Selection-scoped `Kind::Environments` does NOT switch modes when typing `>` / `~`.
         let s = h.state().2.clone();

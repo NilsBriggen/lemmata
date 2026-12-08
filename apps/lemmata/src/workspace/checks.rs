@@ -28,7 +28,7 @@ impl Workspace {
             .as_ref()
             .filter(|a| tree::is_tex(a))
             .and_then(|a| self.editors.get(a).map(|e| (a.clone(), e.doc.version)))?;
-        if let Some((cached, lang)) = &self.spell_magic
+        if let Some((cached, lang)) = &self.spelling.spell_magic
             && *cached == key
         {
             return lang.clone();
@@ -39,7 +39,7 @@ impl Workspace {
                 .collect();
             crate::writing::spell::magic_language(&head.join("\n"))
         });
-        self.spell_magic = Some((key, lang.clone()));
+        self.spelling.spell_magic = Some((key, lang.clone()));
         lang
     }
 
@@ -57,19 +57,20 @@ impl Workspace {
         };
         // Compared in place: this runs every frame, and the words are often hundreds.
         let same = self
+            .spelling
             .spell_asked
             .as_ref()
             .is_some_and(|(l, w)| *l == lang && *w == self.info.config.words);
         if !same {
             let words = self.info.config.words.clone();
-            self.spell_asked = Some((lang.clone(), words.clone()));
+            self.spelling.spell_asked = Some((lang.clone(), words.clone()));
             let l = lang.clone();
             self.spawn(backend, move |shell| {
                 let r = shell.spell_set_language(l.clone(), words);
                 Msg::SpellLoaded((l != "off").then_some(l), r)
             });
             // A language whose dictionary isn't here yet is offered, once a session.
-            if lang != "off" && self.dictionaries_offered.insert(lang.clone()) {
+            if lang != "off" && self.spelling.dictionaries_offered.insert(lang.clone()) {
                 self.spawn(backend, move |shell| match shell.spell_available() {
                     Ok(list) => match list.into_iter().find(|d| d.code == lang && !d.installed) {
                         Some(d) => Msg::Dictionary(d),
@@ -79,11 +80,17 @@ impl Workspace {
                 });
             }
         }
-        let lang = self.spell_asked.as_ref().map_or("off", |a| a.0.as_str());
-        self.checks
+        let lang = self
+            .spelling
+            .spell_asked
+            .as_ref()
+            .map_or("off", |a| a.0.as_str());
+        self.spelling
+            .checks
             .grammar
             .configure(&settings.grammar, &settings.grammar_url, lang);
-        self.checks
+        self.spelling
+            .checks
             .grammar
             .set_ignored(&self.info.config.grammar_ignore);
     }
@@ -96,14 +103,14 @@ impl Workspace {
             return;
         }
         let w = trimmed.to_owned();
-        self.checks.spell.mark_known(&w);
+        self.spelling.checks.spell.mark_known(&w);
         Workspace::job(
             backend,
             move |shell| shell.spell_add_user_word(w),
             |ws, _, res| match res {
-                Ok(_) => ws.checks.spell.invalidate(),
+                Ok(_) => ws.spelling.checks.spell.invalidate(),
                 Err(e) => {
-                    ws.checks.spell.invalidate();
+                    ws.spelling.checks.spell.invalidate();
                     ws.notice(e, Tone::Error);
                 }
             },
@@ -118,14 +125,14 @@ impl Workspace {
             return;
         }
         let w = trimmed.to_owned();
-        self.checks.spell.mark_known(&w);
+        self.spelling.checks.spell.mark_known(&w);
         let w_speller = w.clone();
         Workspace::job(
             backend,
             move |shell| {
                 shell.spell_add(w_speller);
             },
-            |ws, _, ()| ws.checks.spell.invalidate(),
+            |ws, _, ()| ws.spelling.checks.spell.invalidate(),
         );
         self.update_config(backend, |c| {
             c.words.push(w);
@@ -138,13 +145,13 @@ impl Workspace {
     /// Wraps the async check in `tokio::spawn` so even a worker panic still emits
     /// `Msg::GrammarFound(Err)` and drains `grammar_out` / `asked` (`BUG-124`).
     pub(super) fn pump_grammar(&mut self, backend: &Backend) {
-        let Some(target) = self.checks.grammar.target.clone() else {
-            self.grammar_queue.clear();
+        let Some(target) = self.spelling.checks.grammar.target.clone() else {
+            self.spelling.grammar_queue.clear();
             return;
         };
-        while self.grammar_out < 2 && !self.grammar_queue.is_empty() {
-            let text = self.grammar_queue.remove(0);
-            self.grammar_out += 1;
+        while self.spelling.grammar_out < 2 && !self.spelling.grammar_queue.is_empty() {
+            let text = self.spelling.grammar_queue.remove(0);
+            self.spelling.grammar_out += 1;
             let t = target.clone();
             self.spawn_async(backend, move |shell| async move {
                 let (url, lang, body) = (t.0.clone(), t.1.clone(), text.clone());
@@ -165,24 +172,26 @@ impl Workspace {
         match msg {
             Msg::SpellLoaded(lang, Ok(())) => {
                 if self
+                    .spelling
                     .spell_asked
                     .as_ref()
                     .map(|a| (a.0 != "off").then(|| a.0.clone()))
                     == Some(lang.clone())
                 {
-                    self.checks.spell.set_loaded(lang);
+                    self.spelling.checks.spell.set_loaded(lang);
                 }
             }
             Msg::SpellLoaded(lang, Err(_)) => {
                 // No word is marked. Not asked again until the language or words change or the
                 // dictionary is downloaded, or this would retry on every frame.
                 if self
+                    .spelling
                     .spell_asked
                     .as_ref()
                     .map(|a| (a.0 != "off").then(|| a.0.clone()))
                     == Some(lang)
                 {
-                    self.checks.spell.set_loaded(None);
+                    self.spelling.checks.spell.set_loaded(None);
                 }
             }
             Msg::Dictionary(d) => {
@@ -199,7 +208,7 @@ impl Workspace {
                 );
             }
             Msg::SpellDownloaded(code, Ok(())) => {
-                self.spell_asked = None;
+                self.spelling.spell_asked = None;
                 self.notice(
                     format!(
                         "Spell check in {} is on.",
@@ -210,18 +219,19 @@ impl Workspace {
             }
             Msg::SpellDownloaded(_, Err(e)) => self.notice(e, Tone::Error),
             Msg::GrammarFound(target, text, result) => {
-                self.grammar_out = self.grammar_out.saturating_sub(1);
-                if self.checks.grammar.target.as_ref() == Some(&target) {
+                self.spelling.grammar_out = self.spelling.grammar_out.saturating_sub(1);
+                if self.spelling.checks.grammar.target.as_ref() == Some(&target) {
                     match result {
-                        Ok(m) => self.checks.grammar.store(text, m),
+                        Ok(m) => self.spelling.checks.grammar.store(text, m),
                         Err(e) => {
                             // Stops at the first failure; a later edit retries, and the paragraphs
                             // that were waiting are asked for again.
-                            self.checks.grammar.asked.remove(&text);
-                            let first = self.checks.grammar.error.as_deref() != Some(e.as_str());
-                            self.checks.grammar.error = Some(e.clone());
-                            for t in self.grammar_queue.drain(..) {
-                                self.checks.grammar.asked.remove(&t);
+                            self.spelling.checks.grammar.asked.remove(&text);
+                            let first =
+                                self.spelling.checks.grammar.error.as_deref() != Some(e.as_str());
+                            self.spelling.checks.grammar.error = Some(e.clone());
+                            for t in self.spelling.grammar_queue.drain(..) {
+                                self.spelling.checks.grammar.asked.remove(&t);
                             }
                             if first {
                                 self.notice(format!("Grammar check failed: {e}"), Tone::Info);
@@ -277,11 +287,11 @@ mod tests {
     fn wr8_add_user_word_persists_personal_dic_without_mutating_project_config() {
         let (_tmp, proj, dirs, backend, mut ws) = test_workspace();
         let settings = Settings::default();
-        let gen_before = ws.checks.spell.generation;
+        let gen_before = ws.spelling.checks.spell.generation;
         let words_ver_before = backend.shell.spell_words_version();
 
         ws.add_user_word(&backend, "  Eigenvalue  ".into());
-        assert!(ws.checks.spell.generation > gen_before);
+        assert!(ws.spelling.checks.spell.generation > gen_before);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while backend.shell.spell_words_version() == words_ver_before {
@@ -344,14 +354,23 @@ mod tests {
     #[test]
     fn bug124_grammar_error_drains_in_flight_and_asked_queue() {
         let (_tmp, _proj, _dirs, backend, mut ws) = test_workspace();
-        ws.checks
+        ws.spelling
+            .checks
             .grammar
             .configure("custom", "http://127.0.0.1:8010/v2/check", "en");
-        let target = ws.checks.grammar.target.clone().unwrap();
-        ws.checks.grammar.asked.insert("First paragraph.".into());
-        ws.checks.grammar.asked.insert("Second paragraph.".into());
-        ws.grammar_queue.push("Second paragraph.".into());
-        ws.grammar_out = 1;
+        let target = ws.spelling.checks.grammar.target.clone().unwrap();
+        ws.spelling
+            .checks
+            .grammar
+            .asked
+            .insert("First paragraph.".into());
+        ws.spelling
+            .checks
+            .grammar
+            .asked
+            .insert("Second paragraph.".into());
+        ws.spelling.grammar_queue.push("Second paragraph.".into());
+        ws.spelling.grammar_out = 1;
         ws.notices.clear();
 
         ws.on_check_msg(
@@ -363,11 +382,23 @@ mod tests {
             ),
         );
 
-        assert_eq!(ws.grammar_out, 0, "in-flight counter must drain");
-        assert!(ws.grammar_queue.is_empty(), "queued paragraphs must drain");
+        assert_eq!(ws.spelling.grammar_out, 0, "in-flight counter must drain");
         assert!(
-            !ws.checks.grammar.asked.contains("First paragraph.")
-                && !ws.checks.grammar.asked.contains("Second paragraph."),
+            ws.spelling.grammar_queue.is_empty(),
+            "queued paragraphs must drain"
+        );
+        assert!(
+            !ws.spelling
+                .checks
+                .grammar
+                .asked
+                .contains("First paragraph.")
+                && !ws
+                    .spelling
+                    .checks
+                    .grammar
+                    .asked
+                    .contains("Second paragraph."),
             "asked set must be cleared so a later edit can retry"
         );
         assert_eq!(ws.notices.len(), 1);

@@ -12,14 +12,18 @@ pub mod files;
 mod history;
 mod insert;
 mod language;
+mod nav;
 pub mod palette;
 pub mod panels;
+mod presentation;
 pub mod project_settings;
 mod rename;
 mod search;
 pub mod session;
 mod sheets;
+mod spelling;
 mod symbols;
+mod timers;
 pub mod tree;
 pub mod viewer;
 
@@ -360,9 +364,7 @@ pub struct Workspace {
     /// Tabs that close once their save succeeds.
     closing_after_save: HashSet<String>,
     /// The project is read and analysed again at this time: saves come in bursts while typing.
-    analysis_due: Option<Instant>,
-    /// Debounced 400 ms live preamble macro sync deadline for unsaved `.tex`/`.sty` edits (`WR-1`).
-    macro_sync_due: Option<(String, Instant)>,
+    timers: timers::Timers,
     /// Last project-analysis `macro_text` (included preamble files + main preamble, `WR-1`).
     analysis_macro_text: String,
     /// On-disk preamble of `info.main` so live main edits replace it cleanly while preserving
@@ -428,7 +430,6 @@ pub struct Workspace {
     restoring: Option<(Vec<String>, Option<String>)>,
     pub pane: crate::pdf::pane::Pane,
     pub build: build::BuildState,
-    analysis_seq: u64,
     pub pdf_current: bool,
     /// TeX was found, so builds can run; and whether it's an old TeX Live.
     pub tex_ready: bool,
@@ -467,7 +468,6 @@ pub struct Workspace {
     pub project_settings: Option<project_settings::ProjectSettings>,
     /// Unified `Export for arXiv…` submission preflight modal (`OV-6`).
     pub arxiv_preflight: Option<ArxivPreflight>,
-    arxiv_preflight_seq: u64,
     /// Set once the project's linked Zotero collection has auto-synced on open (`OV-1`).
     pub(super) zotero_auto_synced: bool,
     /// Set once an async project-settings save finishes, so the unified Settings window closes.
@@ -475,15 +475,8 @@ pub struct Workspace {
     /// True while an app-level modal (Settings, Snippets, SaveTemplate, Report, Quit) is open.
     pub app_modal_open: bool,
     pub palette: Option<palette::Palette>,
-    /// Presenting the PDF full screen.
-    pub presentation: Option<crate::pdf::present::Presentation>,
-    /// Deferred off-thread load of Beamer `\note{...}` / `% NOTE:` speaker notes (`BUG-163`).
-    pending_present_notes: bool,
-    /// Prompt shown after ending a presentation when annotations/notes were created.
-    pub post_present_export: Option<PostPresentExport>,
-    /// Snapshot of PDF bytes & presenter store held while the native save dialog is open.
-    pub(crate) pending_annotated_export:
-        Option<(std::sync::Arc<Vec<u8>>, crate::pdf::present::PresenterStore)>,
+    /// Presentation mode and its follow-up export.
+    pub presenting: presentation::Presenting,
     pub words: Option<sheets::Words>,
     /// The shortcuts sheet, with its search.
     pub shortcut_sheet: Option<String>,
@@ -494,14 +487,8 @@ pub struct Workspace {
     pub trusted: bool,
     /// `Backend::project` for this project: results tagged otherwise are dropped.
     pub project: u64,
-    /// Spelling and grammar, shared by the editors.
-    pub checks: crate::writing::Checks,
-    /// The spell-check language last asked for, with the project's words then.
-    spell_asked: Option<(String, Vec<String>)>,
-    /// The open file's `% !TeX spellcheck`, and the (path, text version) it came from.
-    spell_magic: Option<((String, u64), Option<String>)>,
-    /// Languages whose missing dictionary was offered this session.
-    dictionaries_offered: HashSet<String>,
+    /// Spelling and grammar state shared by the editors.
+    pub spelling: spelling::Spelling,
     /// The main file's language from babel or polyglossia, for "auto".
     detected: &'static str,
     /// The active tool or navigation panel in the left sidebar.
@@ -511,15 +498,10 @@ pub struct Workspace {
     pub todos: panels::Todos,
     pub git: panels::Git,
     pub history: history::History,
-    /// Paragraphs waiting for LanguageTool, and how many requests are out.
-    grammar_queue: Vec<String>,
-    grammar_out: usize,
     /// texlab: completion, hover, definitions and references.
     pub lsp: crate::lsp::Lsp,
     /// Find references' list: file, line (1-based), column, and the line's text.
     pub references: Option<Vec<(String, usize, usize, String)>>,
-    /// Generation counter for off-thread LSP reference resolution (`BUG-163`).
-    references_seq: u64,
     /// Active row index in the References panel (`WF-1`).
     pub references_selected: usize,
     /// Scroll the selected row of the References panel into view on the next frame.
@@ -534,16 +516,8 @@ pub struct Workspace {
     /// Cached `\input`/`\include`/`\subfile` include graph of `info.main` for offline duplicate-label
     /// tie-breaking without UI-thread disk I/O (`WF-1`).
     target_include_graph: HashSet<String>,
-    /// Bounded editor back/forward navigation history (`WF-2`).
-    pub nav_history: NavHistory,
-    /// Recently opened projects mirrored from `App::recents` for `~` project switching (`OV-11`).
-    pub(super) recent_projects: Vec<crate::store::Recent>,
-    /// Pending project path chosen in the palette to emit `Action::SwitchProject` (`OV-11`).
-    pub(super) pending_switch_project: Option<String>,
-    /// Most-recently-used project files for palette MRU boost (cap 20, `WF-3`).
-    pub(super) recent_files: VecDeque<String>,
-    /// Most-recently-used command palette IDs for palette MRU boost (cap 15, `WF-3`).
-    pub(super) recent_commands: VecDeque<String>,
+    /// Bounded editor back/forward navigation history, palette MRU lists and project switching.
+    pub nav: nav::Nav,
     /// Messages to texlab go through one task, so they arrive in the order they were made.
     lsp_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Optional AI assistant state (dormant unless enabled in settings and allowed for this project).
@@ -652,8 +626,7 @@ impl Workspace {
             buffers: Buffers::default(),
             in_flight: HashSet::new(),
             closing_after_save: HashSet::new(),
-            analysis_due: None,
-            macro_sync_due: None,
+            timers: timers::Timers::default(),
             analysis_macro_text: String::new(),
             disk_main_preamble: None,
             disk_preamble_files: HashMap::new(),
@@ -694,7 +667,6 @@ impl Workspace {
             restoring: None,
             pane: crate::pdf::pane::Pane::new(backend.ctx()),
             build: build::BuildState::default(),
-            analysis_seq: 0,
             pdf_current: true,
             tex_ready,
             // Until the app's next frame says otherwise: ready means the check has answered.
@@ -719,25 +691,18 @@ impl Workspace {
             rename: None,
             project_settings: None,
             arxiv_preflight: None,
-            arxiv_preflight_seq: 0,
             zotero_auto_synced: false,
             project_settings_saved: false,
             app_modal_open: false,
             palette: None,
-            presentation: None,
-            pending_present_notes: false,
-            post_present_export: None,
-            pending_annotated_export: None,
+            presenting: presentation::Presenting::default(),
             words: None,
             shortcut_sheet: None,
             table: None,
             after_writes: Vec::new(),
             trusted,
             project,
-            checks: crate::writing::Checks::default(),
-            spell_asked: None,
-            spell_magic: None,
-            dictionaries_offered: HashSet::new(),
+            spelling: spelling::Spelling::default(),
             detected: "en",
             side_panel: panels::SidePanel::Files,
             side_panel_loaded: false,
@@ -745,22 +710,15 @@ impl Workspace {
             todos: Default::default(),
             git: Default::default(),
             history: Default::default(),
-            grammar_queue: Vec::new(),
-            grammar_out: 0,
             lsp: crate::lsp::Lsp::new(&root_for_lsp),
             references: None,
-            references_seq: 0,
             references_selected: 0,
             references_scroll: false,
             references_focused: false,
             references_symbol: None,
             pending_goto: None,
             target_include_graph: HashSet::new(),
-            nav_history: NavHistory::default(),
-            recent_projects: Vec::new(),
-            pending_switch_project: None,
-            recent_files: VecDeque::new(),
-            recent_commands: VecDeque::new(),
+            nav: nav::Nav::default(),
             lsp_tx: None,
             ai: ai::AiState::new(dirs, &root_for_lsp),
         };
@@ -832,7 +790,7 @@ impl Workspace {
                 }
             },
         );
-        ws.checks.spell.shell = Some(backend.shell.clone());
+        ws.spelling.checks.spell.shell = Some(backend.shell.clone());
         ws.load_comments(backend);
         ws.ensure_history(backend);
         ws.refresh_git_status(backend);
@@ -847,37 +805,6 @@ impl Workspace {
             result: shell.read_pdf(),
         });
         ws
-    }
-
-    /// Updates the in-memory recent projects mirror used by `~` palette switching (`OV-11`).
-    pub fn set_recent_projects(&mut self, recents: &[crate::store::Recent]) {
-        if self.recent_projects.as_slice() != recents {
-            self.recent_projects = recents.to_vec();
-        }
-    }
-
-    /// Records `path` as most recently used in the workspace (cap 20, `WF-3`).
-    pub(super) fn record_recent_file(&mut self, path: &str) {
-        if path.is_empty() {
-            return;
-        }
-        self.recent_files.retain(|p| p != path);
-        self.recent_files.push_front(path.to_owned());
-        while self.recent_files.len() > 20 {
-            self.recent_files.pop_back();
-        }
-    }
-
-    /// Records command `id` as most recently run in the palette (cap 15, `WF-3`).
-    pub(super) fn record_recent_command(&mut self, id: &str) {
-        if id.is_empty() {
-            return;
-        }
-        self.recent_commands.retain(|c| c != id);
-        self.recent_commands.push_front(id.to_owned());
-        while self.recent_commands.len() > 15 {
-            self.recent_commands.pop_back();
-        }
     }
 
     /// Opens Project Search and prefills it with the active single-line selection (`WF-4`).
@@ -1112,8 +1039,8 @@ impl Workspace {
     }
 
     pub fn refresh_analysis(&mut self, backend: &Backend) {
-        self.analysis_seq += 1;
-        let seq = self.analysis_seq;
+        self.timers.analysis_seq += 1;
+        let seq = self.timers.analysis_seq;
         self.spawn(backend, move |shell| {
             Msg::Analysis(seq, shell.analyze_project())
         });
@@ -1215,18 +1142,18 @@ impl Workspace {
     /// effect in inline math preview without waiting for a save or full project analysis.
     pub(crate) fn schedule_macro_sync(&mut self, path: &str, now: Instant) {
         if tree::is_tex(path) {
-            self.macro_sync_due = Some((path.to_owned(), now + PREAMBLE_SYNC_DEBOUNCE));
+            self.timers.macro_sync_due = Some((path.to_owned(), now + PREAMBLE_SYNC_DEBOUNCE));
         }
     }
 
     /// Fires the debounced live preamble macro sync once its 400 ms deadline expires (`WR-1`).
     /// Returns `true` if a sync ran on this tick.
     pub(crate) fn poll_macro_sync(&mut self, ctx: &egui::Context, now: Instant) -> bool {
-        let Some((_, due)) = self.macro_sync_due.as_ref() else {
+        let Some((_, due)) = self.timers.macro_sync_due.as_ref() else {
             return false;
         };
         if now >= *due {
-            let (path, _) = self.macro_sync_due.take().unwrap();
+            let (path, _) = self.timers.macro_sync_due.take().unwrap();
             self.sync_live_macros(&path);
             return true;
         }
@@ -1522,7 +1449,7 @@ impl Workspace {
                 self.tabs.push(path.into());
             }
             self.active = Some(path.into());
-            self.record_recent_file(path);
+            self.nav.record_recent_file(path);
             return;
         }
         if !tree::is_text_file(path) && !tree::is_viewer_file(path) {
@@ -1536,7 +1463,7 @@ impl Workspace {
             self.tabs.push(path.into());
         }
         self.active = Some(path.into());
-        self.record_recent_file(path);
+        self.nav.record_recent_file(path);
         self.load(backend, path);
     }
 
@@ -1557,7 +1484,7 @@ impl Workspace {
             self.tabs = merged;
             self.active = active.clone();
             if let Some(a) = active {
-                self.record_recent_file(&a);
+                self.nav.record_recent_file(&a);
             }
             self.pin_first();
             self.restoring = None;
@@ -1593,7 +1520,7 @@ impl Workspace {
 
     fn record_nav_location(&mut self) {
         if let Some(loc) = self.current_nav_loc() {
-            self.nav_history.record(loc);
+            self.nav.history.record(loc);
         }
     }
 
@@ -1606,7 +1533,7 @@ impl Workspace {
             }
             if !ed.nav_journal.is_empty() {
                 let journal = std::mem::take(&mut ed.nav_journal);
-                self.nav_history.map_edits(path, &journal, &ed.doc);
+                self.nav.history.map_edits(path, &journal, &ed.doc);
             }
         }
     }
@@ -1615,15 +1542,15 @@ impl Workspace {
     pub fn nav_back(&mut self, backend: &Backend) -> bool {
         self.sync_nav_history_edits();
         let current = self.current_nav_loc();
-        while let Some(target) = self.nav_history.go_back(current.clone()) {
+        while let Some(target) = self.nav.history.go_back(current.clone()) {
             if !self.editors.contains_key(&target.file)
                 && tree::find(&self.info.tree, &target.file).is_none()
             {
                 continue;
             }
-            self.nav_history.navigating = true;
+            self.nav.history.navigating = true;
             self.goto_col(backend, &target.file, target.line, target.col);
-            self.nav_history.navigating = false;
+            self.nav.history.navigating = false;
             return true;
         }
         false
@@ -1633,15 +1560,15 @@ impl Workspace {
     pub fn nav_forward(&mut self, backend: &Backend) -> bool {
         self.sync_nav_history_edits();
         let current = self.current_nav_loc();
-        while let Some(target) = self.nav_history.go_forward(current.clone()) {
+        while let Some(target) = self.nav.history.go_forward(current.clone()) {
             if !self.editors.contains_key(&target.file)
                 && tree::find(&self.info.tree, &target.file).is_none()
             {
                 continue;
             }
-            self.nav_history.navigating = true;
+            self.nav.history.navigating = true;
             self.goto_col(backend, &target.file, target.line, target.col);
-            self.nav_history.navigating = false;
+            self.nav.history.navigating = false;
             return true;
         }
         false
@@ -1942,8 +1869,8 @@ impl Workspace {
         let Some((kind, name)) = self.symbol_at_pos(path, line_0based, col_0based) else {
             return false;
         };
-        self.references_seq = self.references_seq.wrapping_add(1);
-        let seq = self.references_seq;
+        self.timers.references_seq = self.timers.references_seq.wrapping_add(1);
+        let seq = self.timers.references_seq;
         let dirty_open: HashMap<String, String> = self
             .editors
             .iter()
@@ -1979,7 +1906,7 @@ impl Workspace {
                 Ok::<_, String>(occs)
             },
             move |ws, _, res| {
-                if ws.references_seq != seq {
+                if ws.timers.references_seq != seq {
                     return;
                 }
                 match res {
@@ -2368,7 +2295,8 @@ impl Workspace {
                         if path.ends_with(".tex") || path.ends_with(".bib") {
                             // Reading the whole project after every pause in typing would be
                             // most of the work: once, a moment after the last save.
-                            self.analysis_due = Some(Instant::now() + Duration::from_secs(2));
+                            self.timers.analysis_due =
+                                Some(Instant::now() + Duration::from_secs(2));
                         }
                         if path.ends_with(".tex") {
                             self.refresh_open_image_viewers_uses(backend);
@@ -2408,7 +2336,7 @@ impl Workspace {
                 }
             }
             Msg::DiskText(path, result) => self.on_disk_text(backend, path, result),
-            Msg::Analysis(seq, Ok(analysis)) if seq == self.analysis_seq => {
+            Msg::Analysis(seq, Ok(analysis)) if seq == self.timers.analysis_seq => {
                 self.apply_analysis(
                     backend,
                     analysis,
@@ -2534,7 +2462,7 @@ impl Workspace {
                 }
                 // A build or a `git checkout` writes many files at once: analyze once, a moment
                 // after the last event, like after a save.
-                self.analysis_due = Some(Instant::now() + Duration::from_secs(2));
+                self.timers.analysis_due = Some(Instant::now() + Duration::from_secs(2));
             }
             other => return self.on_build_msg(backend, settings, other),
         }
@@ -2669,8 +2597,8 @@ impl Workspace {
             || self.project_settings.is_some()
             || self.arxiv_preflight.is_some()
             || self.palette.is_some()
-            || self.presentation.is_some()
-            || self.post_present_export.is_some()
+            || self.presenting.presentation.is_some()
+            || self.presenting.post_present_export.is_some()
             || self.words.is_some()
             || self.shortcut_sheet.is_some()
             || self.history.label.is_some()
@@ -2811,7 +2739,7 @@ impl Workspace {
         if std::mem::take(&mut self.pending_save_template) {
             action = Some(Action::SaveTemplate(self.root.clone()));
         }
-        if let Some(path) = self.pending_switch_project.take() {
+        if let Some(path) = self.nav.pending_switch_project.take() {
             action = Some(Action::SwitchProject(path));
         }
         self.sync_nav_history_edits();
@@ -2825,7 +2753,7 @@ impl Workspace {
         {
             self.load_project_settings_chapters(backend);
         }
-        if self.pending_present_notes {
+        if self.presenting.pending_present_notes {
             self.load_present_notes(backend);
         }
         if self.lookups.snippets != settings.snippets {
@@ -2834,10 +2762,10 @@ impl Workspace {
         }
         self.run_autosaves(ui, backend, settings);
         self.poll_macro_sync(ui.ctx(), Instant::now());
-        if let Some(due) = self.analysis_due {
+        if let Some(due) = self.timers.analysis_due {
             let now = Instant::now();
             if now >= due {
-                self.analysis_due = None;
+                self.timers.analysis_due = None;
                 if self.side_panel == panels::SidePanel::Todos {
                     self.load_todos(backend);
                 }
@@ -3170,7 +3098,7 @@ impl Workspace {
         self.show_git_overlays(&ctx, p, backend);
         self.arxiv_preflight_dialog(&ctx, p, backend, settings);
         self.sheets(&ctx, p, settings, &mut action);
-        if let Some(show) = &mut self.presentation {
+        if let Some(show) = &mut self.presenting.presentation {
             let keep = show.show(&ctx, p);
             let pres_actions = show.take_actions();
             let mut export_req = None;
@@ -3182,7 +3110,7 @@ impl Workspace {
                 }
             }
             if !keep {
-                let ended = self.presentation.take().unwrap();
+                let ended = self.presenting.presentation.take().unwrap();
                 let rehearsal = ended.rehearsal_summary();
                 let has_export = ended.dirty_for_export
                     && (ended.store.annotated_slide_count() > 0
@@ -3191,7 +3119,7 @@ impl Workspace {
                     rehearsal.total_secs > 0 && !rehearsal.top_over_budget(3).is_empty();
                 if has_export || has_rehearsal {
                     let include_notes = ended.store.has_any_custom_notes() || ended.has_any_notes;
-                    self.post_present_export = Some(PostPresentExport {
+                    self.presenting.post_present_export = Some(PostPresentExport {
                         bytes: ended.bytes(),
                         store: ended.export_store(),
                         include_notes,
@@ -3202,10 +3130,15 @@ impl Workspace {
             if let Some((include_notes, bytes, store)) = export_req {
                 // In single-screen mode, leave fullscreen so the OS Save dialog isn't hidden behind
                 // the fullscreen audience viewport.
-                if self.presentation.as_ref().is_some_and(|p| !p.presenter) {
+                if self
+                    .presenting
+                    .presentation
+                    .as_ref()
+                    .is_some_and(|p| !p.presenter)
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 }
-                self.pending_annotated_export = Some((bytes, store));
+                self.presenting.pending_annotated_export = Some((bytes, store));
                 let what = crate::backend::Save::AnnotatedPdf { include_notes };
                 let name = if include_notes {
                     format!("{}-annotated-notes.pdf", self.info.name)
@@ -3219,7 +3152,7 @@ impl Workspace {
         if let Some(a) = self.palette_ui(&ctx, p, backend, settings) {
             action = Some(a);
         }
-        if let Some(path) = self.pending_switch_project.take() {
+        if let Some(path) = self.nav.pending_switch_project.take() {
             action = Some(Action::SwitchProject(path));
         }
         self.snapshot_dialog(&ctx, p, backend);
@@ -3657,7 +3590,7 @@ impl Workspace {
                     egui::Id::unique(("editor", &path)),
                     &format!("Text of {}", tree::base_name(&path)),
                     &self.lookups,
-                    &mut self.checks,
+                    &mut self.spelling.checks,
                 );
                 editor_consumed_escape = out.consumed_escape;
                 let needs = out.needs_package.clone();
@@ -3704,7 +3637,7 @@ impl Workspace {
                     && let Some(prev) = prev_loc
                     && cur_line_after.abs_diff(prev.line) > 15
                 {
-                    self.nav_history.record(prev);
+                    self.nav.history.record(prev);
                 }
                 if let Some(now) = changed_now {
                     self.schedule_macro_sync(&path, now);
@@ -3762,8 +3695,8 @@ impl Workspace {
                     self.add_project_word(backend, w);
                 }
                 if let Some(id) = ignore_rule {
-                    self.checks.grammar.ignored.insert(id.clone());
-                    self.checks.grammar.generation += 1;
+                    self.spelling.checks.grammar.ignored.insert(id.clone());
+                    self.spelling.checks.grammar.generation += 1;
                     self.update_config(backend, |c| {
                         c.grammar_ignore.push(id);
                         c.grammar_ignore.sort();
@@ -3771,8 +3704,8 @@ impl Workspace {
                     });
                 }
                 for t in grammar_check {
-                    if self.checks.grammar.asked.insert(t.clone()) {
-                        self.grammar_queue.push(t);
+                    if self.spelling.checks.grammar.asked.insert(t.clone()) {
+                        self.spelling.grammar_queue.push(t);
                     }
                 }
                 self.pump_grammar(backend);
@@ -4245,8 +4178,8 @@ impl Workspace {
                     p
                 };
                 pres.presenter = open_presenter;
-                self.presentation = Some(pres);
-                self.pending_present_notes = true;
+                self.presenting.presentation = Some(pres);
+                self.presenting.pending_present_notes = true;
             }
             None => self.notice(
                 "There is no PDF to present yet. Build the project first.",
@@ -4258,7 +4191,7 @@ impl Workspace {
     /// Starts presentation mode and immediately kicks off the off-thread speaker-note scan.
     pub(super) fn present_with(&mut self, ctx: &egui::Context, backend: &Backend) {
         self.present_mode(ctx, false);
-        if self.pending_present_notes {
+        if self.presenting.pending_present_notes {
             self.load_present_notes(backend);
         }
     }
@@ -4266,7 +4199,7 @@ impl Workspace {
     /// Starts presentation mode directly with the Presenter Console window open (`WF-8`).
     pub(super) fn present_with_console(&mut self, ctx: &egui::Context, backend: &Backend) {
         self.present_mode(ctx, true);
-        if self.pending_present_notes {
+        if self.presenting.pending_present_notes {
             self.load_present_notes(backend);
         }
     }
@@ -4274,8 +4207,8 @@ impl Workspace {
     /// Reads `\note{...}` / `% NOTE:` speaker notes across `\input`/`\include` children off the
     /// UI thread (`BUG-163`) and merges them into the active presentation.
     fn load_present_notes(&mut self, backend: &Backend) {
-        self.pending_present_notes = false;
-        if self.presentation.is_none() {
+        self.presenting.pending_present_notes = false;
+        if self.presenting.presentation.is_none() {
             return;
         }
         let root = self.info.root.clone();
@@ -4313,7 +4246,7 @@ impl Workspace {
                 crate::pdf::present::notes_by_page(notes, nav.as_deref())
             },
             |ws, _, notes| {
-                if let Some(pres) = &mut ws.presentation {
+                if let Some(pres) = &mut ws.presenting.presentation {
                     pres.set_tex_notes(notes);
                 }
             },
@@ -4341,14 +4274,14 @@ impl Workspace {
             backend,
             move |_| crate::pdf::present::PresenterStore::load(&root),
             move |ws, b, store| {
-                ws.pending_annotated_export = Some((bytes, store));
+                ws.presenting.pending_annotated_export = Some((bytes, store));
                 b.save(ws.project, what, name);
             },
         );
     }
 
     fn post_present_export_dialog(&mut self, ctx: &egui::Context, p: &Palette, backend: &Backend) {
-        let Some(mut state) = self.post_present_export.take() else {
+        let Some(mut state) = self.presenting.post_present_export.take() else {
             return;
         };
         let ann = state.store.annotated_slide_count();
@@ -4489,7 +4422,7 @@ impl Workspace {
             );
         } else if save {
             let include_notes = state.include_notes;
-            self.pending_annotated_export = Some((state.bytes, state.store));
+            self.presenting.pending_annotated_export = Some((state.bytes, state.store));
             let what = crate::backend::Save::AnnotatedPdf { include_notes };
             let name = if include_notes {
                 format!("{}-annotated-notes.pdf", self.info.name)
@@ -4498,7 +4431,7 @@ impl Workspace {
             };
             backend.save(self.project, what, name);
         } else if !r.closed && !dismiss {
-            self.post_present_export = Some(state);
+            self.presenting.post_present_export = Some(state);
         }
     }
 
@@ -4830,8 +4763,8 @@ impl Workspace {
     /// Opens the unified `Export for arXiv…` preflight modal and runs `shell.preflight_arxiv()`
     /// off the UI thread (`OV-6`).
     pub fn open_arxiv_export(&mut self, backend: &Backend, flatten: bool) {
-        self.arxiv_preflight_seq += 1;
-        let seq = self.arxiv_preflight_seq;
+        self.timers.arxiv_preflight_seq += 1;
+        let seq = self.timers.arxiv_preflight_seq;
         let include_readme = lemmata_project::export::should_include_readme_from_tree(
             self.info.config.engine,
             &self.info.tree,
@@ -4848,8 +4781,8 @@ impl Workspace {
     }
 
     fn refresh_arxiv_preflight(&mut self, backend: &Backend) {
-        self.arxiv_preflight_seq += 1;
-        let seq = self.arxiv_preflight_seq;
+        self.timers.arxiv_preflight_seq += 1;
+        let seq = self.timers.arxiv_preflight_seq;
         if let Some(p) = &mut self.arxiv_preflight {
             p.report = None;
             p.seq = seq;

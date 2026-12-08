@@ -1578,10 +1578,10 @@ impl Workspace {
                 result: Ok(bytes),
             } if seq == self.build.seq => {
                 self.build.pdf_loading = false;
-                if self.presentation.is_some() {
+                if self.presenting.presentation.is_some() {
                     let pdf_arc = std::sync::Arc::new(bytes.clone());
                     let ctx = backend.ctx().clone();
-                    let drift = self.presentation.as_mut().and_then(|pres| {
+                    let drift = self.presenting.presentation.as_mut().and_then(|pres| {
                         let existing_notes: HashMap<usize, String> = pres
                             .tex_notes
                             .iter()
@@ -1653,7 +1653,7 @@ impl Workspace {
             }
             Msg::Cleaned(Err(e)) => self.notice(e, Tone::Error),
             Msg::SaveTo(project, _, None) if project == self.project => {
-                self.pending_annotated_export = None;
+                self.presenting.pending_annotated_export = None;
             }
             Msg::SaveTo(project, Save::AnnotatedPdf { include_notes }, Some(dest))
                 if project == self.project =>
@@ -1662,7 +1662,7 @@ impl Workspace {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let (bytes, preloaded_store) = match self.pending_annotated_export.take() {
+                let (bytes, preloaded_store) = match self.presenting.pending_annotated_export.take() {
                     Some((bytes, store)) => (bytes, Some(store)),
                     None => {
                         let Some(bytes) = self.pane.view.shown_bytes() else {
@@ -1672,7 +1672,7 @@ impl Workspace {
                         (bytes, None)
                     }
                 };
-                if let Some(pres) = &mut self.presentation {
+                if let Some(pres) = &mut self.presenting.presentation {
                     pres.set_status("Exporting annotated PDF…");
                 }
                 let what = Save::AnnotatedPdf { include_notes };
@@ -1742,7 +1742,7 @@ impl Workspace {
                 }
                 Save::Pdf => self.notice(format!("Saved {name}."), Tone::Info),
                 Save::AnnotatedPdf { include_notes } => {
-                    if let Some(pres) = &mut self.presentation {
+                    if let Some(pres) = &mut self.presenting.presentation {
                         pres.mark_exported();
                         pres.set_status(format!("Saved {name}"));
                     }
@@ -1772,7 +1772,7 @@ impl Workspace {
                 } => self.notice(format!("Exported {n} files with comments removed, including the compiled bibliography."), Tone::Info),
             },
             Msg::Exported(Save::AnnotatedPdf { .. }, _, Err(e)) => {
-                if let Some(pres) = &mut self.presentation {
+                if let Some(pres) = &mut self.presenting.presentation {
                     pres.set_status(format!("Export failed: {e}"));
                 }
                 self.notice(e, Tone::Error);

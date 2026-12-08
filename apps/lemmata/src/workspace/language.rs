@@ -153,8 +153,8 @@ impl Workspace {
                 references: true,
                 places,
             } => {
-                self.references_seq = self.references_seq.wrapping_add(1);
-                let seq = self.references_seq;
+                self.timers.references_seq = self.timers.references_seq.wrapping_add(1);
+                let seq = self.timers.references_seq;
                 let mut open_lines: HashMap<(String, usize), String> = HashMap::new();
                 let mut need_disk = false;
                 for (path, line, _) in &places {
@@ -217,7 +217,7 @@ impl Workspace {
                                 .collect::<Vec<_>>()
                         },
                         move |ws, _, rows| {
-                            if ws.references_seq == seq {
+                            if ws.timers.references_seq == seq {
                                 ws.references = Some(rows);
                             }
                         },

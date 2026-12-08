@@ -3202,7 +3202,7 @@ pub fn status_bar(
 
         // Tier 4 secondary statuses (`>= 430 px`, only when ample room remains).
         if show_secondary_wide
-            && let Some(err) = ws.checks.grammar.error.clone()
+            && let Some(err) = ws.spelling.checks.grammar.error.clone()
             && c.available_width() >= text_w(c, "Grammar error") + gap + remaining_t1
             && status_link(
                 c,
@@ -3213,9 +3213,9 @@ pub fn status_bar(
             )
             .clicked()
         {
-            ws.checks.grammar.error = None;
-            ws.checks.grammar.asked.clear();
-            ws.checks.grammar.generation += 1;
+            ws.spelling.checks.grammar.error = None;
+            ws.spelling.checks.grammar.asked.clear();
+            ws.spelling.checks.grammar.generation += 1;
             ws.notice(format!("Retrying grammar check ({err})"), Tone::Info);
         }
         if show_secondary_wide

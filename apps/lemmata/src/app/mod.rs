@@ -1060,7 +1060,7 @@ impl App {
                     ..
                 } => {
                     if let Some(ws) = &mut self.project {
-                        ws.checks.spell.invalidate();
+                        ws.spelling.checks.spell.invalidate();
                     }
                 }
                 _ => {}
@@ -1091,7 +1091,7 @@ impl App {
                     && ok
                     && let Some(ws) = &mut self.project
                 {
-                    ws.checks.spell.invalidate();
+                    ws.spelling.checks.spell.invalidate();
                 }
             }
         }
@@ -1945,7 +1945,7 @@ impl App {
             if became_ready && !ws.pdf_current {
                 ws.build_soon(false, false);
             }
-            ws.set_recent_projects(&self.recents.0);
+            ws.nav.set_recent_projects(&self.recents.0);
             match ws.show(ui, &p, &mut self.settings, &self.backend) {
                 Some(workspace::Action::Library) => {
                     self.leave(LEAVE_PROJECT, Leaving::Then(Box::new(|_| {})))

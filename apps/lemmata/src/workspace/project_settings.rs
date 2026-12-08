@@ -203,9 +203,9 @@ impl Workspace {
                     Ok(info) => {
                         ws.project_settings = None;
                         ws.project_settings_saved = true;
-                        ws.checks.grammar.ignored =
+                        ws.spelling.checks.grammar.ignored =
                             info.config.grammar_ignore.iter().cloned().collect();
-                        ws.checks.grammar.generation += 1;
+                        ws.spelling.checks.grammar.generation += 1;
                         ws.on_info(b, Ok(info));
                         if main_changed {
                             let main = ws.info.main.clone();

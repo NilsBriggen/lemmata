@@ -1238,7 +1238,7 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
     ws.editors.get_mut("main.tex").unwrap().goto_line_col(10, 5);
     ws.goto_col(&backend, "b.tex", 2, 1);
     assert_eq!(ws.active.as_deref(), Some("b.tex"));
-    assert_eq!(ws.nav_history.back_len(), 1);
+    assert_eq!(ws.nav.history.back_len(), 1);
 
     // Insert 3 new lines at the TOP of `main.tex` via `Doc::apply` (pushes to `Doc::journal`)
     // AND flush through `editor::view::flush_journal` to verify `nav_journal` preserves edits!
@@ -1260,7 +1260,7 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
     assert_eq!(ws.active.as_deref(), Some("main.tex"));
     assert_eq!(ws.editors["main.tex"].cursor_line(), 13);
     assert_eq!(ws.editors["main.tex"].cursor_col(), 6); // 1-based col == 0-based 5 + 1
-    assert_eq!(ws.nav_history.forward_len(), 1);
+    assert_eq!(ws.nav.history.forward_len(), 1);
 
     // Navigating forward returns to `b.tex` line 2, col 1.
     assert!(ws.nav_forward(&backend));
@@ -1288,17 +1288,20 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
 
     // Recent files cap (20) & recent commands cap (15) & recent projects mirror.
     for i in 0..25 {
-        ws.record_recent_file(&format!("f{i}.tex"));
+        ws.nav.record_recent_file(&format!("f{i}.tex"));
     }
-    assert_eq!(ws.recent_files.len(), 20);
-    assert_eq!(ws.recent_files.front().map(String::as_str), Some("f24.tex"));
+    assert_eq!(ws.nav.recent_files.len(), 20);
+    assert_eq!(
+        ws.nav.recent_files.front().map(String::as_str),
+        Some("f24.tex")
+    );
 
     for i in 0..20 {
-        ws.record_recent_command(&format!("cmd-{i}"));
+        ws.nav.record_recent_command(&format!("cmd-{i}"));
     }
-    assert_eq!(ws.recent_commands.len(), 15);
+    assert_eq!(ws.nav.recent_commands.len(), 15);
     assert_eq!(
-        ws.recent_commands.front().map(String::as_str),
+        ws.nav.recent_commands.front().map(String::as_str),
         Some("cmd-19")
     );
 
@@ -1306,6 +1309,6 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
         path: "/tmp/proj-a".into(),
         last_opened: 1234.0,
     }];
-    ws.set_recent_projects(&rec);
-    assert_eq!(ws.recent_projects, rec);
+    ws.nav.set_recent_projects(&rec);
+    assert_eq!(ws.nav.projects, rec);
 }
