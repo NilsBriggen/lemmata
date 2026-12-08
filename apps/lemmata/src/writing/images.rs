@@ -123,7 +123,10 @@ fn worker_pool() -> &'static mpsc::SyncSender<Job> {
         let rx = Arc::new(Mutex::new(rx));
         for idx in 0..WORKER_THREADS {
             let rx = rx.clone();
-            std::thread::Builder::new()
+            // A worker that cannot start is left out: with none at all the channel is
+            // disconnected and `try_send` reports it, so thumbnails degrade instead of
+            // panicking on user data (`E-27`).
+            let _ = std::thread::Builder::new()
                 .name(format!("image-thumb-{idx}"))
                 .spawn(move || {
                     loop {

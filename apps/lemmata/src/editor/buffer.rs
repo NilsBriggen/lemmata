@@ -5,6 +5,7 @@
 //! inverted for undo and positions can be mapped across it.
 
 use ropey::Rope;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -265,8 +266,10 @@ pub struct Doc {
     /// (texlab was off), so it gets the whole text instead.
     lsp_edits: Option<Vec<LspEdit>>,
     /// The `\begin`/`\end` tokens of a version (envs::tokens), asked for several times a key.
-    pub(super) env_tokens:
-        std::cell::RefCell<Option<(u64, std::sync::Arc<Vec<super::envs::Token>>)>>,
+    pub(super) env_tokens: std::cell::RefCell<Option<super::envs::EnvCache>>,
+    /// The lines edited since the env-token cache last patched itself, kept (unlike `edit`) so
+    /// `envs::tokens` can update incrementally (`E-02`): base version, first line, unchanged tail.
+    pub(super) env_edit: Cell<Option<(u64, usize, usize)>>,
 }
 
 /// One change in LSP terms: the replaced range, as lines and UTF-16 columns of the text before
@@ -335,6 +338,7 @@ impl Doc {
             },
             lsp_edits: Some(Vec::new()),
             env_tokens: Default::default(),
+            env_edit: Cell::new(None),
         }
     }
 
@@ -526,6 +530,12 @@ impl Doc {
             Some((f, t)) => (f.min(from), t.min(tail)),
             None => (from, tail),
         });
+        // Same span for the env-token cache, which cannot consume `edit` (`E-02`) and needs the
+        // version the span's coordinates belong to.
+        self.env_edit.set(Some(match self.env_edit.get() {
+            Some((base, f, t)) => (base, f.min(from), t.min(tail)),
+            None => (self.version, from, tail),
+        }));
     }
 
     /// The lines changed since the last call: the first, and how many at the end are as they
