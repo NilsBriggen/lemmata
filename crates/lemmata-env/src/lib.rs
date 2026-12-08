@@ -27,12 +27,30 @@ pub fn host_path() -> Option<OsString> {
 /// Gives `cmd` the user's environment: without any AppImage's paths and settings.
 /// Changes nothing when no AppImage is involved.
 pub fn host(cmd: &mut Command) -> &mut Command {
+    apply_host_changes(cmd, host_changes())
+}
+
+/// The changes [`host`] makes for this process, computed once: a build starts many tools, and
+/// walking the whole environment for each of them is wasted work.
+pub fn host_changes() -> &'static [(OsString, Option<OsString>)] {
+    static CHANGES: std::sync::OnceLock<Vec<(OsString, Option<OsString>)>> =
+        std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| {
+        let appdir = std::env::var_os("APPDIR");
+        changes(appdir.as_deref(), std::env::vars_os())
+    })
+}
+
+/// [`host`] from a precomputed [`host_changes`] list.
+pub fn apply_host_changes<'a>(
+    cmd: &'a mut Command,
+    changes: &[(OsString, Option<OsString>)],
+) -> &'a mut Command {
     // Programs these start (latexmk starting pdflatex, say) would look in the current folder,
     // the project, before PATH: a project's own pdflatex.exe would run.
     #[cfg(windows)]
     cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
-    let appdir = std::env::var_os("APPDIR");
-    for (key, value) in changes(appdir.as_deref(), std::env::vars_os()) {
+    for (key, value) in changes {
         match value {
             Some(v) => cmd.env(key, v),
             None => cmd.env_remove(key),
@@ -78,9 +96,25 @@ pub fn changes(
             .split(':')
             .filter(|p| !p.is_empty() && !inside(p))
             .collect();
-        out.push((key, (!kept.is_empty()).then(|| kept.join(":").into())));
+        // A variable that held only AppImage paths goes back to the system default, not away:
+        // tools such as xdg-open expect XDG_DATA_DIRS to name the usual folders.
+        let replacement = if kept.is_empty() {
+            default_value(&key).map(OsString::from)
+        } else {
+            Some(kept.join(":").into())
+        };
+        out.push((key, replacement));
     }
     out
+}
+
+/// The value a variable has when nothing set it, for the ones whose absence breaks tools.
+fn default_value(key: &OsStr) -> Option<&'static str> {
+    match key.to_str()? {
+        "XDG_DATA_DIRS" => Some("/usr/local/share:/usr/share"),
+        "XDG_CONFIG_DIRS" => Some("/etc/xdg"),
+        _ => None,
+    }
 }
 
 /// Parses NUL-delimited output from `git config -z --name-only --get-regexp`.
@@ -347,6 +381,26 @@ mod tests {
             got,
             vec![("LD_LIBRARY_PATH".into(), Some("/opt/mine/lib".into()))]
         );
+    }
+
+    #[test]
+    fn a_variable_left_with_only_appimage_paths_goes_back_to_its_default() {
+        let got = changes(
+            Some(OsStr::new("/tmp/.mount_lemmat")),
+            vars(&[
+                ("XDG_DATA_DIRS", "/tmp/.mount_lemmat/usr/share"),
+                ("XDG_CONFIG_DIRS", "/tmp/.mount_lemmat/etc/xdg"),
+                ("LD_LIBRARY_PATH", "/tmp/.mount_lemmat/usr/lib"),
+            ]),
+        );
+        let get = |k: &str| got.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        assert_eq!(
+            get("XDG_DATA_DIRS"),
+            Some(Some("/usr/local/share:/usr/share".into()))
+        );
+        assert_eq!(get("XDG_CONFIG_DIRS"), Some(Some("/etc/xdg".into())));
+        // A variable with no known default is still removed.
+        assert_eq!(get("LD_LIBRARY_PATH"), Some(None));
     }
 
     #[test]

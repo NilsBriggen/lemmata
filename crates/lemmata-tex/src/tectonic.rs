@@ -185,7 +185,13 @@ fn write_pretex_wrapper(project: &Project) -> Option<(PathBuf, String)> {
         .unwrap_or_else(|| "main".into());
     let wrapper_stem = format!("__lemmata_pretex_{stem}");
     let rel = PathBuf::from(&project.config.outdir).join(format!("{wrapper_stem}.tex"));
-    let main = project.main.to_string_lossy().replace('\\', "/");
+    // TeX reads the name as it is, except on Windows, which wants forward slashes.
+    let main = project.main.to_string_lossy().into_owned();
+    let main = if cfg!(windows) {
+        main.replace('\\', "/")
+    } else {
+        main
+    };
     let body = format!("{pre}\n\\input{{{main}}}\n");
     write_build_file(&project.root.join(&rel), body).ok()?;
     Some((rel, wrapper_stem))
@@ -220,7 +226,12 @@ fn mark_first_build_done_in(dir: &Path) -> std::io::Result<()> {
 /// `crate::build::time_limit(project)`.
 fn tectonic_time_limit(project: &Project, first_build_done: bool) -> Duration {
     let limit = crate::build::time_limit(project);
-    if project.trusted && !first_build_done {
+    // Only a default limit is stretched: an explicit timeout_secs is the user's decision.
+    let default_limit = matches!(
+        project.config.timeout_secs,
+        0 | lemmata_project::DEFAULT_TIMEOUT_SECS
+    );
+    if project.trusted && !first_build_done && default_limit {
         limit.max(Duration::from_secs(15 * 60))
     } else {
         limit
@@ -1299,8 +1310,14 @@ mod tests {
         assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(45));
 
         p.trusted = true;
-        assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(15 * 60));
+        assert_eq!(
+            tectonic_time_limit(&p, false),
+            Duration::from_secs(45),
+            "an explicit limit is not stretched for a first build"
+        );
         assert_eq!(tectonic_time_limit(&p, true), Duration::from_secs(45));
+        p.config.timeout_secs = lemmata_project::DEFAULT_TIMEOUT_SECS;
+        assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(15 * 60));
     }
 
     #[test]

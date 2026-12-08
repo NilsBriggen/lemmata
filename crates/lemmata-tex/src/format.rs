@@ -71,8 +71,9 @@ pub(crate) fn refusal(project: &Project, miktex: bool) -> Option<&'static str> {
     let c = &project.config;
     // Paths go into TeX code and onto the command line unquoted.
     let plain = |s: &str| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-/\\".contains(c))
+        s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || "._-/".contains(c) || (cfg!(windows) && c == '\\')
+        })
     };
     if !c.fast_preamble {
         Some("turned off in settings")
@@ -437,7 +438,13 @@ async fn make(
                 .and_then(|t| preamble(&t).map(String::from))?;
             let before_sources = sources(&project);
             let _ = std::fs::remove_dir_all(&tmp);
-            let main = project.main.to_string_lossy().replace('\\', "/");
+            // TeX reads the name as it is, except on Windows, which wants forward slashes.
+            let main = project.main.to_string_lossy().into_owned();
+            let main = if cfg!(windows) {
+                main.replace('\\', "/")
+            } else {
+                main
+            };
             std::fs::create_dir_all(&tmp).ok()?;
             std::fs::write(dir.join(SHIM_FILE), shim_for(&project, &main)).ok()?;
             Some((pre, before_sources))
@@ -715,7 +722,8 @@ fn copy_build(from: &Path, to: &Path, skip: &Path) -> std::io::Result<()> {
                 copy_build(&src, &to.join(&name), skip)?;
             }
         } else if !skipped(&n) {
-            lemmata_env::fs::copy(&src, to.join(&name))?;
+            // Reflink when the filesystem has it: the check copies the whole build folder twice.
+            crate::build::copy_reflink_or_atomic(&src, &to.join(&name))?;
         }
     }
     Ok(())
@@ -857,6 +865,14 @@ mod tests {
         p.config.fast_preamble = true;
         p.config.outdir = "my build".into();
         assert!(!eligible(&p, false), "a space in a path");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_name_refuses_the_format_on_unix() {
+        let (_d, mut p) = project("\\documentclass{article}\n\\begin{document}\n\\end{document}\n");
+        p.main = "chapter\\1.tex".into();
+        assert!(!eligible(&p, false));
     }
 
     #[test]

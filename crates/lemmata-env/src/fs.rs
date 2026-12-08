@@ -292,7 +292,10 @@ pub fn read_project_bytes(
         ));
     }
     let full = root.join(rel);
-    if !trusted && !may_read(root, false, &full) {
+    if trusted {
+        return read_limited(&full, max_bytes);
+    }
+    if !may_read(root, false, &full) {
         let root_real = canonical_clean(root);
         if root_real.is_none()
             && root
@@ -321,7 +324,77 @@ pub fn read_project_bytes(
             ),
         ));
     }
-    read_limited(&full, max_bytes)
+    read_confined(&full, root, rel, max_bytes)
+}
+
+/// Reads `full`, a path just checked to be inside `root`, through a single opened file. The
+/// descriptor must be a regular file within `max_bytes`, and on Unix it must be the file the
+/// containment check resolves to now, so a link swapped in after the check can neither redirect
+/// the read outside the project nor hang it on a pipe.
+fn read_confined(full: &Path, root: &Path, rel: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is outside the project, and Lemmata reads outside the project only when trusted",
+                rel.display()
+            ),
+        )
+    };
+    // Reject a pipe or device before opening: opening a FIFO would wait for a writer.
+    if !std::fs::metadata(full)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(full)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds maximum size of {}",
+                format_size_limit(max_bytes)
+            ),
+        ));
+    }
+    let (Some(root_real), Some(target)) = (canonical_clean(root), canonical_clean(full)) else {
+        return Err(outside());
+    };
+    if !target.starts_with(&root_real) {
+        return Err(outside());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let resolved = std::fs::metadata(&target).map_err(|_| outside())?;
+        if (resolved.dev(), resolved.ino()) != (meta.dev(), meta.ino()) {
+            return Err(outside());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &target;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds maximum size of {}",
+                format_size_limit(max_bytes)
+            ),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Reads a project text file at `rel` under `root` with the same sandbox, regular-file, and

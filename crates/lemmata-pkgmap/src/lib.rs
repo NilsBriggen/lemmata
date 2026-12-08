@@ -149,11 +149,7 @@ fn suggest_from_candidates<'a>(
     }
     let stem_lower = stem.to_ascii_lowercase();
     let stem_len = stem_lower.chars().count();
-    let max_dist = match stem_len {
-        0..=3 => 0,
-        4..=6 => 1,
-        _ => 2,
-    };
+    let max_dist = max_dist_for(stem_len);
 
     let mut exact: Vec<&'static str> = Vec::new();
     let mut fuzzy: Vec<(usize, &'static str)> = Vec::new();
@@ -189,6 +185,63 @@ fn suggest_from_candidates<'a>(
     fuzzy.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Fuzzy-match gate by stem length: no fuzz for short stems, one edit for medium, two for long.
+fn max_dist_for(stem_len: usize) -> usize {
+    match stem_len {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    }
+}
+
+/// A candidate stem and the value to suggest for it.
+type Candidate = (&'static str, &'static str);
+/// Candidates grouped by stem length.
+type ByLength = HashMap<usize, Vec<Candidate>>;
+
+/// The pkgmap table and package names grouped by extension and stem length, so a typo
+/// suggestion only compares against candidates the length gate can accept.
+struct SuggestIndex {
+    by_ext: HashMap<String, ByLength>,
+    packages: ByLength,
+}
+
+fn suggest_index() -> &'static SuggestIndex {
+    static INDEX: OnceLock<SuggestIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut by_ext: HashMap<String, ByLength> = HashMap::new();
+        for file in table().keys() {
+            let Some((stem, ext)) = file.rsplit_once('.') else {
+                continue;
+            };
+            by_ext
+                .entry(ext.to_ascii_lowercase())
+                .or_default()
+                .entry(stem.chars().count())
+                .or_default()
+                .push((stem, file.as_str()));
+        }
+        let mut packages: HashMap<usize, Vec<(&'static str, &'static str)>> = HashMap::new();
+        for p in package_names() {
+            packages
+                .entry(p.chars().count())
+                .or_default()
+                .push((p.as_str(), p.as_str()));
+        }
+        SuggestIndex { by_ext, packages }
+    })
+}
+
+/// The candidates in `by_len` whose stem length is within the edit-distance gate for `stem`.
+fn within_gate<'a>(by_len: &'a ByLength, stem: &str) -> impl Iterator<Item = Candidate> + 'a {
+    let len = stem.chars().count();
+    let max = max_dist_for(len);
+    (len.saturating_sub(max)..=len + max)
+        .filter_map(move |n| by_len.get(&n))
+        .flatten()
+        .copied()
+}
+
 /// Suggests similar known CTAN filenames (or `.sty` package names when `name`
 /// has no extension) for casing and typo mistakes such as `Amsmath.sty` or
 /// `graphix.sty`.
@@ -203,19 +256,11 @@ pub fn suggest_similar(name: &str) -> Vec<&'static str> {
     }
 
     match name.rsplit_once('.') {
-        Some((stem, ext)) => suggest_from_candidates(
-            stem,
-            table().keys().filter_map(|k| {
-                let (c_stem, c_ext) = k.rsplit_once('.')?;
-                c_ext
-                    .eq_ignore_ascii_case(ext)
-                    .then_some((c_stem, k.as_str()))
-            }),
-        ),
-        None => suggest_from_candidates(
-            name,
-            package_names().iter().map(|p| (p.as_str(), p.as_str())),
-        ),
+        Some((stem, ext)) => match suggest_index().by_ext.get(&ext.to_ascii_lowercase()) {
+            Some(by_len) => suggest_from_candidates(stem, within_gate(by_len, stem)),
+            None => Vec::new(),
+        },
+        None => suggest_from_candidates(name, within_gate(&suggest_index().packages, name)),
     }
 }
 

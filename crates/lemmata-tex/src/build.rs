@@ -4,7 +4,7 @@ use crate::format;
 use lemmata_log::Diagnostic;
 use lemmata_project::Project;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -107,6 +107,70 @@ tokio::task_local! {
     static STEPS: std::cell::RefCell<Vec<(String, u64)>>;
     /// Where [`build_with_early`] wants the first pass's PDF.
     static EARLY: Box<dyn Fn(PathBuf) + Send + Sync>;
+    /// What this build computes once and reuses (see [`BuildMemo`]).
+    static MEMO: std::cell::RefCell<BuildMemo>;
+}
+
+/// What one build computes once and reuses: the injected preamble code, the minted scan behind
+/// it, the resolved bibliography backend and its fingerprint. Scoped per build like [`STEPS`],
+/// so two builds never share stale state.
+#[derive(Default)]
+struct BuildMemo {
+    pretex: Option<String>,
+    minted: Option<MintedPreamble>,
+    bib: Option<ResolvedBib>,
+    bib_fingerprint: Option<(bool, Option<String>)>,
+}
+
+impl BuildMemo {
+    fn pretex(&mut self, project: &Project) -> String {
+        if let Some(p) = &self.pretex {
+            return p.clone();
+        }
+        let p = pretex_with(project, self);
+        self.pretex = Some(p.clone());
+        p
+    }
+
+    fn minted(&mut self, project: &Project) -> MintedPreamble {
+        if let Some(m) = self.minted {
+            return m;
+        }
+        let m = scan_minted_preamble(project);
+        self.minted = Some(m);
+        m
+    }
+
+    fn resolved_bib(&mut self, project: &Project) -> ResolvedBib {
+        if let Some(b) = self.bib {
+            return b;
+        }
+        let b = resolve_bib_backend_uncached(project);
+        self.bib = Some(b);
+        b
+    }
+
+    fn bib_fingerprint(
+        &mut self,
+        project: &Project,
+        biber: bool,
+        tree: &[lemmata_project::Entry],
+    ) -> Option<String> {
+        if let Some((was_biber, fp)) = &self.bib_fingerprint
+            && *was_biber == biber
+        {
+            return fp.clone();
+        }
+        let fp = bib_fingerprint_uncached(project, biber, tree);
+        self.bib_fingerprint = Some((biber, fp.clone()));
+        fp
+    }
+}
+
+/// Runs `f` with a fresh [`BuildMemo`] in scope.
+pub(crate) async fn with_memo<F: std::future::Future>(f: F) -> F::Output {
+    MEMO.scope(std::cell::RefCell::new(BuildMemo::default()), f)
+        .await
 }
 
 /// [`build_with`], also handing `early` a copy of the first pass's PDF when more passes will
@@ -142,7 +206,7 @@ fn publish_early(project: &Project, pass_started: SystemTime) {
     let tmp = out_file(project, "early.pdf.tmp");
     unlink_if_symlink(&early);
     unlink_if_symlink(&tmp);
-    if std::fs::copy(&pdf, &tmp).is_ok() && std::fs::rename(&tmp, &early).is_ok() {
+    if copy_reflink_or_atomic(&pdf, &tmp).is_ok() && std::fs::rename(&tmp, &early).is_ok() {
         let _ = EARLY.try_with(|f| f(early));
     }
 }
@@ -492,13 +556,20 @@ pub fn latexmk_args(project: &Project, miktex: bool) -> Vec<OsString> {
 /// TeX code that runs before the main file: draft mode, `minted` `outputdir` (when `shell_escape`
 /// is on and no `outputdir=` is set across the `\input`-traversed preamble), and `\includeonly`.
 pub(crate) fn pretex(project: &Project) -> String {
+    match MEMO.try_with(|m| m.borrow_mut().pretex(project)) {
+        Ok(p) => p,
+        Err(_) => pretex_with(project, &mut BuildMemo::default()),
+    }
+}
+
+fn pretex_with(project: &Project, memo: &mut BuildMemo) -> String {
     let c = &project.config;
     let mut pre = String::new();
     if c.draft {
         pre.push_str("\\PassOptionsToPackage{draft}{graphicx}");
     }
     if c.shell_escape
-        && let Some(outdir_opt) = minted_outputdir_option(project)
+        && let Some(outdir_opt) = minted_outputdir_option(project, memo)
     {
         pre.push_str(&format!(
             "\\PassOptionsToPackage{{outputdir={outdir_opt}}}{{minted}}"
@@ -511,7 +582,7 @@ pub(crate) fn pretex(project: &Project) -> String {
     pre
 }
 
-fn minted_outputdir_option(project: &Project) -> Option<String> {
+fn minted_outputdir_option(project: &Project, memo: &mut BuildMemo) -> Option<String> {
     // Avoid injecting pretex (which wraps `\input{<main>}`) when `main` holds TeX-active chars;
     // `TEXMF_OUTPUT_DIRECTORY` still covers minted v3 without refusing the build.
     if main_has_tex_active_chars(&project.main) {
@@ -526,11 +597,11 @@ fn minted_outputdir_option(project: &Project) -> Option<String> {
     if !safe_ascii {
         return None;
     }
-    let state = scan_minted_preamble(project);
+    let state = memo.minted(project);
     (state.loads_minted && !state.has_outputdir).then(|| trimmed.to_string())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct MintedPreamble {
     loads_minted: bool,
     has_outputdir: bool,
@@ -911,12 +982,10 @@ impl RunningGuard {
         let last_good_pdf = last_good_pdf_path(project);
         let had_crashed = running_stamp.exists();
         let prior_ok = !had_crashed
-            && std::fs::read_to_string(&ok_stamp)
-                .is_ok_and(|s| s == project.main.to_string_lossy());
+            && read_stamp(&ok_stamp).is_some_and(|s| s == project.main.to_string_lossy());
         let prior_partial = !had_crashed
             && !prior_ok
-            && std::fs::read_to_string(&partial_stamp)
-                .is_ok_and(|s| s == project.main.to_string_lossy());
+            && read_stamp(&partial_stamp).is_some_and(|s| s == project.main.to_string_lossy());
         if !prior_ok {
             let _ = std::fs::remove_file(out_file(project, "fdb_latexmk"));
             if had_crashed {
@@ -1003,7 +1072,7 @@ pub async fn build_with(
 ) -> Result<Outcome, Error> {
     STEPS
         .scope(std::cell::RefCell::new(Vec::new()), async {
-            let mut res = build_steps(project, opts, cancel, skip_latexmk, force).await;
+            let mut res = with_memo(build_steps(project, opts, cancel, skip_latexmk, force)).await;
             if let Ok(o) = &mut res {
                 o.profile.steps = STEPS.with(|s| s.take());
             }
@@ -1082,7 +1151,13 @@ async fn build_steps(
         return Ok(o);
     }
     let started_at = SystemTime::now();
-    prepare_outdir_with_tree(project, &tree);
+    // The PDF as it was before this build: with the mtime slack, an old one can look fresh.
+    let pdf_before = file_signature(&project.pdf_path());
+    // Folder preparation, stamp reads and key hashing touch the disk: keep them off the async workers.
+    {
+        let (p, t) = (project.clone(), tree.clone());
+        let _ = tokio::task::spawn_blocking(move || prepare_outdir_with_tree(&p, &t)).await;
+    }
     // With the slack in written_since, last build's log would look fresh; no log is the signal that latexmk never ran TeX.
     let _ = std::fs::remove_file(project.log_path());
 
@@ -1111,9 +1186,19 @@ async fn build_steps(
     let keep_going = direct_only && !project.config.stop_on_error;
     // Check warm eligibility BEFORE writing `.lemmata-running` so a leftover `.lemmata-running`
     // from an earlier hard crash disables warm builds while our own marker does not.
-    let warm_candidate = can_go_direct && warm_ok_with_tree(project, &tree);
+    let warm_candidate = can_go_direct && {
+        let (p, t) = (project.clone(), tree.clone());
+        tokio::task::spawn_blocking(move || warm_ok_with_tree(&p, &t))
+            .await
+            .unwrap_or(false)
+    };
     // Write transient `.lemmata-running` instead of deleting `OK_STAMP` before spawn (`BD-3`).
-    let running_guard = RunningGuard::enter(project);
+    let running_guard = {
+        let p = project.clone();
+        tokio::task::spawn_blocking(move || RunningGuard::enter(&p))
+            .await
+            .map_err(|e| Error::SpawnTool("latexmk".into(), std::io::Error::other(e.to_string())))?
+    };
     let prior_ok = running_guard.prior_ok();
     if !prior_ok {
         // Any existing `<stem>.pdf` / `.synctex.gz` did not come from a clean build (e.g. came
@@ -1144,7 +1229,7 @@ async fn build_steps(
             preserve_last_good_rename(project);
             backed_up = true;
         }
-        if let Ok(res) = direct_build(
+        match direct_build(
             project,
             opts,
             deadline.saturating_duration_since(Instant::now()),
@@ -1158,9 +1243,14 @@ async fn build_steps(
         )
         .await
         {
-            status = res.status;
-            direct_log = res.log;
-            needs_latexmk = res.needs_latexmk;
+            Ok(res) => {
+                status = res.status;
+                direct_log = res.log;
+                needs_latexmk = res.needs_latexmk;
+            }
+            // The engine could not start: latexmk can still run it (and say why not).
+            Err(_) if has_latexmk => needs_latexmk = true,
+            Err(_) => {}
         }
     }
     let fmt_failed = fmt.is_some() && status == Status::Failed && !needs_latexmk;
@@ -1354,17 +1444,17 @@ async fn build_steps(
     }
 
     let pdf = project.pdf_path();
-    let fresh = written_since(&pdf, started_at);
+    let fresh = written_since(&pdf, started_at) && file_signature(&pdf) != pdf_before;
     let mut diagnostics = read_log_with(project, direct_log, Some(started_at));
-    post_process_diagnostics(
+    post_process_off_thread(
         project,
         &mut diagnostics,
         started_at,
         &tree,
         opts.installer,
         had_shell_escape,
-        false,
-    );
+    )
+    .await;
 
     if fell_back {
         let tail = tail_of(
@@ -1398,14 +1488,23 @@ async fn build_steps(
     let (out_pdf, pdf_freshness) = if status == Status::Success && fresh && pdf_valid {
         running_guard.finish_success();
         preserve_last_good_copy(project);
-        mark_ok_with_tree(project, started_at, &files, &tree, ran_latexmk);
+        {
+            let (p, f, t) = (project.clone(), files.clone(), tree.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                mark_ok_with_tree(&p, started_at, &f, &t, ran_latexmk)
+            })
+            .await;
+        }
         if fmt_failed {
             format::reject(project);
         }
         if let Some(e) = engine
             && format::eligible(project, opts.miktex)
         {
-            format::spawn_with_tree(project.clone(), e, path_env(opts), limit, &tree);
+            let (p, path, t) = (project.clone(), path_env(opts), tree.clone());
+            let _ =
+                tokio::task::spawn_blocking(move || format::spawn_with_tree(p, e, path, limit, &t))
+                    .await;
         }
         (Some(pdf), PdfFreshness::Fresh)
     } else if status == Status::Failed && fresh && pdf_valid {
@@ -1586,6 +1685,26 @@ pub(crate) fn post_process_diagnostics(
     finalize_diagnostics(project, diagnostics, installer, had_shell_escape, tectonic);
 }
 
+/// [`post_process_diagnostics`] with the `.blg` merge, which reads files, on the blocking pool.
+async fn post_process_off_thread(
+    project: &Project,
+    diagnostics: &mut Vec<Diagnostic>,
+    started_at: SystemTime,
+    tree: &[lemmata_project::Entry],
+    installer: Option<lemmata_pkgmap::Installer<'_>>,
+    had_shell_escape: bool,
+) {
+    let (p, t, mut d) = (project.clone(), tree.to_vec(), std::mem::take(diagnostics));
+    d = tokio::task::spawn_blocking(move || {
+        merge_blg_with_tree(&p, &mut d, started_at, &t);
+        d
+    })
+    .await
+    .unwrap_or_default();
+    finalize_diagnostics(project, &mut d, installer, had_shell_escape, false);
+    *diagnostics = d;
+}
+
 /// Runs diagnostic refinement after `.blg` merging (and any engine-specific stderr diagnostics):
 /// strips build-folder paths, attaches `pkgmap` fixes or `suggest_similar` typo hints, applies
 /// Tectonic bundle hints, appends untrusted `restricted_notes`, and collapses cascade errors.
@@ -1720,7 +1839,7 @@ pub(crate) fn merge_blg_with_tree(
     let blg_ok = written_since(&blg_path, started_at)
         || (blg_path.is_file()
             && expected_fp.is_some_and(|fp| {
-                std::fs::read_to_string(out_file(project, "lemmata-bib")).is_ok_and(|s| s == fp)
+                read_stamp(&out_file(project, "lemmata-bib")).is_some_and(|s| s == fp)
             }));
     if blg_ok && let Ok(bytes) = lemmata_env::fs::read(&blg_path) {
         for d in lemmata_log::parse_blg(&String::from_utf8_lossy(&bytes)) {
@@ -1771,6 +1890,12 @@ pub(crate) fn time_limit(project: &Project) -> Duration {
 /// Logs bigger than this are read as their first and last half: a runaway document can write
 /// gigabytes, and errors sit near the start or the end.
 pub(crate) const LOG_CAP: u64 = 32 << 20;
+
+/// A small text file in the build folder (a stamp), read only if it is a regular file within the
+/// project text limit: the build folder's contents come from the project.
+fn read_stamp(path: &Path) -> Option<String> {
+    lemmata_env::fs::read_to_string(path).ok()
+}
 
 /// Opens `path` and validates on the opened descriptor that it is a regular file (preventing
 /// pre-open `stat` TOCTOU races and rejecting FIFOs/devices without blocking on Unix).
@@ -1933,6 +2058,16 @@ pub(crate) fn written_since(path: &Path, started_at: SystemTime) -> bool {
         .is_ok_and(|t| t + MTIME_SLACK >= started_at)
 }
 
+/// Length and time of a file, to tell whether a build actually replaced it: with
+/// [`MTIME_SLACK`], `written_since` alone accepts a PDF from before the build.
+fn file_signature(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()?))
+}
+
 /// Puts the TeX and Perl folders first on PATH (and appends detected helper folders).
 fn set_path(cmd: &mut Command, opts: &BuildOptions<'_>) {
     if let Some(p) = path_env(opts) {
@@ -2016,23 +2151,39 @@ pub(crate) async fn run_step(
     };
     let mut guard = attach_tree_guard(&child);
     let step_started = Instant::now();
-    let status = tokio::select! {
-        res = child.wait() => {
-            if let Some(g) = guard.as_mut() {
-                g.disarm();
+    let deadline = tokio::time::Instant::now() + limit;
+    // A dropped sender is not a cancel: only an explicit send stops the step.
+    let mut cancel_armed = true;
+    let status = loop {
+        let cancel_now = &mut *cancel;
+        let wait_cancel = async move {
+            if cancel_armed {
+                cancel_now.await
+            } else {
+                std::future::pending::<Result<(), oneshot::error::RecvError>>().await
             }
-            match res {
-                Ok(s) if s.success() => Status::Success,
-                _ => Status::Failed,
+        };
+        tokio::select! {
+            res = child.wait() => {
+                if let Some(g) = guard.as_mut() {
+                    g.disarm();
+                }
+                break match res {
+                    Ok(s) if s.success() => Status::Success,
+                    _ => Status::Failed,
+                };
             }
-        }
-        _ = tokio::time::sleep(limit) => {
-            stop(&mut child, guard.as_mut()).await;
-            Status::Timeout
-        }
-        _ = cancel => {
-            stop(&mut child, guard.as_mut()).await;
-            Status::Cancelled
+            _ = tokio::time::sleep_until(deadline) => {
+                stop(&mut child, guard.as_mut()).await;
+                break Status::Timeout;
+            }
+            res = wait_cancel => match res {
+                Ok(()) => {
+                    stop(&mut child, guard.as_mut()).await;
+                    break Status::Cancelled;
+                }
+                Err(_) => cancel_armed = false,
+            },
         }
     };
     let ms = step_started.elapsed().as_millis() as u64;
@@ -2213,11 +2364,117 @@ impl StableHasher {
     }
 }
 
+/// A file version: size, mtime, and on Unix ctime, which a rewrite bumps even when a tool
+/// restores the mtime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl FileVersion {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+                ctime: (meta.ctime(), meta.ctime_nsec()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+            }
+        }
+    }
+
+    /// Whether a rewrite would have moved its times even on a filesystem with coarse
+    /// timestamps: only then may a cached digest for this version be reused. A file written a
+    /// moment ago can be rewritten within one tick (same length, mtime put back, and the same
+    /// ctime too when the filesystem rounds it), which a cache keyed on stat alone would hide.
+    fn settled(&self) -> bool {
+        let now = SystemTime::now();
+        let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age >= DIGEST_SETTLE);
+        let mtime_old = self.mtime.is_some_and(old);
+        #[cfg(unix)]
+        {
+            let secs = u64::try_from(self.ctime.0).unwrap_or(0);
+            let nanos = u32::try_from(self.ctime.1).unwrap_or(0).min(999_999_999);
+            mtime_old && old(std::time::UNIX_EPOCH + Duration::new(secs, nanos))
+        }
+        #[cfg(not(unix))]
+        {
+            mtime_old
+        }
+    }
+}
+
+/// How old a file's times must be before its cached digest is trusted: within one tick of a
+/// write, a rewrite may not move them on a coarse filesystem (the watcher assumes the same).
+const DIGEST_SETTLE: Duration = Duration::from_secs(2);
+
+/// Whether a file version is enough to trust content by: on Unix ctime makes a same-size,
+/// same-mtime edit visible; elsewhere a cache could hide one, so nothing is remembered.
+const CACHE_FILE_VERSIONS: bool = cfg!(unix);
+
+/// Content digests of the files [`files_hash_with_tree`] hashes, by path and version: every
+/// build hashes every project file, and one after no edit would otherwise read them all again.
+type DigestCache = std::sync::Mutex<HashMap<PathBuf, (FileVersion, [u8; 32])>>;
+static FILE_DIGESTS: std::sync::LazyLock<DigestCache> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// How many files are remembered before the cache is emptied (a project has far fewer).
+const FILE_DIGESTS_MAX: usize = 8192;
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// The SHA-256 of `path`'s content, reused from the cache when its version is unchanged.
+fn file_digest(path: &Path, buf: &mut Vec<u8>) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    // Work from the opened descriptor: the path may have changed since the tree was listed.
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let version = FileVersion::of(&meta);
+    let cacheable = CACHE_FILE_VERSIONS && version.settled();
+    if cacheable {
+        let cache = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached, digest)) = cache.get(path)
+            && *cached == version
+        {
+            return Some(*digest);
+        }
+    }
+    buf.clear();
+    f.read_to_end(buf).ok()?;
+    let digest = sha256(buf);
+    if cacheable {
+        let mut cache = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= FILE_DIGESTS_MAX {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (version, digest));
+    }
+    Some(digest)
+}
+
 pub(crate) fn files_hash_with_tree(
     project: &Project,
     entries: &[lemmata_project::Entry],
 ) -> String {
-    use std::io::Read;
     // Figures and data files aren't edited in the app: their size and time (to the
     // nanosecond) stand for their content. Sources, which an autosave rewrites right before a
     // build, are hashed by content using a single reused read buffer.
@@ -2241,15 +2498,14 @@ pub(crate) fn files_hash_with_tree(
             let path = root.join(&e.path);
             match std::fs::metadata(&path) {
                 Ok(m) if m.is_file() && m.len() <= BIG && !is_binary_asset(&e.path) => {
-                    buf.clear();
-                    match std::fs::File::open(&path).and_then(|mut f| f.read_to_end(buf)) {
-                        Ok(_) => {
+                    match file_digest(&path, buf) {
+                        Some(digest) => {
                             h.update_u8(1);
-                            h.update_bytes(buf);
+                            h.update_bytes(&digest);
                         }
-                        Err(e) => {
+                        None => {
                             h.update_u8(2);
-                            h.update_str(&e.to_string());
+                            h.update_str(&e.path);
                         }
                     }
                 }
@@ -2424,7 +2680,7 @@ fn warm_ok_with_tree(project: &Project, tree: &[lemmata_project::Entry]) -> bool
     let Some(stamp) = [OK_STAMP, PARTIAL_STAMP]
         .into_iter()
         .map(|s| outdir.join(s))
-        .find(|s| std::fs::read_to_string(s).is_ok_and(|s| s == main))
+        .find(|s| read_stamp(s).is_some_and(|s| s == main))
     else {
         return false;
     };
@@ -2452,7 +2708,7 @@ pub fn up_to_date_with_tree(project: &Project, entries: &[lemmata_project::Entry
     let stamp = outdir.join(OK_STAMP);
     let main = project.main.to_string_lossy();
     !outdir.join(RUNNING_STAMP).exists()
-        && std::fs::read_to_string(&stamp).is_ok_and(|s| s == main)
+        && read_stamp(&stamp).is_some_and(|s| s == main)
         && project.pdf_path().is_file()
         && project.log_path().is_file()
         && up_to_date_hashed(project, entries, &files_hash_with_tree(project, entries))
@@ -2463,10 +2719,10 @@ fn up_to_date_hashed(project: &Project, entries: &[lemmata_project::Entry], file
     let stamp = outdir.join(OK_STAMP);
     let main = project.main.to_string_lossy();
     !outdir.join(RUNNING_STAMP).exists()
-        && std::fs::read_to_string(&stamp).is_ok_and(|s| s == main)
+        && read_stamp(&stamp).is_some_and(|s| s == main)
         && project.pdf_path().is_file()
         && project.log_path().is_file()
-        && std::fs::read_to_string(outdir.join(FILES_STAMP)).is_ok_and(|s| s == files)
+        && read_stamp(&outdir.join(FILES_STAMP)).is_some_and(|s| s == files)
         && !others_changed(project, entries, &stamp)
 }
 
@@ -2478,9 +2734,11 @@ fn others_changed(project: &Project, entries: &[lemmata_project::Entry], stamp: 
     let Ok(since) = std::fs::metadata(stamp).and_then(|m| m.modified()) else {
         return true;
     };
-    let Ok(fls) = std::fs::read_to_string(out_file(project, "fls")) else {
+    let fls_bytes = read_capped(&out_file(project, "fls"), LOG_CAP);
+    if fls_bytes.is_empty() {
         return false;
-    };
+    }
+    let fls = String::from_utf8_lossy(&fls_bytes);
     fn files(entries: &[lemmata_project::Entry], out: &mut std::collections::HashSet<String>) {
         for e in entries {
             if e.is_dir {
@@ -2655,7 +2913,13 @@ pub(crate) fn pass_args(
     } else {
         args.push(format!("-output-directory={outdir}"));
     }
-    let main = main_arg(&project.main).to_string_lossy().replace('\\', "/");
+    // TeX reads the name as it is, except on Windows, which wants forward slashes.
+    let main = main_arg(&project.main).to_string_lossy().into_owned();
+    let main = if cfg!(windows) {
+        main.replace('\\', "/")
+    } else {
+        main
+    };
     // When running from a precompiled `.fmt`, `draft` was already baked into the format shim
     // (and `shell_escape` / `include_only` are excluded by `format::eligible`), so pass `main`
     // directly for `mylatexformat` to skip the preamble cleanly (`BD-4`).
@@ -2964,10 +3228,10 @@ async fn run_indices_and_glossaries(
     {
         let ind = out_file(project, "ind");
         let stamp = out_file(project, "lemmata-idx");
-        let up_to_date = ind.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fp);
+        let up_to_date = ind.is_file() && read_stamp(&stamp).is_some_and(|s| s == fp);
         if !up_to_date && let Some(bin) = helper(opts, "makeindex") {
             attempted.idx = Some(fp.clone());
-            let before = std::fs::read(&ind).ok();
+            let before = lemmata_env::fs::read(&ind).ok();
             let mut cmd = Command::new(bin);
             cmd.args([format!("{safe_stem}.idx")])
                 .current_dir(project.outdir_abs())
@@ -2993,7 +3257,7 @@ async fn run_indices_and_glossaries(
                 } else {
                     let _ = std::fs::remove_file(&stamp);
                 }
-                any_changed |= std::fs::read(&ind).ok() != before;
+                any_changed |= lemmata_env::fs::read(&ind).ok() != before;
             } else {
                 let _ = std::fs::remove_file(&stamp);
             }
@@ -3008,10 +3272,10 @@ async fn run_indices_and_glossaries(
     {
         let nls = out_file(project, "nls");
         let stamp = out_file(project, "lemmata-nlo");
-        let up_to_date = nls.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fp);
+        let up_to_date = nls.is_file() && read_stamp(&stamp).is_some_and(|s| s == fp);
         if !up_to_date && let Some(bin) = helper(opts, "makeindex") {
             attempted.nlo = Some(fp.clone());
-            let before = std::fs::read(&nls).ok();
+            let before = lemmata_env::fs::read(&nls).ok();
             let mut cmd = Command::new(bin);
             cmd.args([
                 format!("{safe_stem}.nlo"),
@@ -3045,7 +3309,7 @@ async fn run_indices_and_glossaries(
                 } else {
                     let _ = std::fs::remove_file(&stamp);
                 }
-                any_changed |= std::fs::read(&nls).ok() != before;
+                any_changed |= lemmata_env::fs::read(&nls).ok() != before;
             } else {
                 let _ = std::fs::remove_file(&stamp);
             }
@@ -3064,7 +3328,7 @@ async fn run_indices_and_glossaries(
         let stamp = out_file(project, "lemmata-glo");
         let outputs_present =
             (!glo.is_file() || gls.is_file()) && (!acn.is_file() || acr.is_file());
-        let up_to_date = outputs_present && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fp);
+        let up_to_date = outputs_present && read_stamp(&stamp).is_some_and(|s| s == fp);
         if !up_to_date
             && let Some(bin) = glossary_tool_with(
                 opts,
@@ -3073,7 +3337,10 @@ async fn run_indices_and_glossaries(
             )
         {
             attempted.glo = Some(fp.clone());
-            let before = (std::fs::read(&gls).ok(), std::fs::read(&acr).ok());
+            let before = (
+                lemmata_env::fs::read(&gls).ok(),
+                lemmata_env::fs::read(&acr).ok(),
+            );
             let mut cmd = Command::new(bin);
             cmd.args([safe_stem])
                 .current_dir(project.outdir_abs())
@@ -3099,7 +3366,10 @@ async fn run_indices_and_glossaries(
                 } else {
                     let _ = std::fs::remove_file(&stamp);
                 }
-                let after = (std::fs::read(&gls).ok(), std::fs::read(&acr).ok());
+                let after = (
+                    lemmata_env::fs::read(&gls).ok(),
+                    lemmata_env::fs::read(&acr).ok(),
+                );
                 any_changed |= after != before;
             } else {
                 let _ = std::fs::remove_file(&stamp);
@@ -3131,7 +3401,7 @@ pub(crate) enum ResolvedBib {
 }
 
 fn read_aux_with_chapters(project: &Project) -> Option<String> {
-    let mut aux = std::fs::read_to_string(out_file(project, "aux")).ok()?;
+    let mut aux = lemmata_env::fs::read_to_string(out_file(project, "aux")).ok()?;
     // \include sends its \citation and \bibdata lines to the chapter's own .aux, which main.aux names.
     let chapters: Vec<String> = aux
         .lines()
@@ -3180,6 +3450,13 @@ fn fls_outputs_bcf(project: &Project) -> Option<bool> {
 /// - Otherwise reads `.fls` `OUTPUT` entries for `<stem>.bcf` (→ Biber) and `.aux` + `\@input`
 ///   files for `\bibdata{` (→ BibTeX, deleting stale `<stem>.bcf` when switching from biblatex).
 pub(crate) fn resolve_bib_backend(project: &Project) -> ResolvedBib {
+    match MEMO.try_with(|m| m.borrow_mut().resolved_bib(project)) {
+        Ok(b) => b,
+        Err(_) => resolve_bib_backend_uncached(project),
+    }
+}
+
+fn resolve_bib_backend_uncached(project: &Project) -> ResolvedBib {
     match project.config.bib {
         lemmata_project::Bib::Biber => return ResolvedBib::Biber,
         lemmata_project::Bib::Bibtex => return ResolvedBib::Bibtex,
@@ -3235,11 +3512,22 @@ fn bib_fingerprint_with_tree(
     biber: bool,
     tree: &[lemmata_project::Entry],
 ) -> Option<String> {
+    match MEMO.try_with(|m| m.borrow_mut().bib_fingerprint(project, biber, tree)) {
+        Ok(fp) => fp,
+        Err(_) => bib_fingerprint_uncached(project, biber, tree),
+    }
+}
+
+fn bib_fingerprint_uncached(
+    project: &Project,
+    biber: bool,
+    tree: &[lemmata_project::Entry],
+) -> Option<String> {
     let mirror = |ext: &str| out_file(project, ext);
     let mut h = StableHasher::new();
     if biber {
         h.update_u8(1);
-        h.update_bytes(&std::fs::read(mirror("bcf")).ok()?);
+        h.update_bytes(&lemmata_env::fs::read(mirror("bcf")).ok()?);
     } else {
         h.update_u8(0);
         let aux = read_aux_with_chapters(project)?;
@@ -3262,7 +3550,7 @@ fn bib_fingerprint_with_tree(
     }
     // The sources the tool read last time, as its log names them: a .bib outside the project
     // (`\addbibresource{~/library.bib}`) is not among the project's files.
-    let blg = std::fs::read_to_string(mirror("blg")).unwrap_or_default();
+    let blg = read_stamp(&mirror("blg")).unwrap_or_default();
     for line in blg.lines() {
         let named = line
             .split_once("Found BibTeX data source '")
@@ -3360,7 +3648,7 @@ async fn run_bibliography_with_tree(
         return Ok(Bib::Skipped);
     };
     let (bbl, stamp) = (mirror("bbl"), mirror("lemmata-bib"));
-    if bbl.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == fingerprint) {
+    if bbl.is_file() && read_stamp(&stamp).is_some_and(|s| s == fingerprint) {
         return Ok(Bib::Skipped);
     }
     let stem = main_stem(project);
@@ -3387,7 +3675,7 @@ async fn run_bibliography_with_tree(
     let Some(path) = helper(opts, name) else {
         return Ok(Bib::Skipped);
     };
-    let before = std::fs::read(&bbl).ok();
+    let before = lemmata_env::fs::read(&bbl).ok();
     let mut cmd = Command::new(path);
     cmd.args(args)
         .current_dir(if biber {
@@ -3426,7 +3714,7 @@ async fn run_bibliography_with_tree(
         let _ = std::fs::remove_file(&stamp);
     }
     Ok(Bib::Ran {
-        changed: !succeeded || std::fs::read(&bbl).ok() != before,
+        changed: !succeeded || lemmata_env::fs::read(&bbl).ok() != before,
     })
 }
 
@@ -3596,8 +3884,7 @@ pub fn clean(project: &Project) -> std::io::Result<usize> {
     }
     // Preserve a clean PDF to `.last-good.pdf` before removing `OK_STAMP` if no backup exists yet,
     // so a failed build right after `clean()` can still fall back cleanly (`BD-9`).
-    if std::fs::read_to_string(outdir.join(OK_STAMP))
-        .is_ok_and(|s| s == project.main.to_string_lossy())
+    if read_stamp(&outdir.join(OK_STAMP)).is_some_and(|s| s == project.main.to_string_lossy())
         && last_good_pdf(project).is_none()
     {
         preserve_last_good_copy(project);
@@ -3892,6 +4179,21 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_main_name_is_kept_on_unix() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let mut p = Project::open(d.path()).unwrap();
+        p.main = "chapter\\1.tex".into();
+        let args = pass_args(&p, "out", None, false);
+        assert!(args.iter().any(|a| a == "chapter\\1.tex"), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a.contains("chapter/1.tex")),
+            "{args:?}"
+        );
+    }
+
     #[test]
     fn draft_and_stop_on_error_change_args() {
         let d = tempfile::tempdir().unwrap();
@@ -4167,6 +4469,35 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_stamp_link_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.tex"), "\\documentclass{article}").unwrap();
+        let p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", p.outdir_abs().join(OK_STAMP)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!up_to_date(&p));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "an endless stamp must not be read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_cancel_sender_does_not_stop_the_step() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.2; exit 0"]);
+        let (tx, mut rx) = oneshot::channel::<()>();
+        drop(tx);
+        let status = run_step(cmd, Duration::from_secs(10), &mut rx)
+            .await
+            .unwrap();
+        assert_eq!(status, Some(Status::Success));
+    }
+
     #[test]
     fn an_edit_saved_during_a_build_still_counts_as_changed() {
         let d = tempfile::tempdir().unwrap();
@@ -4187,6 +4518,65 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         mark_ok(&p, started, &files_hash(&p));
         assert!(changed_since(&p, &stamp));
+    }
+
+    #[test]
+    fn a_same_size_edit_with_the_old_mtime_is_not_taken_as_built() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("main.tex");
+        std::fs::write(&main, "\\documentclass{article}").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let p = Project::open(d.path()).unwrap();
+        std::fs::create_dir_all(p.outdir_abs()).unwrap();
+        std::fs::write(p.pdf_path(), "pdf").unwrap();
+        std::fs::write(p.log_path(), "log").unwrap();
+        let files = files_hash(&p);
+        mark_ok(
+            &p,
+            SystemTime::now() + MTIME_SLACK + Duration::from_millis(50),
+            &files,
+        );
+        assert!(up_to_date(&p));
+        // Same length, and the mtime put back as a tool might: only the ctime tells.
+        std::fs::write(&main, "\\documentclass{articlE}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(
+            !up_to_date(&p),
+            "a same-size edit with the old mtime was taken as built"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_settled_file_versions_are_trusted_from_the_digest_cache() {
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(60);
+        let version = |mtime: SystemTime, ctime: SystemTime| {
+            let c = ctime.duration_since(std::time::UNIX_EPOCH).unwrap();
+            FileVersion {
+                len: 3,
+                mtime: Some(mtime),
+                ctime: (c.as_secs() as i64, c.subsec_nanos() as i64),
+            }
+        };
+        assert!(version(old, old).settled());
+        assert!(!version(now, now).settled());
+        // A rewrite that put the mtime back is still recent by ctime.
+        assert!(
+            !version(old, now).settled(),
+            "a fresh ctime must not be trusted"
+        );
     }
 
     #[test]
