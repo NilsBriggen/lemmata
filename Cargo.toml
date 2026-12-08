@@ -5,6 +5,8 @@ members = ["crates/*", "apps/lemmata"]
 [workspace.package]
 version = "4.6.0-beta.3"
 edition = "2024"
+# The MSRV: the toolchain CI uses (dtolnay/rust-toolchain@1.99.1), pinned again in rust-toolchain.toml.
+rust-version = "1.99.1"
 license = "GPL-3.0-only"
 repository = "https://github.com/NilsBriggen/lemmata"
 authors = ["Nils Briggen"]
@@ -29,7 +31,6 @@ tokio = { version = "1", features = ["process", "sync", "time", "macros", "rt-mu
 thiserror = "2"
 regex = "1"
 which = "8"
-walkdir = "2"
 tempfile = "3"
 # Deflate through flate2 and zlib-rs only: "deflate" adds zopfli, used just for levels above 9.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -50,7 +51,8 @@ opt-level = "z"
 
 # Size: dependencies are built for size, except the ones on every frame or keystroke
 # (drawing, text, the PDF and maths renderers, spell check, regex, image decoding), which stay
-# built for speed.
+# built for speed. A new dependency used on a hot path needs its own opt-level = 3 entry below,
+# or it silently gets "s"; CONTRIBUTING.md says so too.
 [profile.release.package."*"]
 opt-level = "s"
 

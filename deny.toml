@@ -1,0 +1,43 @@
+# cargo-deny policy: licences, source registries, duplicate-version bans and advisories for a
+# GPL-3.0 project. Run by .github/workflows/audit.yml (`cargo deny check`).
+#
+# Warn mode first: every check reports, none fails the run yet. Tighten a setting to "deny"
+# once the current findings are triaged.
+
+[advisories]
+# A yanked crate in the lockfile is worth a look, not a failure on its own.
+yanked = "warn"
+
+[licenses]
+# Lemmata is GPL-3.0-only. These are the licences of its dependency tree that it can link
+# against: the common permissive ones, Unicode and MPL for data/fonts, and its own licence.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Zlib",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    "Unlicense",
+    "0BSD",
+    "CC0-1.0",
+    "MIT-0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-only",
+]
+confidence-threshold = 0.8
+
+[bans]
+# 72 package names are in more than one version (mostly egui/wgpu/hayro upstream). Warn, so a
+# new duplicate is visible without blocking on the ones we cannot fix.
+multiple-versions = "warn"
+wildcards = "warn"
+
+[sources]
+# crates.io only; anything from another registry or a git checkout is a finding to look at.
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

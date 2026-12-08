@@ -1,5 +1,8 @@
 # App optimization plan (non-build)
 
+> Baseline: v4.6.0-beta.3, 2026-12-08. The status notes below (for example Bundle 4 as "uncommitted
+> on `beta`") were written earlier: check them against the code before relying on them.
+
 Source: a 40-agent tournament (haiku contestants, six sonnet judges with spot checks, one merge). 66 entries, 14 thrown out as refuted, fabricated or feature-removing, 29 kept. Constraint: no feature cut or degraded. Honest summary: the app is already tuned (thin LTO, `strip = true`, per-crate opt-level, lazy texlab/spell/git, xz-repacked `.deb`), so gains are small.
 
 ## Done (Bundle 4, uncommitted on `beta`)

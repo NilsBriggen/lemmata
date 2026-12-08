@@ -1,0 +1,5 @@
+# Pinned to the toolchain CI uses (dtolnay/rust-toolchain@1.99.1 in .github/workflows/*.yml),
+# so a local build matches CI. Keep in step with `rust-version` in [workspace.package].
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

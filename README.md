@@ -106,7 +106,7 @@ Each command can print JSON. See [the guide](docs/guide.md#the-command-line).
 
 ## Building from source
 
-You need Rust (stable) and a GPU driver with Vulkan, Metal or DirectX 12. Completion and hover use texlab: the one on your `PATH`, or a pinned build Lemmata downloads on first use.
+You need Rust 1.99.1 or newer (`rust-toolchain.toml` pins the exact version CI uses) and a GPU driver with Vulkan, Metal or DirectX 12. Completion and hover use texlab: the one on your `PATH`, or a pinned build Lemmata downloads on first use.
 
 ```bash
 cargo run -p lemmata-app

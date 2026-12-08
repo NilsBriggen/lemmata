@@ -23,6 +23,10 @@ cargo build -p lemmata-cli && scripts/check-fixtures.sh target/debug/lemmata
 
 [docs/architecture.md](docs/architecture.md) explains the architecture. In short: Rust crates under `crates/` do the work (TeX, logs, SyncTeX, history, spelling, bibliography, the optional AI assistant), `crates/lemmata-shell` ties them together for the app, and `apps/lemmata` is the interface, drawn with egui on wgpu.
 
+## Dependency opt-levels
+
+`[profile.release.package."*"]` builds every dependency for size (`opt-level = "s"`). A dependency that runs on a hot path (every frame, keystroke or PDF render) needs its own `opt-level = 3` entry in the root `Cargo.toml`, or it silently gets the size setting: check the list there when you add one.
+
 ## Easy first contributions
 
 - **Install commands** for your distro in [data/install.toml](data/install.toml) and [data/distro-packages.toml](data/distro-packages.toml). No Rust needed.
