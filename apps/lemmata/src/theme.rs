@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn bug154_find_system_font_rejects_whitespace_and_prefers_regular_faces() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         for name in [
             "JetBrainsMono-Bold.ttf",

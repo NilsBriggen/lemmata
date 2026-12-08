@@ -122,16 +122,33 @@ pub struct State {
     pub toast: Option<(String, Instant)>,
     /// Page 1 of each project's PDF, when there is one; None once asked and missing.
     pub thumbs: HashMap<String, Option<egui::TextureHandle>>,
+    /// Which thumbnails were drawn last: the least recent are dropped first (each is a GPU texture).
+    thumbs_order: std::collections::VecDeque<String>,
     /// Thumbnails being decoded, and the decoded ones waiting for the next frame.
     pending: std::collections::HashSet<String>,
     decoded: Decoded,
 }
 
+/// Uploaded page textures kept at once: the library can list 200 projects.
+const MAX_THUMBS: usize = 60;
+
 impl State {
     /// Drops cached thumbnails and clears in-flight markers so fresh previews load next time.
     pub fn clear_thumbs(&mut self) {
         self.thumbs.clear();
+        self.thumbs_order.clear();
         self.pending.clear();
+    }
+
+    /// Marks a thumbnail as just used, dropping the oldest ones past the cap.
+    fn touch_thumb(&mut self, path: &str) {
+        self.thumbs_order.retain(|p| p != path);
+        self.thumbs_order.push_back(path.to_owned());
+        while self.thumbs_order.len() > MAX_THUMBS {
+            if let Some(old) = self.thumbs_order.pop_front() {
+                self.thumbs.remove(&old);
+            }
+        }
     }
 
     /// Whether any floating library toast (undo delete, template saved, bulk import) is visible.
@@ -364,7 +381,8 @@ pub fn show(ui: &mut Ui, p: &Palette, st: &mut State, c: &mut Ctx) -> Option<Act
                 ui.ctx()
                     .load_texture(format!("thumb:{path}"), i, egui::TextureOptions::LINEAR)
             });
-            st.thumbs.insert(path, tex);
+            st.thumbs.insert(path.clone(), tex);
+            st.touch_thumb(&path);
         }
     }
     let full = ui.max_rect();
@@ -1509,8 +1527,9 @@ fn folder_name(groups: &Groups, path: &str) -> Option<String> {
 /// The thumbnail if it is ready. Decoding takes a few ms per project, so it runs off the UI
 /// thread and the library shows at once, the pages filling in a frame later.
 fn thumb(ui: &Ui, st: &mut State, c: &Ctx, path: &str) -> Option<egui::TextureHandle> {
-    if let Some(t) = st.thumbs.get(path) {
-        return t.clone();
+    if st.thumbs.contains_key(path) {
+        st.touch_thumb(path);
+        return st.thumbs.get(path).cloned().flatten();
     }
     if !st.pending.insert(path.to_owned()) {
         return None;

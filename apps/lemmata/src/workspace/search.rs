@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn dirty_overlay_glob_search_and_bug078_busy_and_version_guards() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join("chapters")).unwrap();
         let main_tex =
@@ -1660,7 +1660,7 @@ mod tests {
     fn search_panel_filter_bar_and_arrow_down_keyboard_navigation() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

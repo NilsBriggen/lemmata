@@ -137,20 +137,30 @@ pub fn is_text_file(path: &str) -> bool {
         ".gitattributes",
         ".editorconfig",
     ];
-    let name = base_name(path).to_lowercase();
-    EXT.contains(&ext(&name).as_str()) || NAMES.contains(&name.as_str())
+    let name = base_name(path);
+    ext_is(name, EXT) || NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// Whether `name`'s extension is one of `wanted`, compared without lowercasing the whole name.
+fn ext_is(name: &str, wanted: &[&str]) -> bool {
+    let Some(i) = name.rfind('.') else {
+        return false;
+    };
+    i > 0 && wanted.iter().any(|w| name[i + 1..].eq_ignore_ascii_case(w))
 }
 
 /// Images and PDFs open in a read-only viewer tab.
 pub fn is_viewer_file(path: &str) -> bool {
-    [
-        "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "tif", "tiff", "bmp",
-    ]
-    .contains(&ext(base_name(path)).as_str())
+    ext_is(
+        base_name(path),
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "tif", "tiff", "bmp",
+        ],
+    )
 }
 
 pub fn is_tex(path: &str) -> bool {
-    ["tex", "sty", "cls"].contains(&ext(base_name(path)).as_str())
+    ext_is(base_name(path), &["tex", "sty", "cls"])
 }
 
 /// Files (not folders) under an entry, for the folder badge.
@@ -202,15 +212,24 @@ pub enum Kind {
 }
 
 pub fn kind(name: &str) -> Kind {
-    match ext(name).as_str() {
-        "tex" => Kind::Tex,
-        "bib" => Kind::Bib,
-        "png" | "jpg" | "jpeg" | "pdf" | "eps" | "svg" | "gif" | "tif" | "tiff" | "bmp" => {
-            Kind::Image
-        }
-        "sty" | "cls" | "bst" | "bbx" | "cbx" | "tikz" => Kind::Code,
-        "toml" => Kind::Config,
-        _ => Kind::File,
+    // Compared in place: this runs for every row every frame.
+    if ext_is(name, &["tex"]) {
+        Kind::Tex
+    } else if ext_is(name, &["bib"]) {
+        Kind::Bib
+    } else if ext_is(
+        name,
+        &[
+            "png", "jpg", "jpeg", "pdf", "eps", "svg", "gif", "tif", "tiff", "bmp",
+        ],
+    ) {
+        Kind::Image
+    } else if ext_is(name, &["sty", "cls", "bst", "bbx", "cbx", "tikz"]) {
+        Kind::Code
+    } else if ext_is(name, &["toml"]) {
+        Kind::Config
+    } else {
+        Kind::File
     }
 }
 

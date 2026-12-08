@@ -49,7 +49,7 @@ fn random(mut seed: u32) -> impl FnMut() -> f64 {
 }
 
 fn walk(seed: u32, steps: usize) {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let settings = Settings {
         autosave_ms: 400.0,
         ..Settings::default()
@@ -244,7 +244,7 @@ fn assert_ok(h: &Harness<App>, step: &str) {
 
 #[test]
 fn the_check_catches_a_saved_file_that_differs() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -258,7 +258,7 @@ fn the_check_catches_a_saved_file_that_differs() {
 
 #[test]
 fn a_new_error_is_listed_and_undo_clears_it() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -291,7 +291,7 @@ fn a_new_error_is_listed_and_undo_clears_it() {
 
 #[test]
 fn a_missing_package_is_named_and_the_logs_open() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -328,7 +328,7 @@ fn a_missing_package_is_named_and_the_logs_open() {
 
 #[test]
 fn switching_files_while_completion_is_coming_is_safe() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -366,7 +366,7 @@ fn comment_files_contain(project: &std::path::Path, needle: &str) -> bool {
 /// A comment names its file; moving the file used to leave it pointing at the old name.
 #[test]
 fn a_comment_moves_with_its_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -414,7 +414,7 @@ fn a_comment_moves_with_its_file() {
 #[test]
 fn a_session_with_an_unreadable_file_still_restores() {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -451,7 +451,7 @@ fn a_session_with_an_unreadable_file_still_restores() {
 
 #[test]
 fn a_resolved_comment_is_no_longer_marked() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -485,7 +485,7 @@ fn a_resolved_comment_is_no_longer_marked() {
 
 #[test]
 fn the_pdf_stays_after_editor_only_and_back() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -500,7 +500,7 @@ fn the_pdf_stays_after_editor_only_and_back() {
 
 #[test]
 fn closing_the_last_tab_leaves_nothing_to_type_into() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -523,7 +523,7 @@ fn closing_the_last_tab_leaves_nothing_to_type_into() {
 
 #[test]
 fn stopping_a_build_and_saving_twice_keeps_the_edit() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -550,7 +550,7 @@ fn stopping_a_build_and_saving_twice_keeps_the_edit() {
 
 #[test]
 fn a_pinch_zooms_the_pdf_not_the_editor() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -596,7 +596,7 @@ fn a_pinch_zooms_the_pdf_not_the_editor() {
 
 #[test]
 fn esc_at_once_leaves_a_presentation_cleanly() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -657,7 +657,7 @@ fn idle(h: &mut Harness<App>, ms: u64) {
 
 #[test]
 fn restoring_a_snapshot_brings_no_unsaved_edits_back() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -706,7 +706,7 @@ fn restoring_a_snapshot_brings_no_unsaved_edits_back() {
 
 #[test]
 fn the_history_list_shows_older_snapshots_on_request() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -734,7 +734,7 @@ fn the_history_list_shows_older_snapshots_on_request() {
 
 #[test]
 fn changes_made_outside_between_sessions_get_a_snapshot_on_opening() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -751,7 +751,7 @@ fn changes_made_outside_between_sessions_get_a_snapshot_on_opening() {
 
 #[test]
 fn rejecting_a_reviewed_change_undoes_it() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
@@ -809,7 +809,7 @@ fn gray_png(path: &std::path::Path, w: u32, h: u32) {
 #[test]
 fn a_very_large_image_is_drawn_after_another_large_one() {
     // The WebKitGTK of Ubuntu 22.04 drew the second blank: 6 then 25 megapixels.
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -851,7 +851,7 @@ fn a_very_large_image_is_drawn_after_another_large_one() {
 #[test]
 fn every_side_panel_shows_in_every_layout() {
     use crate::workspace::panels::SidePanel;
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -899,7 +899,7 @@ fn every_side_panel_shows_in_every_layout() {
 
 #[test]
 fn controls_are_where_people_look() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -945,7 +945,7 @@ fn controls_are_where_people_look() {
 
 #[test]
 fn a_deleted_file_comes_back_from_recently_deleted_after_reopening() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let settings = Settings {
         trash_mode: "project".into(),
         ..Settings::default()
@@ -988,7 +988,7 @@ fn a_deleted_file_comes_back_from_recently_deleted_after_reopening() {
 /// What was typed and not yet saved goes into the trash with the file: Undo brings it back.
 #[test]
 fn deleting_a_file_keeps_its_unsaved_edits_for_undo() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let settings = Settings {
         trash_mode: "project".into(),
         autosave_ms: 0.0,
@@ -1039,7 +1039,7 @@ fn deleting_a_file_keeps_its_unsaved_edits_for_undo() {
 
 #[test]
 fn an_unknown_citation_or_label_offers_a_search() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, _)) = in_article(tmp.path()) else {
         return;
     };
@@ -1091,7 +1091,7 @@ fn an_unknown_citation_or_label_offers_a_search() {
 
 #[test]
 fn projects_go_into_folders_by_dragging_or_from_their_menu() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some(mut h) = super::tests::in_library(tmp.path()) else {
         return;
     };
@@ -1177,7 +1177,7 @@ fn projects_go_into_folders_by_dragging_or_from_their_menu() {
 
 #[test]
 fn a_project_is_deleted_from_the_start_screen() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some(mut h) = super::tests::in_library(tmp.path()) else {
         return;
     };
@@ -1270,7 +1270,7 @@ fn commit_button<'a>(h: &'a Harness<'_, App>) -> Option<egui_kittest::Node<'a>> 
 
 #[test]
 fn a_saved_edit_is_committed_from_the_git_panel() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::testing::tempdir().unwrap();
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };

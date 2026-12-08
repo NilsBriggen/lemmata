@@ -541,7 +541,7 @@ impl Backend {
 mod tests {
     #[test]
     fn stale_project_jobs_never_run() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         for name in ["a", "b"] {
             let root = tmp.path().join(name);
             std::fs::create_dir(&root).unwrap();
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn a_job_that_panics_reports_an_error() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = crate::store::Dirs {
             config: tmp.path().join("config"),
             data: tmp.path().join("data"),
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_job_that_never_ends_does_not_hold_up_quitting() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = crate::store::Dirs {
             config: tmp.path().join("config"),
             data: tmp.path().join("data"),
@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn panicking_file_write_emits_file_written_error_and_drains_job_count() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path().join("paper");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
@@ -666,7 +666,7 @@ mod tests {
 
     #[test]
     fn stale_project_file_write_emits_file_written_error() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         for name in ["a", "b"] {
             let root = tmp.path().join(name);
             std::fs::create_dir(&root).unwrap();
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn spawn_project_write_does_not_affect_sibling_jobs_and_job_guard_drop_resolves_write() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path().join("paper");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();

@@ -492,7 +492,7 @@ mod tests {
     fn bug207_rename_symbol_dialog_ignores_close_while_busy() {
         use egui_kittest::kittest::{NodeT, Queryable};
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

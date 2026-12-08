@@ -60,6 +60,8 @@ pub struct App {
     /// Results of app-level filesystem tasks dispatched off the UI thread (`BUG-158`).
     task_tx: std::sync::mpsc::Sender<AppTask>,
     task_rx: std::sync::mpsc::Receiver<AppTask>,
+    /// The window was asked to close while another leave flow was still running: close once it ends.
+    close_when_left: bool,
 }
 
 /// Results of app-level background filesystem work dispatched via `Backend::spawn` (`BUG-158`).
@@ -151,6 +153,7 @@ impl App {
         theme::install_fonts(&cc.egui_ctx);
         let settings = Settings::load(&dirs);
         let damaged = settings.damaged;
+        let kept = settings.keep_file;
         let palette = palette_for(&cc.egui_ctx, &settings);
         theme::apply(&cc.egui_ctx, &palette);
         theme::reduce_motion(&cc.egui_ctx, settings.reduce_motion);
@@ -197,7 +200,11 @@ impl App {
             without_tex: false,
             library: library::State::default(),
             open_error: damaged.then(|| {
-                "Some of your settings couldn't be read, so those are back at their defaults. The old file is kept beside them as settings.json.bak.".to_owned()
+                if kept {
+                    "Your settings file couldn't be read, so Lemmata started with the defaults. The file is left untouched: it is only replaced once it can be read again.".to_owned()
+                } else {
+                    "Some of your settings couldn't be read, so those are back at their defaults. The old file is kept beside them as settings.json.bak.".to_owned()
+                }
             }),
             no_main_in: None,
             project: None,
@@ -219,6 +226,7 @@ impl App {
             leaving: None,
             task_tx,
             task_rx,
+            close_when_left: false,
         };
         app.started = true;
         app.start();
@@ -240,8 +248,29 @@ impl App {
     }
 
     fn flush_settings(&mut self) {
-        if self.settings_dirty.take().is_some() {
-            self.settings.save(&self.dirs);
+        if self.settings_dirty.take().is_none() || self.settings.keep_file {
+            // An unreadable settings file is left alone; the startup banner already says why.
+            return;
+        }
+        if let Err(e) = self.settings.save(&self.dirs) {
+            // A full disk or a read-only config folder must not lose the change without a word.
+            let text = format!("Your settings couldn't be saved: {e}.");
+            if self.open_error.as_deref() != Some(text.as_str()) {
+                self.open_error = Some(text);
+            }
+        }
+    }
+
+    /// Saves the settings now; a failure shows in the error bar instead of being dropped.
+    fn persist_settings(&mut self) {
+        if self.settings.keep_file {
+            return;
+        }
+        if let Err(e) = self.settings.save(&self.dirs) {
+            let text = format!("Your settings couldn't be saved: {e}.");
+            if self.open_error.as_deref() != Some(text.as_str()) {
+                self.open_error = Some(text);
+            }
         }
     }
 
@@ -268,7 +297,7 @@ impl App {
     fn apply_safe_trust(&mut self, safe_root: Option<String>) {
         if let Some(root) = safe_root {
             self.settings.set_trust(&root, Some(true));
-            self.settings.save(&self.dirs);
+            self.persist_settings();
         }
     }
 
@@ -430,7 +459,7 @@ impl App {
         self.welcome = None;
         if !self.settings.first_run_done {
             self.settings.first_run_done = true;
-            self.settings.save(&self.dirs);
+            self.persist_settings();
         }
         if paths.len() == 1 {
             self.open_project(paths[0].clone());
@@ -596,7 +625,7 @@ impl App {
                 let (path, root) = (st.path.clone(), st.root.clone());
                 self.dialog = None;
                 self.settings.set_trust(&root, Some(trusted));
-                self.settings.save(&self.dirs);
+                self.persist_settings();
                 self.open_project_as(path, Some(trusted));
             }
             (dialogs::Action::Trust(_), _) | (dialogs::Action::Submit, Dialog::Trust(_)) => {}
@@ -767,7 +796,7 @@ impl App {
                 self.welcome = None;
                 if !self.settings.first_run_done {
                     self.settings.first_run_done = true;
-                    self.settings.save(&self.dirs);
+                    self.persist_settings();
                 }
                 // A project already in the library stays in its folder.
                 let known = self.recents.0.iter().any(|r| r.path == dir)
@@ -829,7 +858,7 @@ impl App {
                 self.settings
                     .set_trust(&crate::store::trust_key(&path), None);
                 self.settings.set_trust(&path, None);
-                self.settings.save(&self.dirs);
+                self.persist_settings();
             }
             Msg::Trashed(path, Err(e)) => {
                 self.library.deleting = Some(library::Deleting {
@@ -1270,19 +1299,19 @@ impl App {
             self.whats_new =
                 whats_new::to_show(&self.settings.last_seen_version, version, used_before);
             self.settings.last_seen_version = version.into();
-            self.settings.save(&self.dirs);
+            self.persist_settings();
         }
         let request = self.backend.shell.take_open_request();
         if let Some(r) = request {
             self.settings.first_run_done = true;
-            self.settings.save(&self.dirs);
+            self.persist_settings();
             self.handle_request(r);
         } else if !self.settings.first_run_done && self.recents.0.is_empty() {
             self.welcome = Some(0);
         } else {
             if !self.settings.first_run_done {
                 self.settings.first_run_done = true;
-                self.settings.save(&self.dirs);
+                self.persist_settings();
             }
             if let Some(last) = self.recents.0.first() {
                 let path = last.path.clone();
@@ -1295,6 +1324,29 @@ impl App {
     /// fails, it asks.
     fn closing(&mut self, ctx: &egui::Context) {
         let p = self.palette;
+        // A close asked for while another leave flow ran: it happens once that flow is over.
+        if self.close_when_left && self.leaving.is_none() {
+            self.close_when_left = false;
+            let (unsaved, writing) = self
+                .project
+                .as_ref()
+                .map(|w| (w.buffers.unsaved(), w.writing()))
+                .unwrap_or_default();
+            if unsaved.is_empty() && !writing {
+                self.quit = Quit::Closing;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // The flow in between may have opened another project with edits of its own.
+                let ctx = ctx.clone();
+                self.leave(
+                    "Close Lemmata?",
+                    Leaving::Then(Box::new(move |app| {
+                        app.quit = Quit::Closing;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    })),
+                );
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.quit != Quit::Closing {
             let (unsaved, writing) = self
                 .project
@@ -1303,6 +1355,11 @@ impl App {
                 .unwrap_or_default();
             if !unsaved.is_empty() || writing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.leaving.is_some() {
+                    // `leave` would ignore this second request: queue it instead of dropping it.
+                    self.close_when_left = true;
+                    return;
+                }
                 let ctx = ctx.clone();
                 self.leave(
                     "Close Lemmata?",
@@ -1407,6 +1464,7 @@ impl App {
                 // user does eventually quit.
                 self.quit = Quit::No;
                 self.leaving = None;
+                self.close_when_left = false;
             }
             Some(1) => self.finish_leaving(false),
             Some(_) => {
@@ -1424,13 +1482,17 @@ impl App {
         // A welcome left armed (no TeX then) would take over the window when TeX turns up.
         self.welcome = None;
         let ready = self.tex.as_ref().is_some_and(|t| t.detection.ready);
-        let mut ws = Workspace::open(
+        let tectonic = *self
+            .tectonic_on_disk
+            .get_or_insert_with(|| lemmata_tex::tectonic::installed_path().is_some());
+        let mut ws = Workspace::open_with_tectonic(
             analysis,
             &self.dirs,
             &self.backend,
             ready,
             self.open_generation,
             self.open_trusted,
+            tectonic,
         );
         ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
         if let Some(file) = self.open_file_after.take() {
@@ -1571,7 +1633,7 @@ impl App {
                 self.settings
                     .set_trust(&crate::store::trust_key(&path), None);
                 self.settings.set_trust(&path, None);
-                self.settings.save(&self.dirs);
+                self.persist_settings();
             }
             A::OpenFolder => self.backend.pick(Pick::ProjectFolder),
             A::Import => self.backend.pick(Pick::OverleafZip),
@@ -2052,7 +2114,7 @@ pub(crate) mod tests {
     fn a_slow_tex_probe_does_not_delay_reopening_the_project() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         let tex = tmp.path().join("tex");
         std::fs::create_dir_all(&project).unwrap();
@@ -2081,7 +2143,7 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         settings.set_trust(&canonical_str(&project), Some(true));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp.path());
         assert!(h.state().started, "startup must not wait for TeX detection");
         let start = std::time::Instant::now();
@@ -2094,7 +2156,7 @@ pub(crate) mod tests {
 
     #[test]
     fn returning_focus_rechecks_tex_once() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut h = app(tmp.path());
         let app = h.state_mut();
         app.tex = None;
@@ -2112,14 +2174,15 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_changes_coalesce_before_writing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         Settings {
             first_run_done: true,
             last_seen_version: env!("CARGO_PKG_VERSION").into(),
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         let path = d.config.join("settings.json");
         std::fs::remove_file(&path).unwrap();
@@ -2135,13 +2198,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_window_zoom_is_kept_for_the_next_start() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         let settings = Settings {
             ui_zoom: 1.25,
             ..Settings::default()
         };
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp.path());
         h.run_steps(2);
         assert_eq!(h.ctx.zoom_factor(), 1.25);
@@ -2154,7 +2217,7 @@ pub(crate) mod tests {
 
     #[test]
     fn first_run_goes_from_welcome_or_onboarding_to_the_library() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the first screen", |h| {
             h.query_by_label("Skip setup").is_some() || h.query_by_label("Check again").is_some()
@@ -2196,7 +2259,7 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         settings.set_trust(&canonical_str(&project), Some(true));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp);
         wait_for(&mut h, "the project or onboarding", |h| {
             h.query_by_label("Back to all projects").is_some()
@@ -2216,7 +2279,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_project_from_the_gallery_is_created_and_opened() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some(mut h) = in_library(tmp.path()) else {
             return;
         };
@@ -2261,7 +2324,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_repository_is_cloned_and_opened() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let repo = tmp.path().join("remote/origin");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(
@@ -2320,7 +2383,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_overleaf_zip_is_imported_and_opened() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         // An Overleaf "Download → Source" zip: the project's files at the top level.
         let zip_path = tmp.path().join("Seminar paper.zip");
         {
@@ -2362,7 +2425,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_project_saved_as_template_is_offered_for_new_projects() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some(mut h) = in_library(tmp.path()) else {
             return;
         };
@@ -2450,7 +2513,7 @@ pub(crate) mod tests {
         };
         // The fixture is ours: the trust question has its own test.
         settings.set_trust(&project.to_string_lossy(), Some(true));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp);
         let opened = |h: &Harness<App>| h.query_all_by_label("main.tex").next().is_some();
         wait_for(&mut h, "the project or onboarding", |h| {
@@ -2478,7 +2541,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_editor_screen_shows_the_project() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -2500,7 +2563,7 @@ pub(crate) mod tests {
 
     #[test]
     fn opening_builds_and_the_pdf_shows_with_its_logs_and_synctex() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -2581,7 +2644,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_broken_document_lists_its_problems_with_the_source_around_them() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -2662,7 +2725,7 @@ pub(crate) mod tests {
 
     #[test]
     fn f8_navigates_build_problems_across_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -2750,7 +2813,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_svg_figure_opens_in_the_viewer_tab() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -2775,7 +2838,7 @@ pub(crate) mod tests {
 
     #[test]
     fn images_and_pdfs_of_the_project_open_in_a_viewer_tab() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -2821,7 +2884,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dark_pages_in_a_narrow_pane_move_the_buttons_into_more() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let settings = Settings {
             theme: "dark".into(),
             pdf_dark: true,
@@ -2855,7 +2918,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_edit_bar_stays_out_of_a_wide_pdf_pane() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let settings = Settings {
             pdf_width: 1400.0,
             ..Settings::default()
@@ -2887,7 +2950,7 @@ pub(crate) mod tests {
 
     #[test]
     fn panel_buttons_collapse_before_they_overlap_the_layout_switch() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -2907,7 +2970,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_symbol_palette_inserts_what_is_clicked() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -2930,7 +2993,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_click_on_a_suggestion_accepts_it() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -2979,7 +3042,7 @@ pub(crate) mod tests {
         if lemmata_shell::lsp::find_texlab(std::path::Path::new("/nonexistent")).is_none() {
             return; // no texlab on this machine, and tests don't download it
         }
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -3041,7 +3104,7 @@ pub(crate) mod tests {
 
     #[test]
     fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3121,7 +3184,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_review_todo_git_and_history_panels_work() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3283,7 +3346,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_manual_entry_is_the_first_citation_and_sets_up_the_bibliography() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         // The article without its bibliography: no biblatex, no refs.bib.
         let Some((mut h, project)) = in_article_edited(tmp.path(), Settings::default(), |p| {
             let main = std::fs::read_to_string(p.join("main.tex")).unwrap();
@@ -3382,7 +3445,7 @@ pub(crate) mod tests {
 
     #[test]
     fn citations_the_bibliography_and_project_search_work() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3497,7 +3560,7 @@ pub(crate) mod tests {
 
     #[test]
     fn figures_tables_and_pasted_cells_become_blocks() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3591,7 +3654,7 @@ pub(crate) mod tests {
 
     #[test]
     fn f2_renames_a_label_everywhere() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3631,7 +3694,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_tree_creates_renames_deletes_and_undoes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3720,7 +3783,7 @@ pub(crate) mod tests {
 
     #[test]
     fn project_settings_toolbar_opens_at_wide_and_narrow_widths() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -3755,7 +3818,7 @@ pub(crate) mod tests {
 
     #[test]
     fn status_bar_accessibility_activates_compiler_with_keyboard() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -3799,7 +3862,7 @@ pub(crate) mod tests {
 
     #[test]
     fn status_bar_accessibility_activates_remaining_actions() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -3882,7 +3945,7 @@ pub(crate) mod tests {
 
     #[test]
     fn preferences_snippets_and_project_settings_save() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -3975,7 +4038,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_palette_quick_open_sheets_and_presenting() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _project)) = in_article(tmp.path()) else {
             return;
         };
@@ -4160,14 +4223,15 @@ pub(crate) mod tests {
 
     #[test]
     fn whats_new_shows_once_after_an_update() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         Settings {
             first_run_done: true,
             last_seen_version: "1.4.0".into(),
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the news", |h| h.query_by_label("Got it").is_some());
         h.run_steps(3);
@@ -4187,7 +4251,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_logo_is_a_button_and_labels_are_not_text_fields() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -4207,7 +4271,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_update_is_offered_and_a_failed_download_says_so() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some(mut h) = in_library(tmp.path()) else {
             return;
         };
@@ -4255,7 +4319,7 @@ pub(crate) mod tests {
 
     #[test]
     fn files_drag_in_the_tree_and_drop_from_the_computer() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -4363,7 +4427,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_second_launch_opens_its_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -4386,7 +4450,7 @@ pub(crate) mod tests {
 
     #[test]
     fn os_open_saves_dirty_project_before_activation() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -4421,7 +4485,7 @@ pub(crate) mod tests {
 
     #[test]
     fn os_open_invalid_or_cancelled_preserves_project() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -4468,7 +4532,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stale_open_preflights_cannot_open_or_clear_the_newer_project() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -4506,7 +4570,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stale_export_dialog_responses_are_discarded() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -4536,7 +4600,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reopening_the_same_project_preserves_save_ordering() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -4570,7 +4634,7 @@ pub(crate) mod tests {
     /// no build, no texlab, no git. Restricted, its latexmkrc never runs; the answer is kept.
     #[test]
     fn an_unknown_project_asks_before_anything_of_it_runs() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
@@ -4597,7 +4661,8 @@ pub(crate) mod tests {
             last_seen_version: env!("CARGO_PKG_VERSION").into(),
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the question", |h| {
             h.query_by_label("Open restricted").is_some()
@@ -4633,7 +4698,7 @@ pub(crate) mod tests {
     /// project. Trusted, the latexmkrc runs, and git still runs nothing of the store's.
     #[test]
     fn an_image_tab_closes_when_its_file_is_deleted() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("main.tex"), "\\documentclass{article}\n").unwrap();
@@ -4651,7 +4716,8 @@ pub(crate) mod tests {
             trusted_projects: vec![root],
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the project", |h| h.state().project.is_some());
         let app = h.state_mut();
@@ -4674,7 +4740,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_code_button_inserts_a_listing_in_the_chosen_language() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
@@ -4693,7 +4759,8 @@ pub(crate) mod tests {
             trusted_projects: vec![root],
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the main file", |h| {
             h.query_by_label("Text of main.tex").is_some()
@@ -4718,7 +4785,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_compile_menu_sets_what_its_items_say() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("main.tex"), "\\documentclass{article}\n").unwrap();
@@ -4733,7 +4800,8 @@ pub(crate) mod tests {
             trusted_projects: vec![root],
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the project", |h| h.state().project.is_some());
         let pick = |h: &mut Harness<'_, App>, item: &str| {
@@ -4772,7 +4840,7 @@ pub(crate) mod tests {
     #[test]
     fn a_hostile_project_runs_nothing_until_trusted() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
@@ -4827,7 +4895,8 @@ pub(crate) mod tests {
             last_seen_version: env!("CARGO_PKG_VERSION").into(),
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the question", |h| {
             h.query_by_label("Open restricted").is_some()
@@ -4906,7 +4975,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_reload_keeps_unsaved_text_and_asks() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let settings = Settings {
             autosave_ms: 0.0,
             ..Settings::default()
@@ -4949,7 +5018,7 @@ pub(crate) mod tests {
 
     #[test]
     fn manual_compile_mode_builds_only_with_ctrl_s() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let settings = Settings {
             auto_compile: false,
             ..Settings::default()
@@ -4984,7 +5053,7 @@ pub(crate) mod tests {
 
     #[test]
     fn manual_compile_export_offers_a_freshness_choice() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5048,7 +5117,7 @@ pub(crate) mod tests {
 
     #[test]
     fn manual_compile_build_and_export_writes_the_fresh_pdf_once() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5075,6 +5144,16 @@ pub(crate) mod tests {
             .unwrap()
             .export(backend, &settings, crate::backend::Save::Pdf);
         h.run_steps(3);
+        // The export check finishes on a later frame: wait for its notice instead of
+        // assuming a fixed number of steps is enough.
+        wait_for(&mut h, "the build-and-export choice", |h| {
+            h.state().project.as_ref().unwrap().notices.iter().any(|n| {
+                matches!(
+                    n.action,
+                    Some(crate::workspace::NoticeAction::BuildExport(_))
+                )
+            })
+        });
         let action = h
             .state()
             .project
@@ -5130,7 +5209,7 @@ pub(crate) mod tests {
 
     #[test]
     fn manual_compile_zip_export_contains_fresh_source_and_pdf() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5155,6 +5234,16 @@ pub(crate) mod tests {
             .unwrap()
             .export(backend, &settings, crate::backend::Save::Zip);
         h.run_steps(3);
+        // The export check finishes on a later frame: wait for its notice instead of
+        // assuming a fixed number of steps is enough.
+        wait_for(&mut h, "the build-and-export choice", |h| {
+            h.state().project.as_ref().unwrap().notices.iter().any(|n| {
+                matches!(
+                    n.action,
+                    Some(crate::workspace::NoticeAction::BuildExport(_))
+                )
+            })
+        });
         let action = h
             .state()
             .project
@@ -5204,7 +5293,7 @@ pub(crate) mod tests {
 
     #[test]
     fn current_export_neither_rebuilds_nor_duplicates_the_request() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5242,7 +5331,7 @@ pub(crate) mod tests {
 
     #[test]
     fn failed_export_builds_restore_the_explicit_choice() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -5292,7 +5381,7 @@ pub(crate) mod tests {
 
     #[test]
     fn export_without_tex_does_not_stay_pending() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -5333,7 +5422,7 @@ pub(crate) mod tests {
 
     #[test]
     fn retry_save_recovers_without_compiling() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5385,7 +5474,7 @@ pub(crate) mod tests {
     fn retry_save_preserves_edits_after_repeated_failure_and_conflict() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5479,7 +5568,7 @@ pub(crate) mod tests {
 
     #[test]
     fn typing_saves_after_the_delay_and_the_file_changes_on_disk() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5499,7 +5588,7 @@ pub(crate) mod tests {
     /// once marked unsaved, written back, and after a Git branch switch skipped on the next.
     #[test]
     fn an_outside_change_to_a_clean_file_is_taken_and_stays_saved() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5521,7 +5610,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_outside_change_with_unsaved_edits_asks_which_version_to_keep() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5551,7 +5640,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_deleted_outside_keeps_its_unsaved_edits() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5577,7 +5666,7 @@ pub(crate) mod tests {
 
     #[test]
     fn going_to_the_library_asks_about_unsaved_edits() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5602,7 +5691,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_shortcut_gets_new_keys_in_the_sheet() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -5643,7 +5732,7 @@ pub(crate) mod tests {
     #[test]
     fn the_active_tab_is_within_the_strip_with_many_files_open() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5675,7 +5764,7 @@ pub(crate) mod tests {
     /// Closing a tab goes to the one beside it, not to the last one.
     #[test]
     fn closing_a_tab_shows_its_neighbour() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5706,7 +5795,7 @@ pub(crate) mod tests {
     #[test]
     fn a_disk_version_that_cannot_be_read_keeps_the_conflict() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5764,7 +5853,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deleting_a_file_in_conflict_says_its_edits_are_gone() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5809,7 +5898,7 @@ pub(crate) mod tests {
     /// an unticked hit could be replaced. The results are brought up to date instead.
     #[test]
     fn replace_all_after_an_edit_searches_again_first() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5874,7 +5963,7 @@ pub(crate) mod tests {
 
     #[test]
     fn replace_stops_when_its_pre_save_conflicts() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -5930,7 +6019,7 @@ pub(crate) mod tests {
 
     #[test]
     fn forgetting_a_project_also_forgets_its_folder() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut h = app(tmp.path());
         let ctx = h.state().backend.ctx().clone();
         let path = "/tmp/paper".to_owned();
@@ -5946,7 +6035,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notices_are_deduplicated_and_bounded() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -5964,7 +6053,7 @@ pub(crate) mod tests {
 
     #[test]
     fn git_status_refreshes_are_coalesced() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -5978,7 +6067,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pdf_read_sequence_keeps_the_newest_document() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, project)) = in_article(tmp.path()) else {
             return;
         };
@@ -6033,7 +6122,7 @@ pub(crate) mod tests {
 
     #[test]
     fn synctex_empty_results_explain_the_failed_jump() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -6062,7 +6151,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stale_project_messages_cannot_replace_current_state() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let Some((mut h, _)) = in_article(tmp.path()) else {
             return;
         };
@@ -6114,7 +6203,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_returning_user_lands_in_the_last_project() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
@@ -6132,7 +6221,7 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         settings.set_trust(&canonical_str(&project), Some(true));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the project or onboarding", |h| {
             h.query_by_label("Back to all projects").is_some()
@@ -6179,7 +6268,7 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         settings.set_trust(&root, Some(trusted));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp);
         wait_for(&mut h, "the project", |h| {
             h.state()
@@ -6193,14 +6282,15 @@ pub(crate) mod tests {
     #[test]
     fn library_900x560_header_does_not_overlap_and_folders_show_when_recents_empty() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         Settings {
             first_run_done: true,
             last_seen_version: env!("CARGO_PKG_VERSION").into(),
             ..Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut groups = Groups::default();
         groups.create("Research", None);
         groups.save(&d);
@@ -6229,14 +6319,14 @@ pub(crate) mod tests {
         );
         // Persisted sort preference survives reload.
         h.state_mut().settings.library_sort = "name".into();
-        h.state_mut().settings.save(&d);
+        h.state_mut().settings.save(&d).unwrap();
         assert_eq!(Settings::load(&d).library_sort, "name");
     }
 
     #[test]
     fn tall_modals_and_drop_menu_stay_inside_900x560_viewport() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         h.set_size(egui::vec2(900.0, 560.0));
         h.run_steps(3);
@@ -6309,7 +6399,7 @@ pub(crate) mod tests {
     #[test]
     fn edit_bar_and_editor_search_stay_visible_at_900x560_and_1400x900() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         for (w, ht) in [(1400.0, 900.0), (900.0, 560.0)] {
             h.set_size(egui::vec2(w, ht));
@@ -6365,7 +6455,7 @@ pub(crate) mod tests {
 
     #[test]
     fn restricted_project_blocks_git_panel_and_actions() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project) = minimal_project(tmp.path(), false, "");
         // Even if a .git directory exists in a restricted project, git must never execute.
         std::fs::create_dir_all(project.join(".git")).unwrap();
@@ -6401,7 +6491,7 @@ pub(crate) mod tests {
 
     #[test]
     fn build_targets_toolbar_picker_switches_main_and_engine() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let toml = r#"
 main = "main.tex"
 engine = "pdflatex"
@@ -6436,7 +6526,7 @@ engine = "xelatex"
 
     #[test]
     fn notification_center_logs_notices_and_clears_unread_badge() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         h.run_steps(2);
         {
@@ -6463,7 +6553,7 @@ engine = "xelatex"
 
     #[test]
     fn toolbar_menu_switches_in_one_click_and_tree_click_takes_focus() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         h.run_steps(2);
         // Open Menu::Main, then switch to Menu::Compile in a single click.
@@ -6500,7 +6590,7 @@ engine = "xelatex"
 
     #[test]
     fn bug019_open_project_as_leaves_dirty_project_before_swapping_generation() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project_a) = minimal_project(tmp.path(), true, "");
         let project_b = tmp.path().join("other");
         std::fs::create_dir_all(&project_b).unwrap();
@@ -6578,7 +6668,7 @@ engine = "xelatex"
 
     #[test]
     fn bug019_quit_saving_recovers_to_asking_when_file_write_panics() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         h.state_mut().settings.autosave_ms = 60_000.0;
         h.get_by_label("Text of main.tex").click();
@@ -6647,7 +6737,7 @@ engine = "xelatex"
 
     #[test]
     fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project) = minimal_project(tmp.path(), true, "");
         std::fs::write(project.join("other.tex"), "Other tab\n").unwrap();
         h.state_mut().settings.autosave_ms = 0.0;
@@ -6916,7 +7006,7 @@ engine = "xelatex"
 
     #[test]
     fn bug075_insert_citation_marks_clean_file_dirty_before_unsaved_check() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project) = minimal_project(tmp.path(), true, "");
         h.state_mut().settings.autosave_ms = 0.0;
         h.run_steps(2);
@@ -6974,7 +7064,7 @@ engine = "xelatex"
 
     #[test]
     fn bug019_concurrent_writes_panic_with_slow_unrelated_job_still_recovers() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project) = minimal_project(tmp.path(), true, "");
         std::fs::write(project.join("other.tex"), "Initial other\n").unwrap();
         h.state_mut().settings.autosave_ms = 60_000.0;
@@ -7066,7 +7156,7 @@ engine = "xelatex"
 
     #[test]
     fn bug019_untrusted_switch_direct_opened_and_undispatchable_dirty() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project_a) = minimal_project(tmp.path(), true, "");
         let project_b = tmp.path().join("untrusted_b");
         std::fs::create_dir_all(&project_b).unwrap();
@@ -7205,7 +7295,7 @@ engine = "xelatex"
 
     #[test]
     fn bug021_tab_menu_close_to_right_survives_external_tab_deletion_live() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project) = minimal_project(tmp.path(), true, "");
         std::fs::write(project.join("b.tex"), "B\n").unwrap();
         std::fs::write(project.join("c.tex"), "C\n").unwrap();
@@ -7252,7 +7342,7 @@ engine = "xelatex"
 
     #[test]
     fn bug024_symbol_palette_insert_marks_buffer_dirty_immediately() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         h.state_mut().settings.autosave_ms = 0.0;
         h.get_by_label("Text of main.tex").click();
@@ -7271,7 +7361,7 @@ engine = "xelatex"
 
     #[test]
     fn bug068_cancelling_trust_dialog_does_not_leak_open_file_after_to_next_project() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj_untrusted = tmp.path().join("untrusted_a");
         let proj_trusted = tmp.path().join("trusted_b");
         for dir in [&proj_untrusted, &proj_trusted] {
@@ -7290,7 +7380,7 @@ engine = "xelatex"
             ..Settings::default()
         };
         settings.set_trust(&canonical_str(&proj_trusted), Some(true));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp.path());
         h.run_steps(2);
 
@@ -7325,7 +7415,7 @@ engine = "xelatex"
 
     #[test]
     fn bug069_tex_status_panic_exits_first_run_spinner_and_shows_error() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut h = app(tmp.path());
         // Wait for the real startup `tex_status` probe to finish so it cannot race our test.
         wait_for(&mut h, "initial tex probe drained", |h| {
@@ -7359,7 +7449,7 @@ engine = "xelatex"
 
     #[test]
     fn bug072_cancelling_open_folder_from_welcome_keeps_welcome_open() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -7401,7 +7491,7 @@ engine = "xelatex"
 
     #[test]
     fn bug158_on_exit_releases_app_dirs_cache_and_create_main_runs_off_ui_thread() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let empty_proj = tmp.path().join("no_main_yet");
         std::fs::create_dir_all(&empty_proj).unwrap();
         let d = dirs(tmp.path());
@@ -7411,7 +7501,7 @@ engine = "xelatex"
             ..Settings::default()
         };
         settings.set_trust(&canonical_str(&empty_proj), Some(true));
-        settings.save(&d);
+        settings.save(&d).unwrap();
         let mut h = app(tmp.path());
         h.run_steps(2);
 
@@ -7439,7 +7529,7 @@ engine = "xelatex"
 
     #[test]
     fn ov11_switch_project_saves_dirty_project_before_opening_recent() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, project_a) = minimal_project(tmp.path(), true, "");
         let project_b = tmp.path().join("paper_b");
         std::fs::create_dir_all(&project_b).unwrap();
@@ -7479,7 +7569,7 @@ engine = "xelatex"
 
     #[test]
     fn ai_panel_header_and_composer_never_overlap() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let (mut h, _project) = minimal_project(tmp.path(), true, "");
         {
             let a = h.state_mut();

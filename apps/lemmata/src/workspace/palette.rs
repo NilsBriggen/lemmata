@@ -1499,7 +1499,7 @@ mod tests {
     fn align_table_columns_palette_command_aligns_as_single_undoable_dirty_edit() {
         // WR-5: "Align Table Columns" appears for `.tex` files, aligns `&`/`\\` columns via
         // `writing::table::align_table_columns`, marks the buffer dirty, and undoes in one step.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let unaligned = "\\documentclass{article}\n\\begin{document}\n\\begin{tabular}{ll}\n  a & 1 \\\\\n  longer & 22 \\\\\n\\end{tabular}\n\\end{document}\n";
@@ -1572,7 +1572,7 @@ mod tests {
     fn unified_six_mode_palette_prefixes_bug209_symbols_goto_projects_and_mru() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join("figures")).unwrap();
         let main_tex = "\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\nLine 4 text\n\\end{document}\n";

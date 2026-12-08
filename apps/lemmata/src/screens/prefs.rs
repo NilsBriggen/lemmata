@@ -2668,7 +2668,7 @@ mod tests {
         // WR-8: Language preferences routes `personal.dic` reads and removals through
         // `Backend`/`Shell` using `dirs.data` (isolated from `Dirs::system().data`), serializes
         // removals via `personal_words_busy` + monotonic op-id, and syncs `Shell::spell_words_version`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().join("config"),
             data: tmp.path().join("custom-data"),

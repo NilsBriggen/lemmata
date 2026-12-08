@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn tectonic_project_settings_preserves_bib_auto_in_lemmata_toml() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("tectonic-paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -792,7 +792,7 @@ mod tests {
     fn open_project_settings_reads_dirty_main_buffer_and_save_serializes_with_write_config() {
         // BUG-082: open_project_settings_on reads the dirty main editor buffer for `\include`
         // chapters, and save_project_settings serializes behind in-flight `write_config` writes.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("thesis");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

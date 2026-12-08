@@ -329,7 +329,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_tauri_apps_lists_are_copied_once() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         let ls = d.data.join("localstorage");
         std::fs::create_dir_all(&ls).unwrap();
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn no_legacy_data_writes_empty_defaults() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         run(&d);
         assert!(d.config.join("recent.json").is_file());
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn empty_legacy_data_is_looked_up_only_once() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         let calls = std::cell::Cell::new(0);
         for _ in 0..2 {
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn existing_lists_are_preserved_while_the_other_is_created() {
         for existing in ["recent.json", "groups.json"] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::testing::tempdir().unwrap();
             let d = dirs(tmp.path());
             std::fs::create_dir_all(&d.config).unwrap();
             let path = d.config.join(existing);
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_failed_legacy_read_does_not_write_defaults() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let d = dirs(tmp.path());
         run_with(&d, |_| Err("read failed".into()));
         assert!(!d.config.join("recent.json").exists());
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn chromium_rows_are_read_by_key_and_encoding() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut db =
             rusty_leveldb::DB::open(tmp.path(), rusty_leveldb::Options::default()).unwrap();
         let utf16 = |s: &str| {
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn leveldb_read_skips_subdirectories_and_non_regular_entries() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut db =
             rusty_leveldb::DB::open(tmp.path(), rusty_leveldb::Options::default()).unwrap();
         let mut latin1 = vec![1u8];

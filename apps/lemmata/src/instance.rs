@@ -59,12 +59,18 @@ pub fn forward(dir: &Path, args: &[String], cwd: &Path) -> bool {
             return false;
         }
     }
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(100));
+    wait_for_first(dir, args, cwd, 30, Duration::from_millis(100))
+}
+
+/// Waits for the launch that claimed the start to listen, handing this one over meanwhile;
+/// `tries` × `delay` bounds the wait. False when it never did.
+fn wait_for_first(dir: &Path, args: &[String], cwd: &Path, tries: u32, delay: Duration) -> bool {
+    for _ in 0..tries {
+        std::thread::sleep(delay);
         if send(dir, args, cwd) {
             return true;
         }
-        if !claim.exists() {
+        if !dir.join(STARTING).exists() {
             break;
         }
     }
@@ -329,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_launch_that_starts_together_with_another_waits_for_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         assert!(!forward(dir.path(), &["lemmata".into()], Path::new("/")));
         let (tx, rx) = mpsc::channel();
         let d = dir.path().to_path_buf();
@@ -347,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_second_launch_hands_over_its_arguments() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         assert!(
             !forward(dir.path(), &["lemmata".into()], Path::new("/")),
             "nobody to hand to yet"
@@ -385,7 +391,7 @@ mod tests {
 
     #[test]
     fn stale_starting_lockfile_is_atomically_reclaimed_for_concurrent_launches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let claim = dir.path().join(STARTING);
         let f = std::fs::File::create(&claim).unwrap();
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
@@ -419,6 +425,36 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_start_that_never_listens_times_out() {
+        let dir = crate::testing::tempdir().unwrap();
+        let claim = dir.path().join(STARTING);
+        std::fs::write(&claim, "").unwrap();
+        let start = std::time::Instant::now();
+        assert!(
+            !wait_for_first(
+                dir.path(),
+                &["lemmata".into()],
+                Path::new("/"),
+                3,
+                Duration::from_millis(10)
+            ),
+            "a launch that never listens must not be waited for forever"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // The first launch gave up and removed its claim: the wait ends at once.
+        std::fs::remove_file(&claim).unwrap();
+        let start = std::time::Instant::now();
+        assert!(!wait_for_first(
+            dir.path(),
+            &["lemmata".into()],
+            Path::new("/"),
+            100,
+            Duration::from_millis(50)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn bug185_desktop_exec_arg_escapes_freedesktop_special_chars() {
         assert_eq!(
             escape_desktop_exec_arg("/usr/bin/lemmata"),
@@ -437,7 +473,7 @@ mod tests {
     #[test]
     fn bug185_listen_caps_concurrent_connection_handlers() {
         assert_eq!(MAX_CONCURRENT_CONNECTIONS, 8);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
         listen_with_limit(dir.path(), 2, move |args, _| {
             let _ = tx.send(args);

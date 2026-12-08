@@ -1062,16 +1062,17 @@ fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFlo
         }
         open_tex.insert(path.as_str());
         let cache_id = egui::Id::unique(("outline-editor-floats", ws.project, path));
-        let cached: Option<(u64, Vec<OutlineFloat>)> = ctx.data(|d| d.get_temp(cache_id));
+        let cached: Option<(u64, std::sync::Arc<Vec<OutlineFloat>>)> =
+            ctx.data(|d| d.get_temp(cache_id));
         let list = match cached {
             Some((v, list)) if v == ed.doc.version => list,
             _ => {
-                let scanned = scan_tex_floats(path, &ed.doc.text());
+                let scanned = std::sync::Arc::new(scan_tex_floats(path, &ed.doc.text()));
                 ctx.data_mut(|d| d.insert_temp(cache_id, (ed.doc.version, scanned.clone())));
                 scanned
             }
         };
-        floats.extend(list);
+        floats.extend(list.iter().cloned());
     }
     for l in &ws.lookups.labels {
         if open_tex.contains(l.file.as_str()) {
@@ -1312,6 +1313,24 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
     });
     // What the pointer is over this frame, for the next one's highlight.
     let mut over_folder: Option<String> = None;
+    // The git status is asked for every row every frame: indexed once here instead of a linear
+    // search per row (and a `format!` per folder for the dot).
+    let git_status: std::collections::HashMap<String, String> =
+        ws.git.status.iter().cloned().collect();
+    let git_dirs: std::collections::HashSet<String> = ws
+        .git
+        .status
+        .iter()
+        .flat_map(|(path, _)| {
+            let mut dirs = Vec::new();
+            let mut s = path.as_str();
+            while let Some(i) = s.rfind('/') {
+                s = &s[..i];
+                dirs.push(s.to_owned());
+            }
+            dirs
+        })
+        .collect();
     for (e, depth, count) in rows.iter() {
         let (rect, r) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
         if ws.tree_cursor.as_deref() == Some(e.path.as_str()) {
@@ -1417,11 +1436,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 p.warn,
             );
             x += 14.0 + 6.0;
-            let has_git_dot = ws
-                .git
-                .status
-                .iter()
-                .any(|(path, _)| path.starts_with(&format!("{}/", e.path)));
+            let has_git_dot = git_dirs.contains(&e.path);
             let count_g = (!open_dir).then(|| {
                 painter.layout_no_wrap(count.to_string(), FontId::proportional(11.0), p.faint)
             });
@@ -1471,7 +1486,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 color,
             );
             x += 14.0 + 6.0;
-            let git_entry = ws.git.status.iter().find(|(path, _)| *path == e.path);
+            let git_entry = git_status.get(e.path.as_str());
             let is_main = e.path == ws.info.main;
             let right_reserve = 14.0
                 + if is_main { 46.0 } else { 0.0 }
@@ -1496,7 +1511,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             let painter = ui.painter();
             painter.galley(pos2(x, rect.center().y - name.size().y / 2.0), name, ink);
             let mut git_note = String::new();
-            if let Some((_, st)) = git_entry {
+            if let Some(st) = git_entry {
                 let (c, title) = match st.as_str() {
                     "M" => (p.warn, "Changed since the last git commit"),
                     "R" => (p.warn, "Renamed, not committed yet"),
@@ -1545,17 +1560,21 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 painter.rect_filled(b, CornerRadius::same(4), p.accent_soft);
                 painter.galley(b.center() - g.size() / 2.0, g, p.accent_text);
             }
-            let tip = format!(
-                "{}{}{}{git_note}",
-                e.path,
-                if opens { "" } else { " (not a text file)" },
-                if e.size > 0 {
-                    format!("\n{}", tree::format_size(e.size))
-                } else {
-                    String::new()
-                }
-            );
-            if r.clone().on_hover_text(tip).clicked() && opens {
+            // Built only when the pointer is over the row, not for every row every frame.
+            let hovered = r.clone().on_hover_ui(|ui| {
+                let tip = format!(
+                    "{}{}{}{git_note}",
+                    e.path,
+                    if opens { "" } else { " (not a text file)" },
+                    if e.size > 0 {
+                        format!("\n{}", tree::format_size(e.size))
+                    } else {
+                        String::new()
+                    }
+                );
+                ui.label(tip);
+            });
+            if hovered.clicked() && opens {
                 open = Some(e.path.clone());
             }
         }
@@ -3712,7 +3731,7 @@ pub fn menus(
             let mut items = vec![
                 MenuItem::plain(if pinned { "Unpin" } else { "Pin" }),
                 MenuItem::Separator,
-                MenuItem::plain("Close"),
+                MenuItem::plain("Close").enabled(!pinned),
                 MenuItem::plain("Close others").enabled(has_unpinned_others),
                 MenuItem::plain("Close to the right").enabled(has_unpinned_right),
                 MenuItem::plain("Close all").enabled(has_unpinned_any),
@@ -3737,7 +3756,7 @@ pub fn menus(
                             ws.toggle_pin(&path);
                             vec![]
                         }
-                        2 => vec![path.clone()],
+                        2 => unpinned(ws, vec![path.clone()]),
                         3 => unpinned(
                             ws,
                             ws.tabs.iter().filter(|t| **t != path).cloned().collect(),
@@ -4056,7 +4075,7 @@ mod tests {
     fn compile_menu_tectonic_selection_does_not_mutate_config_bib() {
         // BUG-081 / EGM-M3: switching compiler to Tectonic via Menu::Compile updates only
         // `config.engine` and leaves `config.bib` (Auto or Biber) unmutated.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -4184,7 +4203,7 @@ mod tests {
     fn ov8_chapters_submenu_status_pill_and_live_includeonly_warning() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("thesis");
         std::fs::create_dir_all(&proj).unwrap();
         let main_tex = "\
@@ -4447,7 +4466,7 @@ mod tests {
     fn wf5_outline_panel_filter_figs_tables_and_context_menu() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let main_tex = "\
@@ -4546,7 +4565,7 @@ mod tests {
     fn contract7_exception_prioritized_four_tier_status_bar_widths_and_focus_mode() {
         use egui_kittest::kittest::Queryable;
 
-        let make_ws = |tmp: &tempfile::TempDir| {
+        let make_ws = |tmp: &crate::testing::TempDir| {
             let proj = tmp.path().join("thesis");
             std::fs::create_dir_all(&proj).unwrap();
             let main_tex = "\
@@ -4610,7 +4629,7 @@ Body words here.
         };
 
         let render_at = |width: f32, focus_mode: bool, with_exceptions: bool| {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::testing::tempdir().unwrap();
             let (mut ws, backend, settings) = make_ws(&tmp);
             ws.focus_mode = focus_mode;
             if !with_exceptions {

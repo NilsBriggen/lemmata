@@ -1339,9 +1339,10 @@ impl Workspace {
             11 => {
                 if let Some(t) = target {
                     let abs = self.info.root.join(&t.path);
-                    if let Err(e) = crate::app::reveal_in_file_manager(&abs) {
-                        self.notice(format!("Couldn't open the file manager: {e}"), Tone::Error);
-                    }
+                    // The dbus call can wait up to its reply timeout: never on the UI thread.
+                    std::thread::spawn(move || {
+                        let _ = crate::app::reveal_in_file_manager(&abs);
+                    });
                 }
             }
             12 => self.trash(backend, settings, picked),
@@ -1866,7 +1867,7 @@ mod tests {
     #[test]
     fn a_partial_undo_of_a_move_keeps_the_rest_for_later() {
         use crate::app::tests::{app, canonical_str, dirs, wait_for};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(project.join("parts")).unwrap();
         std::fs::write(project.join("main.tex"), "\\documentclass{article}\n").unwrap();
@@ -1885,7 +1886,8 @@ mod tests {
             trusted_projects: vec![root],
             ..crate::store::Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the project", |h| h.state().project.is_some());
         let app = h.state_mut();
@@ -1977,7 +1979,7 @@ mod tests {
         // BUG-080: Workspace::renamed must remap collapsed, cursor.0, reloading, no_build,
         // auto_writes, and restoring (including directory prefix renames), and rename-reload
         // paths must remap self-referenced files inside renamed folders.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join("ch/sub")).unwrap();
         std::fs::write(
@@ -2061,7 +2063,7 @@ mod tests {
     fn ov8_add_as_build_target_tree_context_menu_appends_and_deduplicates() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

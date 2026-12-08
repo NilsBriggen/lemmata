@@ -131,6 +131,10 @@ pub struct Settings {
     /// app says so instead of losing the user's choices without a word.
     #[serde(skip)]
     pub damaged: bool,
+    /// settings.json exists but could not be read at all (permissions, a lock, a damaged
+    /// device): saving would replace it with defaults, so it is left alone until it reads.
+    #[serde(skip)]
+    pub keep_file: bool,
     /// Transitions and smooth scrolls happen at once.
     pub reduce_motion: bool,
     pub line_numbers: bool,
@@ -197,6 +201,7 @@ impl Default for Settings {
             keybindings: Default::default(),
             zotero_links: Default::default(),
             damaged: false,
+            keep_file: false,
             reduce_motion: false,
             line_numbers: true,
             ui_zoom: 1.0,
@@ -209,7 +214,7 @@ impl Default for Settings {
 fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
     let defaults = default_settings();
     let kind = |v: &Value| std::mem::discriminant(v);
-    saved
+    let shaped: Map<String, Value> = saved
         .iter()
         .filter_map(|(k, v)| {
             let matches_kind = match defaults.get(k) {
@@ -248,13 +253,25 @@ fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
             } else {
                 v.clone()
             };
-            // The right kind of value can still be the wrong shape inside (a snippet without its
-            // description): that key goes, not all of them.
+            Some((k.clone(), candidate))
+        })
+        .collect();
+    // The right kind of value can still be the wrong shape inside (a snippet without its
+    // description). One parse of everything salvaged is enough in the common case; only a
+    // damaged file pays for finding the bad keys one by one.
+    let mut merged = defaults.clone();
+    for (k, v) in &shaped {
+        merged.insert(k.clone(), v.clone());
+    }
+    if serde_json::from_value::<Settings>(Value::Object(merged)).is_ok() {
+        return shaped;
+    }
+    shaped
+        .into_iter()
+        .filter(|(k, v)| {
             let mut one = defaults.clone();
-            one.insert(k.clone(), candidate.clone());
-            serde_json::from_value::<Settings>(Value::Object(one))
-                .is_ok()
-                .then(|| (k.clone(), candidate))
+            one.insert(k.clone(), v.clone());
+            serde_json::from_value::<Settings>(Value::Object(one)).is_ok()
         })
         .collect()
 }
@@ -276,7 +293,13 @@ pub(crate) fn backup_unreadable(path: &Path) {
 impl Settings {
     pub fn load(dirs: &Dirs) -> Self {
         let path = dirs.config.join("settings.json");
-        let saved = read_json(&path)
+        let read = read_json_checked(&path);
+        // A file that exists but can't be read is not an empty file: saving over it would
+        // replace trust lists, keybindings and Zotero links with defaults.
+        let unreadable = read.is_err();
+        let saved = read
+            .ok()
+            .flatten()
             .and_then(|v| v.get("settings").cloned())
             .and_then(|v| v.as_object().cloned());
         // A value of the wrong shape is dropped alone, but the file is kept as it was.
@@ -286,11 +309,13 @@ impl Settings {
             s.keys()
                 .any(|k| defaults.contains_key(k) && !valid.contains_key(k))
         });
-        let damaged = (saved.is_none() || bad_value)
-            && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0)
-            && std::fs::copy(&path, path.with_extension("json.bak")).is_ok();
+        let damaged = unreadable
+            || ((saved.is_none() || bad_value)
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0)
+                && std::fs::copy(&path, path.with_extension("json.bak")).is_ok());
         Self {
             damaged,
+            keep_file: unreadable,
             ..Self::from_saved(&saved.unwrap_or_default())
         }
     }
@@ -324,12 +349,18 @@ impl Settings {
         settings
     }
 
-    pub fn save(&self, dirs: &Dirs) {
+    pub fn save(&self, dirs: &Dirs) -> std::io::Result<()> {
+        if self.keep_file {
+            // The old file could not be read: leave it for the next run that can.
+            return Err(std::io::Error::other(
+                "settings.json could not be read, so it was left as it is",
+            ));
+        }
         crate::shortcuts::choose(&self.keybindings);
         write_json(
             &dirs.config.join("settings.json"),
             &serde_json::json!({ "settings": self }),
-        );
+        )
     }
 
     /// Whether the user trusts the project in `root`: None when they haven't been asked.
@@ -487,7 +518,8 @@ impl Recents {
     }
 
     pub fn save(&self, dirs: &Dirs) {
-        write_json(
+        // A list that can't be remembered is not worth an error: it is rebuilt as projects open.
+        let _ = write_json(
             &dirs.config.join("recent.json"),
             &serde_json::to_value(&self.0).unwrap(),
         );
@@ -582,7 +614,8 @@ impl Groups {
     }
 
     pub fn save(&self, dirs: &Dirs) {
-        write_json(
+        // A folder list that can't be remembered is not worth an error.
+        let _ = write_json(
             &dirs.config.join("groups.json"),
             &serde_json::to_value(self).unwrap(),
         );
@@ -712,17 +745,26 @@ fn new_id() -> String {
     format!("{:08x}", h.finish() as u32)
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&lemmata_env::fs::read(path).ok()?).ok()
+/// Reads a JSON file, keeping apart "no file yet" (fine) from "there is one, but it can't be read"
+/// (which must never be treated as empty and overwritten).
+fn read_json_checked(path: &Path) -> std::io::Result<Option<Value>> {
+    match lemmata_env::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
-/// Written whole to a temporary file and renamed, so a crash never leaves half a file. Failing to
-/// remember is harmless, so errors are ignored.
-fn write_json(path: &Path, v: &Value) {
+fn read_json(path: &Path) -> Option<Value> {
+    read_json_checked(path).ok().flatten()
+}
+
+/// Written whole to a temporary file and renamed, so a crash never leaves half a file.
+fn write_json(path: &Path, v: &Value) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let _ = lemmata_env::fs::write_atomic(path, &serde_json::to_vec_pretty(v).unwrap());
+    lemmata_env::fs::write_atomic(path, &serde_json::to_vec_pretty(v).unwrap()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -731,7 +773,7 @@ mod tests {
 
     #[test]
     fn unreadable_settings_are_kept_and_said() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().into(),
             data: tmp.path().into(),
@@ -753,6 +795,39 @@ mod tests {
     }
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_settings_file_is_neither_defaulted_nor_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        let dirs = Dirs {
+            config: tmp.path().into(),
+            data: tmp.path().into(),
+            cache: tmp.path().into(),
+        };
+        let file = tmp.path().join("settings.json");
+        let original = r#"{"settings":{"layout":"pdf","trustedProjects":["/p"]}}"#;
+        std::fs::write(&file, original).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Running as root: permissions don't keep it from being read.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+        let s = Settings::load(&dirs);
+        assert!(
+            s.damaged,
+            "an unreadable file must be said, not silently defaulted"
+        );
+        assert!(s.keep_file);
+        assert!(s.save(&dirs).is_err(), "saving over it would lose it");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        // Once it reads again, a save replaces it as usual.
+        assert!(Settings::load(&dirs).save(&dirs).is_ok());
+        assert_eq!(Settings::load(&dirs).layout, "pdf");
+    }
+
     #[test]
     fn keeps_settings_of_the_right_type_and_drops_the_rest() {
         let saved = json!({ "fontSize": 15, "theme": 3, "snippets": "x", "texDir": null, "layout": "pdf", "unknown": 1, "trustedProjects": ["/p"] });
@@ -768,7 +843,7 @@ mod tests {
 
     #[test]
     fn one_badly_shaped_value_costs_only_itself_and_keeps_a_backup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().into(),
             data: tmp.path().into(),
@@ -787,7 +862,7 @@ mod tests {
 
     #[test]
     fn unreadable_folder_and_recent_lists_are_kept_as_a_backup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().into(),
             data: tmp.path().into(),
@@ -819,7 +894,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_trust_answer_is_found_through_a_linked_folder_even_after_the_project_is_gone() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let real = tmp.path().join("real");
         std::fs::create_dir_all(real.join("proj")).unwrap();
         std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
@@ -849,7 +924,7 @@ mod tests {
     fn set_trust_revokes_non_canonical_symlink_entries() {
         // BUG-032: trusting via `/link/proj` (stored uncanonicalized) then restricting via
         // `/real/proj` must remove the symlink alias so reopening via `/link/proj` stays restricted.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let real_parent = tmp.path().join("real");
         let real_proj = real_parent.join("proj");
         std::fs::create_dir_all(&real_proj).unwrap();
@@ -899,7 +974,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_in_the_plugin_store_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: dir.path().into(),
             data: dir.path().into(),
@@ -909,7 +984,7 @@ mod tests {
             layout: "pdf".into(),
             ..Settings::default()
         };
-        s.save(&dirs);
+        s.save(&dirs).unwrap();
         let raw = read_json(&dir.path().join("settings.json")).unwrap();
         assert_eq!(raw["settings"]["layout"], "pdf");
         assert_eq!(Settings::load(&dirs), s);
@@ -1089,7 +1164,7 @@ mod tests {
 
     #[test]
     fn zotero_links_serde_round_trip_and_salvage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let proj = dir.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let proj_str = proj.to_string_lossy().into_owned();
@@ -1113,7 +1188,7 @@ mod tests {
         // Stored under canonical trust_key.
         assert!(s.zotero_links.contains_key(&trust_key(&proj_str)));
 
-        s.save(&dirs);
+        s.save(&dirs).unwrap();
         let reloaded = Settings::load(&dirs);
         assert!(!reloaded.damaged);
         assert_eq!(reloaded.zotero_link(&proj_str), Some(&link));
@@ -1160,7 +1235,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn zotero_links_follow_canonical_project_path_across_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let real_parent = dir.path().join("real");
         let real_proj = real_parent.join("proj");
         std::fs::create_dir_all(&real_proj).unwrap();

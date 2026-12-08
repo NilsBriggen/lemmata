@@ -237,3 +237,44 @@ pub fn assert_timer_schedules_repaint<S>(h: &Harness<'_, S>, context: &str) {
         "expected time-dependent UI to schedule a future repaint, got Duration::MAX ({context})"
     );
 }
+
+// ── Temporary directories that survive until the test binary exits ───────────
+
+pub use ::tempfile::*;
+
+/// Test directories still on disk, removed when the test binary exits.
+static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn remove_kept() {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    for path in kept.drain(..) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// A temporary directory that lives until the test binary exits.
+///
+/// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory when it
+/// starts, and exits fatally if a directory entry vanishes between listing it and looking it
+/// up. Tests run in parallel and drop their temporary directories all the time, so a TeX run
+/// in one test would die when another test's directory disappeared. Keeping the directories
+/// until exit leaves nothing to vanish; an `atexit` handler removes them at the end.
+pub fn tempdir() -> std::io::Result<TempDir> {
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: the handler only touches a static list and the filesystem, and runs after
+        // the test harness has joined every test thread.
+        unsafe {
+            atexit(remove_kept);
+        }
+    });
+    let mut dir = ::tempfile::tempdir()?;
+    dir.disable_cleanup(true);
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(dir.path().to_path_buf());
+    Ok(dir)
+}

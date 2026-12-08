@@ -888,7 +888,7 @@ mod tests {
         use egui_kittest::kittest::{NodeT, Queryable};
 
         thumb_images::invalidate_all();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let png_path = dir.path().join("wide.png");
         image::RgbaImage::new(400, 200).save(&png_path).unwrap();
         let root = dir.path().to_path_buf();

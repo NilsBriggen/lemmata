@@ -3056,7 +3056,7 @@ mod tests {
         // BUG-077: after_git_change must route project_info through on_info (preserving in-flight
         // config writes) and call reload() for both open editors and open viewers (dropping
         // deleted tabs cleanly without DiskText errors).
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -3158,7 +3158,7 @@ mod tests {
 
     #[test]
     fn comment_ranges_builds_comment_marks_for_unresolved_threads() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -3243,7 +3243,7 @@ mod tests {
 
     #[test]
     fn ov10_bug168_per_thread_comments_migration_and_multi_action_in_place() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join(".lemmata")).unwrap();
         std::fs::write(
@@ -3397,7 +3397,7 @@ mod tests {
     #[test]
     fn ov4_ov5_git_panel_conflicts_expanded_diff_and_overleaf_prompts() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -3559,7 +3559,7 @@ mod tests {
 
     #[test]
     fn wf7_add_comment_with_quote_opens_comments_jumps_and_prefills_quote() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

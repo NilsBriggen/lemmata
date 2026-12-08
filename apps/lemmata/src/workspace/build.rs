@@ -601,6 +601,20 @@ impl BuildState {
     }
 }
 
+/// Whether a build diagnostic already covers a live texlab one: the same line and an equal or
+/// higher severity, or the same message (the build one may carry a hint after it). Shared by the
+/// editor's problems and the Problems panel so they never disagree (`B-12`).
+fn covers(
+    build_line: usize,
+    build_rank: u8,
+    build_msg: &str,
+    lsp_line: usize,
+    lsp_rank: u8,
+    lsp_msg: &str,
+) -> bool {
+    build_line == lsp_line && (build_rank <= lsp_rank || build_msg.starts_with(lsp_msg))
+}
+
 impl Workspace {
     /// The last build's problems in `path`, for its editor: 1-based line, optional 0-based char
     /// column range, severity, and message with hint. texlab's live diagnostics join them unless
@@ -628,6 +642,7 @@ impl Workspace {
             .collect();
         let build_len = list.len();
         let ed_ref = self.editors.get(path);
+        let mut seen: HashSet<(usize, u8, String)> = HashSet::new();
         for d in self.lsp.diagnostics.get(path).into_iter().flatten() {
             let sev = match d.severity {
                 crate::lsp::Severity::Error => S::Error,
@@ -636,17 +651,11 @@ impl Workspace {
             };
             // Never let a build Warning/Info hide a live texlab Error on the same line;
             // skip only if the build already reported an equal-or-more-severe diagnostic on that line
-            // or the exact same message.
-            let build_worst = list[..build_len]
+            // or the same message. The Problems panel uses the same rule (`covers`).
+            let masked_by_build = list[..build_len]
                 .iter()
-                .filter(|b| b.0 == d.line)
-                .map(|b| b.2 as u8)
-                .min();
-            let masked_by_build = build_worst.is_some_and(|w| w <= sev as u8)
-                || list[..build_len]
-                    .iter()
-                    .any(|b| b.0 == d.line && b.3.starts_with(&d.message));
-            if !masked_by_build {
+                .any(|b| covers(b.0, b.2 as u8, &b.3, d.line, sev as u8, &d.message));
+            if !masked_by_build && seen.insert((d.line, sev as u8, d.message.clone())) {
                 let cols = match (d.start_col, d.end_col) {
                     (Some(a), Some(b)) if b > a => {
                         if let Some(ed) = ed_ref
@@ -723,7 +732,9 @@ impl Workspace {
                     build_by_loc
                         .get(&(path.as_str(), line))
                         .is_some_and(|(worst, msgs)| {
-                            *worst <= rank || msgs.iter().any(|&m| m == d.message)
+                            msgs.iter().any(|&m| {
+                                covers(line as usize, *worst, m, line as usize, rank, &d.message)
+                            })
                         });
                 if !masked {
                     let msg = if let (Some(a), Some(b), Some(ed)) =
@@ -999,10 +1010,8 @@ impl Workspace {
         self.build.pdf_loading = false;
         self.build.cancelled_seq = None;
         self.build.deadline = None;
-        self.spawn(backend, |shell| {
-            shell.stop_build();
-            Msg::Done(Ok(()))
-        });
+        // Now, not queued: a stop that ran after the next build started would cancel that one.
+        backend.shell.stop_build();
     }
 
     pub fn clean(&mut self, backend: &Backend) {
@@ -2064,7 +2073,7 @@ mod tests {
 
     #[test]
     fn source_excerpt_handles_zero_inverted_and_huge_bounds_without_panicking() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2180,7 +2189,7 @@ mod tests {
     fn all_panel_diagnostics_caches_by_diag_gen_and_merges_lsp_without_duplicates() {
         // BUG-160: merged diagnostics are cached on `BuildState` keyed by `diag_gen`, avoiding
         // per-frame cloning and nested scans across `problems_sidebar` and `pdf_pane`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2430,7 +2439,12 @@ mod tests {
 
     fn test_workspace(
         trusted: bool,
-    ) -> (tempfile::TempDir, eframe::egui::Context, Backend, Workspace) {
+    ) -> (
+        crate::testing::TempDir,
+        eframe::egui::Context,
+        Backend,
+        Workspace,
+    ) {
         test_workspace_with(
             trusted,
             "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n",
@@ -2440,8 +2454,13 @@ mod tests {
     fn test_workspace_with(
         trusted: bool,
         main: &str,
-    ) -> (tempfile::TempDir, eframe::egui::Context, Backend, Workspace) {
-        let tmp = tempfile::tempdir().unwrap();
+    ) -> (
+        crate::testing::TempDir,
+        eframe::egui::Context,
+        Backend,
+        Workspace,
+    ) {
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(proj.join("main.tex"), main).unwrap();

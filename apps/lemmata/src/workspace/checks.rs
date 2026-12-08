@@ -8,18 +8,8 @@ use crate::store::Settings;
 impl Workspace {
     /// The spell-check language: a `% !TeX spellcheck` comment in the open file, the project's
     /// choice, or the app's default (guessed from babel or polyglossia for "auto").
-    pub(super) fn spell_language(&self, settings: &Settings) -> String {
-        let magic = self
-            .active
-            .as_ref()
-            .filter(|a| tree::is_tex(a))
-            .and_then(|a| self.editors.get(a))
-            .and_then(|e| {
-                let head: Vec<String> = (0..e.doc.line_count().min(30))
-                    .map(|n| e.doc.line(n))
-                    .collect();
-                crate::writing::spell::magic_language(&head.join("\n"))
-            });
+    pub(super) fn spell_language(&mut self, settings: &Settings) -> String {
+        let magic = self.magic_language();
         let fallback = if settings.spell_default == "auto" {
             self.detected.to_owned()
         } else {
@@ -28,6 +18,29 @@ impl Workspace {
         magic
             .or_else(|| self.info.config.spellcheck.clone())
             .unwrap_or(fallback)
+    }
+
+    /// The open file's `% !TeX spellcheck`, re-read only when the file or its text changed: this
+    /// runs twice a frame, and scanning the first lines allocates a line string each.
+    fn magic_language(&mut self) -> Option<String> {
+        let key = self
+            .active
+            .as_ref()
+            .filter(|a| tree::is_tex(a))
+            .and_then(|a| self.editors.get(a).map(|e| (a.clone(), e.doc.version)))?;
+        if let Some((cached, lang)) = &self.spell_magic
+            && *cached == key
+        {
+            return lang.clone();
+        }
+        let lang = self.editors.get(&key.0).and_then(|e| {
+            let head: Vec<String> = (0..e.doc.line_count().min(30))
+                .map(|n| e.doc.line(n))
+                .collect();
+            crate::writing::spell::magic_language(&head.join("\n"))
+        });
+        self.spell_magic = Some((key, lang.clone()));
+        lang
     }
 
     /// Loads another spell-check language when the file, project or settings ask for one, and
@@ -230,13 +243,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn test_workspace() -> (
-        tempfile::TempDir,
+        crate::testing::TempDir,
         std::path::PathBuf,
         Dirs,
         Backend,
         Workspace,
     ) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

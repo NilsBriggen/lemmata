@@ -498,6 +498,8 @@ pub struct Workspace {
     pub checks: crate::writing::Checks,
     /// The spell-check language last asked for, with the project's words then.
     spell_asked: Option<(String, Vec<String>)>,
+    /// The open file's `% !TeX spellcheck`, and the (path, text version) it came from.
+    spell_magic: Option<((String, u64), Option<String>)>,
     /// Languages whose missing dictionary was offered this session.
     dictionaries_offered: HashSet<String>,
     /// The main file's language from babel or polyglossia, for "auto".
@@ -597,6 +599,9 @@ pub fn count_words(text: &str) -> usize {
 }
 
 impl Workspace {
+    /// Older entry point: stats for Tectonic itself. Callers that already cache it (the app)
+    /// use `open_with_tectonic` instead.
+    #[allow(dead_code)]
     pub fn open(
         analysis: lemmata_shell::ProjectAnalysis,
         dirs: &Dirs,
@@ -604,6 +609,28 @@ impl Workspace {
         tex_ready: bool,
         project: u64,
         trusted: bool,
+    ) -> Self {
+        // Older entry point: stats for Tectonic itself. Callers that already cache it (the app)
+        // use `open_with_tectonic` instead.
+        Self::open_with_tectonic(
+            analysis,
+            dirs,
+            backend,
+            tex_ready,
+            project,
+            trusted,
+            lemmata_tex::tectonic::installed_path().is_some(),
+        )
+    }
+
+    pub fn open_with_tectonic(
+        analysis: lemmata_shell::ProjectAnalysis,
+        dirs: &Dirs,
+        backend: &Backend,
+        tex_ready: bool,
+        project: u64,
+        trusted: bool,
+        tectonic_installed: bool,
     ) -> Self {
         // Drop thumbnails belonging to any previously open project (`WR-6`).
         crate::writing::images::invalidate_all();
@@ -673,7 +700,7 @@ impl Workspace {
             // Until the app's next frame says otherwise: ready means the check has answered.
             tex_known: tex_ready,
             tex_outdated: false,
-            tectonic_installed: lemmata_tex::tectonic::installed_path().is_some(),
+            tectonic_installed,
             no_build: HashSet::new(),
             auto_writes: HashSet::new(),
             adding_package: None,
@@ -709,6 +736,7 @@ impl Workspace {
             project,
             checks: crate::writing::Checks::default(),
             spell_asked: None,
+            spell_magic: None,
             dictionaries_offered: HashSet::new(),
             detected: "en",
             side_panel: panels::SidePanel::Files,
@@ -989,10 +1017,6 @@ impl Workspace {
                 Msg::HasPackage(pkg, has)
             });
         }
-    }
-
-    pub fn refresh_outline(&mut self, backend: &Backend) {
-        self.refresh_analysis(backend);
     }
 
     /// Reads project-derived state again; the package list only once.
@@ -1395,9 +1419,11 @@ impl Workspace {
                     self.record_disk_tex_snapshot(&path, &disk);
                     if path == self.info.main {
                         self.detected = crate::writing::spell::detect_language(&disk);
-                        if let Some(engine) = backend.shell.sync_magic_engine() {
-                            self.apply_magic_engine(engine);
-                        }
+                        // Reads main.tex: on a worker, whose `EngineChanged` event applies it.
+                        backend.spawn(|shell| {
+                            shell.sync_magic_engine();
+                            Msg::Done(Ok(()))
+                        });
                     }
                     if tree::is_tex(&path) {
                         self.sync_live_macros(&path);
@@ -1636,10 +1662,11 @@ impl Workspace {
         let root = self.info.root.clone();
         let trusted = self.trusted;
         let main_rel = self.info.main.clone();
+        // Only buffers with unsaved edits differ from the disk: the worker reads the rest itself.
         let open_editors: HashMap<String, String> = self
             .editors
             .iter()
-            .filter(|(k, _)| tree::is_tex(k))
+            .filter(|(k, _)| tree::is_tex(k) && self.buffers.is_dirty(k))
             .map(|(k, e)| (k.clone(), e.doc.text()))
             .collect();
         let main_for_job = main_rel.clone();
@@ -2349,9 +2376,8 @@ impl Workspace {
                         self.record_disk_tex_snapshot(&path, &written);
                         if path == self.info.main {
                             self.detected = crate::writing::spell::detect_language(&written);
-                            if let Some(engine) = backend.shell.sync_magic_engine() {
-                                self.apply_magic_engine(engine);
-                            }
+                            // `% !TeX program` is re-read by `write_text` itself, on the worker
+                            // that wrote the file; its `EngineChanged` event applies it here.
                         }
                         if self.closing_after_save.contains(&path) {
                             if self.buffers.is_dirty(&path) {
@@ -2506,7 +2532,9 @@ impl Workspace {
                         self.read_viewer(backend, &path);
                     }
                 }
-                self.refresh_outline(backend);
+                // A build or a `git checkout` writes many files at once: analyze once, a moment
+                // after the last event, like after a save.
+                self.analysis_due = Some(Instant::now() + Duration::from_secs(2));
             }
             other => return self.on_build_msg(backend, settings, other),
         }
@@ -3406,7 +3434,9 @@ impl Workspace {
         let status = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 30.0), rect.max);
         let mut body = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), status.top()));
         // .cm-lsp-reference-panel: Find references' list, under the text (`WF-1`).
-        if let Some(refs) = self.references.clone() {
+        // Taken (not cloned) and put back below: the list holds a line of text per match, and a
+        // deep clone of it every frame is pure copy.
+        if let Some(refs) = self.references.take() {
             let row = 13.0 * 1.4;
             let header_h = 24.0;
             let mut files = refs.iter().map(|r| &r.0).collect::<Vec<_>>();
@@ -3572,6 +3602,13 @@ impl Workspace {
                         }
                     }
                 });
+            if close_refs {
+                self.references_focused = false;
+                self.references_symbol = None;
+            } else {
+                // Back for the next frame (see the `take` above).
+                self.references = Some(refs);
+            }
             if let Some((path, line, col)) = go {
                 self.goto_col(backend, &path, line, col);
             }
@@ -3585,11 +3622,6 @@ impl Workspace {
                 } else {
                     self.open_rename(backend);
                 }
-            }
-            if close_refs {
-                self.references = None;
-                self.references_focused = false;
-                self.references_symbol = None;
             }
         }
         let mut editor_consumed_escape = false;
@@ -5799,14 +5831,18 @@ fn extract_include_targets(src: &str) -> Vec<String> {
     out
 }
 
-/// Collects the set of project-relative `.tex` files reachable from `main_rel` via
-/// `\input`/`\include`/`\subfile` without traversing outside untrusted projects (`WF-1`).
-fn collect_include_graph_with(
+/// Walks `main_rel` and every file reachable from it via `\input`/`\include`/`\subfile`,
+/// depth-capped and cycle-safe, reading disk files through `lemmata_env::fs::read_project_text`
+/// so untrusted projects cannot traverse outside `root` or follow external symlinks (or trigger
+/// Windows UNC lookups). `open_editor` overlays unsaved buffers; `visit` sees each file once as
+/// its project-relative key and source.
+fn walk_tex_tree(
     root: &std::path::Path,
     trusted: bool,
     main_rel: &str,
     mut open_editor: impl FnMut(&str) -> Option<String>,
-) -> HashSet<String> {
+    mut visit: impl FnMut(&str, &str),
+) {
     fn walk(
         root: &std::path::Path,
         trusted: bool,
@@ -5814,6 +5850,7 @@ fn collect_include_graph_with(
         depth: usize,
         seen: &mut HashSet<String>,
         open_editor: &mut impl FnMut(&str) -> Option<String>,
+        visit: &mut impl FnMut(&str, &str),
     ) {
         let rel = rel.trim();
         if rel.is_empty() || depth > 12 || (!trusted && rel.contains('\\')) {
@@ -5838,89 +5875,25 @@ fn collect_include_graph_with(
         }) else {
             return;
         };
+        visit(&key, &src);
         let parent = key.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         for child in extract_include_targets(&src) {
-            walk(root, trusted, &child, depth + 1, seen, open_editor);
+            walk(root, trusted, &child, depth + 1, seen, open_editor, visit);
             if !parent.is_empty() && !child.starts_with('/') {
                 let rel_child = format!("{parent}/{child}");
-                walk(root, trusted, &rel_child, depth + 1, seen, open_editor);
+                walk(
+                    root,
+                    trusted,
+                    &rel_child,
+                    depth + 1,
+                    seen,
+                    open_editor,
+                    visit,
+                );
             }
         }
     }
     let mut seen = HashSet::new();
-    walk(root, trusted, main_rel, 0, &mut seen, &mut open_editor);
-    seen
-}
-
-/// Expands `\input{...}` / `\include{...}` recursively (cycle-safe), reading disk files through
-/// `lemmata_env::fs::read_project_text` so untrusted projects cannot traverse outside `root` or
-/// follow external symlinks (or trigger Windows UNC lookups).
-fn gather_tex_sources_with(
-    root: &std::path::Path,
-    trusted: bool,
-    main_rel: &str,
-    mut open_editor: impl FnMut(&str) -> Option<String>,
-) -> Option<String> {
-    fn walk(
-        root: &std::path::Path,
-        trusted: bool,
-        rel: &str,
-        depth: usize,
-        seen: &mut std::collections::HashSet<String>,
-        open_editor: &mut impl FnMut(&str) -> Option<String>,
-        out: &mut String,
-    ) {
-        let rel = rel.trim();
-        if rel.is_empty() || depth > 12 || (!trusted && rel.contains('\\')) {
-            return;
-        }
-        let norm: std::path::PathBuf = std::path::Path::new(rel)
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect();
-        let key = norm
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        if !trusted && lemmata_env::fs::inside_rel(&key).is_none() {
-            return;
-        }
-        if !seen.insert(key.clone()) {
-            return;
-        }
-        let Some(src) = open_editor(&key).or_else(|| {
-            lemmata_env::fs::read_project_text(root, trusted, &norm, lemmata_env::fs::TEXT_LIMIT)
-                .ok()
-        }) else {
-            return;
-        };
-        for line in src.lines() {
-            out.push_str(line);
-            out.push('\n');
-            let code = lemmata_project::strip_comment(line);
-            for cmd in ["\\input{", "\\include{"] {
-                let mut rest = code;
-                while let Some(idx) = rest.find(cmd) {
-                    rest = &rest[idx + cmd.len()..];
-                    if let Some(end) = rest.find('}') {
-                        let target = rest[..end].trim();
-                        if !target.is_empty() {
-                            let child = if target.ends_with(".tex") {
-                                target.to_owned()
-                            } else {
-                                format!("{target}.tex")
-                            };
-                            walk(root, trusted, &child, depth + 1, seen, open_editor, out);
-                        }
-                        rest = &rest[end + 1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut out = String::new();
     walk(
         root,
         trusted,
@@ -5928,8 +5901,39 @@ fn gather_tex_sources_with(
         0,
         &mut seen,
         &mut open_editor,
-        &mut out,
+        &mut visit,
     );
+}
+
+/// Collects the set of project-relative `.tex` files reachable from `main_rel` via
+/// `\input`/`\include`/`\subfile` without traversing outside untrusted projects (`WF-1`).
+fn collect_include_graph_with(
+    root: &std::path::Path,
+    trusted: bool,
+    main_rel: &str,
+    open_editor: impl FnMut(&str) -> Option<String>,
+) -> HashSet<String> {
+    let mut graph = HashSet::new();
+    walk_tex_tree(root, trusted, main_rel, open_editor, |key, _| {
+        graph.insert(key.to_owned());
+    });
+    graph
+}
+
+/// Expands `\input{...}` / `\include{...}` recursively (cycle-safe) into one source text.
+fn gather_tex_sources_with(
+    root: &std::path::Path,
+    trusted: bool,
+    main_rel: &str,
+    open_editor: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    let mut out = String::new();
+    walk_tex_tree(root, trusted, main_rel, open_editor, |_, src| {
+        for line in src.lines() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    });
     (!out.is_empty()).then_some(out)
 }
 
@@ -5949,7 +5953,7 @@ mod tests {
     fn gather_tex_sources_blocks_traversal_unc_and_untrusted_symlinks() {
         // BUG-014: untrusted gather_tex_sources must reject absolute paths, `..`, Windows UNC,
         // and external symlinks while still expanding valid relative children and open editors.
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::testing::tempdir().unwrap();
         let root = d.path().join("proj");
         std::fs::create_dir_all(root.join("chapters")).unwrap();
         let secret = d.path().join("secret.tex");
@@ -5982,7 +5986,7 @@ mod tests {
         // BUG-083: a still-loading tab (in `tabs`/`pinned`, not yet in `editors`/`viewers`) must
         // be removed when deleted externally, retained when unaffected, and not resurrected by a
         // late `Msg::FileRead`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -6052,7 +6056,7 @@ mod tests {
     fn needs_package_short_circuits_on_loaded_packages_and_dirty_main() {
         // ED-3: `needs_package` must not spawn/offer when `lookups.loaded_packages` or an open
         // dirty `main.tex` already loads the package (including `beamer` -> `graphicx`).
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -6106,7 +6110,7 @@ mod tests {
     fn wr1_live_preamble_macro_sync_debounces_400ms_and_updates_render_macros() {
         // WR-1: editing macros above `\begin{document}` in `main.tex` (or an `\input`'d preamble
         // file) debounces 400 ms and updates `writing::render::set_macro_defs` without saving.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let initial =
@@ -6203,7 +6207,7 @@ mod tests {
     fn wr6_image_cache_invalidates_on_files_changed_and_workspace_drop() {
         // WR-6: image `FilesChanged` calls `images::invalidate_path`, and dropping/switching a
         // `Workspace` calls `images::invalidate_all`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -6301,7 +6305,7 @@ mod tests {
 
     #[test]
     fn ed13_workspace_populates_graphicspaths_on_open_and_live_sync_for_hover() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join("figs")).unwrap();
         std::fs::create_dir_all(proj.join("plots")).unwrap();
@@ -6384,7 +6388,7 @@ mod tests {
 
     #[test]
     fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join(".lemmata/build/latexdiff")).unwrap();
         std::fs::write(
@@ -6519,7 +6523,7 @@ mod tests {
 
     #[test]
     fn ov7_image_viewer_size_uses_jump_and_insert_in_editor() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join("figures")).unwrap();
         std::fs::create_dir_all(proj.join("chapters")).unwrap();
@@ -6660,7 +6664,7 @@ mod tests {
     fn ov6_arxiv_preflight_modal_renders_checks_options_and_triggers_export() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join(".lemmata/build")).unwrap();
         std::fs::write(
@@ -6818,12 +6822,12 @@ mod tests {
     fn mk_nav_workspace(
         files: &[(&str, &str)],
     ) -> (
-        tempfile::TempDir,
+        crate::testing::TempDir,
         eframe::egui::Context,
         crate::backend::Backend,
         super::Workspace,
     ) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         for (rel, content) in files {

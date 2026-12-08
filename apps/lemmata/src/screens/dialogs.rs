@@ -1905,7 +1905,7 @@ mod tests {
     #[test]
     fn cloning_onto_an_existing_folder_is_refused_with_a_reason() {
         use egui_kittest::kittest::{NodeT, Queryable};
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::testing::tempdir().unwrap();
         std::fs::create_dir(d.path().join("thesis")).unwrap();
         let mut cl = Clone::new(
             d.path().to_string_lossy().into_owned(),
