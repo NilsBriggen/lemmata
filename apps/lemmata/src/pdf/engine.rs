@@ -171,6 +171,8 @@ pub struct Engine {
     pub epoch: Arc<AtomicU64>,
     /// Non-search decorate jobs with an older epoch are skipped during fast scrolling.
     pub deco_epoch: Arc<AtomicU64>,
+    /// Thumbnail render jobs with an older epoch are skipped once the thumbnail panel closes.
+    pub thumb_epoch: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -185,6 +187,7 @@ impl Engine {
             rx,
             epoch: Arc::new(AtomicU64::new(0)),
             deco_epoch: Arc::new(AtomicU64::new(0)),
+            thumb_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
