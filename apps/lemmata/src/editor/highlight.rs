@@ -1216,8 +1216,10 @@ impl Highlighter {
         }
     }
 
-    /// True when line `line` starts inside a verbatim-like environment (`ED-1`).
-    /// Advances the `LineStateCache` dirty frontier through `line` so it never reads stale state.
+    /// True when line `line` starts inside a verbatim-like environment (`ED-1`). Advances the
+    /// `LineStateCache` dirty frontier through `line` so it never reads stale state. Exact, so it
+    /// can scan to the line: production callers use the budgeted variant below (`E-14`).
+    #[cfg(test)]
     pub fn is_verbatim_line(&mut self, d: &Doc, line: usize) -> bool {
         let st = self.cache.state_at_exact(line, |k, s| {
             advance_doc_line(d, k, s);

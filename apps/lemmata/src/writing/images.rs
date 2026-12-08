@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn an_image_written_after_a_failed_read_or_changed_is_read_again() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::testing::tempdir().unwrap();
         let f = d.path().join("plot.png");
         let ctx = egui::Context::default();
         let wait = |want: Option<[usize; 2]>| {
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn poisoned_loading_slot_recovers_without_panicking() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::testing::tempdir().unwrap();
         let ctx = egui::Context::default();
 
         // Case 1: worker poisoned the mutex after writing `Some(None)`.
@@ -525,8 +525,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_image_hover_blocks_external_symlinks_fifos_and_cache_after_revocation() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::testing::tempdir().unwrap();
+        let outside = crate::testing::tempdir().unwrap();
         std::fs::create_dir_all(proj.path().join("figs")).unwrap();
         let secret_png = outside.path().join("secret.png");
         image::RgbaImage::new(4, 2).save(&secret_png).unwrap();
@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn wr6_stat_ttl_generation_and_invalidate_path_throttle_metadata_syscalls() {
         invalidate_all();
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::testing::tempdir().unwrap();
         let f = d.path().join("chart.png");
         image::RgbaImage::new(8, 4).save(&f).unwrap();
         let ctx = egui::Context::default();
@@ -698,7 +698,7 @@ mod tests {
 
         // Cross-project `may_read` enforcement: another untrusted project root must be blocked
         // immediately even though `f` is cached and fresh for `d.path()`.
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::testing::tempdir().unwrap();
         assert!(matches!(
             state_with_gen(&ctx, other.path(), false, &f, 2),
             State::Failed

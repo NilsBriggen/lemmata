@@ -59,6 +59,25 @@ fn indent_string(cols: usize, indent: Indent) -> String {
     }
 }
 
+/// How many chars of an all-whitespace prefix survive Backspace: the first prefix whose
+/// column count reaches the indent stop below the current column (`E-32`, one pass).
+fn backspace_keep(before: &str, indent: Indent) -> usize {
+    let cols = indent_columns(before, indent.tab_size());
+    let target = (cols - 1) / indent.width() * indent.width();
+    let mut col = 0;
+    for (k, c) in before.chars().enumerate() {
+        if col >= target {
+            return k;
+        }
+        col += if c == ' ' {
+            1
+        } else {
+            indent.tab_size() - col % indent.tab_size()
+        };
+    }
+    before.chars().count()
+}
+
 fn leading_ws(text: &str) -> &str {
     &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
 }
@@ -89,24 +108,38 @@ fn by_char(d: &Doc, pos: usize, forward: bool) -> usize {
     let start = d.line_start(line);
     let text = d.line(line);
     let col = pos - start;
-    let chars: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
-    // Char offsets of grapheme starts.
-    let mut offsets = Vec::with_capacity(chars.len() + 1);
-    let mut acc = 0;
-    for (_, g) in &chars {
-        offsets.push(acc);
-        acc += g.chars().count();
-    }
-    offsets.push(acc);
+    // Walk the graphemes counting chars, without collecting them into a Vec.
     if forward {
-        match offsets.iter().find(|&&o| o > col) {
-            Some(&o) => start + o,
-            None if line + 1 < d.line_count() => d.line_start(line + 1),
-            None => pos,
+        let mut acc = 0;
+        for (_, g) in text.grapheme_indices(true) {
+            if acc > col {
+                return start + acc;
+            }
+            acc += g.chars().count();
+        }
+        if acc > col {
+            return start + acc;
+        }
+        if line + 1 < d.line_count() {
+            d.line_start(line + 1)
+        } else {
+            pos
         }
     } else {
-        match offsets.iter().rev().find(|&&o| o < col) {
-            Some(&o) => start + o,
+        let mut acc = 0;
+        let mut best = None;
+        for (_, g) in text.grapheme_indices(true) {
+            if acc >= col {
+                break;
+            }
+            best = Some(acc);
+            acc += g.chars().count();
+        }
+        if acc < col {
+            best = Some(acc);
+        }
+        match best {
+            Some(o) => start + o,
             None if line > 0 => d.line_end(line - 1),
             None => pos,
         }
@@ -117,16 +150,19 @@ fn by_char(d: &Doc, pos: usize, forward: bool) -> usize {
 fn by_group(d: &Doc, pos: usize, forward: bool) -> usize {
     let line = d.line_of(pos);
     let start = d.line_start(line);
-    let text: Vec<char> = d.line(line).chars().collect();
+    let text = d.line(line);
     // A cursor can sit between a CRLF's two characters, past the line's text.
-    let mut col = (pos - start).min(text.len());
+    let mut col = (pos - start).min(text.chars().count());
     if forward {
-        if col >= text.len() {
+        let mut chars = text.chars();
+        let Some(first) = chars.nth(col) else {
             return by_char(d, pos, true);
-        }
-        let mut c = cat(text[col]);
-        while col < text.len() {
-            let n = cat(text[col]);
+        };
+        let mut c = cat(first);
+        // The original loop examines `text[col]` first, which always advances.
+        col += 1;
+        for n in chars {
+            let n = cat(n);
             if c == Cat::Space {
                 c = n;
             }
@@ -139,9 +175,13 @@ fn by_group(d: &Doc, pos: usize, forward: bool) -> usize {
         if col == 0 {
             return by_char(d, pos, false);
         }
-        let mut c = cat(text[col - 1]);
-        while col > 0 {
-            let n = cat(text[col - 1]);
+        let end_byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
+        let mut it = text[..end_byte].char_indices().rev();
+        let mut c = cat(it.next().unwrap().1);
+        // The first examined char always matches itself, so the original loop decrements once.
+        col -= 1;
+        for (_, ch) in it {
+            let n = cat(ch);
             if c == Cat::Space {
                 c = n;
             }
@@ -268,13 +308,43 @@ pub fn select_next_occurrence(d: &mut Doc) -> bool {
         return true;
     }
     let needle: Vec<char> = d.slice(main.from(), main.to()).chars().collect();
-    let hay: Vec<char> = d.text().chars().collect();
     let last = d.selection.ranges.iter().map(|r| r.to()).max().unwrap_or(0);
-    let end = hay.len().saturating_sub(needle.len());
+    let m = needle.len();
+    if m == 0 {
+        return false;
+    }
+    let end = d.len().saturating_sub(m);
     // After the last selection, then from the top: the first occurrence not selected yet.
-    let hit = (last..=end).chain(0..last.min(end + 1)).find(|&i| {
-        hay[i..i + needle.len()] == needle[..] && !d.selection.ranges.iter().any(|r| r.from() == i)
-    });
+    // One pass over the rope with a rolling window, instead of copying the whole document.
+    let mut window: std::collections::VecDeque<char> = std::collections::VecDeque::with_capacity(m);
+    let mut primary = None;
+    let mut wrap = None;
+    for (i, ch) in d.rope.chars().enumerate() {
+        if window.len() == m {
+            window.pop_front();
+        }
+        window.push_back(ch);
+        if window.len() < m {
+            continue;
+        }
+        let at = i + 1 - m;
+        if at > end {
+            break;
+        }
+        if window.iter().copied().eq(needle.iter().copied())
+            && !d.selection.ranges.iter().any(|r| r.from() == at)
+        {
+            if at >= last {
+                primary = Some(at);
+            } else if at < last.min(end + 1) {
+                wrap = Some(at);
+            }
+            if primary.is_some() {
+                break;
+            }
+        }
+    }
+    let hit = primary.or(wrap);
     match hit {
         Some(i) => {
             let mut ranges = d.selection.ranges.clone();
@@ -291,17 +361,17 @@ pub fn select_next_occurrence(d: &mut Doc) -> bool {
 pub fn word_at(d: &Doc, pos: usize) -> (usize, usize) {
     let line = d.line_of(pos);
     let start = d.line_start(line);
-    let text: Vec<char> = d.line(line).chars().collect();
-    let col = (pos - start).min(text.len());
+    let text = d.line(line);
+    let col = (pos - start).min(text.chars().count());
     let is_word = |c: char| cat(c) == Cat::Word;
-    let mut a = col;
-    while a > 0 && is_word(text[a - 1]) {
-        a -= 1;
-    }
-    let mut b = col;
-    while b < text.len() && is_word(text[b]) {
-        b += 1;
-    }
+    let byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
+    let a = col
+        - text[..byte]
+            .chars()
+            .rev()
+            .take_while(|&c| is_word(c))
+            .count();
+    let b = col + text[byte..].chars().take_while(|&c| is_word(c)).count();
     (start + a, start + b)
 }
 
@@ -577,24 +647,8 @@ pub fn delete_char_backward(d: &mut Doc, indent: Indent, pairs: bool) {
         let start = d.line_start(line);
         let before = d.slice(start, r.head);
         if !before.is_empty() && before.chars().all(|c| c == ' ' || c == '\t') {
-            let cols = indent_columns(&before, indent.tab_size());
-            let target = (cols - 1) / indent.width() * indent.width();
-            // Walk back over whitespace until the column drops to the target.
-            let chars: Vec<char> = before.chars().collect();
-            let mut keep = chars.len();
-            while keep > 0
-                && indent_columns(
-                    &chars[..keep - 1].iter().collect::<String>(),
-                    indent.tab_size(),
-                ) >= target
-            {
-                keep -= 1;
-                if indent_columns(&chars[..keep].iter().collect::<String>(), indent.tab_size())
-                    <= target
-                {
-                    break;
-                }
-            }
+            // Back to the previous indent column, in one pass over the prefix (E-32).
+            let keep = backspace_keep(&before, indent);
             return (
                 vec![Change::delete(start + keep, r.head)],
                 Range::cursor(start + keep),
@@ -944,16 +998,17 @@ pub fn toggle_comment(d: &mut Doc) {
     finish_line_edit(d, changes);
 }
 
-/// Index of the first unescaped `%`.
+/// Index of the first unescaped `%`, in chars.
 pub fn comment_start(text: &str) -> Option<usize> {
-    let chars: Vec<char> = text.chars().collect();
+    let mut chars = text.chars();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' {
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
             i += 2;
             continue;
         }
-        if chars[i] == '%' {
+        if c == '%' {
             return Some(i);
         }
         i += 1;
@@ -1920,6 +1975,52 @@ mod tests {
         let mut d = Doc::new(text);
         d.selection = Selection::cursor(at);
         d
+    }
+
+    /// The pre-`E-32` algorithm, as the reference the one-pass version must agree with.
+    fn slow_backspace_keep(before: &str, indent: Indent) -> usize {
+        let cols = indent_columns(before, indent.tab_size());
+        let target = (cols - 1) / indent.width() * indent.width();
+        let chars: Vec<char> = before.chars().collect();
+        let mut keep = chars.len();
+        while keep > 0
+            && indent_columns(
+                &chars[..keep - 1].iter().collect::<String>(),
+                indent.tab_size(),
+            ) >= target
+        {
+            keep -= 1;
+            if indent_columns(&chars[..keep].iter().collect::<String>(), indent.tab_size())
+                <= target
+            {
+                break;
+            }
+        }
+        keep
+    }
+
+    #[test]
+    fn backspace_keep_matches_the_quadratic_walk() {
+        for indent in [
+            Indent::Spaces(2),
+            Indent::Spaces(4),
+            Indent::Spaces(8),
+            Indent::Tab,
+        ] {
+            for len in 1..=6 {
+                for bits in 0..(1u32 << len) {
+                    let before: String = (0..len)
+                        .map(|i| if bits & (1 << i) == 0 { ' ' } else { '\t' })
+                        .collect();
+                    assert_eq!(
+                        backspace_keep(&before, indent),
+                        slow_backspace_keep(&before, indent),
+                        "{before:?} with indent width {}",
+                        indent.width()
+                    );
+                }
+            }
+        }
     }
 
     /// Between a CRLF's \r and \n the cursor is past the line's text, which once panicked.

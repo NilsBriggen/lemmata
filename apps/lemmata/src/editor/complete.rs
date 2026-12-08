@@ -127,6 +127,16 @@ pub struct Lookups {
     pub hover: Option<(String, u64, usize, usize, String)>,
     /// texlab's quick-fix code actions for a hovered problem line: file, doc version, 0-based line, actions.
     pub code_actions: Option<(String, u64, usize, Vec<crate::lsp::CodeAction>)>,
+    /// Memo of the active buffer's preamble packages (`ED-3`, E-05): keyed by a hash of the
+    /// preamble text and the span being edited, so it survives keystrokes in the body.
+    pub pkg_cache: std::cell::RefCell<PkgCache>,
+}
+
+/// See [`Lookups::pkg_cache`].
+#[derive(Default)]
+pub struct PkgCache {
+    hash: u64,
+    sets: std::collections::HashMap<Option<(usize, usize)>, std::collections::HashSet<String>>,
 }
 
 impl Lookups {
@@ -1028,12 +1038,13 @@ pub fn buffer_loaded_packages(
 /// Union of project-wide `look.loaded_packages` and the active dirty buffer's preamble (`ED-3`).
 /// When `skip_span` covers a package name currently being edited/re-typed in `\usepackage{...}`,
 /// that exact name is excluded from `look.loaded_packages` as well so it stays selectable.
+/// The buffer scan is memoized by preamble hash in `look.pkg_cache` (E-05).
 fn effective_loaded_packages(
     d: &Doc,
     look: &Lookups,
     skip_span: Option<(usize, usize)>,
 ) -> std::collections::HashSet<String> {
-    let mut loaded = buffer_loaded_packages(d, skip_span);
+    let mut loaded = cached_buffer_loaded_packages(d, look, skip_span);
     let editing_buf = skip_span
         .filter(|&(a, b)| a < b)
         .map(|(a, b)| d.slice(a, b));
@@ -1048,6 +1059,60 @@ fn effective_loaded_packages(
             .cloned(),
     );
     loaded
+}
+
+/// A hash of the text `buffer_loaded_packages` may read (up to 300 lines, stopping where it stops
+/// at `\begin{document}`). A superset is fine: a changed line only causes a needless rescan, a
+/// missed one would return a stale set.
+fn preamble_hash(d: &Doc) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let max_lines = d.line_count().min(300);
+    max_lines.hash(&mut h);
+    for l in 0..max_lines {
+        let slice = d.rope.line(l);
+        for chunk in slice.chunks() {
+            chunk.hash(&mut h);
+        }
+        // Mirror the scan's stop condition, so edits in the body don't invalidate the memo.
+        let Some(line) = slice.as_str() else {
+            continue;
+        };
+        let code = match super::commands::comment_start(line) {
+            Some(c) => line.char_indices().nth(c).map_or(line, |(b, _)| &line[..b]),
+            None => line,
+        };
+        if let Some(pos) = code.find("\\begin{document}") {
+            let bs = code.as_bytes()[..pos]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if bs % 2 == 0 {
+                break;
+            }
+        }
+    }
+    h.finish()
+}
+
+fn cached_buffer_loaded_packages(
+    d: &Doc,
+    look: &Lookups,
+    skip_span: Option<(usize, usize)>,
+) -> std::collections::HashSet<String> {
+    let hash = preamble_hash(d);
+    let mut cache = look.pkg_cache.borrow_mut();
+    if cache.hash != hash || cache.sets.is_empty() {
+        cache.hash = hash;
+        cache.sets.clear();
+    }
+    if let Some(set) = cache.sets.get(&skip_span) {
+        return set.clone();
+    }
+    let set = buffer_loaded_packages(d, skip_span);
+    cache.sets.insert(skip_span, set.clone());
+    set
 }
 
 /// True when char column `col` on `line` lies inside an unclosed inline verbatim body
@@ -1663,13 +1728,21 @@ impl FuzzyPattern {
         Self { raw, lower }
     }
 
-    fn match_label(&self, label: &str) -> Option<(i32, Vec<usize>)> {
+    /// `l`/`ll` are caller-owned scratch buffers (cleared here): reusing them keeps this
+    /// allocation-free across the hundreds of candidates ranked per keystroke (E-06).
+    fn match_label(
+        &self,
+        label: &str,
+        l: &mut Vec<char>,
+        ll: &mut Vec<char>,
+    ) -> Option<(i32, Vec<usize>)> {
         let p = &self.raw;
         let pl = &self.lower;
         if p.is_empty() {
             return Some((NOT_FULL, Vec::new()));
         }
-        let l: Vec<char> = label.chars().collect();
+        l.clear();
+        l.extend(label.chars());
         if l.len() < p.len() {
             return None;
         }
@@ -1683,10 +1756,8 @@ impl FuzzyPattern {
         if l.starts_with(p) {
             return Some((full(0), (0..p.len()).collect()));
         }
-        let ll: Vec<char> = l
-            .iter()
-            .map(|c| c.to_lowercase().next().unwrap_or(*c))
-            .collect();
+        ll.clear();
+        ll.extend(l.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)));
         if ll.starts_with(pl) {
             return Some((full(CASE_FOLD), (0..p.len()).collect()));
         }
@@ -1737,7 +1808,8 @@ impl FuzzyPattern {
 /// How well `pattern` matches `label`, and which chars matched; None when it doesn't.
 #[cfg(test)]
 pub fn fuzzy(pattern: &str, label: &str) -> Option<(i32, Vec<usize>)> {
-    FuzzyPattern::new(pattern).match_label(label)
+    let (mut l, mut ll) = (Vec::new(), Vec::new());
+    FuzzyPattern::new(pattern).match_label(label, &mut l, &mut ll)
 }
 
 /// Zero-alloc ASCII case-insensitive substring check, falling back to Unicode lowercasing.
@@ -1765,6 +1837,9 @@ pub fn rank(d: &Doc, found: Vec<Found>) -> Vec<(Item, Vec<usize>)> {
     let mut pattern = FuzzyPattern::new("");
     let mut typed_lower = String::new();
     let mut typed_chars = 0usize;
+    // Scratch buffers for `match_label`, reused across every candidate (E-06).
+    let mut l_buf: Vec<char> = Vec::new();
+    let mut ll_buf: Vec<char> = Vec::new();
     for f in found {
         if !f.filter {
             for it in f.items {
@@ -1781,7 +1856,8 @@ pub fn rank(d: &Doc, found: Vec<Found>) -> Vec<(Item, Vec<usize>)> {
                 cached_from = Some(it.from);
             }
             // texlab's items store the bare command in `it.label` and `\<cmd>` in `it.display`.
-            if let Some((score, mut hits)) = pattern.match_label(&it.label) {
+            if let Some((score, mut hits)) = pattern.match_label(&it.label, &mut l_buf, &mut ll_buf)
+            {
                 if it.display.is_some() {
                     hits.iter_mut().for_each(|h| *h += 1);
                 }
@@ -1865,6 +1941,7 @@ mod tests {
             server: None,
             hover: None,
             code_actions: None,
+            pkg_cache: Default::default(),
         }
     }
 
@@ -2191,6 +2268,38 @@ mod tests {
         let r = complete("\\begin{minted}{pyXX}", Some(17)).unwrap();
         let it = r.items.iter().find(|i| i.label == "python").unwrap();
         assert_eq!((it.from, it.to), (15, 19));
+    }
+
+    #[test]
+    fn ed5_preamble_package_cache_is_keyed_by_content() {
+        use crate::editor::buffer::{Change, ChangeSet, EditKind, Selection};
+        let l = look();
+        let a = Doc::new("\\usepackage{amsmath}\n\\begin{document}\nx");
+        let b = Doc::new("\\usepackage{booktabs}\n\\begin{document}\nx");
+        // Both documents start at version 0: the cache must not leak between them.
+        let sa = effective_loaded_packages(&a, &l, None);
+        let sb = effective_loaded_packages(&b, &l, None);
+        assert!(sa.contains("amsmath") && !sa.contains("booktabs"), "{sa:?}");
+        assert!(sb.contains("booktabs") && !sb.contains("amsmath"), "{sb:?}");
+        // A second call for the same text is a hit with the same answer.
+        assert_eq!(effective_loaded_packages(&a, &l, None), sa);
+        // The `skip_span` variant is cached separately: it hides the item being typed.
+        let skipped = effective_loaded_packages(&a, &l, Some((12, 19)));
+        assert!(!skipped.contains("amsmath"), "{skipped:?}");
+        assert_eq!(effective_loaded_packages(&a, &l, None), sa);
+        // Editing the preamble changes the hash and the answer.
+        let mut c = Doc::new("\\usepackage{amsmath}\n\\begin{document}\nx");
+        c.apply(
+            ChangeSet::new(vec![Change {
+                from: 12,
+                to: 19,
+                insert: "booktabs".into(),
+            }]),
+            Selection::cursor(0),
+            EditKind::Input,
+        );
+        let sc = effective_loaded_packages(&c, &l, None);
+        assert!(sc.contains("booktabs") && !sc.contains("amsmath"), "{sc:?}");
     }
 
     #[test]

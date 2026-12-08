@@ -16,8 +16,45 @@ use eframe::egui::{
     self, Color32, Event, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat,
     Ui, Vec2, epaint::text::cursor::CCursor, pos2, text::LayoutJob, vec2,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+/// Marks bucketed by the lines they touch, so painting a line doesn't scan every mark (`E-24`).
+/// Values are indices into the source list; spans too long to bucket are returned separately
+/// and checked on every line.
+fn bucket_spans(
+    doc: &Doc,
+    spans: impl Iterator<Item = (usize, usize)>,
+) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
+    let mut by_line: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut long = Vec::new();
+    for (i, (from, to)) in spans.enumerate() {
+        let a = doc.line_of(from.min(doc.len()));
+        let b = doc.line_of(to.min(doc.len()));
+        if b.saturating_sub(a) <= 64 {
+            for n in a..=b {
+                by_line.entry(n).or_default().push(i);
+            }
+        } else {
+            long.push(i);
+        }
+    }
+    (by_line, long)
+}
+
+/// The indices bucketed for line `n`, then the long spans.
+fn marks_on<'a>(
+    by_line: &'a HashMap<usize, Vec<usize>>,
+    long: &'a [usize],
+    n: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    by_line
+        .get(&n)
+        .map_or(&[][..], |v| v)
+        .iter()
+        .chain(long)
+        .copied()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -36,6 +73,8 @@ const LINT_EM: f32 = 1.4;
 /// Height of the compact inline Git conflict action bar anchored above each `<<<<<<<` line (`OV-4`).
 const CONFLICT_BAR_H: f32 = 24.0;
 const MAC: bool = cfg!(target_os = "macos");
+/// Entries kept in `Editor::height_cache` (`E-17`): roughly a megabyte of hashes and heights.
+const HEIGHT_CACHE_MAX: usize = 16_384;
 
 /// How the editor looks and behaves, from the settings.
 #[derive(Clone, PartialEq)]
@@ -187,9 +226,11 @@ pub struct Editor {
     tops: Arc<Vec<f32>>,
     tops_end: f32,
     tops_dirty: bool,
-    /// Cross-frame cache of laid-out visible lines (`Arc<Galley>`), invalidated on edit or style change.
-    line_layouts: HashMap<usize, LineLayout>,
-    line_layouts_key: (u64, u32, u32, bool, u32, bool),
+    /// Cross-frame cache of laid-out visible lines (`Arc<Galley>`), validated per line by its
+    /// text and tokens so an edit keeps every unchanged line (`E-01`) and evicted outside the
+    /// viewport (`E-16`); cleared only on a style/atlas change.
+    line_layouts: HashMap<usize, LineLayoutEntry>,
+    line_layouts_key: (u32, u32, bool, u32, bool),
     /// The font atlas's options and fill ratio when `line_layouts` were made: either changing
     /// (fill only grows until a wipe) means epaint started a new atlas.
     atlas: Option<(egui::epaint::text::TextOptions, f32)>,
@@ -199,6 +240,8 @@ pub struct Editor {
     math_cache: (u64, usize, usize, Option<crate::writing::math::Span>),
     /// Heights by line text, so an edit lays out only the lines it changed.
     height_cache: HashMap<u64, f32>,
+    /// Insertion order of `height_cache`, for evicting it in a bounded FIFO (`E-17`).
+    height_order: std::collections::VecDeque<u64>,
     /// Measured heights for lines corrected during rendering of long (`>1500`-line) files,
     /// keyed by line index -> (char length, height), so re-measures keep them without O(n) layout.
     measured_heights: HashMap<usize, (usize, f32)>,
@@ -230,8 +273,14 @@ pub struct Editor {
     pub scroll_y: f32,
     /// Sideways, when lines don't wrap.
     scroll_x: f32,
-    /// The widest line in pixels for a version, for scrolling sideways.
-    widest: (u64, f32),
+    /// The widest line in columns, kept per line so an edit only re-measures its lines (`E-10`).
+    widest_cols: usize,
+    /// Columns per line, and how many lines have each width (a multiset whose max is `widest_cols`).
+    line_cols: Vec<usize>,
+    col_counts: BTreeMap<usize, usize>,
+    widest_tab: u32,
+    /// The document version `line_cols` was last patched for.
+    widths_version: u64,
     pub folds: Folds,
     /// Bumped when folds change, so heights are measured again.
     folds_gen: u64,
@@ -331,11 +380,12 @@ impl Editor {
             tops_end: PAD_TOP,
             tops_dirty: true,
             line_layouts: HashMap::new(),
-            line_layouts_key: (u64::MAX, 0, 0, false, 0, false),
+            line_layouts_key: (0, 0, false, 0, false),
             atlas: None,
             bracket_cache: (u64::MAX, usize::MAX, None),
             math_cache: (u64::MAX, usize::MAX, usize::MAX, None),
             height_cache: HashMap::new(),
+            height_order: std::collections::VecDeque::new(),
             measured_heights: HashMap::new(),
             cache_key: (0, 0, false, 0),
             goal_x: None,
@@ -355,7 +405,11 @@ impl Editor {
             last_selection: Selection::cursor(0),
             scroll_y: 0.0,
             scroll_x: 0.0,
-            widest: (u64::MAX, 0.0),
+            widest_cols: 0,
+            line_cols: Vec::new(),
+            col_counts: BTreeMap::new(),
+            widest_tab: 0,
+            widths_version: u64::MAX,
             folds: Folds::default(),
             folds_gen: 0,
             heights_folds: u64::MAX,
@@ -927,6 +981,26 @@ struct LineLayout {
     height: f32,
 }
 
+/// One cached laid-out line: what it was made from (line text and highlight tokens), the
+/// document version it was made at, and the layout itself (`E-01`).
+struct LineLayoutEntry {
+    text: u64,
+    tokens: u64,
+    version: u64,
+    layout: LineLayout,
+}
+
+/// A hash of a line's highlight tokens, so a cached layout survives an edit that left both the
+/// line and its highlighting unchanged.
+fn hash_tokens(tokens: &[(usize, usize, Token)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for &(a, b, t) in tokens {
+        (a, b, t as u8).hash(&mut h);
+    }
+    h.finish()
+}
+
 fn hash(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1053,21 +1127,54 @@ fn col_pos(l: &LineLayout, col: usize, cw: f32, tab: usize) -> (Pos2, usize) {
     (pos2(l.hang + r.min.x, r.min.y), row)
 }
 
-/// The widest line in columns: tabs to their stops, wide (CJK, emoji) characters as two.
-fn widest_columns(d: &Doc, tab: usize) -> usize {
-    d.rope
-        .lines()
-        .map(|l| {
-            l.chars()
-                .filter(|c| *c != '\n' && *c != '\r')
-                .fold(0, |col, c| match c {
-                    '\t' => (col / tab + 1) * tab,
-                    c if c >= '\u{1100}' => col + 2,
-                    _ => col + 1,
-                })
+/// One line's width in columns: tabs to their stops, wide (CJK, emoji) characters as two.
+fn line_columns(l: ropey::RopeSlice<'_>, tab: usize) -> usize {
+    l.chars()
+        .filter(|c| *c != '\n' && *c != '\r')
+        .fold(0, |col, c| match c {
+            '\t' => (col / tab + 1) * tab,
+            c if c >= '\u{1100}' => col + 2,
+            _ => col + 1,
         })
-        .max()
-        .unwrap_or(0)
+}
+
+/// Keeps `line_cols` (and so the widest line) in step with the document: a full walk only on a
+/// first layout, a font/tab change or an unknown edit; otherwise just the edited lines (`E-10`).
+fn update_widths(ed: &mut Editor, tab: usize, edit: Option<(usize, usize)>) {
+    let n = ed.doc.line_count();
+    let full = ed.line_cols.len() != n
+        || ed.widest_tab != tab as u32
+        || (ed.widths_version != ed.doc.version && edit.is_none());
+    if full {
+        ed.line_cols.clear();
+        ed.col_counts.clear();
+        for l in ed.doc.rope.lines() {
+            let w = line_columns(l, tab);
+            ed.line_cols.push(w);
+            *ed.col_counts.entry(w).or_insert(0) += 1;
+        }
+        ed.widest_tab = tab as u32;
+    } else if let Some((from, tail)) = edit
+        && from + tail <= n
+    {
+        for i in from..n - tail {
+            let w = line_columns(ed.doc.rope.line(i), tab);
+            let old = std::mem::replace(&mut ed.line_cols[i], w);
+            if old != w {
+                let mut gone = false;
+                if let Some(c) = ed.col_counts.get_mut(&old) {
+                    *c -= 1;
+                    gone = *c == 0;
+                }
+                if gone {
+                    ed.col_counts.remove(&old);
+                }
+                *ed.col_counts.entry(w).or_insert(0) += 1;
+            }
+        }
+    }
+    ed.widths_version = ed.doc.version;
+    ed.widest_cols = ed.col_counts.last_key_value().map_or(0, |(k, _)| *k);
 }
 
 /// The column nearest to a point relative to the line's top-left.
@@ -1212,7 +1319,7 @@ impl Geo<'_> {
             cw,
             tab,
         );
-        d.line_start(n) + col.min(d.line(n).chars().count())
+        d.line_start(n) + col.min(d.line_len(n))
     }
 
     fn rows(&mut self, ui: &Ui, d: &Doc, n: usize) -> usize {
@@ -1260,6 +1367,9 @@ impl Geo<'_> {
 /// `ed.nav_journal` for `Workspace::nav_history` offset tracking (`WF-2`).
 pub(crate) fn flush_journal(ed: &mut Editor) {
     const MAX_NAV_JOURNAL: usize = 512;
+    /// Bytes of inserted text kept for navigation history (`E-17`); a paste-heavy session
+    /// otherwise pins every pasted string forever.
+    const MAX_NAV_BYTES: usize = 8 * 1024 * 1024;
     let journal = std::mem::take(&mut ed.doc.journal);
     if journal.is_empty() {
         return;
@@ -1274,10 +1384,13 @@ pub(crate) fn flush_journal(ed: &mut Editor) {
         ed.nav_journal.drain(..drop_n);
     }
     ed.nav_journal.extend(journal.iter().cloned());
+    let mut bytes: usize = ed.nav_journal.iter().map(|c| c.text_bytes()).sum();
+    while bytes > MAX_NAV_BYTES && ed.nav_journal.len() > 1 {
+        bytes -= ed.nav_journal.remove(0).text_bytes();
+    }
     // Only folds that moved change which lines are hidden; without any, the heights are
     // patched after the edit instead of measured again.
-    if !ed.folds.0.is_empty() {
-        ed.folds.map(&journal, &ed.doc);
+    if !ed.folds.0.is_empty() && ed.folds.map(&journal, &ed.doc) {
         ed.folds_gen += 1;
     }
     if let Some(s) = &mut ed.snippet {
@@ -1449,7 +1562,6 @@ pub fn show(
     let total = ed.tops_end + area.height() * 0.4;
 
     let lkey = (
-        ed.doc.version,
         lay.text_w.to_bits(),
         lay.style.font.size.to_bits(),
         lay.style.wrap,
@@ -1483,10 +1595,7 @@ pub fn show(
     let content_w = if style.wrap {
         area.width()
     } else {
-        if ed.widest.0 != ed.doc.version {
-            ed.widest = (ed.doc.version, widest_columns(&ed.doc, tab) as f32 * cw);
-        }
-        (text_x + ed.widest.1 + PAD_RIGHT + 2.0 * cw).max(area.width())
+        (text_x + ed.widest_cols as f32 * cw + PAD_RIGHT + 2.0 * cw).max(area.width())
     };
     let mut scroll = if style.wrap {
         egui::ScrollArea::vertical()
@@ -1726,14 +1835,49 @@ pub fn show(
             ed.spell_line_cache.clear();
             ed.spell_cache_key = spell_dict_key;
         }
+        // Marks bucketed by line once per frame, instead of every line scanning every mark (`E-24`).
+        let (comments_by_line, long_comments) =
+            bucket_spans(&ed.doc, ed.comments.iter().map(|c| (c.from, c.to)));
+        let (problems_by_line, long_problems) =
+            bucket_spans(&ed.doc, ed.problems.iter().map(|pr| (pr.from, pr.to)));
+        let (unmatched_by_line, long_unmatched) =
+            bucket_spans(&ed.doc, ed.unmatched.1.iter().copied());
+        let (grammar_by_line, long_grammar) = bucket_spans(
+            &ed.doc,
+            ed.grammar_marks.1.iter().map(|g| (g.from, g.to)),
+        );
+        // Keep only the layouts near the viewport: scrolling evicts the rest instead of
+        // throwing the whole map away past a fixed count (`E-16`).
+        let keep_lo = first.saturating_sub(64);
+        let keep_hi = last + 64;
+        ed.line_layouts
+            .retain(|k, _| (keep_lo..=keep_hi).contains(k));
         #[allow(clippy::needless_range_loop)] // n is also the line number.
         for n in first..last {
             if ed.heights[n] == 0.0 {
                 continue;
             }
-            let text = ed.doc.line(n);
-            let l = if let Some(cached) = ed.line_layouts.get(&n) {
-                cached.clone()
+            // Borrow the line from the rope instead of copying it every frame (`E-09`); only a
+            // line straddling a chunk boundary (rare) needs the owned string.
+            let slice = ed.doc.line_slice(n);
+            let owned;
+            let text: &str = match slice.as_str() {
+                Some(s) => s.trim_end_matches(['\n', '\r']),
+                None => {
+                    owned = ed.doc.line(n);
+                    &owned
+                }
+            };
+            let text_hash = hash(text);
+            // A cached layout is good while the line and its highlighting are: an edit
+            // elsewhere keeps every other line's entry (`E-01`).
+            let cached = ed
+                .line_layouts
+                .get(&n)
+                .filter(|e| e.text == text_hash && e.version == ed.doc.version)
+                .map(|e| e.layout.clone());
+            let l = if let Some(cached) = cached {
+                cached
             } else {
                 let hl_provisional;
                 let tokens = if ed.tex {
@@ -1742,23 +1886,36 @@ pub fn show(
                     toks
                 } else if ed.path.ends_with(".bib") {
                     hl_provisional = false;
-                    super::highlight::bib_line(&text)
+                    super::highlight::bib_line(text)
                 } else {
                     hl_provisional = false;
                     Vec::new()
                 };
-                let built = lay.layout(ui, &text, &tokens);
+                let tokens_hash = hash_tokens(&tokens);
+                // Same text and same tokens (an edit before it that changed neither): keep the
+                // shaped galley instead of laying it out again.
+                let built = ed
+                    .line_layouts
+                    .get(&n)
+                    .filter(|e| e.text == text_hash && e.tokens == tokens_hash)
+                    .map(|e| e.layout.clone())
+                    .unwrap_or_else(|| lay.layout(ui, text, &tokens));
                 if !hl_provisional {
-                    if ed.line_layouts.len() > 400 {
-                        ed.line_layouts.clear();
-                    }
-                    ed.line_layouts.insert(n, built.clone());
+                    ed.line_layouts.insert(
+                        n,
+                        LineLayoutEntry {
+                            text: text_hash,
+                            tokens: tokens_hash,
+                            version: ed.doc.version,
+                            layout: built.clone(),
+                        },
+                    );
                 }
                 built
             };
             if (l.height - ed.heights[n]).abs() > 0.5 {
                 // A guessed height was off; remember it for future re-measures and update next frame.
-                ed.height_cache.insert(hash(&text), l.height);
+                ed.height_cache.insert(hash(text), l.height);
                 ed.measured_heights
                     .insert(n, (text.chars().count(), l.height));
                 ed.heights[n] = l.height;
@@ -1900,11 +2057,11 @@ pub fn show(
                 }
             }
             // .cm-comment: commented text on a yellow ground with a darker line under it.
-            for c in ed
-                .comments
-                .iter()
-                .filter(|c| c.to > start && c.from < start + len)
-            {
+            for ci in marks_on(&comments_by_line, &long_comments, n) {
+                let c = &ed.comments[ci];
+                if c.to <= start || c.from >= start + len {
+                    continue;
+                }
                 let fill =
                     Color32::from_rgba_unmultiplied(240, 190, 40, if c.active { 107 } else { 56 });
                 for_each_row_segment(
@@ -1960,11 +2117,11 @@ pub fn show(
             }
             painter.galley(screen(text_x + l.hang, top), l.galley.clone(), p.ink);
             // .cm-lintRange: a wavy underline under each problem on this line.
-            for pr in ed
-                .problems
-                .iter()
-                .filter(|pr| pr.to >= start && pr.from <= start + len)
-            {
+            for pi in marks_on(&problems_by_line, &long_problems, n) {
+                let pr = &ed.problems[pi];
+                if pr.to < start || pr.from > start + len {
+                    continue;
+                }
                 let a = pr.from.max(start) - start;
                 let b = (pr.to.min(start + len) - start).max(a);
                 let color = severity_color(pr.severity, p);
@@ -1985,12 +2142,11 @@ pub fn show(
             }
             // .cm-unmatched-env: a dotted --warn underline.
             if style.env_sync {
-                for &(a, b) in ed
-                    .unmatched
-                    .1
-                    .iter()
-                    .filter(|u| u.1 > start && u.0 < start + len)
-                {
+                for mi in marks_on(&unmatched_by_line, &long_unmatched, n) {
+                    let (a, b) = ed.unmatched.1[mi];
+                    if b <= start || a >= start + len {
+                        continue;
+                    }
                     for_each_row_segment(
                         &l,
                         a.max(start) - start,
@@ -2023,7 +2179,7 @@ pub fn show(
                     let (mut st, incomplete) = ed
                         .prose
                         .state_at(n, |k, s| advance_prose_line(&ed.doc, k, s));
-                    let line_hash = hash(&text);
+                    let line_hash = hash(text);
                     let hit = ed
                         .spell_line_cache
                         .get_mut(&n)
@@ -2042,7 +2198,7 @@ pub fn show(
                     } else {
                         let st_in = st;
                         let (computed, has_pending) =
-                            misspelled_on_line(&text, &mut st, &mut checks.spell);
+                            misspelled_on_line(text, &mut st, &mut checks.spell);
                         if !incomplete && !has_pending {
                             if ed.spell_line_cache.len() >= 512
                                 && !ed.spell_line_cache.contains_key(&n)
@@ -2081,12 +2237,11 @@ pub fn show(
                 }
             }
             // .cm-grammar: a dotted 2 px accent line under grammar findings.
-            for g in ed
-                .grammar_marks
-                .1
-                .iter()
-                .filter(|g| g.to > start && g.from < start + len)
-            {
+            for gi in marks_on(&grammar_by_line, &long_grammar, n) {
+                let g = &ed.grammar_marks.1[gi];
+                if g.to <= start || g.from >= start + len {
+                    continue;
+                }
                 for_each_row_segment(
                     &l,
                     g.from.max(start) - start,
@@ -2497,7 +2652,7 @@ pub fn show(
             let (cw, tab) = (geo.lay.cw, geo.tab);
             let col = col_at(geo.line(ui, d, n), local, cw, tab);
             (
-                d.line_start(n) + col.min(d.line(n).chars().count()),
+                d.line_start(n) + col.min(d.line_len(n)),
                 n,
                 local.x,
             )
@@ -2656,7 +2811,7 @@ pub fn show(
             if let Some((n, t, _)) = ed.hover.clone()
                 && let Some(l) = geo.layouts.get(&n)
             {
-                let pt = col_pos(l, t.from.min(ed.doc.line(n).chars().count()), cw, tab).0;
+                let pt = col_pos(l, t.from.min(ed.doc.line_len(n)), cw, tab).0;
                 let at = screen(text_x, tops[n]) + pt.to_vec2() + vec2(0.0, lh);
                 let current_file = (!ed.path.is_empty()).then_some(ed.path.as_str());
                 let ready = super::hover::preview_ready_in(
@@ -3063,11 +3218,7 @@ pub fn show(
         let local = vec2(pos.x - (scroll_origin.x + text_x), (y - tops[n]).max(0.0));
         let (cw, tab) = (geo.lay.cw, geo.tab);
         let col = col_at(geo.line(ui, d, n), local, cw, tab);
-        (
-            d.line_start(n) + col.min(d.line(n).chars().count()),
-            n,
-            local.x,
-        )
+        (d.line_start(n) + col.min(d.line_len(n)), n, local.x)
     };
     let pos_anchor = |geo: &mut Geo, ui: &Ui, d: &Doc, pos: usize| -> Pos2 {
         let clamped = pos.min(d.len());
@@ -3091,7 +3242,9 @@ pub fn show(
                 },
             )
         });
-        let events = ui.input(|i| i.events.clone());
+        // Moved out instead of cloned: a paste payload can be megabytes (`E-15`). Handed back
+        // below, once the editor has read them, so outer panels still see this frame's events.
+        let events = ui.input_mut(|i| std::mem::take(&mut i.events));
         let page = (visible.height() / style.line_height).floor().max(1.0) as usize;
         let mut quick_fix_consumed = false;
         let mut open_quick_fix = |ed: &mut Editor, geo: &mut Geo| {
@@ -3377,6 +3530,10 @@ pub fn show(
                 }
             }
         }
+        // Hand the events back for the rest of the frame: outer panels (References, global
+        // shortcuts, dialogs) still read them, exactly as they did when this list was cloned.
+        // Moving it back keeps the no-copy win for the editor's own pass (`E-15`).
+        ui.input_mut(|i| i.events = events);
     }
 
     // The completion list: computed again when the text, the cursor or the lookups change.
@@ -3442,7 +3599,19 @@ pub fn show(
         // Patch highlighter before querying verbatim state so edits typed earlier in this frame
         // never read stale states (`ED-1`, `ED-10`).
         sync_line_caches(ed);
-        let in_verbatim = ed.tex && ed.hl.is_verbatim_line(&ed.doc, ed.doc.line_of(main.head));
+        // Budgeted: completion must not synchronously scan to line 20k on the first key after a
+        // jump. An unknown state counts as not verbatim and repaints later (`E-14`).
+        let in_verbatim = if ed.tex {
+            let (verbatim, exact) = ed
+                .hl
+                .is_verbatim_line_budgeted(&ed.doc, ed.doc.line_of(main.head));
+            if !exact {
+                ui.ctx().request_repaint();
+            }
+            verbatim
+        } else {
+            false
+        };
         let mut found: Vec<complete::Found> = [
             complete::latex_with_verbatim(&ed.doc, main.head, look, explicit, in_verbatim),
             complete::snippets_with_verbatim(&ed.doc, main.head, look, in_verbatim),
@@ -4052,6 +4221,28 @@ fn apply_delete(
     }
 }
 
+/// The pipeline a typed character runs: auto-close, insert, indent, completion trigger. Shared
+/// by `Event::Text` and IME commits so composed text behaves like typed text (`E-20`).
+fn insert_typed_text(ed: &mut Editor, style: &Style, t: &str) {
+    let mut chars = t.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next())
+        && style.auto_close
+        && ed.tex
+        && cmd::close_brackets_input(&mut ed.doc, ch)
+    {
+    } else {
+        cmd::insert_text(&mut ed.doc, t);
+    }
+    ed.goal_x = None;
+    ed.reveal = true;
+    if ed.tex {
+        cmd::indent_on_input(&mut ed.doc, style.indent);
+    }
+    if ed.tex && style.autocomplete {
+        ed.complete_wanted = Some(ed.complete_wanted.unwrap_or(false));
+    }
+}
+
 /// One input event; true when it did something.
 fn handle_event(
     ui: &Ui,
@@ -4068,23 +4259,7 @@ fn handle_event(
             if ed.preedit.is_some() {
                 return false;
             }
-            let mut chars = t.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next())
-                && style.auto_close
-                && ed.tex
-                && cmd::close_brackets_input(&mut ed.doc, ch)
-            {
-            } else {
-                cmd::insert_text(&mut ed.doc, t);
-            }
-            ed.goal_x = None;
-            ed.reveal = true;
-            if ed.tex {
-                cmd::indent_on_input(&mut ed.doc, style.indent);
-            }
-            if ed.tex && style.autocomplete {
-                ed.complete_wanted = Some(ed.complete_wanted.unwrap_or(false));
-            }
+            insert_typed_text(ed, style, t);
             true
         }
         Event::PasteImage(img) if ed.tex => {
@@ -4200,8 +4375,7 @@ fn handle_event(
                 egui::ImeEvent::Commit(text) => {
                     ed.preedit = None;
                     if !text.is_empty() {
-                        cmd::insert_text(&mut ed.doc, text);
-                        ed.reveal = true;
+                        insert_typed_text(ed, style, text);
                     }
                 }
                 egui::ImeEvent::DeleteSurrounding {
@@ -4791,7 +4965,10 @@ fn severity_color(s: Severity, p: &Palette) -> Color32 {
 
 /// A wavy line from x0 to x1 around y, like `text-decoration-style: wavy`.
 fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
-    let mut pts = Vec::new();
+    // The point list is owned by `Shape::line`, so it can't be reused; allocating it once at
+    // its exact size avoids the growth reallocations (`E-25`).
+    let steps = (((x1 - x0) / 2.0).floor() as usize).saturating_add(1);
+    let mut pts = Vec::with_capacity(steps);
     let mut x = x0;
     let mut up = true;
     while x <= x1 {
@@ -5133,6 +5310,7 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
     let (style, cw, text_w) = (lay.style, lay.cw, lay.text_w);
     sync_line_caches(ed);
     let edit = ed.pending_height_edit.take();
+    update_widths(ed, lay.style.indent.tab_size(), edit);
 
     // Line heights, from the cache by text; a line is laid out only when it is new.
     let key = (
@@ -5143,6 +5321,7 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
     );
     if ed.cache_key != key {
         ed.height_cache.clear();
+        ed.height_order.clear();
         ed.measured_heights.clear();
         ed.cache_key = key;
     }
@@ -5176,6 +5355,7 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
     // and remembered in `measured_heights` so subsequent re-measures keep them.
     let guess = ed.doc.line_count() > 1500;
     let measure = |cache: &mut HashMap<u64, f32>,
+                   order: &mut std::collections::VecDeque<u64>,
                    measured: &HashMap<usize, (usize, f32)>,
                    doc: &super::buffer::Doc,
                    i: usize,
@@ -5194,13 +5374,29 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
             }
         } else {
             let text = doc.line(i);
+            let k = hash(&text);
+            // Bounded FIFO: heights are cheap to re-measure, so a file with endless distinct
+            // lines must not grow this forever (`E-17`).
+            if !cache.contains_key(&k) {
+                while cache.len() >= HEIGHT_CACHE_MAX {
+                    match order.pop_front() {
+                        Some(old) => {
+                            cache.remove(&old);
+                        }
+                        None => {
+                            cache.clear();
+                        }
+                    }
+                }
+                order.push_back(k);
+            }
             *cache
-                .entry(hash(&text))
+                .entry(k)
                 .or_insert_with(|| lay.layout(ui, &text, &[]).height)
         }
     };
     // After an edit only the lines between the change and the untouched end are measured again;
-    // with folds (which hide lines) the whole pass below runs instead.
+    // folds only force the whole pass when their ranges moved (`E-11`).
     if let Some((from, tail)) = edit
         && ed.heights_key.0 != u64::MAX
         && (
@@ -5210,38 +5406,45 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
             ed.heights_key.4,
         ) == key
         && ed.heights_folds == ed.folds_gen
-        && ed.folds.0.is_empty()
     {
         let (n, old) = (ed.doc.line_count(), ed.heights.len());
         if from + tail <= n.min(old) {
             if n == old {
                 // Common case (typing/deleting within existing lines): update in place with zero Vec reallocations.
+                if ed.hidden.len() != n {
+                    Arc::make_mut(&mut ed.hidden).resize(n, false);
+                }
                 let mut any_changed = false;
                 for i in from..n - tail {
-                    let h = measure(
-                        &mut ed.height_cache,
-                        &ed.measured_heights,
-                        &ed.doc,
-                        i,
-                        ed.doc.line_len(i),
-                    );
+                    // Folded lines keep their zero height (`E-11`).
+                    let h = if ed.hidden[i] {
+                        0.0
+                    } else {
+                        measure(
+                            &mut ed.height_cache,
+                            &mut ed.height_order,
+                            &ed.measured_heights,
+                            &ed.doc,
+                            i,
+                            ed.doc.line_len(i),
+                        )
+                    };
                     if (ed.heights[i] - h).abs() > f32::EPSILON {
                         ed.heights[i] = h;
                         any_changed = true;
                     }
                 }
-                if ed.hidden.len() != n {
-                    Arc::make_mut(&mut ed.hidden).resize(n, false);
-                }
                 if any_changed {
                     ed.tops_dirty = true;
                 }
-            } else {
+                ed.heights_key = hkey;
+            } else if ed.folds.0.is_empty() {
                 let kept = ed.heights.split_off(old - tail);
                 ed.heights.truncate(from);
                 for i in from..n - tail {
                     let h = measure(
                         &mut ed.height_cache,
+                        &mut ed.height_order,
                         &ed.measured_heights,
                         &ed.doc,
                         i,
@@ -5254,8 +5457,8 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
                 hidden.clear();
                 hidden.resize(n, false);
                 ed.tops_dirty = true;
+                ed.heights_key = hkey;
             }
-            ed.heights_key = hkey;
         }
     }
     if ed.heights_key != hkey
@@ -5269,7 +5472,14 @@ fn update_heights(ui: &Ui, ed: &mut Editor, lay: &Lay) {
             let h = if ed.hidden[i] {
                 0.0
             } else {
-                measure(&mut ed.height_cache, &ed.measured_heights, &ed.doc, i, len)
+                measure(
+                    &mut ed.height_cache,
+                    &mut ed.height_order,
+                    &ed.measured_heights,
+                    &ed.doc,
+                    i,
+                    len,
+                )
             };
             ed.heights.push(h);
         }
@@ -5392,7 +5602,7 @@ mod tests {
             .state()
             .line_layouts
             .values()
-            .map(|l| Arc::clone(&l.galley))
+            .map(|l| Arc::clone(&l.layout.galley))
             .collect();
         assert!(!before.is_empty(), "the visible lines are cached");
         // New text options make epaint wipe its glyph atlas (switching theme does this).
@@ -5405,8 +5615,67 @@ mod tests {
             !after.is_empty()
                 && after
                     .values()
-                    .all(|l| before.iter().all(|b| !Arc::ptr_eq(b, &l.galley))),
+                    .all(|l| before.iter().all(|b| !Arc::ptr_eq(b, &l.layout.galley))),
             "galleys from before the wipe point at glyphs that are gone"
+        );
+    }
+
+    #[test]
+    fn an_edit_elsewhere_keeps_a_lines_layout() {
+        // E-01: the layout cache is per line, not per document version.
+        let mut h = editor_harness("\\section{Intro}\nSome text.\nMore text.\n", 0, false);
+        h.run();
+        let before = h
+            .state()
+            .line_layouts
+            .get(&2)
+            .map(|e| Arc::clone(&e.layout.galley))
+            .expect("line 2 is laid out and cached");
+        h.state_mut().doc.apply(
+            super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change::insert(
+                0, "x",
+            )]),
+            Selection::cursor(1),
+            super::super::buffer::EditKind::Input,
+        );
+        h.run();
+        let after = h
+            .state()
+            .line_layouts
+            .get(&2)
+            .map(|e| Arc::clone(&e.layout.galley))
+            .expect("line 2 is still cached");
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "an edit on line 0 must not re-shape line 2"
+        );
+    }
+
+    #[test]
+    fn the_widest_line_follows_edits_both_ways() {
+        // E-10: the per-line column cache is patched, and its max still shrinks on deletion.
+        let mut h = editor_harness("short\na much longer line\n", 0, false);
+        h.run();
+        assert_eq!(h.state().widest_cols, "a much longer line".len());
+        let edit = |h: &mut egui_kittest::Harness<'static, Editor>, from, to, text: &str| {
+            h.state_mut().doc.apply(
+                super::super::buffer::ChangeSet::new(vec![super::super::buffer::Change {
+                    from,
+                    to,
+                    insert: text.into(),
+                }]),
+                Selection::cursor(from + text.chars().count()),
+                super::super::buffer::EditKind::Input,
+            );
+            h.run();
+        };
+        edit(&mut h, 0, 5, "even longer than that line!");
+        assert_eq!(h.state().widest_cols, "even longer than that line!".len());
+        edit(&mut h, 0, "even longer than that line!".len(), "x");
+        assert_eq!(
+            h.state().widest_cols,
+            "a much longer line".len(),
+            "shrinks when the widest line is deleted"
         );
     }
 
@@ -6904,7 +7173,7 @@ mod tests {
 
     #[test]
     fn wr9_per_line_spell_cache_zero_lexes_on_idle_and_invalidates_on_edit_and_words_version() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let shell = std::sync::Arc::new(lemmata_shell::Shell::new(
             lemmata_shell::Dirs {
                 resources: tmp.path().join("resources"),
@@ -7707,7 +7976,10 @@ mod tests {
             "first frame after non-converging edit 1,490 lines above must stay bounded and request repaint"
         );
         assert!(
-            h.state().line_layouts.is_empty(),
+            h.state()
+                .line_layouts
+                .values()
+                .all(|e| e.version != h.state().doc.version),
             "provisional layouts during bounded catch-up must NOT poison ed.line_layouts"
         );
 
@@ -7723,7 +7995,10 @@ mod tests {
             "bounded catch-up must converge within a few frames"
         );
         assert!(
-            !h.state().line_layouts.is_empty(),
+            h.state()
+                .line_layouts
+                .values()
+                .any(|e| e.version == h.state().doc.version),
             "exact layouts must populate ed.line_layouts once converged"
         );
         let is_verb = {
@@ -7738,7 +8013,7 @@ mod tests {
 
     #[test]
     fn wr9_bug124_spell_line_cache_does_not_freeze_unverified_words() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let shell = std::sync::Arc::new(lemmata_shell::Shell::new(
             lemmata_shell::Dirs {
                 resources: tmp.path().join("resources"),

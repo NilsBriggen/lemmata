@@ -428,7 +428,10 @@ impl Spell {
             return (!ok, false);
         }
         if self.shell.is_some() {
-            if self.in_flight.insert(word.to_owned()) {
+            // Only allocate when the word is new: this runs for every word of every visible
+            // line, every frame.
+            if !self.in_flight.contains(word) {
+                self.in_flight.insert(word.to_owned());
                 self.queued.push(word.to_owned());
             }
             return (false, true);
@@ -587,7 +590,7 @@ mod tests {
 
     #[test]
     fn bug124_spawn_failure_and_worker_panic_drain_in_flight() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let shell = test_shell(tmp.path());
         let ctx = egui::Context::default();
         let mut s = Spell {
@@ -632,7 +635,7 @@ mod tests {
 
     #[test]
     fn wr9_words_version_bump_invalidates_known_and_suggest_lru() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let shell = test_shell(tmp.path());
         let mut s = Spell {
             shell: Some(Arc::clone(&shell)),
@@ -674,7 +677,7 @@ mod tests {
             "hyphenated compound must be evicted so it re-checks as valid"
         );
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let shell = test_shell(tmp.path());
         shell.spell_set_language("en".into(), vec![]).unwrap();
         let mut s2 = Spell {

@@ -25,6 +25,8 @@ pub struct Momentum {
     last: f64,
     /// A finger scroll ended: egui drops what is still unapplied on End, so it is sent a frame late.
     ending: bool,
+    /// Reused event buffer, so a frame that filters scrolling doesn't allocate one (`E-26`).
+    out: Vec<Event>,
 }
 
 impl Momentum {
@@ -38,7 +40,9 @@ impl Momentum {
         #[cfg(not(target_os = "macos"))]
         {
             let now = raw.time.unwrap_or(self.last);
-            let mut out = Vec::with_capacity(raw.events.len() + 2);
+            let mut out = std::mem::take(&mut self.out);
+            out.clear();
+            out.reserve(raw.events.len() + 2);
             if std::mem::take(&mut self.ending) {
                 out.push(wheel(
                     Vec2::ZERO,
@@ -157,7 +161,9 @@ impl Momentum {
                     ctx.request_repaint();
                 }
             }
-            raw.events = out;
+            // Hand the events to egui and keep the (now empty) buffer for the next frame.
+            std::mem::swap(&mut raw.events, &mut out);
+            self.out = out;
         }
     }
 

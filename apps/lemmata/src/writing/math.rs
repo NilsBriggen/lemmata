@@ -56,15 +56,72 @@ pub const MATH_ENVS: &[&str] = &[
 ];
 
 /// Commands whose braced argument is ordinary text even inside maths.
-static TEXT_COMMANDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\\(?:text|textrm|textbf|textit|textsf|texttt|textnormal|textup|textsl|textsc|mbox|hbox|intertext|shortintertext|label|ref|eqref|cref|Cref|cite|tag)\b",
-    )
-    .unwrap()
-});
-static BEGIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\\begin\{([A-Za-z]+\*?)\}").unwrap());
-static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\\end\{([A-Za-z]+\*?)\}").unwrap());
+const TEXT_COMMANDS: &[&str] = &[
+    "text",
+    "textrm",
+    "textbf",
+    "textit",
+    "textsf",
+    "texttt",
+    "textnormal",
+    "textup",
+    "textsl",
+    "textsc",
+    "mbox",
+    "hbox",
+    "intertext",
+    "shortintertext",
+    "label",
+    "ref",
+    "eqref",
+    "cref",
+    "Cref",
+    "cite",
+    "tag",
+];
+
+/// `\begin{Name}` or `\end{Name}` at the start of `s`: `(is_begin, name, length in chars)`.
+/// A hand-written stand-in for the former `BEGIN`/`END` regexes, so no `String` is built per `\`.
+fn env_prefix(s: &[char]) -> Option<(bool, String, usize)> {
+    let begin = s.starts_with(&['\\', 'b', 'e', 'g', 'i', 'n']);
+    if !begin && !s.starts_with(&['\\', 'e', 'n', 'd']) {
+        return None;
+    }
+    let mut j = if begin { 6 } else { 4 };
+    if s.get(j) != Some(&'{') {
+        return None;
+    }
+    j += 1;
+    let name_start = j;
+    while j < s.len() && s[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    if j == name_start {
+        return None;
+    }
+    if s.get(j) == Some(&'*') {
+        j += 1;
+    }
+    if s.get(j) != Some(&'}') {
+        return None;
+    }
+    Some((begin, s[name_start..j].iter().collect(), j + 1))
+}
+
+/// Length of the `TEXT_COMMANDS` match at the start of `s` (the `\` and the name), if any.
+fn text_command_len(s: &[char]) -> Option<usize> {
+    let rest = s.get(1..)?;
+    let mut best: Option<usize> = None;
+    for name in TEXT_COMMANDS {
+        if rest.len() >= name.len() && rest[..name.len()].iter().copied().eq(name.chars()) {
+            let after = rest.get(name.len()).copied();
+            if after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')) {
+                best = Some(best.map_or(name.len(), |b: usize| b.max(name.len())));
+            }
+        }
+    }
+    best.map(|b| b + 1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -96,8 +153,8 @@ pub const MAX_EXPAND_ROUNDS: usize = 8;
 /// Maximum output byte length during macro pre-expansion (`WR-1`).
 pub const MAX_EXPAND_BYTES: usize = 16 * 1024;
 
-/// The line with everything from an unescaped % on blanked out (offsets kept).
-fn without_comment(line: &[char]) -> Vec<char> {
+/// The index of the first unescaped `%` in `line`, if any.
+fn comment_at(line: &[char]) -> Option<usize> {
     let mut i = 0;
     while i < line.len() {
         if line[i] == '\\' {
@@ -105,44 +162,66 @@ fn without_comment(line: &[char]) -> Vec<char> {
             continue;
         }
         if line[i] == '%' {
-            let mut v = line[..i].to_vec();
-            v.extend(std::iter::repeat_n(' ', line.len() - i));
-            return v;
+            return Some(i);
         }
         i += 1;
     }
-    line.to_vec()
+    None
+}
+
+/// Appends `chars` to `dst` with everything from an unescaped `%` on blanked to spaces, so
+/// offsets stay aligned with the source line (the old `without_comment` without its clones).
+fn extend_without_comment(dst: &mut Vec<char>, chars: impl Iterator<Item = char>) {
+    let mut escaped = false;
+    let mut in_comment = false;
+    for c in chars {
+        if in_comment {
+            dst.push(' ');
+        } else if escaped {
+            dst.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            dst.push(c);
+            escaped = true;
+        } else if c == '%' {
+            dst.push(' ');
+            in_comment = true;
+        } else {
+            dst.push(c);
+        }
+    }
 }
 
 pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
     let pos = pos.min(d.len());
     let n = d.line_of(pos);
-    let line: Vec<char> = d.line(n).chars().collect();
     let col = pos - d.line_start(n);
-    let typed = &line[..col.min(line.len())];
     // A cursor inside a comment is not in maths, whatever the line above says.
-    if without_comment(typed) != typed {
+    let typed: Vec<char> = d
+        .rope
+        .line(n)
+        .chars()
+        .take(col.min(d.line_len(n)))
+        .collect();
+    if comment_at(&typed).is_some() {
         return None;
     }
     let mut first = n;
-    while first > 0 && n - first < MAX_LINES && !d.line(first - 1).trim().is_empty() {
+    let blank = |k: usize| d.rope.line(k).chars().all(char::is_whitespace);
+    while first > 0 && n - first < MAX_LINES && !blank(first - 1) {
         first -= 1;
     }
     let base = d.line_start(first);
     let mut src: Vec<char> = Vec::new();
     for k in first..=n {
         let line_start = d.line_start(k);
-        let l: Vec<char> = d.line(k).chars().collect();
-        let part = if k == n {
-            &l[..col.min(l.len())]
-        } else {
-            &l[..]
-        };
-        src.extend(without_comment(part));
+        let visible = d.line_len(k);
+        let limit = if k == n { col.min(visible) } else { visible };
+        extend_without_comment(&mut src, d.rope.line(k).chars().take(limit));
         if k < n {
             // Preserve the exact line-break length from `d.rope` (`\r\n` is 2 chars, `\n` is 1)
             // so `base + i` matches `d`'s char offsets on CRLF files (`BUG-035`).
-            let eol_start = line_start + l.len();
+            let eol_start = line_start + visible;
             let eol_end = d.line_start(k + 1);
             if eol_end > eol_start {
                 src.extend(d.rope.slice(eol_start..eol_end).chars());
@@ -175,7 +254,7 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
     while i < src.len() {
         let c = src[i];
         if c == '\\' {
-            let rest: String = src[i..(i + 40).min(src.len())].iter().collect();
+            let window = &src[i..(i + 40).min(src.len())];
             let next = src.get(i + 1).copied();
             if text_depth > 0 {
                 // Inside `\text{...}`: handle nested `\(...\)` without disturbing outer math.
@@ -198,42 +277,40 @@ pub fn context_at(d: &Doc, pos: usize) -> Option<Context> {
             } else if next == Some(']') && o == Some("\\[") {
                 cur = None;
             } else {
-                if let Some(b) = BEGIN.captures(&rest)
-                    && MATH_ENVS.contains(&&b[1])
+                if let Some((true, name, len)) = env_prefix(window)
+                    && MATH_ENVS.contains(&name.as_str())
                 {
-                    let len = b[0].chars().count();
                     if cur.is_none() {
-                        cur = Some(open("begin", i, len, Some(b[1].to_owned())));
+                        cur = Some(open("begin", i, len, Some(name)));
                         env_depth = 0;
                         i += len;
                         continue;
-                    } else if cur
-                        .as_ref()
-                        .is_some_and(|c| c.open == "begin" && c.env.as_deref() == Some(&b[1]))
-                    {
+                    } else if cur.as_ref().is_some_and(|c| {
+                        c.open == "begin" && c.env.as_deref() == Some(name.as_str())
+                    }) {
                         env_depth += 1;
                         i += len;
                         continue;
                     }
                 }
-                if let Some(e) = END.captures(&rest)
-                    && cur
-                        .as_ref()
-                        .is_some_and(|c| c.open == "begin" && c.env.as_deref() == Some(&e[1]))
+                if let Some((false, name, len)) = env_prefix(window)
+                    && cur.as_ref().is_some_and(|c| {
+                        c.open == "begin" && c.env.as_deref() == Some(name.as_str())
+                    })
                 {
                     if env_depth > 0 {
                         env_depth -= 1;
                     } else {
                         cur = None;
                     }
-                    i += e[0].chars().count();
+                    i += len;
                     continue;
                 }
                 if cur.is_some()
-                    && let Some(m) = TEXT_COMMANDS.find(&rest)
+                    && let Some(len) = text_command_len(window)
                 {
                     pending_text = true;
-                    i += m.as_str().chars().count();
+                    i += len;
                     continue;
                 }
             }
@@ -374,10 +451,10 @@ pub fn closing_of(d: &Doc, ctx: &Context, pos: usize) -> Option<(usize, usize)> 
                 return Some((pos + i, pos + i + closer.len()));
             }
             if track_text && text_depth == 0 {
-                let rest: String = tail[i..(i + 40).min(tail.len())].iter().collect();
-                if let Some(m) = TEXT_COMMANDS.find(&rest) {
+                let window = &tail[i..(i + 40).min(tail.len())];
+                if let Some(len) = text_command_len(window) {
                     pending_text = true;
-                    i += m.as_str().chars().count();
+                    i += len;
                     continue;
                 }
             }
@@ -486,7 +563,9 @@ fn rows(body: &str) -> Vec<std::ops::Range<usize>> {
                 continue;
             }
             b'{' => depth += 1,
-            b'}' => depth -= 1,
+            // A stray `}` (or `\end` without `\begin`) must not push the counters negative: then
+            // no `\\` would ever split a row and a whole align block would preview as one row.
+            b'}' => depth = (depth - 1).max(0),
             b'\\' if b.get(i + 1) == Some(&b'\\') => {
                 if depth == 0 && env == 0 {
                     out.push(start..i);
@@ -508,7 +587,7 @@ fn rows(body: &str) -> Vec<std::ops::Range<usize>> {
                 if let Some((cmd, end)) = read_control_word(body, i) {
                     match cmd {
                         "\\begin" => env += 1,
-                        "\\end" => env -= 1,
+                        "\\end" => env = (env - 1).max(0),
                         "\\intertext" | "\\shortintertext" if depth == 0 && env == 0 => {
                             if let Some((_, after)) = braced(body, skip_ws(body, end)) {
                                 // Right after a `\\` there is no row before the text.
@@ -1519,6 +1598,10 @@ fn substitute_params(body: &str, args: &[String]) -> String {
                         {
                             out.push(' ');
                         }
+                    } else {
+                        // Fewer arguments than the arity declares: leave `#k` in place rather
+                        // than silently dropping it and mangling the formula.
+                        out.push_str(&body[i..i + 2]);
                     }
                     i += 2;
                     continue;
@@ -2412,6 +2495,27 @@ c &= d \notag \shortintertext{and} \allowdisplaybreaks[1] \qedhere \\label{keep}
             !m.tex.contains(r"\text{\text{already wrapped}}"),
             "already-wrapped single \\text{{...}} should not double-wrap: {}",
             m.tex
+        );
+    }
+
+    #[test]
+    fn stray_closers_do_not_swallow_row_breaks() {
+        // A stray `}` must not make the brace depth negative and hide every `\\` row split.
+        assert_eq!(rows("a \\\\ b } c \\\\ d").len(), 3);
+        assert_eq!(rows("a } b \\\\ c { d \\\\ e").len(), 2);
+        // A stray `\end` without `\begin` likewise.
+        assert_eq!(rows("a \\end{x} b \\\\ c").len(), 2);
+        // Balanced nesting still keeps `\\` inside braces in one row.
+        assert_eq!(rows("a {b \\\\ c} d \\\\ e").len(), 2);
+    }
+
+    #[test]
+    fn missing_macro_arguments_leave_the_parameter_token() {
+        // Arity 2 declared but only one argument given: `#2` stays rather than vanishing.
+        assert_eq!(substitute_params(r"#1+#2", &["x".to_owned()]), "x+#2");
+        assert_eq!(
+            substitute_params(r"#1+#2", &["x".to_owned(), "y".to_owned()]),
+            "x+y"
         );
     }
 }
