@@ -20,9 +20,14 @@ pub enum Region {
     Right,
 }
 
-/// Slides are 4:3 (1.33) or 16:9 (1.78); with notes beside them the page is about twice that.
+/// Slides are 4:3 (1.33) or 16:9 (1.78); with notes beside them the page is about twice that
+/// (2.66 or 3.56). A plausible range keeps wide posters and other non-Beamer pages from being
+/// split into slide + bogus notes halves.
 pub fn has_notes_page(width: f32, height: f32) -> bool {
-    height > 0.0 && width / height > 2.2
+    height > 0.0 && {
+        let ratio = width / height;
+        (2.4..=4.0).contains(&ratio)
+    }
 }
 
 /// Where the slide and the notes are on a page (with optional swap for `second screen=left`).
@@ -480,8 +485,17 @@ impl Default for PresenterStore {
 impl PresenterStore {
     pub fn load(project_root: &Path) -> Self {
         let path = project_root.join(PRESENTER_FILE);
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+        // Only a missing file is a normal first run. Any other read error (permissions,
+        // I/O, non-UTF-8) must set `load_failed` so the next save does not overwrite notes/ink.
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                return Self {
+                    load_failed: true,
+                    ..Self::default()
+                };
+            }
         };
         let mut store: Self = match serde_json::from_str(&raw) {
             Ok(s) => s,
@@ -617,6 +631,16 @@ pub fn extract_tex_notes(source: &str) -> BTreeMap<usize, String> {
     let mut current: Vec<String> = Vec::new();
     let bytes = source.as_bytes();
     let mut pos = 0usize;
+    // Inside a verbatim-like environment nothing is a command or a comment.
+    let mut verbatim_env: Option<&'static str> = None;
+    const VERBATIM_ENVS: [&str; 6] = [
+        "verbatim",
+        "Verbatim",
+        "lstlisting",
+        "minted",
+        "alltt",
+        "comment",
+    ];
 
     let flush = |idx: usize, buf: &mut Vec<String>, map: &mut BTreeMap<usize, String>| {
         if idx > 0 && !buf.is_empty() {
@@ -635,6 +659,27 @@ pub fn extract_tex_notes(source: &str) -> BTreeMap<usize, String> {
 
     while pos < bytes.len() {
         let rest = &source[pos..];
+        if let Some(env) = verbatim_env {
+            if rest.starts_with("\\end{")
+                && rest[5..].starts_with(env)
+                && rest.as_bytes().get(5 + env.len()) == Some(&b'}')
+            {
+                pos += 5 + env.len() + 1;
+                verbatim_env = None;
+            } else {
+                pos += source[pos..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if rest.starts_with("\\begin{")
+            && let Some(env) = VERBATIM_ENVS.into_iter().find(|env| {
+                rest[7..].starts_with(env) && rest.as_bytes().get(7 + env.len()) == Some(&b'}')
+            })
+        {
+            pos += 7 + env.len() + 1;
+            verbatim_env = Some(env);
+            continue;
+        }
         if rest.starts_with("\\begin{frame}") {
             flush(frame_idx, &mut current, &mut out);
             frame_idx += 1;
@@ -722,6 +767,23 @@ pub fn extract_tex_notes(source: &str) -> BTreeMap<usize, String> {
         }
         // Skip escaped characters (such as `\%`, `\\`) so `\%` is not mistaken for a comment.
         if bytes[pos] == b'\\' {
+            // `\verb|...|` / `\verb*|...|`: its body is literal, so a `%` or `\note` inside is
+            // not a comment or command.
+            if rest.starts_with("\\verb")
+                && !bytes.get(pos + 5).is_some_and(u8::is_ascii_alphabetic)
+            {
+                let mut i = pos + 5;
+                if bytes.get(i) == Some(&b'*') {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    let delim = bytes[i];
+                    if let Some(end) = bytes[i + 1..].iter().position(|&b| b == delim) {
+                        pos = i + 1 + end + 1;
+                        continue;
+                    }
+                }
+            }
             pos += 1;
             if pos < bytes.len() {
                 pos += source[pos..].chars().next().map_or(1, char::len_utf8);
@@ -867,7 +929,7 @@ mod tests {
 
     #[test]
     fn presenter_store_round_trips() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let mut s = PresenterStore {
             target_minutes: Some(20),
             countdown: true,
@@ -892,7 +954,7 @@ mod tests {
 
     #[test]
     fn corrupt_presenter_json_is_not_silently_overwritten() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dir = tmp.path().join(".lemmata");
         std::fs::create_dir_all(&dir).unwrap();
         let bad = "{ broken json";
@@ -904,6 +966,33 @@ mod tests {
             std::fs::read_to_string(dir.join("presenter.json")).unwrap(),
             bad
         );
+    }
+
+    #[test]
+    fn unreadable_or_non_utf8_presenter_json_is_not_silently_overwritten() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let dir = tmp.path().join(".lemmata");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Invalid UTF-8: read_to_string fails with InvalidData, not NotFound.
+        std::fs::write(dir.join("presenter.json"), [0xff, 0xfe, 0x00]).unwrap();
+        let loaded = PresenterStore::load(tmp.path());
+        assert!(loaded.load_failed);
+        assert!(loaded.save(tmp.path()).is_err());
+        assert_eq!(
+            std::fs::read(dir.join("presenter.json")).unwrap(),
+            [0xff, 0xfe, 0x00]
+        );
+        // A missing file is still a normal first run.
+        let fresh = crate::testing::tempdir().unwrap();
+        assert!(!PresenterStore::load(fresh.path()).load_failed);
+    }
+
+    #[test]
+    fn extract_tex_notes_ignores_verbatim_and_verb_bodies() {
+        let tex = "\\begin{frame}\n\\begin{verbatim}\n% NOTE: not a note\n\\note{not a note}\n\\begin{frame}\n\\end{verbatim}\n\\verb|% NOTE: nope| and \\verb*+\\note{nope}+\n\\note{real}\n\\end{frame}\n";
+        let notes = extract_tex_notes(tex);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes.get(&1).map(String::as_str), Some("real"));
     }
 
     #[test]
@@ -978,7 +1067,7 @@ mod tests {
 
     #[test]
     fn presenter_store_persists_window_geometry_and_rehearsal_atomically() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let rehearsal = RehearsalSummary {
             total_secs: 420,
             target_minutes: Some(10),

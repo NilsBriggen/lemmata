@@ -244,6 +244,7 @@ fn audience_hud(p: &mut Presentation, ui: &mut Ui, pal: &Palette, hud: Rect, kee
         .clicked()
     {
         p.overview = !p.overview;
+        p.invalidate_renders();
     }
     if Button::icon(icons::LOCATE, "Laser pointer (L)")
         .size(Size::Sm)
@@ -2428,6 +2429,7 @@ fn presenter_footer(
                     p.commit_editing_notes();
                     p.editing_slide_jump = false;
                 }
+                p.invalidate_renders();
             }
         }
 
@@ -2616,6 +2618,7 @@ fn view_popover(
                 ) {
                     p.store.filmstrip = film_on;
                     p.mark_store_dirty();
+                    p.invalidate_renders();
                 }
 
                 let mut on_right = p.store.notes_on_right;

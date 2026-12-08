@@ -17,8 +17,9 @@ use std::time::Instant;
 pub struct Problems {
     show_info: bool,
     show_secondary: bool,
-    /// The raw log and the build it was read after.
-    log: Option<(u64, Result<String, String>)>,
+    /// The outcome of the build's log and the build it was read after. The text itself lives
+    /// only in `log_lines`, so a multi-megabyte log is not kept twice.
+    log: Option<(u64, Result<(), String>)>,
     /// Split lines and cached max line character count per build id for virtualized log rendering.
     log_lines: Option<(u64, Vec<String>, usize)>,
     log_query: String,
@@ -33,6 +34,9 @@ pub struct Problems {
     copied: Option<(usize, Instant)>,
     /// Mirrored from `Workspace::ai_enabled(settings)`; hides all AI actions when false.
     pub ai_enabled: bool,
+    /// Measured card heights for the current build id, so off-screen cards can be skipped
+    /// while keeping the scrollbar stable.
+    card_heights: Option<(u64, std::collections::HashMap<usize, f32>)>,
 }
 
 /// The file as written in the log, without a leading `./`.
@@ -70,18 +74,27 @@ fn format_location(ui: &Ui, path: &str, line: Option<u32>, max_w: f32) -> String
         return tail;
     }
     // Even the basename is wider than the pill: keep the right end (extension + `:line`).
+    // Width grows monotonically with the kept character count, so binary-search the longest
+    // suffix that fits instead of laying out every prefix once per card per frame.
     let chars: Vec<char> = full.chars().collect();
-    let mut keep = chars.len();
-    while keep > 4 {
-        keep -= 1;
-        let cand: String = std::iter::once('…')
+    let cand = |keep: usize| -> String {
+        std::iter::once('…')
             .chain(chars[chars.len() - keep..].iter().copied())
-            .collect();
-        if fits(&cand) {
-            return cand;
+            .collect()
+    };
+    let (mut lo, mut hi) = (4usize, chars.len());
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = cand(mid);
+        if fits(&c) {
+            best = Some(c);
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
     }
-    tail
+    best.unwrap_or(tail)
 }
 
 impl Problems {
@@ -91,7 +104,7 @@ impl Problems {
             let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(80);
             (build, lines, max_chars)
         });
-        self.log = Some((build, log));
+        self.log = Some((build, log.map(|_| ())));
         self.log_query_key = None;
     }
 
@@ -197,6 +210,9 @@ impl Problems {
         });
 
         let body = Rect::from_min_max(pos2(rect.left(), head.bottom() + 4.0), rect.max);
+        if self.card_heights.as_ref().is_none_or(|(id, _)| *id != b.id) {
+            self.card_heights = Some((b.id, std::collections::HashMap::new()));
+        }
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body));
         egui::ScrollArea::vertical()
             .id_salt("problems-sidebar")
@@ -387,7 +403,10 @@ impl Problems {
                 .max(std::time::Duration::from_millis(50));
             tb.ctx().request_repaint_after(left);
         }
-        let raw_ok = self.log.as_ref().and_then(|(_, r)| r.as_ref().ok());
+        let raw_ok: Option<String> = self
+            .log_lines
+            .as_ref()
+            .map(|(_, lines, _)| lines.join("\n"));
         if Button::new(if copied_recently {
             "Copied"
         } else {
@@ -551,7 +570,21 @@ impl Problems {
             Severity::Warning => (p.warn, icons::TRIANGLE_ALERT),
             Severity::Info => (p.faint, icons::INFO),
         };
-        egui::Frame::new()
+        // A card that is off screen in the sidebar scroll area is skipped using its measured
+        // height from an earlier frame, so only visible cards are laid out.
+        let width = ui.available_width();
+        let cached = self
+            .card_heights
+            .as_ref()
+            .and_then(|(_, m)| m.get(&i).copied());
+        if let Some(h) = cached {
+            let r = Rect::from_min_size(ui.cursor().min, vec2(width, h));
+            if !r.intersects(ui.clip_rect()) {
+                ui.allocate_space(vec2(width, h));
+                return;
+            }
+        }
+        let framed = egui::Frame::new()
             .fill(if d.secondary { p.surface_2 } else { p.surface })
             .stroke(Stroke::new(1.0, p.card_hairline))
             .corner_radius(9)
@@ -753,6 +786,9 @@ impl Problems {
                     });
                 }
             });
+        if let Some((_, heights)) = self.card_heights.as_mut() {
+            heights.insert(i, framed.response.rect.height());
+        }
     }
 }
 

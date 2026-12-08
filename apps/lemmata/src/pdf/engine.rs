@@ -147,7 +147,7 @@ fn pool() -> &'static Pool {
                 let routes = routes.clone();
                 std::thread::Builder::new()
                     .name(format!("pdf-{n}"))
-                    .spawn(move || run(jobs, routes, n == 0))
+                    .spawn(move || run(jobs, routes))
                     .expect("the PDF thread starts");
                 tx
             })
@@ -238,8 +238,9 @@ impl Drop for Engine {
     }
 }
 
-/// One worker. Only the first (`announce`) reports a load, so the view takes it once.
-fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
+/// One worker. Whichever worker finishes parsing a document first reports the load (the route's
+/// `loaded` flag is a shared test-and-set), so a busy worker 0 can't delay a new PDF's display.
+fn run(jobs: Receiver<Job>, routes: Routes) {
     let send = |d: Done| {
         let doc = match &d {
             Done::Loaded { doc, .. }
@@ -282,8 +283,6 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
     };
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut documents = HashMap::new();
-    // Documents already reported: one taken up again to serve a job isn't a new load.
-    let mut announced: std::collections::HashSet<u64> = Default::default();
     loop {
         // Wait for a document.
         let (doc, bytes) = loop {
@@ -311,7 +310,6 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                     let _ = owner;
                     let live = active_docs();
                     documents.retain(|doc, _| live.contains(doc));
-                    announced.retain(|doc| live.contains(doc));
                 }
                 // Between documents (a load came, for a viewer that has moved on since): a job
                 // for a document this worker has must not be lost, or its page stays blank.
@@ -336,8 +334,17 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
         };
         let active = active_docs();
         documents.retain(|doc, _| active.contains(doc));
-        announced.retain(|doc| active.contains(doc));
-        let announce = announce && announced.insert(doc);
+        // Whichever worker got here first reports the load; later ones just serve jobs.
+        let announce = {
+            let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
+            match routes.get_mut(&doc) {
+                Some(r) if !r.3 => {
+                    r.3 = true;
+                    true
+                }
+                _ => false,
+            }
+        };
         let pdf = match guard(|| Pdf::new(bytes.clone())) {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
@@ -450,7 +457,6 @@ fn run(jobs: Receiver<Job>, routes: Routes, announce: bool) {
                 Job::Unload(_) => {
                     let live = active_docs();
                     documents.retain(|d, _| live.contains(d));
-                    announced.retain(|d| live.contains(d));
                     queue.retain(|j| match j {
                         Job::Load { doc: d, .. }
                         | Job::Render { doc: d, .. }
@@ -888,8 +894,10 @@ impl<'a> Device<'a> for TextDevice {
             // The em box from the advance, as a text layer selects it; ink boxes leave gaps.
             let bbox = match &**g {
                 HGlyph::Outline(o) => {
-                    let ink = o.outline().bounding_box();
-                    let adv = o.advance_width().map_or(ink.x1, f64::from);
+                    // Only build the outline when the font gives no advance width.
+                    let adv = o
+                        .advance_width()
+                        .map_or_else(|| o.outline().bounding_box().x1, f64::from);
                     hayro::kurbo::Rect::new(0.0, -200.0, adv, 800.0)
                 }
                 HGlyph::Type3(t) => hayro::kurbo::Rect::new(
@@ -1289,21 +1297,32 @@ mod tests {
             doc: other,
             bytes: Arc::new(vec![0]),
         });
-        let routes = one.pool.routes.lock().unwrap();
-        assert!(
-            routes
-                .values()
-                .filter(|(owner, ..)| *owner == one.owner)
-                .count()
-                <= 1
-        );
-        assert!(
-            routes
-                .values()
-                .filter(|(owner, ..)| *owner == two.owner)
-                .count()
-                <= 1
-        );
+        // The pool retires a viewer's superseded routes as its workers finish the loads;
+        // they run in the background, so wait for the invariant instead of racing them.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (one_routes, two_routes) = {
+                let routes = one.pool.routes.lock().unwrap();
+                (
+                    routes
+                        .values()
+                        .filter(|(owner, ..)| *owner == one.owner)
+                        .count(),
+                    routes
+                        .values()
+                        .filter(|(owner, ..)| *owner == two.owner)
+                        .count(),
+                )
+            };
+            if one_routes <= 1 && two_routes <= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "superseded routes were not retired: {one_routes} for one, {two_routes} for two"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

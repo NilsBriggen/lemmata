@@ -990,7 +990,10 @@ impl Pane {
     fn thumbnails(&mut self, ui: &mut Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let current = self.view.current_page;
-        let follow = std::mem::replace(&mut self.thumb_page, current) != current;
+        let last = std::mem::replace(&mut self.thumb_page, current);
+        // Follow only discrete jumps: a smooth scroll animates through every page in between,
+        // and re-centring on each would fight the user's own scrolling of the list.
+        let follow = last != current && last.abs_diff(current) > 1;
         egui::ScrollArea::vertical()
             .id_salt("pdf-thumbs")
             .auto_shrink([false, false])
@@ -1055,6 +1058,7 @@ impl Pane {
                         if is { p.accent } else { p.muted },
                     );
                     if resp.clicked() {
+                        self.thumb_page = i + 1;
                         self.view.goto_page(i + 1);
                     }
                 }

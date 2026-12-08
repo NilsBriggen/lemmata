@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// Action emitted by `Presentation` for the parent `Workspace` to execute (e.g. exporting an
@@ -45,6 +46,10 @@ pub(crate) const MAX_RENDERED_SIZES_PER_PAGE: usize = 6;
 
 /// Debounce delay before persisting dirty presenter state to disk (`BUG-090`).
 pub(crate) const STORE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Retry cadence after a failed presenter save, so a transient I/O error is not dropped and a
+/// persistent one does not hammer the disk every frame.
+pub(crate) const STORE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Global GPU texture byte budget for rendered presentation pages and thumbnails (256 MiB),
 /// matching `PdfView::bound_textures` so Overview and Filmstrip cannot grow VRAM unboundedly.
@@ -123,30 +128,6 @@ pub(crate) fn apply_local_palette_style(ui: &mut Ui, p: &Palette) {
     ui.set_style(style);
 }
 
-/// Synchronously reads PDF page dimensions via `hayro` (without rendering) so `reload_pdf` can
-/// immediately detect slide-count drift and clamp page indices (`WF-8`).
-fn parse_pdf_page_sizes(bytes: &[u8]) -> Option<Vec<egui::Vec2>> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let buf = Arc::new(bytes.to_vec());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let pdf = hayro::hayro_syntax::Pdf::new(buf).ok()?;
-        let pages = pdf.pages();
-        Some(
-            pages
-                .iter()
-                .map(|p| {
-                    let (w, h) = p.render_dimensions();
-                    vec2(w, h)
-                })
-                .collect(),
-        )
-    }))
-    .ok()
-    .flatten()
-}
-
 pub struct Presentation {
     engine: Engine,
     doc: u64,
@@ -170,10 +151,14 @@ pub struct Presentation {
     tex: HashMap<(usize, u32), (TextureHandle, u64)>,
     /// Global GPU texture byte budget enforced in `receive()`.
     tex_budget: usize,
+    /// Bytes currently held by `tex`, kept as a running total so the budget check is O(1).
+    tex_used_bytes: usize,
     /// Cached anti-aliased alpha masks for translucent highlighter strokes (uniform opacity,
     /// zero double-blending at caps, sharp turns, or self-intersections).
     hl_cache: HighlighterCache,
     frame: u64,
+    /// Bumped whenever the wanted slide set changes; render jobs from older epochs are dropped.
+    epoch: u64,
     asked: HashSet<(usize, u32)>,
     pub presenter: bool,
     /// When true (with `presenter == true`), renders the Presenter Console in the main viewport
@@ -317,8 +302,10 @@ impl Presentation {
             has_any_notes: false,
             tex: HashMap::new(),
             tex_budget: MAX_TEX_BYTES,
+            tex_used_bytes: 0,
             hl_cache: HighlighterCache::default(),
             frame: 0,
+            epoch: 0,
             asked: HashSet::new(),
             presenter: false,
             swapped_viewports: false,
@@ -389,8 +376,9 @@ impl Presentation {
 
     /// Reloads PDF bytes and unedited `.tex` speaker notes during an active presentation (`WF-8`),
     /// preserving current `page` (clamped if total shrank), `timer`, `annotations`, and
-    /// `whiteboards`. Returns `Some(drift_warning)` and shows a presenter toast when the total PDF
-    /// page count changes.
+    /// `whiteboards`. The new page count arrives asynchronously from the engine worker in
+    /// `receive()`, which shows a presenter toast when the total PDF page count changes; this
+    /// always returns `None` now (kept for the caller's signature).
     pub fn reload_pdf(
         &mut self,
         ctx: &egui::Context,
@@ -398,44 +386,24 @@ impl Presentation {
         tex_notes: HashMap<usize, String>,
     ) -> Option<String> {
         let old_pdf_pages = self.sizes.len();
-        let old_item = self.deck_item(self.page);
 
         self.bytes = bytes.clone();
         self.set_tex_notes(tex_notes.into_iter().collect());
 
         self.error = None;
         self.tex.clear();
+        self.tex_used_bytes = 0;
         self.asked.clear();
         self.doc = self.engine.next_doc();
         self.engine.send(Job::Load {
             doc: self.doc,
             bytes: bytes.clone(),
         });
-
-        let warning = if let Some(new_sizes) = parse_pdf_page_sizes(&bytes) {
-            let new_pdf_pages = new_sizes.len();
-            self.has_any_notes = new_sizes.iter().any(|s| has_notes_page(s.x, s.y));
-            self.sizes = new_sizes;
-            self.invalidate_deck_cache();
-            self.initial_loaded = true;
-            self.reload_prev_pdf_pages = None;
-            self.preserve_position_after_reload(old_item);
-            if old_pdf_pages > 0 && new_pdf_pages != old_pdf_pages {
-                let msg = format!(
-                    "Slide count changed ({old_pdf_pages} → {new_pdf_pages} pages) — check annotations & speaker notes."
-                );
-                self.set_status(msg.clone());
-                Some(msg)
-            } else {
-                None
-            }
-        } else {
-            self.reload_prev_pdf_pages = Some(old_pdf_pages);
-            None
-        };
-
+        // The worker parses the PDF and reports sizes + outline via `Done::Loaded`; reusing that
+        // avoids a second synchronous parse on the UI thread.
+        self.reload_prev_pdf_pages = Some(old_pdf_pages);
         ctx.request_repaint();
-        warning
+        None
     }
 
     fn preserve_position_after_reload(&mut self, old_item: Option<DeckItem>) {
@@ -795,6 +763,8 @@ impl Presentation {
         if stroke.points.is_empty() {
             return;
         }
+        let mut stroke = stroke;
+        stroke.points = simplify_stroke_points(&stroke.points);
         let Some(item) = self.deck_item(slide_num) else {
             return;
         };
@@ -1250,25 +1220,31 @@ impl Presentation {
         }
     }
 
-    /// Marks presenter store dirty and arms the debounce timer (`BUG-090`).
+    /// Marks presenter store dirty and (re)arms the debounce timer (`BUG-090`): the timer restarts
+    /// on every change so a continuous ink stroke or drag writes once after it settles, not every
+    /// 400 ms.
     pub(crate) fn mark_store_dirty(&mut self) {
         self.store_dirty = true;
-        if self.store_dirty_since.is_none() {
-            self.store_dirty_since = Some(Instant::now());
-        }
+        self.store_dirty_since = Some(Instant::now());
     }
 
-    /// Debounced per-frame save (`BUG-090`): waits `STORE_FLUSH_DEBOUNCE` (400 ms) before writing
-    /// atomically to disk, requesting a repaint so saves still complete after drags/typing stop.
+    /// Debounced per-frame save (`BUG-090`): waits `STORE_FLUSH_DEBOUNCE` (400 ms) of quiet before
+    /// writing atomically to disk, requesting a repaint so saves still complete after drags/typing
+    /// stop. After a failed save it retries on a slower cadence instead of dropping the change.
     pub(crate) fn flush_store_debounced(&mut self, ctx: Option<&egui::Context>) {
         if !self.store_dirty {
             return;
         }
+        let wait = if self.store_save_failed {
+            STORE_RETRY_BACKOFF
+        } else {
+            STORE_FLUSH_DEBOUNCE
+        };
         let since = *self.store_dirty_since.get_or_insert_with(Instant::now);
         let elapsed = since.elapsed();
-        if elapsed < STORE_FLUSH_DEBOUNCE {
+        if elapsed < wait {
             if let Some(ctx) = ctx {
-                ctx.request_repaint_after(STORE_FLUSH_DEBOUNCE.saturating_sub(elapsed));
+                ctx.request_repaint_after(wait.saturating_sub(elapsed));
             }
             return;
         }
@@ -1299,9 +1275,18 @@ impl Presentation {
                 self.store_error = None;
             }
             Err(e) => {
-                self.store_dirty = false;
-                self.store_dirty_since = None;
-                self.store_save_failed = !self.store.load_failed;
+                // Keep the store dirty so the debounced flush retries (with backoff) instead of
+                // silently losing the change until the next edit or exit. A load_failed store
+                // cannot be saved without user action, so don't spin on it.
+                if self.store.load_failed {
+                    self.store_dirty = false;
+                    self.store_dirty_since = None;
+                    self.store_save_failed = false;
+                } else {
+                    self.store_dirty = true;
+                    self.store_dirty_since = Some(Instant::now());
+                    self.store_save_failed = true;
+                }
                 self.store_error = Some(format!("Could not save presenter settings: {e}"));
             }
         }
@@ -1312,6 +1297,14 @@ impl Presentation {
         self.commit_editing_notes();
         self.record_rehearsal_summary();
         self.flush_store_now();
+    }
+
+    /// Bumps the render epoch and forgets pending requests: renders for slides the user has left
+    /// are moot and must not queue ahead of the current slide. Cancelled jobs never report back,
+    /// so `asked` has to be cleared as well.
+    fn invalidate_renders(&mut self) {
+        self.epoch = self.engine.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        self.asked.clear();
     }
 
     /// Navigates to 1-based deck slide `to`, starting the timer on the first slide change.
@@ -1325,6 +1318,7 @@ impl Presentation {
             self.slide_entered_at = Instant::now();
             self.filmstrip_scroll_pending = true;
             self.editing_slide_jump = false;
+            self.invalidate_renders();
             if self.timer.started.is_none() {
                 self.timer.toggle();
             }
@@ -1336,12 +1330,11 @@ impl Presentation {
     }
 
     pub(crate) fn tex_bytes(&self) -> usize {
-        self.tex.values().fold(0usize, |acc, (t, _)| {
-            acc.saturating_add(Self::texture_bytes(t))
-        })
+        self.tex_used_bytes
     }
 
     pub(crate) fn receive(&mut self, ctx: &egui::Context) {
+        let mut uploads = 0u8;
         while let Ok(d) = self.engine.rx.try_recv() {
             match d {
                 Done::Loaded {
@@ -1402,6 +1395,8 @@ impl Presentation {
                         egui::TextureOptions::LINEAR,
                     );
                     self.frame = self.frame.saturating_add(1);
+                    self.tex_used_bytes =
+                        self.tex_used_bytes.saturating_add(Self::texture_bytes(&t));
                     self.tex.insert(key, (t, self.frame));
 
                     // Keep up to MAX_RENDERED_SIZES_PER_PAGE sizes per page (audience, presenter,
@@ -1415,7 +1410,11 @@ impl Presentation {
                         .collect();
                     sizes.sort_unstable_by_key(|s| std::cmp::Reverse(*s));
                     for (_, k) in sizes.into_iter().skip(MAX_RENDERED_SIZES_PER_PAGE) {
-                        self.tex.remove(&k);
+                        if let Some((removed, _)) = self.tex.remove(&k) {
+                            self.tex_used_bytes = self
+                                .tex_used_bytes
+                                .saturating_sub(Self::texture_bytes(&removed));
+                        }
                         self.asked.remove(&k);
                     }
 
@@ -1459,6 +1458,8 @@ impl Presentation {
                         }
                         self.tex.retain(|k, _| keep_pages.contains(&k.0));
                         self.asked.retain(|k| keep_pages.contains(&k.0));
+                        self.tex_used_bytes =
+                            self.tex.values().map(|(t, _)| Self::texture_bytes(t)).sum();
                     }
 
                     // Enforce a global GPU texture byte budget even when Overview or Filmstrip
@@ -1483,9 +1484,18 @@ impl Presentation {
                             break;
                         };
                         if let Some((removed, _)) = self.tex.remove(&victim) {
-                            total_bytes = total_bytes.saturating_sub(Self::texture_bytes(&removed));
+                            let bytes = Self::texture_bytes(&removed);
+                            total_bytes = total_bytes.saturating_sub(bytes);
+                            self.tex_used_bytes = self.tex_used_bytes.saturating_sub(bytes);
                         }
                         self.asked.remove(&victim);
+                    }
+                    // Cap GPU texture uploads per frame like PdfView so a burst of worker
+                    // completions does not stall the presentation.
+                    uploads += 1;
+                    if uploads >= 2 {
+                        ctx.request_repaint();
+                        break;
                     }
                 }
                 _ => {}
@@ -1528,7 +1538,7 @@ impl Presentation {
                 page,
                 scale: key.1 as f32 / 16.0,
                 dark: false,
-                epoch: None,
+                epoch: Some((self.engine.epoch.clone(), self.epoch)),
                 thumb: false,
             });
         }
@@ -2019,7 +2029,7 @@ impl Presentation {
                     page: page_idx,
                     scale: key.1 as f32 / 16.0,
                     dark: false,
-                    epoch: None,
+                    epoch: Some((self.engine.epoch.clone(), self.epoch)),
                     thumb: false,
                 });
             }
@@ -2529,10 +2539,12 @@ impl Presentation {
                 self.commit_editing_notes();
                 self.editing_slide_jump = false;
             }
+            self.invalidate_renders();
         }
         if toggle_filmstrip {
             self.store.filmstrip = !self.store.filmstrip;
             self.mark_store_dirty();
+            self.invalidate_renders();
         }
         if toggle_notes {
             self.toggle_notes_panel();
@@ -2631,15 +2643,49 @@ fn snap_straight_line(anchor: [f32; 2], end: [f32; 2], slide_rect: Rect) -> [f32
     }
 }
 
+/// Drops pointer samples closer than ~1.5 px to the previous kept point and caps the total, so a
+/// long stroke is not persisted and exported as thousands of redundant segments.
+fn simplify_stroke_points(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    const MIN_STEP: f32 = 0.0015;
+    const MAX_POINTS: usize = 1024;
+    let mut out: Vec<[f32; 2]> = Vec::with_capacity(points.len().min(MAX_POINTS));
+    for (i, &pt) in points.iter().enumerate() {
+        let is_last = i + 1 == points.len();
+        if let Some(l) = out.last().copied()
+            && !is_last
+        {
+            let (dx, dy) = (pt[0] - l[0], pt[1] - l[1]);
+            if dx * dx + dy * dy < MIN_STEP * MIN_STEP {
+                continue;
+            }
+        }
+        out.push(pt);
+    }
+    if out.len() > MAX_POINTS {
+        let step = out.len() as f32 / MAX_POINTS as f32;
+        let last = *out.last().expect("non-empty");
+        let mut capped: Vec<[f32; 2]> = (0..MAX_POINTS)
+            .map(|i| out[((i as f32) * step) as usize])
+            .collect();
+        capped[MAX_POINTS - 1] = last;
+        out = capped;
+    }
+    out
+}
+
 const HIGHLIGHTER_ALPHA: u8 = 92;
 const MAX_HIGHLIGHTER_CACHE: usize = 128;
 const MAX_ACTIVE_HIGHLIGHTER_SLOTS: usize = 8;
+/// Byte budget for cached highlighter masks. A single 2048×2048 mask is 16 MiB, so the old
+/// count-only cap could pin ~2 GiB of VRAM.
+const MAX_HIGHLIGHTER_BYTES: usize = 64 << 20;
 
 struct CachedHighlightMask {
     tex: TextureHandle,
     /// Tight normalized UV rect inside `[0, 1] x [0, 1]` on the slide.
     uv_rect: Rect,
     last_used: u64,
+    bytes: usize,
 }
 
 struct ActiveHighlightMask {
@@ -2647,11 +2693,13 @@ struct ActiveHighlightMask {
     uv_rect: Rect,
     tex: TextureHandle,
     last_used: u64,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct HighlighterCache {
     committed: HashMap<(u64, u32, u32), CachedHighlightMask>,
+    committed_bytes: usize,
     /// Keyed per rendered slide pixel size `(slide_px_w, slide_px_h)` so simultaneous views in
     /// the same frame (Audience fullscreen, Presenter stage, Filmstrip thumbnail) each update
     /// their own native-resolution GPU texture instead of overwriting a shared handle.
@@ -2659,33 +2707,55 @@ struct HighlighterCache {
 }
 
 impl HighlighterCache {
+    /// Inserts a committed mask and keeps the running byte total exact.
+    fn insert_committed(&mut self, key: (u64, u32, u32), mask: CachedHighlightMask) {
+        let bytes = mask.bytes;
+        if let Some(old) = self.committed.insert(key, mask) {
+            self.committed_bytes = self.committed_bytes.saturating_sub(old.bytes);
+        }
+        self.committed_bytes = self.committed_bytes.saturating_add(bytes);
+    }
+
+    /// Evicts least-recently-used masks until both the byte and count caps hold.
+    fn trim(&mut self) {
+        while self.committed_bytes > MAX_HIGHLIGHTER_BYTES
+            || self.committed.len() > MAX_HIGHLIGHTER_CACHE
+        {
+            let Some(&oldest) = self
+                .committed
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(old) = self.committed.remove(&oldest) {
+                self.committed_bytes = self.committed_bytes.saturating_sub(old.bytes);
+            }
+        }
+    }
+
     fn promote_active(&mut self, stroke: &StrokePath, frame: u64) {
         if !stroke.highlighter {
             self.active.clear();
             return;
         }
         let target_hash = hash_highlighter_geometry(stroke);
-        for ((px_w, px_h), slot) in self.active.drain() {
+        let drained: Vec<_> = self.active.drain().collect();
+        for ((px_w, px_h), slot) in drained {
             if slot.geom_hash == target_hash {
-                if self.committed.len() >= MAX_HIGHLIGHTER_CACHE
-                    && let Some(&oldest) = self
-                        .committed
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_used)
-                        .map(|(k, _)| k)
-                {
-                    self.committed.remove(&oldest);
-                }
-                self.committed.insert(
+                self.insert_committed(
                     (target_hash, px_w, px_h),
                     CachedHighlightMask {
                         tex: slot.tex,
                         uv_rect: slot.uv_rect,
                         last_used: frame,
+                        bytes: slot.bytes,
                     },
                 );
             }
         }
+        self.trim();
     }
 }
 
@@ -2879,10 +2949,12 @@ fn paint_stroke(
                     return;
                 };
                 if let Some(slot) = hl_cache.active.get_mut(&size_key) {
+                    let bytes = img.size[0] * img.size[1] * 4;
                     slot.tex.set(img, egui::TextureOptions::LINEAR);
                     slot.geom_hash = geom_hash;
                     slot.uv_rect = uv_rect;
                     slot.last_used = frame;
+                    slot.bytes = bytes;
                 } else {
                     if hl_cache.active.len() >= MAX_ACTIVE_HIGHLIGHTER_SLOTS
                         && let Some(&oldest) = hl_cache
@@ -2893,6 +2965,7 @@ fn paint_stroke(
                     {
                         hl_cache.active.remove(&oldest);
                     }
+                    let bytes = img.size[0] * img.size[1] * 4;
                     let tex = ctx.load_texture(
                         format!("present-hl-active-{slide_px_w}x{slide_px_h}"),
                         img,
@@ -2905,6 +2978,7 @@ fn paint_stroke(
                             uv_rect,
                             tex,
                             last_used: frame,
+                            bytes,
                         },
                     );
                 }
@@ -2920,30 +2994,27 @@ fn paint_stroke(
                 let Some((uv_rect, img)) = rasterize_highlighter_mask(s, slide_size, ppp) else {
                     return;
                 };
-                if hl_cache.committed.len() >= MAX_HIGHLIGHTER_CACHE
-                    && let Some(&oldest) = hl_cache
-                        .committed
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_used)
-                        .map(|(k, _)| k)
-                {
-                    hl_cache.committed.remove(&oldest);
-                }
+                let bytes = img.size[0] * img.size[1] * 4;
                 let tex = ctx.load_texture(
                     format!("present-hl-{geom_hash:x}-{slide_px_w}x{slide_px_h}"),
                     img,
                     egui::TextureOptions::LINEAR,
                 );
-                hl_cache.committed.insert(
+                hl_cache.insert_committed(
                     key,
                     CachedHighlightMask {
                         tex,
                         uv_rect,
                         last_used: frame,
+                        bytes,
                     },
                 );
+                hl_cache.trim();
             }
-            let entry = hl_cache.committed.get_mut(&key).unwrap();
+            // trim() may have evicted the mask just inserted if it alone exceeds the budget.
+            let Some(entry) = hl_cache.committed.get_mut(&key) else {
+                return;
+            };
             entry.last_used = frame;
             (entry.tex.id(), entry.uv_rect)
         };
@@ -3010,6 +3081,82 @@ mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
 
+    #[test]
+    fn stroke_points_are_simplified_and_capped() {
+        let dense: Vec<[f32; 2]> = (0..5000).map(|i| [i as f32 * 1e-5, 0.5]).collect();
+        let out = simplify_stroke_points(&dense);
+        assert!(out.len() <= 1024, "{} points kept", out.len());
+        assert!(out.len() < dense.len());
+        assert_eq!(*out.last().unwrap(), *dense.last().unwrap());
+        assert_eq!(
+            simplify_stroke_points(&[[0.1, 0.1], [0.2, 0.2]]),
+            vec![[0.1, 0.1], [0.2, 0.2]]
+        );
+    }
+
+    #[test]
+    fn invalidating_renders_bumps_epoch_and_drops_pending() {
+        let ctx = egui::Context::default();
+        let mut p = test_presentation(&ctx);
+        p.asked.insert((0, scale_key(1.0)));
+        let before = p.engine.epoch.load(Ordering::Relaxed);
+        p.invalidate_renders();
+        assert!(p.engine.epoch.load(Ordering::Relaxed) > before);
+        assert!(p.asked.is_empty());
+    }
+
+    #[test]
+    fn receive_caps_texture_uploads_per_frame() {
+        let ctx = egui::Context::default();
+        let mut p = test_presentation(&ctx);
+        // Overview keeps every page, so only the per-frame cap limits arrivals here.
+        p.overview = true;
+        let tx = p.engine.done_sender();
+        for page in 0..5 {
+            tx.send(Done::Rendered {
+                doc: p.doc,
+                page,
+                scale: 1.0,
+                dark: false,
+                thumb: false,
+                image: egui::ColorImage::filled([32, 32], Color32::WHITE),
+            })
+            .unwrap();
+        }
+        p.receive(&ctx);
+        assert_eq!(p.tex.len(), 2, "a burst is spread over frames");
+        receive_all(&mut p, &ctx);
+        assert_eq!(p.tex.len(), 5);
+    }
+
+    #[test]
+    fn highlighter_cache_evicts_by_bytes() {
+        let ctx = egui::Context::default();
+        let mut cache = HighlighterCache::default();
+        let side = 512;
+        let bytes = side * side * 4;
+        let n = MAX_HIGHLIGHTER_BYTES / bytes + 4;
+        for i in 0..n {
+            let tex = ctx.load_texture(
+                format!("hl-{i}"),
+                egui::ColorImage::filled([side, side], Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            cache.insert_committed(
+                (i as u64, side as u32, side as u32),
+                CachedHighlightMask {
+                    tex,
+                    uv_rect: Rect::NOTHING,
+                    last_used: i as u64,
+                    bytes,
+                },
+            );
+            cache.trim();
+        }
+        assert!(cache.committed_bytes <= MAX_HIGHLIGHTER_BYTES);
+        assert!(cache.committed.len() < n);
+    }
+
     fn test_presentation(ctx: &egui::Context) -> Presentation {
         let mut p = Presentation::new(ctx, Arc::new(Vec::new()), 1);
         p.sizes = vec![
@@ -3018,6 +3165,13 @@ mod tests {
             vec2(362.83, 272.13),
         ];
         p
+    }
+
+    /// Drains queued engine messages through the per-frame upload cap in `receive`.
+    fn receive_all(p: &mut Presentation, ctx: &egui::Context) {
+        for _ in 0..16 {
+            p.receive(ctx);
+        }
     }
 
     fn setup_fonts(ctx: &egui::Context) {
@@ -3818,7 +3972,7 @@ mod tests {
                 })
                 .unwrap();
             }
-            p.receive(&ctx);
+            receive_all(&mut p, &ctx);
 
             assert!(
                 p.tex_bytes() <= p.tex_budget,
@@ -4012,7 +4166,10 @@ mod tests {
         }
 
         // Frame 2: receive() caches Pdf 3, 4, 0, evicts far-away Pdf 7, and draw() reuses cache.
-        h.step();
+        // Several frames drain the per-frame upload cap.
+        for _ in 0..3 {
+            h.step();
+        }
         {
             let p = h.state().as_ref().unwrap();
             assert!(p.rendered(), "current slide Pdf(3) must remain cached");
@@ -4271,7 +4428,7 @@ mod tests {
 
     #[test]
     fn debounced_atomic_flush_drop_and_visible_save_error_banner() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let ctx = egui::Context::default();
         let path = tmp.path().join(data::PRESENTER_FILE);
 
@@ -4320,7 +4477,7 @@ mod tests {
         );
 
         // Malformed presenter.json surfaces a visible error banner and refuses to overwrite.
-        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_dir = crate::testing::tempdir().unwrap();
         let bad_lemmata = bad_dir.path().join(".lemmata");
         std::fs::create_dir_all(&bad_lemmata).unwrap();
         std::fs::write(bad_lemmata.join("presenter.json"), "{ invalid json").unwrap();
@@ -4460,18 +4617,22 @@ mod tests {
         // Deck is [Pdf(0), Wb(1), Pdf(1), Pdf(2)]; stand on Pdf(2) at deck index 4.
         p.page = 4;
 
-        // Reloading with a 2-page PDF returns drift warning, shows toast, clamps page, preserves
-        // timer/annotations/whiteboards/edited notes, and refreshes unedited `.tex` notes.
+        // Reloading with a 2-page PDF reports drift asynchronously (engine worker → receive),
+        // shows a toast, clamps page, preserves timer/annotations/whiteboards/edited notes, and
+        // refreshes unedited `.tex` notes.
         let mut new_tex = HashMap::new();
         new_tex.insert(1, "New tex note 1".into());
         new_tex.insert(2, "Updated tex note 2".into());
         let warning = p.reload_pdf(&ctx, pdf_2.clone(), new_tex);
-        assert!(
-            warning
-                .as_deref()
-                .is_some_and(|w| w.contains('3') && w.contains('2')),
-            "expected slide-count drift warning, got {warning:?}"
-        );
+        assert!(warning.is_none());
+        p.engine
+            .done_sender()
+            .send(Done::Loaded {
+                doc: p.doc,
+                result: Ok((vec![vec2(362.0, 272.0); 2], Vec::new())),
+            })
+            .unwrap();
+        p.receive(&ctx);
         assert!(
             p.status_toast.is_some(),
             "drift toast should appear in presenter console"
@@ -4493,9 +4654,19 @@ mod tests {
         assert_eq!(p.effective_note(1), Some("Edited custom note"));
         assert_eq!(p.effective_note(3), Some("Updated tex note 2"));
 
-        // Reloading with identical page count returns None.
+        // Reloading with identical page count reports no drift.
+        p.status_toast = None;
         let no_drift = p.reload_pdf(&ctx, pdf_2, HashMap::new());
         assert!(no_drift.is_none());
+        p.engine
+            .done_sender()
+            .send(Done::Loaded {
+                doc: p.doc,
+                result: Ok((vec![vec2(362.0, 272.0); 2], Vec::new())),
+            })
+            .unwrap();
+        p.receive(&ctx);
+        assert!(p.status_toast.is_none());
 
         // Swapping viewports via `X` toggles role without setting presenter_fullscreen_dirty, and
         // toggling fullscreen while swapped does NOT overwrite persisted `store.presenter_fullscreen`.
@@ -4790,8 +4961,11 @@ mod tests {
                 .unwrap();
             }
         }
-        // Step runs receive() (keeps all 6) and paint_overlays() (paint_zoom_lens touches zoom_key's last_used!).
-        h.step();
+        // Step runs receive() (keeps all 6 across frames due to the upload cap) and paint_overlays()
+        // (paint_zoom_lens touches zoom_key's last_used!).
+        for _ in 0..3 {
+            h.step();
+        }
         let zoom_used_after_paint = {
             let p = h.state().as_ref().unwrap();
             assert_eq!(

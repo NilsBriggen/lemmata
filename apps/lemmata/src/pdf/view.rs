@@ -141,13 +141,16 @@ fn row_step_target(rects: &[Rect], cur: usize, down: bool) -> usize {
     }
 }
 
-fn folded_search_text(text: &str, map: Vec<Option<usize>>) -> (Vec<char>, Vec<Option<usize>>) {
+/// Lowercases `text` character-by-character while duplicating the originating glyph index for
+/// case-expanding Unicode letters (e.g. `İ` → `i\u{307}`, `ẞ` → `ß`), so `chars.len() == map.len()`.
+/// Glyph indices are `u32` (`u32::MAX` for an inferred space) to keep the per-page map compact.
+fn folded_search_text(text: &str, map: Vec<Option<usize>>) -> (Vec<char>, Vec<u32>) {
     let mut chars = Vec::with_capacity(text.len());
     let mut out_map = Vec::with_capacity(map.len());
     for (ch, glyph) in text.chars().zip(map) {
         for lc in ch.to_lowercase() {
             chars.push(lc);
-            out_map.push(glyph);
+            out_map.push(glyph.map_or(u32::MAX, |g| g as u32));
         }
     }
     (chars, out_map)
@@ -214,6 +217,9 @@ pub struct PdfView {
     pub dark: bool,
     tex: HashMap<usize, Tex>,
     thumbs: HashMap<usize, Tex>,
+    /// Set each frame the thumbnail panel asks for a thumbnail, so the cache can be dropped
+    /// when the panel closes instead of lingering until the byte budget evicts it.
+    thumb_requested: bool,
     thumb_key: Option<(u64, u32)>,
     thumb_rects: Arc<Vec<Rect>>,
     thumb_content: f32,
@@ -221,7 +227,7 @@ pub struct PdfView {
     asked: HashSet<(usize, bool)>,
     epoch_scale: f32,
     deco: HashMap<usize, (Vec<Glyph>, Vec<Link>)>,
-    search_text: HashMap<usize, (Vec<char>, Vec<Option<usize>>)>,
+    search_text: HashMap<usize, (Vec<char>, Vec<u32>)>,
     decorating: HashSet<usize>,
     /// 1-based, for the page box.
     pub current_page: usize,
@@ -307,6 +313,7 @@ impl PdfView {
             dark: false,
             tex: HashMap::new(),
             thumbs: HashMap::new(),
+            thumb_requested: false,
             thumb_key: None,
             thumb_rects: Arc::new(Vec::new()),
             thumb_content: 0.0,
@@ -543,6 +550,7 @@ impl PdfView {
     /// Takes what the engine finished.
     fn receive(&mut self, ctx: &egui::Context) {
         let mut page_uploads = 0u8;
+        let mut decorations = 0u8;
         loop {
             let Some(engine) = &self.engine else { return };
             let Ok(d) = engine.rx.try_recv() else {
@@ -642,8 +650,20 @@ impl PdfView {
                     thumb,
                     image,
                 } => {
-                    self.asked.remove(&(page, thumb));
+                    let was_asked = self.asked.remove(&(page, thumb));
                     if doc != self.shown {
+                        continue;
+                    }
+                    // The page was resized or zoomed since this render was asked for: uploading
+                    // it would only be replaced next frame, so drop it. (Unsolicited textures,
+                    // e.g. from tests, are kept.)
+                    if was_asked
+                        && !thumb
+                        && self.scales.get(page).is_some_and(|want| {
+                            let want = want * ctx.pixels_per_point();
+                            (want - scale).abs() > want * 0.005
+                        })
+                    {
                         continue;
                     }
                     let handle = ctx.load_texture(
@@ -707,6 +727,13 @@ impl PdfView {
                             self.searching = false;
                             self.pending_search_jump = false;
                         }
+                    }
+                    // Cap text-layer work per frame like page uploads: a burst of decorations
+                    // each runs page_text + find_page and would stall the frame.
+                    decorations += 1;
+                    if decorations >= 4 {
+                        ctx.request_repaint();
+                        break;
                     }
                 }
                 Done::Png { doc, png } => {
@@ -857,19 +884,20 @@ impl PdfView {
             return None;
         }
         let content = viewport + offset;
-        let page = self
-            .rects
-            .iter()
-            .position(|r| r.contains(content))
+        // Rects are sorted by top, so only the rows around the point can contain it.
+        let columns = if self.two_up() { 2 } else { 1 };
+        let next = self.rects.partition_point(|r| r.top() <= content.y);
+        let lo = next.saturating_sub(columns);
+        let hi = (next + columns).min(self.rects.len());
+        let page = (lo..hi)
+            .find(|&i| self.rects[i].contains(content))
             .unwrap_or_else(|| {
-                self.rects
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| {
-                        a.distance_sq_to_pos(content)
-                            .total_cmp(&b.distance_sq_to_pos(content))
+                (lo..hi)
+                    .min_by(|&a, &b| {
+                        self.rects[a]
+                            .distance_sq_to_pos(content)
+                            .total_cmp(&self.rects[b].distance_sq_to_pos(content))
                     })
-                    .map(|(i, _)| i)
                     .unwrap_or(0)
             });
         let local = ((content - self.rects[page].min) / self.scales[page]).to_pos2();
@@ -1077,6 +1105,10 @@ impl PdfView {
         self.pending_search_jump = false;
         if query.trim().is_empty() || self.shown == 0 {
             self.searching = false;
+            // Derived text must not outlive the query, otherwise the next search skips these
+            // pages in the sync-index loop and never finds their matches.
+            self.search_text.clear();
+            self.decorating.clear();
             return;
         }
         // BUG-089: index already-decorated pages synchronously so they search immediately without
@@ -1115,7 +1147,9 @@ impl PdfView {
     fn find(&mut self, _query: &str, jump: bool) {
         self.hits.clear();
         self.match_index = 0;
-        for n in 0..self.pages.len() {
+        // Only pages whose text is indexed can match; others are merged as decoration arrives.
+        let indexed: Vec<usize> = self.search_text.keys().copied().collect();
+        for n in indexed {
             self.find_page(n);
         }
         if jump && !self.hits.is_empty() {
@@ -1147,7 +1181,12 @@ impl PdfView {
     }
 
     fn find_page_hits(&mut self, n: usize) {
-        self.hits.retain(|h| h.page != n);
+        // Hits are kept sorted by page, so replace this page's slice without re-sorting
+        // the whole list for every arriving decoration.
+        let start = self.hits.partition_point(|h| h.page < n);
+        let end = self.hits.partition_point(|h| h.page <= n);
+        self.hits.drain(start..end);
+        let mut found: Vec<Hit> = Vec::new();
         let q = self.query.trim().to_lowercase();
         let (Some((hay, map)), Some((glyphs, _))) = (self.search_text.get(&n), self.deco.get(&n))
         else {
@@ -1161,8 +1200,11 @@ impl PdfView {
         while at + needle.len() <= hay.len() {
             if hay[at..at + needle.len()] == needle[..] {
                 let mut rects: Vec<Rect> = Vec::new();
-                for gi in map[at..at + needle.len()].iter().flatten() {
-                    let r = glyphs[*gi].rect;
+                for &gi in map[at..at + needle.len()]
+                    .iter()
+                    .filter(|&&g| g != u32::MAX)
+                {
+                    let r = glyphs[gi as usize].rect;
                     match rects.last_mut() {
                         Some(l) if (l.center().y - r.center().y).abs() < r.height() * 0.5 => {
                             *l = l.union(r)
@@ -1171,14 +1213,14 @@ impl PdfView {
                     }
                 }
                 if !rects.is_empty() {
-                    self.hits.push(Hit { page: n, rects });
+                    found.push(Hit { page: n, rects });
                 }
                 at += needle.len();
             } else {
                 at += 1;
             }
         }
-        self.hits.sort_by_key(|h| h.page);
+        self.hits.splice(start..start, found);
     }
 
     /// Every page in view is drawn from the current document.
@@ -1327,6 +1369,7 @@ impl PdfView {
         ctx: &egui::Context,
         page: usize,
     ) -> Option<(egui::TextureId, Vec2)> {
+        self.thumb_requested = true;
         let size = *self.pages.get(page)?;
         let scale = THUMB_W * ctx.pixels_per_point() / size.x;
         self.want(page, scale, true, 0);
@@ -1340,6 +1383,12 @@ impl PdfView {
             self.drawn_at = ctx.cumulative_frame_nr();
         }
         self.receive(&ctx);
+        // The thumbnail panel asks for its pages during the same frame, after this; if nothing
+        // asked since the last frame the panel is closed, so free its textures.
+        if !std::mem::take(&mut self.thumb_requested) {
+            self.thumbs.clear();
+            self.asked.retain(|(_, thumb)| !*thumb);
+        }
         let mut area = ui.max_rect();
         ui.painter()
             .rect_filled(area, self.corner_radius, p.pdf_ground);
@@ -1361,6 +1410,9 @@ impl PdfView {
                     self.scroll_x / self.content.x.max(1.0),
                     self.scroll_y / self.content.y.max(1.0),
                 ));
+                // A resize under a fitting layout is a continuous zoom: defer re-renders until
+                // the drag settles instead of bumping the epoch on every frame.
+                self.last_zoom_at = Some(ui.input(|i| i.time));
             }
             self.client = client;
         }
@@ -1850,8 +1902,12 @@ impl PdfView {
         }
 
         // Search hits: yellow, the current one orange.
+        let visible = ui.clip_rect();
         for (n, h) in self.hits.iter().enumerate() {
-            if h.page >= self.rects.len() {
+            let Some(page_rect) = self.rects.get(h.page) else {
+                continue;
+            };
+            if !visible.intersects(page_rect.translate(origin.to_vec2())) {
                 continue;
             }
             let current = n + 1 == self.match_index;
@@ -2358,6 +2414,47 @@ impl PdfView {
 mod tests {
     use super::*;
     use egui_kittest::kittest::{NodeT, Queryable};
+
+    #[test]
+    fn empty_query_drops_indexed_search_text() {
+        let mut view = PdfView::new(&egui::Context::default(), egui::Id::unique("search"));
+        view.pages = vec![vec2(600.0, 800.0)];
+        view.shown = 1;
+        view.search_text.insert(0, (vec!['a'], vec![0]));
+        view.decorating.insert(0);
+        view.search("", false);
+        assert!(view.search_text.is_empty());
+        assert!(view.decorating.is_empty());
+    }
+
+    #[test]
+    fn out_of_order_page_hits_stay_sorted() {
+        let mut view = PdfView::new(&egui::Context::default(), egui::Id::unique("hits"));
+        view.pages = vec![vec2(600.0, 800.0); 3];
+        view.shown = 1;
+        view.query = "ab".into();
+        for n in [2usize, 0] {
+            let y = n as f32 * 100.0;
+            let glyphs = vec![
+                Glyph {
+                    text: "a".into(),
+                    rect: Rect::from_min_size(pos2(0.0, y), vec2(10.0, 10.0)),
+                },
+                Glyph {
+                    text: "b".into(),
+                    rect: Rect::from_min_size(pos2(10.0, y), vec2(10.0, 10.0)),
+                },
+            ];
+            view.deco.insert(n, (glyphs, Vec::new()));
+            view.search_text
+                .insert(n, folded_search_text("ab", vec![Some(0), Some(1)]));
+            view.find_page_hits(n);
+        }
+        assert_eq!(
+            view.hits.iter().map(|h| h.page).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+    }
 
     #[test]
     fn page_step_moves_whole_spread_rows() {
@@ -3085,7 +3182,7 @@ mod tests {
     /// for their text and copies all three.
     #[test]
     fn select_all_copies_pages_never_shown() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::testing::tempdir().unwrap();
         std::fs::write(
             d.path().join("t.tex"),
             "\\documentclass{article}\\begin{document}Alpha\\newpage Beta\\newpage Gamma\\end{document}",
@@ -3460,6 +3557,7 @@ mod tests {
 
         // Texture arrives at t = 12.0 -> latches rendered_at = Some(12.0).
         h.input_mut().time = Some(12.0);
+        let want_scale = h.state().scales[0] * h.ctx.pixels_per_point();
         h.state()
             .engine
             .as_ref()
@@ -3468,7 +3566,7 @@ mod tests {
             .send(Done::Rendered {
                 doc: 1,
                 page: 0,
-                scale: 1.0,
+                scale: want_scale,
                 dark: false,
                 thumb: false,
                 image: egui::ColorImage::filled([4, 4], Color32::WHITE),
