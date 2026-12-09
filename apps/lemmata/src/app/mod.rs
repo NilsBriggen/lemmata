@@ -236,7 +236,7 @@ impl App {
     fn save_settings(&mut self, ctx: &egui::Context) {
         self.settings_dirty = Some(std::time::Instant::now());
         if let Some(ws) = &mut self.project {
-            ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
+            ws.saves.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         theme::reduce_motion(ctx, self.settings.reduce_motion);
@@ -717,7 +717,7 @@ impl App {
         // The open project's answers go to it.
         let msg = match &mut self.project {
             Some(ws) => {
-                ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
+                ws.saves.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
                 match ws.on_msg(&self.backend, &self.settings, msg) {
                     Some(m) => m,
                     None => return,
@@ -1131,13 +1131,13 @@ impl App {
             && self
                 .project
                 .as_ref()
-                .is_some_and(|w| w.project_settings.is_some())
+                .is_some_and(|w| w.overlays.project_settings.is_some())
         {
             self.open_prefs();
         }
         let Some(st) = &mut self.prefs else { return };
         if let Some(ws) = &mut self.project
-            && let Some(ps) = &mut ws.project_settings
+            && let Some(ps) = &mut ws.overlays.project_settings
             && std::mem::take(&mut ps.focus_project_scope)
         {
             st.scope = prefs::Scope::Project;
@@ -1159,7 +1159,7 @@ impl App {
                 Some(prefs::ProjectCtx {
                     name,
                     trust_key: &ws.ai.trust_key,
-                    settings: ws.project_settings.as_mut(),
+                    settings: ws.overlays.project_settings.as_mut(),
                     candidates,
                     trusted: *trusted,
                     was_shell_escape: *was_shell_escape,
@@ -1183,11 +1183,11 @@ impl App {
                 let busy = self
                     .project
                     .as_ref()
-                    .and_then(|w| w.project_settings.as_ref())
+                    .and_then(|w| w.overlays.project_settings.as_ref())
                     .is_some_and(|ps| ps.busy);
                 if !busy {
                     if let Some(ws) = &mut self.project {
-                        ws.project_settings = None;
+                        ws.overlays.project_settings = None;
                     }
                     self.prefs = None;
                 }
@@ -1196,22 +1196,22 @@ impl App {
                 let busy = self
                     .project
                     .as_ref()
-                    .and_then(|w| w.project_settings.as_ref())
+                    .and_then(|w| w.overlays.project_settings.as_ref())
                     .is_some_and(|ps| ps.busy);
                 self.save_settings(ctx);
                 if !busy {
                     if let Some(ws) = &mut self.project {
-                        ws.project_settings = None;
+                        ws.overlays.project_settings = None;
                     }
                     self.prefs = None;
                 }
             }
             Some(prefs::Out::OpenProjectScope) => {
                 if let Some(ws) = &mut self.project {
-                    if ws.project_settings.is_none() {
+                    if ws.overlays.project_settings.is_none() {
                         ws.open_project_settings();
                     }
-                    if let Some(ps) = &mut ws.project_settings {
+                    if let Some(ps) = &mut ws.overlays.project_settings {
                         ps.focus_project_scope = false;
                     }
                     if let Some(st) = &mut self.prefs {
@@ -1228,7 +1228,7 @@ impl App {
             }
             Some(prefs::Out::DiscardProjectAndSwitchApp) => {
                 if let Some(ws) = &mut self.project {
-                    ws.project_settings = None;
+                    ws.overlays.project_settings = None;
                 }
                 if let Some(st) = &mut self.prefs {
                     st.scope = prefs::Scope::App;
@@ -1330,7 +1330,7 @@ impl App {
             let (unsaved, writing) = self
                 .project
                 .as_ref()
-                .map(|w| (w.buffers.unsaved(), w.writing()))
+                .map(|w| (w.saves.buffers.unsaved(), w.writing()))
                 .unwrap_or_default();
             if unsaved.is_empty() && !writing {
                 self.quit = Quit::Closing;
@@ -1351,7 +1351,7 @@ impl App {
             let (unsaved, writing) = self
                 .project
                 .as_ref()
-                .map(|w| (w.buffers.unsaved(), w.writing()))
+                .map(|w| (w.saves.buffers.unsaved(), w.writing()))
                 .unwrap_or_default();
             if !unsaved.is_empty() || writing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1376,10 +1376,10 @@ impl App {
             match &mut self.project {
                 None => self.finish_leaving(true),
                 Some(ws) if !ws.writing() => {
-                    let unsaved = ws.buffers.unsaved();
+                    let unsaved = ws.saves.buffers.unsaved();
                     if !unsaved.is_empty()
-                        && ws.buffers.failed.is_empty()
-                        && ws.buffers.conflicts.is_empty()
+                        && ws.saves.buffers.failed.is_empty()
+                        && ws.saves.buffers.conflicts.is_empty()
                     {
                         // Typed while the last save ran: save that too.
                         ws.save_all(&self.backend, &self.settings);
@@ -1392,8 +1392,8 @@ impl App {
                     } else if unsaved.is_empty() {
                         self.finish_leaving(true);
                     } else {
-                        let failed = ws.buffers.failed.clone();
-                        let why = if ws.buffers.conflicts.is_empty() {
+                        let failed = ws.saves.buffers.failed.clone();
+                        let why = if ws.saves.buffers.conflicts.is_empty() {
                             failed.join(", ")
                         } else {
                             "they changed on disk".into()
@@ -1494,7 +1494,7 @@ impl App {
             self.open_trusted,
             tectonic,
         );
-        ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
+        ws.saves.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
         if let Some(file) = self.open_file_after.take() {
             ws.open_requested(&self.backend, &file);
         }
@@ -1511,7 +1511,7 @@ impl App {
         let (unsaved, writing) = self
             .project
             .as_ref()
-            .map(|w| (w.buffers.unsaved(), w.writing()))
+            .map(|w| (w.saves.buffers.unsaved(), w.writing()))
             .unwrap_or_default();
         if unsaved.is_empty() && !writing {
             self.close_project();
@@ -1926,7 +1926,7 @@ impl App {
         }
 
         if let Some(ws) = &mut self.project {
-            ws.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
+            ws.saves.buffers.autosave_ms = self.settings.autosave_ms.max(0.0) as u64;
             let ready = self.tex.as_ref().is_some_and(|t| t.detection.ready);
             let became_ready = ready && !ws.tex_ready;
             ws.tex_ready = ready;

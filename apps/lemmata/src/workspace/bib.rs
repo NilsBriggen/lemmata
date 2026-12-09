@@ -2100,13 +2100,13 @@ impl Workspace {
         };
         let online = search_for.is_some();
         c.query = search_for.unwrap_or_default();
-        self.cite = Some(c);
+        self.overlays.cite = Some(c);
         self.load_cite(backend);
         Workspace::job_async(
             backend,
             |s| async move { s.zotero_status().await },
             |ws, _, z| {
-                if let Some(c) = &mut ws.cite {
+                if let Some(c) = &mut ws.overlays.cite {
                     c.zotero = Some(z);
                 }
             },
@@ -2121,7 +2121,9 @@ impl Workspace {
             backend,
             |s| s.bib_entries(),
             |ws, _, r| {
-                let Some(c) = &mut ws.cite else { return };
+                let Some(c) = &mut ws.overlays.cite else {
+                    return;
+                };
                 c.loading = false;
                 match r {
                     Ok(b) => {
@@ -2145,7 +2147,9 @@ impl Workspace {
 
     /// Goes online only on this click, never while typing.
     fn cite_online(&mut self, backend: &Backend) {
-        let Some(c) = &mut self.cite else { return };
+        let Some(c) = &mut self.overlays.cite else {
+            return;
+        };
         c.searching = true;
         c.online_error.clear();
         c.online = None;
@@ -2154,7 +2158,9 @@ impl Workspace {
             backend,
             move |s| async move { s.bib_search_online(q).await },
             |ws, _, r| {
-                let Some(c) = &mut ws.cite else { return };
+                let Some(c) = &mut ws.overlays.cite else {
+                    return;
+                };
                 c.searching = false;
                 match r {
                     Ok(h) => c.online = Some(h),
@@ -2184,16 +2190,18 @@ impl Workspace {
     }
 
     pub(crate) fn insert_citation(&mut self, keys: &[String]) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.tabs.active.clone() else {
             return;
         };
-        if let Some(ed) = self.editors.get_mut(&active) {
+        if let Some(ed) = self.tabs.editors.get_mut(&active) {
             let before = ed.doc.version;
             ed.insert_citation(keys);
             if ed.doc.version != before {
                 ed.mark_reported();
-                let delay = self.buffers.autosave_ms;
-                self.buffers.edit(&active, std::time::Instant::now(), delay);
+                let delay = self.saves.buffers.autosave_ms;
+                self.saves
+                    .buffers
+                    .edit(&active, std::time::Instant::now(), delay);
             }
         }
     }
@@ -2218,12 +2226,14 @@ impl Workspace {
                     .join(", ")
             )
         };
-        if let Some(ed) = self.editors.get_mut(&main) {
+        if let Some(ed) = self.tabs.editors.get_mut(&main) {
             if let Some(s) = lemmata_bib::manual::setup(&ed.doc.text(), &bib, biblatex, needs_url) {
                 ed.doc.replace_all(&s.text);
                 ed.mark_reported();
-                let delay = self.buffers.autosave_ms;
-                self.buffers.edit(&main, std::time::Instant::now(), delay);
+                let delay = self.saves.buffers.autosave_ms;
+                self.saves
+                    .buffers
+                    .edit(&main, std::time::Instant::now(), delay);
                 self.notice(say(&main, &s.added), Tone::Ok);
             }
             return;
@@ -2253,11 +2263,11 @@ impl Workspace {
         settings: &mut Settings,
     ) -> bool {
         let mut settings_changed = false;
-        if let Some(c) = &mut self.cite {
+        if let Some(c) = &mut self.overlays.cite {
             let linked = settings.zotero_link(&self.root).cloned();
             let (closed, act) = c.show(ctx, p, linked.as_ref());
             if closed {
-                self.cite = None;
+                self.overlays.cite = None;
                 if let Some(ed) = self.active_editor() {
                     ed.refocus = true;
                 }
@@ -2265,12 +2275,12 @@ impl Workspace {
             match act {
                 None => {}
                 Some(Cite::Insert(keys)) => {
-                    self.cite = None;
+                    self.overlays.cite = None;
                     self.insert_citation(&keys);
                 }
                 Some(Cite::SearchOnline) => self.cite_online(backend),
                 Some(Cite::AddHit(doi)) => {
-                    let Some(c) = &mut self.cite else {
+                    let Some(c) = &mut self.overlays.cite else {
                         return settings_changed;
                     };
                     c.adding_doi = doi.clone();
@@ -2282,11 +2292,13 @@ impl Workspace {
                             b,
                             move |s| async move { s.bib_add_reference(doi, file).await },
                             |ws, b, r| {
-                                let Some(c) = &mut ws.cite else { return };
+                                let Some(c) = &mut ws.overlays.cite else {
+                                    return;
+                                };
                                 c.adding_doi.clear();
                                 match r {
                                     Ok(a) => {
-                                        ws.cite = None;
+                                        ws.overlays.cite = None;
                                         ws.bib_changed(b, std::slice::from_ref(&a.file));
                                         ws.insert_citation(&[a.key]);
                                         if let Some((main, biblatex)) = plan {
@@ -2301,7 +2313,7 @@ impl Workspace {
                     });
                 }
                 Some(Cite::AddReference) => {
-                    let Some(c) = &mut self.cite else {
+                    let Some(c) = &mut self.overlays.cite else {
                         return settings_changed;
                     };
                     c.adding = true;
@@ -2313,7 +2325,9 @@ impl Workspace {
                             b,
                             move |s| async move { s.bib_add_reference(id, file).await },
                             |ws, b, r| {
-                                let Some(c) = &mut ws.cite else { return };
+                                let Some(c) = &mut ws.overlays.cite else {
+                                    return;
+                                };
                                 c.adding = false;
                                 match r {
                                     Ok(a) => {
@@ -2342,7 +2356,7 @@ impl Workspace {
                     });
                 }
                 Some(Cite::AddBibtex) => {
-                    let Some(c) = &mut self.cite else {
+                    let Some(c) = &mut self.overlays.cite else {
                         return settings_changed;
                     };
                     c.adding = true;
@@ -2354,7 +2368,9 @@ impl Workspace {
                             b,
                             move |s| s.bib_add_bibtex(text, file),
                             |ws, b, r| {
-                                let Some(c) = &mut ws.cite else { return };
+                                let Some(c) = &mut ws.overlays.cite else {
+                                    return;
+                                };
                                 c.adding = false;
                                 match r {
                                     Ok(added) => {
@@ -2389,7 +2405,7 @@ impl Workspace {
                     });
                 }
                 Some(Cite::AddManual) => {
-                    let Some(c) = &mut self.cite else {
+                    let Some(c) = &mut self.overlays.cite else {
                         return settings_changed;
                     };
                     let plan = c.plan();
@@ -2409,7 +2425,7 @@ impl Workspace {
                             move |s| s.bib_add_manual(text, key, file),
                             move |ws, b, r| match r {
                                 Ok(a) => {
-                                    ws.cite = None;
+                                    ws.overlays.cite = None;
                                     ws.bib_changed(b, std::slice::from_ref(&a.file));
                                     ws.insert_citation(std::slice::from_ref(&a.key));
                                     if plan.is_some() || needs_url {
@@ -2418,7 +2434,7 @@ impl Workspace {
                                 }
                                 Err(e) => {
                                     if let Some(f) =
-                                        ws.cite.as_mut().and_then(|c| c.manual.as_mut())
+                                        ws.overlays.cite.as_mut().and_then(|c| c.manual.as_mut())
                                     {
                                         f.adding = false;
                                         f.msg = Some((false, e));
@@ -2432,7 +2448,8 @@ impl Workspace {
                     backend,
                     move |s| async move { s.bib_cff(repo, git_ref).await },
                     |ws, _, r| {
-                        let Some(f) = ws.cite.as_mut().and_then(|c| c.manual.as_mut()) else {
+                        let Some(f) = ws.overlays.cite.as_mut().and_then(|c| c.manual.as_mut())
+                        else {
                             return;
                         };
                         f.fetching = false;
@@ -2454,7 +2471,8 @@ impl Workspace {
                     backend,
                     move |s| async move { s.bib_page(url).await },
                     |ws, _, r| {
-                        let Some(f) = ws.cite.as_mut().and_then(|c| c.manual.as_mut()) else {
+                        let Some(f) = ws.overlays.cite.as_mut().and_then(|c| c.manual.as_mut())
+                        else {
                             return;
                         };
                         f.fetching = false;
@@ -2471,11 +2489,11 @@ impl Workspace {
                     },
                 ),
                 Some(Cite::Zotero) => {
-                    self.cite = None;
+                    self.overlays.cite = None;
                     self.cite_from_zotero(backend);
                 }
                 Some(Cite::LoadCollections) => {
-                    if let Some(c) = &mut self.cite {
+                    if let Some(c) = &mut self.overlays.cite {
                         c.collections_loading = true;
                         c.collections = None;
                     }
@@ -2483,7 +2501,7 @@ impl Workspace {
                         backend,
                         |s| async move { s.zotero_collections().await },
                         |ws, _, res| {
-                            if let Some(c) = &mut ws.cite {
+                            if let Some(c) = &mut ws.overlays.cite {
                                 c.collections_loading = false;
                                 c.collections = Some(res);
                             }
@@ -2502,7 +2520,7 @@ impl Workspace {
                     };
                     settings.set_zotero_link(&self.root, link);
                     settings_changed = true;
-                    if let Some(c) = &mut self.cite {
+                    if let Some(c) = &mut self.overlays.cite {
                         c.collections_open = false;
                         c.collections_query.clear();
                     }
@@ -2522,7 +2540,7 @@ impl Workspace {
                     if settings.remove_zotero_link(&self.root).is_some() {
                         settings_changed = true;
                     }
-                    if let Some(c) = &mut self.cite {
+                    if let Some(c) = &mut self.overlays.cite {
                         c.zotero_msg = Some((true, "Unlinked Zotero collection.".into()));
                     }
                 }
@@ -2535,7 +2553,7 @@ impl Workspace {
                 }
             }
         }
-        let Some(m) = &mut self.bib_manager else {
+        let Some(m) = &mut self.overlays.bib_manager else {
             return settings_changed;
         };
         let (closed, act) = m.show(ctx, p);
@@ -2584,16 +2602,16 @@ impl Workspace {
             return settings_changed;
         }
         if closed {
-            self.bib_manager = None;
+            self.overlays.bib_manager = None;
         }
         match (act, entry) {
             (Some(Manage::AddBibtex(text)), _) => {
-                let file = match &self.bib_manager {
+                let file = match &self.overlays.bib_manager {
                     Some(m) => m.lib.as_ref().and_then(|l| l.files.first().cloned()),
                     None => None,
                 }
                 .unwrap_or_else(|| "refs.bib".into());
-                if let Some(m) = &mut self.bib_manager {
+                if let Some(m) = &mut self.overlays.bib_manager {
                     m.query.clear();
                 }
                 self.bib_change(backend, settings, move |s| {
@@ -2602,11 +2620,11 @@ impl Workspace {
                 });
             }
             (Some(Manage::Open(file, line)), _) => {
-                self.bib_manager = None;
+                self.overlays.bib_manager = None;
                 self.goto(backend, &file, line);
             }
             (Some(Manage::FindMissing(key)), _) => {
-                self.bib_manager = None;
+                self.overlays.bib_manager = None;
                 self.open_cite(backend, Some(key));
             }
             (Some(Manage::Remove(_)), Some(e)) => {
@@ -2621,7 +2639,7 @@ impl Workspace {
             }
             (Some(Manage::MergeDuplicates { .. }), _) => {
                 if let Some((kept_file, kept_key, kept_line, discarded)) = merge_args {
-                    if let Some(m) = &mut self.bib_manager {
+                    if let Some(m) = &mut self.overlays.bib_manager {
                         m.busy = true;
                         m.error.clear();
                     }
@@ -2638,7 +2656,7 @@ impl Workspace {
                                     Ok(res) => {
                                         ws.bib_changed(b, &res.changed_files);
                                         ws.load_history(b);
-                                        if let Some(m) = &mut ws.bib_manager {
+                                        if let Some(m) = &mut ws.overlays.bib_manager {
                                             m.confirming.clear();
                                             m.confirm_uncited = false;
                                             m.renaming = None;
@@ -2659,7 +2677,7 @@ impl Workspace {
                                         );
                                     }
                                     Err(e) => {
-                                        if let Some(m) = &mut ws.bib_manager {
+                                        if let Some(m) = &mut ws.overlays.bib_manager {
                                             m.error = e;
                                         }
                                     }
@@ -2674,7 +2692,7 @@ impl Workspace {
                 if let Some((targets, files)) = uncited_args
                     && !targets.is_empty()
                 {
-                    if let Some(m) = &mut self.bib_manager {
+                    if let Some(m) = &mut self.overlays.bib_manager {
                         m.busy = true;
                         m.error.clear();
                     }
@@ -2695,7 +2713,7 @@ impl Workspace {
                                     Ok((removed, files)) => {
                                         ws.bib_changed(b, &files);
                                         ws.load_history(b);
-                                        if let Some(m) = &mut ws.bib_manager {
+                                        if let Some(m) = &mut ws.overlays.bib_manager {
                                             m.confirming.clear();
                                             m.confirm_uncited = false;
                                             m.renaming = None;
@@ -2709,7 +2727,7 @@ impl Workspace {
                                         );
                                     }
                                     Err(e) => {
-                                        if let Some(m) = &mut ws.bib_manager {
+                                        if let Some(m) = &mut ws.overlays.bib_manager {
                                             m.error = e;
                                         }
                                     }
@@ -2748,7 +2766,7 @@ impl Workspace {
         collection_key: String,
         manual: bool,
     ) {
-        if let Some(c) = &mut self.cite {
+        if let Some(c) = &mut self.overlays.cite {
             c.syncing_collection = true;
             c.zotero_msg = None;
         }
@@ -2756,7 +2774,7 @@ impl Workspace {
             backend,
             move |s| async move { s.zotero_sync_collection(library_id, collection_key).await },
             move |ws, b, r| {
-                if let Some(c) = &mut ws.cite {
+                if let Some(c) = &mut ws.overlays.cite {
                     c.syncing_collection = false;
                 }
                 match r {
@@ -2765,10 +2783,10 @@ impl Workspace {
                             ws.bib_changed(b, &[lemmata_shell::bib::ZOTERO_BIB.to_owned()]);
                             ws.build_soon(false, false);
                         }
-                        if ws.cite.is_some() {
+                        if ws.overlays.cite.is_some() {
                             ws.load_cite(b);
                         }
-                        if ws.bib_manager.is_some() {
+                        if ws.overlays.bib_manager.is_some() {
                             ws.load_library(b);
                         }
                         let summary = if res.changed {
@@ -2792,7 +2810,7 @@ impl Workspace {
                                 }
                             )
                         };
-                        if let Some(c) = &mut ws.cite {
+                        if let Some(c) = &mut ws.overlays.cite {
                             c.zotero_msg = Some((true, summary.clone()));
                         }
                         if res.large_warning {
@@ -2818,7 +2836,7 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        if let Some(c) = &mut ws.cite {
+                        if let Some(c) = &mut ws.overlays.cite {
                             c.zotero_msg = Some((false, e.clone()));
                         }
                         if manual {
@@ -2833,7 +2851,7 @@ impl Workspace {
     }
 
     pub fn open_bib_manager(&mut self, backend: &Backend, settings: &Settings) {
-        self.bib_manager = Some(BibManager {
+        self.overlays.bib_manager = Some(BibManager {
             lib: None,
             lib_gen: 0,
             loading: true,
@@ -2862,7 +2880,9 @@ impl Workspace {
             backend,
             |s| s.bib_library(),
             |ws, _, r| {
-                let Some(m) = &mut ws.bib_manager else { return };
+                let Some(m) = &mut ws.overlays.bib_manager else {
+                    return;
+                };
                 m.loading = false;
                 m.busy = false;
                 match r {
@@ -2879,7 +2899,7 @@ impl Workspace {
         settings: &Settings,
         run: impl FnOnce(&lemmata_shell::Shell) -> Result<Vec<String>, String> + Send + 'static,
     ) {
-        let Some(m) = &mut self.bib_manager else {
+        let Some(m) = &mut self.overlays.bib_manager else {
             return;
         };
         m.busy = true;
@@ -2889,13 +2909,13 @@ impl Workspace {
                 match r {
                     Ok(paths) => {
                         ws.bib_changed(b, &paths);
-                        if let Some(m) = &mut ws.bib_manager {
+                        if let Some(m) = &mut ws.overlays.bib_manager {
                             m.confirming.clear();
                             m.renaming = None;
                         }
                     }
                     Err(e) => {
-                        if let Some(m) = &mut ws.bib_manager {
+                        if let Some(m) = &mut ws.overlays.bib_manager {
                             m.error = e;
                         }
                     }
@@ -2916,12 +2936,13 @@ impl Workspace {
                 Ok(keys) => {
                     ws.insert_citation(&keys);
                     // The citation must be on disk before zotero.bib is written for it.
-                    for p in ws.buffers.unsaved() {
-                        ws.no_build.insert(p.clone());
+                    for p in ws.saves.buffers.unsaved() {
+                        ws.saves.no_build.insert(p.clone());
                         // The default settings only set the retry delay of a write already under way.
                         ws.write(b, &p, &Settings::default());
                     }
-                    ws.after_writes
+                    ws.saves
+                        .after_writes
                         .push(Box::new(|ws, b| ws.sync_zotero(b, false)));
                 }
                 Err(e) => ws.notice(e, Tone::Error),
@@ -3115,12 +3136,16 @@ mod tests {
         let settings = Settings::default();
 
         let edited = "@misc{a, title={New}}\n";
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "refs.bib".into(),
             crate::editor::view::Editor::new(edited, false),
         );
-        ws.buffers.loaded("refs.bib", "@misc{a, title={Old}}\n");
-        ws.buffers.edit("refs.bib", std::time::Instant::now(), 0);
+        ws.saves
+            .buffers
+            .loaded("refs.bib", "@misc{a, title={Old}}\n");
+        ws.saves
+            .buffers
+            .edit("refs.bib", std::time::Instant::now(), 0);
 
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran2 = ran.clone();
@@ -3128,14 +3153,14 @@ mod tests {
             ran2.store(true, std::sync::atomic::Ordering::SeqCst);
         });
 
-        assert!(ws.in_flight.contains("refs.bib"));
+        assert!(ws.saves.in_flight.contains("refs.bib"));
         assert!(
-            ws.buffers.next_deadline().is_none(),
+            ws.saves.buffers.next_deadline().is_none(),
             "BUG-084: single write must not schedule a spurious retry autosave deadline"
         );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while ws.writing() || !ws.after_writes.is_empty() {
+        while ws.writing() || !ws.saves.after_writes.is_empty() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for refs.bib save"
@@ -3143,8 +3168,8 @@ mod tests {
             while let Ok(msg) = backend.rx.try_recv() {
                 ws.on_msg(&backend, &settings, msg);
             }
-            if !ws.writing() && !ws.after_writes.is_empty() {
-                for then in std::mem::take(&mut ws.after_writes) {
+            if !ws.writing() && !ws.saves.after_writes.is_empty() {
+                for then in std::mem::take(&mut ws.saves.after_writes) {
                     then(&mut ws, &backend);
                 }
             }

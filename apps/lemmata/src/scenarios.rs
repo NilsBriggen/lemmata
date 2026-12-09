@@ -12,19 +12,24 @@ pub(crate) fn check(h: &Harness<App>) -> Vec<String> {
     let Some(ws) = &h.state().project else {
         return out;
     };
-    if let Some(a) = &ws.active
-        && !ws.tabs.contains(a)
+    if let Some(a) = &ws.tabs.active
+        && !ws.tabs.list.contains(a)
     {
         out.push(format!("the active file {a} has no tab"));
     }
     // A file the app believes saved is what is on disk.
     if !ws.writing() {
-        for p in &ws.tabs {
-            let (Some(ed), Some(saved)) = (ws.editors.get(p), ws.buffers.last_saved.get(p)) else {
+        for p in &ws.tabs.list {
+            let (Some(ed), Some(saved)) =
+                (ws.tabs.editors.get(p), ws.saves.buffers.last_saved.get(p))
+            else {
                 continue;
             };
             let text = ed.doc.text();
-            if ws.buffers.dirty.contains(p) || ws.buffers.conflicts.contains(p) || text != *saved {
+            if ws.saves.buffers.dirty.contains(p)
+                || ws.saves.buffers.conflicts.contains(p)
+                || text != *saved
+            {
                 continue;
             }
             match std::fs::read_to_string(ws.info.root.join(p)) {
@@ -80,14 +85,18 @@ fn walk(seed: u32, steps: usize) {
             .state()
             .project
             .as_ref()
-            .is_some_and(|w| !w.buffers.conflicts.is_empty());
+            .is_some_and(|w| !w.saves.buffers.conflicts.is_empty());
         let name = if conflicted {
             "resolve"
         } else {
             ACTIONS[pick(ACTIONS.len())]
         };
         taken.push(name);
-        let active = h.state().project.as_ref().and_then(|w| w.active.clone());
+        let active = h
+            .state()
+            .project
+            .as_ref()
+            .and_then(|w| w.tabs.active.clone());
         match name {
             "resolve" => {
                 let label = ["Keep my version", "Load the version on disk"][pick(2)];
@@ -101,7 +110,11 @@ fn walk(seed: u32, steps: usize) {
                     let word = WORDS[pick(WORDS.len())];
                     let line = 11 + pick(3);
                     let app = h.state_mut();
-                    if let Some(ed) = app.project.as_mut().and_then(|w| w.editors.get_mut(&a)) {
+                    if let Some(ed) = app
+                        .project
+                        .as_mut()
+                        .and_then(|w| w.tabs.editors.get_mut(&a))
+                    {
                         let n = line.min(ed.doc.line_count() - 1);
                         ed.doc.selection =
                             crate::editor::buffer::Selection::cursor(ed.doc.line_end(n));
@@ -132,7 +145,11 @@ fn walk(seed: u32, steps: usize) {
             "undo" => {
                 if let Some(a) = active {
                     let app = h.state_mut();
-                    if let Some(ed) = app.project.as_mut().and_then(|w| w.editors.get_mut(&a)) {
+                    if let Some(ed) = app
+                        .project
+                        .as_mut()
+                        .and_then(|w| w.tabs.editors.get_mut(&a))
+                    {
                         ed.doc.undo();
                     }
                 }
@@ -146,8 +163,8 @@ fn walk(seed: u32, steps: usize) {
                 // The watcher reloads it, or with unsaved edits says so.
                 let settled = |h: &Harness<App>| {
                     let ws = h.state().project.as_ref().unwrap();
-                    ws.editors.get(f).is_none_or(|e| e.doc.text() == text)
-                        || ws.buffers.conflicts.iter().any(|c| c == f)
+                    ws.tabs.editors.get(f).is_none_or(|e| e.doc.text() == text)
+                        || ws.saves.buffers.conflicts.iter().any(|c| c == f)
                 };
                 let start = std::time::Instant::now();
                 while !settled(&h) && start.elapsed() < std::time::Duration::from_secs(10) {
@@ -230,8 +247,8 @@ fn built(h: &mut Harness<App>) -> bool {
 /// Types `text` into the open file at `at` (characters), as keystrokes would.
 fn type_at(h: &mut Harness<App>, at: usize, text: &str) {
     let (ws, _, _) = ws_mut(h);
-    let a = ws.active.clone().unwrap();
-    let ed = ws.editors.get_mut(&a).unwrap();
+    let a = ws.tabs.active.clone().unwrap();
+    let ed = ws.tabs.editors.get_mut(&a).unwrap();
     ed.doc.selection = Selection::cursor(at);
     crate::editor::commands::insert_text(&mut ed.doc, text);
     h.run_steps(2);
@@ -275,7 +292,7 @@ fn a_new_error_is_listed_and_undo_clears_it() {
     });
     {
         let (ws, _, _) = ws_mut(&mut h);
-        ws.editors.get_mut("main.tex").unwrap().doc.undo();
+        ws.tabs.editors.get_mut("main.tex").unwrap().doc.undo();
     }
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     wait_for(&mut h, "the fixed build", |h| {
@@ -322,7 +339,7 @@ fn a_missing_package_is_named_and_the_logs_open() {
     h.run_steps(3);
     assert!(
         h.state().settings.sidebar_open
-            && ws(&h).side_panel == crate::workspace::panels::SidePanel::Problems
+            && ws(&h).panels.side_panel == crate::workspace::panels::SidePanel::Problems
     );
 }
 
@@ -333,7 +350,7 @@ fn switching_files_while_completion_is_coming_is_safe() {
         return;
     };
     for _ in 0..5 {
-        let at = ws(&h).editors["main.tex"].doc.line_start(11);
+        let at = ws(&h).tabs.editors["main.tex"].doc.line_start(11);
         type_at(&mut h, at, "\\a");
         let (ws, backend, _) = ws_mut(&mut h);
         ws.open_file(backend, "refs.bib");
@@ -342,7 +359,7 @@ fn switching_files_while_completion_is_coming_is_safe() {
         ws.open_file(backend, "main.tex");
         h.run_steps(2);
         let (ws, _, _) = ws_mut(&mut h);
-        let ed = ws.editors.get_mut("main.tex").unwrap();
+        let ed = ws.tabs.editors.get_mut("main.tex").unwrap();
         while ed.doc.text().contains("\\a\n") || ed.doc.line(11).starts_with("\\a") {
             if !ed.doc.undo() {
                 break;
@@ -381,11 +398,11 @@ fn a_comment_moves_with_its_file() {
         ws.open_file(backend, "notes.tex");
     }
     wait_for(&mut h, "notes.tex", |h| {
-        ws(h).editors.contains_key("notes.tex")
+        ws(h).tabs.editors.contains_key("notes.tex")
     });
     {
         let (ws, _, _) = ws_mut(&mut h);
-        let ed = ws.editors.get_mut("notes.tex").unwrap();
+        let ed = ws.tabs.editors.get_mut("notes.tex").unwrap();
         let s = ed.doc.line_start(0);
         ed.doc.selection = Selection::single(crate::editor::buffer::Range::new(s, s + 6));
     }
@@ -444,8 +461,10 @@ fn a_session_with_an_unreadable_file_still_restores() {
             .as_ref()
             .is_some_and(|w| w.project != before)
     });
-    wait_for(&mut h, "the restored tabs", |h| ws(h).tabs == ["main.tex"]);
-    assert_eq!(ws(&h).active.as_deref(), Some("main.tex"));
+    wait_for(&mut h, "the restored tabs", |h| {
+        ws(h).tabs.list == ["main.tex"]
+    });
+    assert_eq!(ws(&h).tabs.active.as_deref(), Some("main.tex"));
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
@@ -457,7 +476,7 @@ fn a_resolved_comment_is_no_longer_marked() {
     };
     {
         let (ws, _, _) = ws_mut(&mut h);
-        let ed = ws.editors.get_mut("main.tex").unwrap();
+        let ed = ws.tabs.editors.get_mut("main.tex").unwrap();
         let s = ed.doc.line_start(5);
         ed.doc.selection = Selection::single(crate::editor::buffer::Range::new(s, s + 6));
     }
@@ -469,7 +488,7 @@ fn a_resolved_comment_is_no_longer_marked() {
     // The left sidebar's composer button comes before the editor toolbar's.
     h.query_all_by_label("Comment").next().unwrap().click();
     wait_for(&mut h, "the mark", |h| {
-        !ws(h).editors["main.tex"].comments.is_empty()
+        !ws(h).tabs.editors["main.tex"].comments.is_empty()
     });
     // Saved in the background: the mark can show first.
     wait_for(&mut h, "the comment on disk", |_| {
@@ -478,7 +497,7 @@ fn a_resolved_comment_is_no_longer_marked() {
     h.run_steps(2);
     h.get_by_label("Resolve").click();
     wait_for(&mut h, "the mark to go", |h| {
-        ws(h).editors["main.tex"].comments.is_empty()
+        ws(h).tabs.editors["main.tex"].comments.is_empty()
     });
     assert_ok(&h, "after resolving");
 }
@@ -505,7 +524,7 @@ fn closing_the_last_tab_leaves_nothing_to_type_into() {
         return;
     };
     let before = std::fs::read_to_string(project.join("main.tex")).unwrap();
-    while let Some(a) = ws(&h).active.clone() {
+    while let Some(a) = ws(&h).tabs.active.clone() {
         let (ws, backend, settings) = ws_mut(&mut h);
         ws.close_tab(backend, &a, settings);
         h.run_steps(2);
@@ -527,7 +546,7 @@ fn stopping_a_build_and_saving_twice_keeps_the_edit() {
     let Some((mut h, project)) = in_article(tmp.path()) else {
         return;
     };
-    let end = ws(&h).editors["main.tex"].doc.len();
+    let end = ws(&h).tabs.editors["main.tex"].doc.len();
     type_at(&mut h, end, "\n% stop and save");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(3);
@@ -538,7 +557,7 @@ fn stopping_a_build_and_saving_twice_keeps_the_edit() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     wait_for(&mut h, "the saves", |h| {
-        !ws(h).writing() && ws(h).buffers.unsaved().is_empty()
+        !ws(h).writing() && ws(h).saves.buffers.unsaved().is_empty()
     });
     assert!(
         std::fs::read_to_string(project.join("main.tex"))
@@ -625,7 +644,7 @@ fn cmd(h: &mut Harness<App>, id: &str) {
 fn save(h: &mut Harness<App>) {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     wait_for(h, "the saves", |h| {
-        !ws(h).writing() && ws(h).buffers.unsaved().is_empty()
+        !ws(h).writing() && ws(h).saves.buffers.unsaved().is_empty()
     });
 }
 
@@ -633,7 +652,12 @@ fn snapshot(h: &mut Harness<App>, label: &str) {
     let (w, backend, _) = ws_mut(h);
     w.take_snapshot(backend, label.into());
     wait_for(h, "the snapshot", |h| {
-        ws(h).history.snapshots.iter().any(|s| s.label == label)
+        ws(h)
+            .panels
+            .history
+            .snapshots
+            .iter()
+            .any(|s| s.label == label)
     });
 }
 
@@ -642,11 +666,11 @@ fn snapshot(h: &mut Harness<App>, label: &str) {
 fn no_automatic_snapshot(h: &mut Harness<App>) {
     wait_for(h, "history", |h| {
         matches!(
-            ws(h).history.status,
+            ws(h).panels.history.status,
             Some(lemmata_shell::history::HistoryStatus::On)
         )
     });
-    ws_mut(h).0.history.last = Some(std::time::Instant::now());
+    ws_mut(h).0.panels.history.last = Some(std::time::Instant::now());
 }
 
 /// Lets time pass with the app running (autosave, the watcher).
@@ -684,7 +708,7 @@ fn restoring_a_snapshot_brings_no_unsaved_edits_back() {
     h.run_steps(3);
     h.get_by_label("Restore").click();
     wait_for(&mut h, "the restored text", |h| {
-        !ws(h).editors["main.tex"]
+        !ws(h).tabs.editors["main.tex"]
             .doc
             .text()
             .contains("% version two")
@@ -700,7 +724,7 @@ fn restoring_a_snapshot_brings_no_unsaved_edits_back() {
         &disk[..120.min(disk.len())]
     );
     assert_eq!(
-        ws(&h).editors["main.tex"].doc.text(),
+        ws(&h).tabs.editors["main.tex"].doc.text(),
         disk,
         "the editor shows the restored file"
     );
@@ -719,19 +743,19 @@ fn the_history_list_shows_older_snapshots_on_request() {
         save(&mut h);
         snapshot(&mut h, label);
     }
-    let all = ws(&h).history.snapshots.len();
+    let all = ws(&h).panels.history.snapshots.len();
     assert!(all >= 3);
-    ws_mut(&mut h).0.history.limit = 2;
+    ws_mut(&mut h).0.panels.history.limit = 2;
     let (w, backend, _) = ws_mut(&mut h);
     w.load_history(backend);
     wait_for(&mut h, "the short list", |h| {
-        ws(h).history.snapshots.len() == 2
+        ws(h).panels.history.snapshots.len() == 2
     });
-    ws_mut(&mut h).0.history.limit = all;
+    ws_mut(&mut h).0.panels.history.limit = all;
     let (w, backend, _) = ws_mut(&mut h);
     w.load_history(backend);
     wait_for(&mut h, "the whole list", |h| {
-        ws(h).history.snapshots.len() == all
+        ws(h).panels.history.snapshots.len() == all
     });
 }
 
@@ -746,7 +770,7 @@ fn changes_made_outside_between_sessions_get_a_snapshot_on_opening() {
     let (w, backend, _) = ws_mut(&mut h);
     w.ensure_history(backend);
     wait_for(&mut h, "the opening snapshot", |h| {
-        ws(h).history.snapshots.first().is_some_and(|s| {
+        ws(h).panels.history.snapshots.first().is_some_and(|s| {
             s.label == "Automatic snapshot" && s.changes.iter().any(|c| c.path == "main.tex")
         })
     });
@@ -763,11 +787,12 @@ fn rejecting_a_reviewed_change_undoes_it() {
     type_at(&mut h, 0, "% draft\n");
     save(&mut h);
     snapshot(&mut h, "Draft one");
-    let end = ws(&h).editors["main.tex"].doc.len();
+    let end = ws(&h).tabs.editors["main.tex"].doc.len();
     type_at(&mut h, end, "\n% a change to undo");
     save(&mut h);
     cmd(&mut h, "history");
     let id = ws(&h)
+        .panels
         .history
         .snapshots
         .iter()
@@ -776,7 +801,7 @@ fn rejecting_a_reviewed_change_undoes_it() {
         .id
         .clone();
     // What choosing it in "Review changes since" sets.
-    ws_mut(&mut h).0.history.since = id;
+    ws_mut(&mut h).0.panels.history.since = id;
     wait_for(&mut h, "Review changes", |h| {
         h.query_by_label("Review changes").is_some()
     });
@@ -793,7 +818,7 @@ fn rejecting_a_reviewed_change_undoes_it() {
             .contains("% a change to undo")
     });
     assert!(
-        !ws(&h).editors["main.tex"]
+        !ws(&h).tabs.editors["main.tex"]
             .doc
             .text()
             .contains("% a change to undo"),
@@ -862,7 +887,7 @@ fn every_side_panel_shows_in_every_layout() {
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::testing::WINDOW.into());
         h.state().settings.sidebar_open
             && !ws(h).focus_mode
-            && ws(h).side_panel == panel
+            && ws(h).panels.side_panel == panel
             && h.query_by_role_and_label(egui::accesskit::Role::Label, title)
                 .is_some_and(|n| window.contains_rect(n.rect()) && n.rect().width() > 0.0)
     };
@@ -922,7 +947,7 @@ fn controls_are_where_people_look() {
     });
     h.get_by_label_contains("Words in the document body")
         .click();
-    wait_for(&mut h, "the breakdown", |h| ws(h).words.is_some());
+    wait_for(&mut h, "the breakdown", |h| ws(h).overlays.words.is_some());
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     // At 560 px the PDF toolbar has plenty of room for Present, Outline, and Thumbnails directly
@@ -976,7 +1001,7 @@ fn a_deleted_file_comes_back_from_recently_deleted_after_reopening() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|w| w.project != before && !w.tabs.is_empty())
+            .is_some_and(|w| w.project != before && !w.tabs.list.is_empty())
     });
     cmd(&mut h, "deleted");
     wait_for(&mut h, "the list", |h| {
@@ -1011,16 +1036,16 @@ fn deleting_a_file_keeps_its_unsaved_edits_for_undo() {
         ws.open_file(backend, "gone.tex");
     }
     wait_for(&mut h, "gone.tex open", |h| {
-        ws(h).editors.contains_key("gone.tex")
+        ws(h).tabs.editors.contains_key("gone.tex")
     });
     {
-        let ed = ws_mut(&mut h).0.editors.get_mut("gone.tex").unwrap();
+        let ed = ws_mut(&mut h).0.tabs.editors.get_mut("gone.tex").unwrap();
         let end = ed.doc.len();
         ed.replace_range(end, end, "Typed.\n");
     }
     // The editor reports the edit, and with autosave off the file stays unsaved.
     h.run_steps(3);
-    assert!(ws(&h).buffers.is_dirty("gone.tex"));
+    assert!(ws(&h).saves.buffers.is_dirty("gone.tex"));
     {
         let (ws, backend, settings) = ws_mut(&mut h);
         ws.trash(backend, settings, vec!["gone.tex".into()]);
@@ -1052,6 +1077,7 @@ fn an_unknown_citation_or_label_offers_a_search() {
     }
     wait_for(&mut h, "method.tex", |h| {
         ws(h)
+            .tabs
             .editors
             .get("chapters/method.tex")
             .is_some_and(|e| e.doc.text().contains("nobody2020"))
@@ -1059,7 +1085,12 @@ fn an_unknown_citation_or_label_offers_a_search() {
     h.run_steps(3);
     // The card as resting the pointer on the name shows it.
     let hover = |h: &mut Harness<App>, name: &str| {
-        let ed = ws_mut(h).0.editors.get_mut("chapters/method.tex").unwrap();
+        let ed = ws_mut(h)
+            .0
+            .tabs
+            .editors
+            .get_mut("chapters/method.tex")
+            .unwrap();
         let n = (0..ed.doc.line_count())
             .find(|&n| ed.doc.line(n).contains(name))
             .unwrap();
@@ -1070,7 +1101,7 @@ fn an_unknown_citation_or_label_offers_a_search() {
         ed.hover = Some((n, t, egui::Rect::EVERYTHING));
         h.event(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
         h.run_steps(1);
-        let card = ws(h).editors["chapters/method.tex"]
+        let card = ws(h).tabs.editors["chapters/method.tex"]
             .hover
             .as_ref()
             .unwrap()
@@ -1080,13 +1111,15 @@ fn an_unknown_citation_or_label_offers_a_search() {
     };
     hover(&mut h, "nobody2020");
     h.get_by_label("Search online").click();
-    wait_for(&mut h, "the citation picker", |h| ws(h).cite.is_some());
+    wait_for(&mut h, "the citation picker", |h| {
+        ws(h).overlays.cite.is_some()
+    });
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     hover(&mut h, "sec:missing");
     h.get_by_label("Search the project").click();
     wait_for(&mut h, "the search for it", |h| {
-        ws(h).search.is_some()
+        ws(h).panels.search.is_some()
             && h.query_all_by_label("Search the project")
                 .any(|n| n.value().as_deref() == Some("sec:missing"))
     });

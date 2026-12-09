@@ -11,7 +11,7 @@ impl Workspace {
     pub(super) fn spell_language(&mut self, settings: &Settings) -> String {
         let magic = self.magic_language();
         let fallback = if settings.spell_default == "auto" {
-            self.detected.to_owned()
+            self.analysis.detected.to_owned()
         } else {
             settings.spell_default.clone()
         };
@@ -24,16 +24,17 @@ impl Workspace {
     /// runs twice a frame, and scanning the first lines allocates a line string each.
     fn magic_language(&mut self) -> Option<String> {
         let key = self
+            .tabs
             .active
             .as_ref()
             .filter(|a| tree::is_tex(a))
-            .and_then(|a| self.editors.get(a).map(|e| (a.clone(), e.doc.version)))?;
+            .and_then(|a| self.tabs.editors.get(a).map(|e| (a.clone(), e.doc.version)))?;
         if let Some((cached, lang)) = &self.spelling.spell_magic
             && *cached == key
         {
             return lang.clone();
         }
-        let lang = self.editors.get(&key.0).and_then(|e| {
+        let lang = self.tabs.editors.get(&key.0).and_then(|e| {
             let head: Vec<String> = (0..e.doc.line_count().min(30))
                 .map(|n| e.doc.line(n))
                 .collect();

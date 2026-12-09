@@ -72,19 +72,19 @@ fn close_gone_removes_deleted_loading_tabs_and_retains_unrelated_loading_tabs() 
     let settings = crate::store::Settings::default();
 
     // Simulate two still-loading tabs (not in `editors` or `viewers` yet).
-    ws.restoring = None;
-    ws.editors.clear();
-    ws.tabs = vec!["keep.tex".into(), "loading.tex".into()];
-    ws.pinned = vec!["keep.tex".into(), "loading.tex".into()];
-    ws.active = Some("loading.tex".into());
+    ws.tabs.restoring = None;
+    ws.tabs.editors.clear();
+    ws.tabs.list = vec!["keep.tex".into(), "loading.tex".into()];
+    ws.tabs.pinned = vec!["keep.tex".into(), "loading.tex".into()];
+    ws.tabs.active = Some("loading.tex".into());
 
     // Deleting `loading.tex` must evict it from `tabs`, `pinned`, and `active`, while
     // retaining `keep.tex` (which is also still loading).
     let changed = ws.close_gone(&backend, &["loading.tex".into()], true);
     assert!(changed);
-    assert_eq!(ws.tabs, vec!["keep.tex".to_owned()]);
-    assert_eq!(ws.pinned, vec!["keep.tex".to_owned()]);
-    assert_eq!(ws.active.as_deref(), Some("keep.tex"));
+    assert_eq!(ws.tabs.list, vec!["keep.tex".to_owned()]);
+    assert_eq!(ws.tabs.pinned, vec!["keep.tex".to_owned()]);
+    assert_eq!(ws.tabs.active.as_deref(), Some("keep.tex"));
 
     // A late `FileRead` (Ok or Err) for the already-evicted tab must neither insert a zombie
     // editor nor flash a stale `open_error`.
@@ -93,7 +93,7 @@ fn close_gone_removes_deleted_loading_tabs_and_retains_unrelated_loading_tabs() 
         &settings,
         crate::backend::Msg::FileRead("loading.tex".into(), Ok("stale".into())),
     );
-    assert!(!ws.editors.contains_key("loading.tex"));
+    assert!(!ws.tabs.editors.contains_key("loading.tex"));
     ws.open_error = None;
     ws.on_msg(
         &backend,
@@ -108,7 +108,7 @@ fn close_gone_removes_deleted_loading_tabs_and_retains_unrelated_loading_tabs() 
         &settings,
         crate::backend::Msg::FileRead("keep.tex".into(), Ok("keep".into())),
     );
-    assert!(ws.editors.contains_key("keep.tex"));
+    assert!(ws.tabs.editors.contains_key("keep.tex"));
 }
 
 #[test]
@@ -139,22 +139,27 @@ fn needs_package_short_circuits_on_loaded_packages_and_dirty_main() {
     let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
 
     // 1. Short-circuit via `lookups.loaded_packages` (direct and `beamer` -> `graphicx`).
-    ws.lookups.loaded_packages.insert("booktabs".into());
-    ws.lookups.loaded_packages.insert("beamer".into());
+    ws.analysis
+        .lookups
+        .loaded_packages
+        .insert("booktabs".into());
+    ws.analysis.lookups.loaded_packages.insert("beamer".into());
     ws.needs_package(&backend, "booktabs".into());
     ws.needs_package(&backend, "graphicx".into());
     assert!(!ws.offered.contains("booktabs"));
     assert!(!ws.offered.contains("graphicx"));
 
     // 2. Short-circuit via dirty open `main.tex` (direct and `beamer` -> `graphicx`).
-    ws.lookups.loaded_packages.clear();
+    ws.analysis.lookups.loaded_packages.clear();
     let mut ed = super::Editor::new(
         "\\documentclass{beamer}\n\\usepackage{siunitx}\n\\begin{document}\nHi\n\\end{document}\n",
         true,
     );
     ed.path = "main.tex".into();
-    ws.editors.insert("main.tex".into(), ed);
-    ws.buffers.edit("main.tex", std::time::Instant::now(), 1000);
+    ws.tabs.editors.insert("main.tex".into(), ed);
+    ws.saves
+        .buffers
+        .edit("main.tex", std::time::Instant::now(), 1000);
     ws.needs_package(&backend, "siunitx".into());
     ws.needs_package(&backend, "graphicx".into());
     assert!(!ws.offered.contains("siunitx"));
@@ -198,7 +203,7 @@ fn wr1_live_preamble_macro_sync_debounces_400ms_and_updates_render_macros() {
     let edited_main = "\\documentclass{article}\n\\input{macros}\n\\providecommand{\\E}{\\mathbb{E}}\n\\DeclarePairedDelimiter{\\set}{\\{}{\\}}\n\\begin{document}\n$x$\n\\end{document}\n";
     let mut ed = super::Editor::new(edited_main, true);
     ed.path = "main.tex".into();
-    ws.editors.insert("main.tex".into(), ed);
+    ws.tabs.editors.insert("main.tex".into(), ed);
 
     let gen0 = crate::writing::render::macro_gen();
     let t0 = std::time::Instant::now();
@@ -216,7 +221,7 @@ fn wr1_live_preamble_macro_sync_debounces_400ms_and_updates_render_macros() {
         gen1 > gen0,
         "expected macro_gen to advance after 400 ms debounce"
     );
-    let synced_defs = crate::writing::math::collect_macro_defs(&ws.last_synced_macro_text);
+    let synced_defs = crate::writing::math::collect_macro_defs(&ws.analysis.last_synced_macro_text);
     assert!(synced_defs.contains_key("\\R"), "kept included macros.tex");
     assert!(
         synced_defs.contains_key("\\E"),
@@ -229,7 +234,8 @@ fn wr1_live_preamble_macro_sync_debounces_400ms_and_updates_render_macros() {
 
     // Editing ONLY body text after `\begin{document}` must not bump `macro_gen`.
     let body_only = "\\documentclass{article}\n\\input{macros}\n\\providecommand{\\E}{\\mathbb{E}}\n\\DeclarePairedDelimiter{\\set}{\\{}{\\}}\n\\begin{document}\n$x + y + z$\n\\end{document}\n";
-    ws.editors
+    ws.tabs
+        .editors
         .get_mut("main.tex")
         .unwrap()
         .doc
@@ -245,12 +251,12 @@ fn wr1_live_preamble_macro_sync_debounces_400ms_and_updates_render_macros() {
     // Editing the included `macros.tex` buffer live (without saving) updates macros too!
     let mut mac_ed = super::Editor::new("\\newcommand{\\Z}{\\mathbb{Z}}\n", true);
     mac_ed.path = "macros.tex".into();
-    ws.editors.insert("macros.tex".into(), mac_ed);
+    ws.tabs.editors.insert("macros.tex".into(), mac_ed);
     ws.schedule_macro_sync("macros.tex", t0);
     assert!(ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(400)));
     let gen2 = crate::writing::render::macro_gen();
     assert!(gen2 > gen1);
-    let synced_defs = crate::writing::math::collect_macro_defs(&ws.last_synced_macro_text);
+    let synced_defs = crate::writing::math::collect_macro_defs(&ws.analysis.last_synced_macro_text);
     assert!(
         synced_defs.contains_key("\\Z"),
         "new live macro from macros.tex"
@@ -392,7 +398,7 @@ fn ed13_workspace_populates_graphicspaths_on_open_and_live_sync_for_hover() {
     let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
 
     assert_eq!(
-        ws.lookups.graphicspaths,
+        ws.analysis.lookups.graphicspaths,
         vec!["figs/".to_owned(), "plots/".to_owned()]
     );
     let exts = &["", ".png", ".pdf"];
@@ -400,8 +406,8 @@ fn ed13_workspace_populates_graphicspaths_on_open_and_live_sync_for_hover() {
         crate::editor::hover::resolve_file(
             "fig1",
             Some("chapters/ch1.tex"),
-            &ws.lookups.graphicspaths,
-            &ws.lookups.files,
+            &ws.analysis.lookups.graphicspaths,
+            &ws.analysis.lookups.files,
             exts,
         )
         .as_deref(),
@@ -411,8 +417,8 @@ fn ed13_workspace_populates_graphicspaths_on_open_and_live_sync_for_hover() {
         crate::editor::hover::resolve_file(
             "chart",
             Some("chapters/ch1.tex"),
-            &ws.lookups.graphicspaths,
-            &ws.lookups.files,
+            &ws.analysis.lookups.graphicspaths,
+            &ws.analysis.lookups.files,
             exts,
         )
         .as_deref(),
@@ -424,20 +430,20 @@ fn ed13_workspace_populates_graphicspaths_on_open_and_live_sync_for_hover() {
     let edited = "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{extra/}}\n\\begin{document}\n\\includegraphics{diag}\n\\end{document}\n";
     let mut ed = super::Editor::new(edited, true);
     ed.path = "main.tex".into();
-    ws.editors.insert("main.tex".into(), ed);
+    ws.tabs.editors.insert("main.tex".into(), ed);
 
-    let gen_before = ws.lookups.generation;
+    let gen_before = ws.analysis.lookups.generation;
     let t0 = std::time::Instant::now();
     ws.schedule_macro_sync("main.tex", t0);
     assert!(ws.poll_macro_sync(&ctx, t0 + std::time::Duration::from_millis(400)));
-    assert_eq!(ws.lookups.graphicspaths, vec!["extra/".to_owned()]);
-    assert!(ws.lookups.generation > gen_before);
+    assert_eq!(ws.analysis.lookups.graphicspaths, vec!["extra/".to_owned()]);
+    assert!(ws.analysis.lookups.generation > gen_before);
     assert_eq!(
         crate::editor::hover::resolve_file(
             "diag",
             Some("chapters/ch1.tex"),
-            &ws.lookups.graphicspaths,
-            &ws.lookups.files,
+            &ws.analysis.lookups.graphicspaths,
+            &ws.analysis.lookups.files,
             exts,
         )
         .as_deref(),
@@ -486,10 +492,10 @@ fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
         diff_tex: ".lemmata/build/latexdiff/diff.tex".into(),
     };
     ws.open_diff_viewer(&backend, diff_rel, banner1.clone());
-    assert_eq!(ws.active.as_deref(), Some(diff_rel));
-    assert!(ws.tabs.iter().any(|t| t == diff_rel));
+    assert_eq!(ws.tabs.active.as_deref(), Some(diff_rel));
+    assert!(ws.tabs.list.iter().any(|t| t == diff_rel));
     assert!(matches!(
-        ws.viewers.get(diff_rel),
+        ws.tabs.viewers.get(diff_rel),
         Some(super::viewer::Viewer::Loading)
     ));
 
@@ -502,10 +508,10 @@ fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
             Ok(crate::backend::Viewed::Pdf(pdf1.clone())),
         ),
     );
-    let first_view_ptr = match ws.viewers.get(diff_rel) {
+    let first_view_ptr = match ws.tabs.viewers.get(diff_rel) {
         Some(super::viewer::Viewer::Pdf { view, banner }) => {
             assert_eq!(banner.as_ref(), Some(&banner1));
-            assert!(ws.pending_diff_banners.is_empty());
+            assert!(ws.tabs.pending_diff_banners.is_empty());
             std::ptr::from_ref(view.as_ref())
         }
         _ => panic!("expected Viewer::Pdf with banner1"),
@@ -521,7 +527,7 @@ fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
             Ok(crate::backend::Viewed::Pdf(pdf2.clone())),
         ),
     );
-    match ws.viewers.get(diff_rel) {
+    match ws.tabs.viewers.get(diff_rel) {
         Some(super::viewer::Viewer::Pdf { view, banner }) => {
             assert_eq!(
                 banner.as_ref(),
@@ -544,7 +550,7 @@ fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
         diff_tex: ".lemmata/build/latexdiff/diff.tex".into(),
     };
     ws.open_diff_viewer(&backend, diff_rel, banner2.clone());
-    match ws.viewers.get(diff_rel) {
+    match ws.tabs.viewers.get(diff_rel) {
         Some(super::viewer::Viewer::Pdf { view, banner }) => {
             assert_eq!(banner.as_ref(), Some(&banner2));
             assert_eq!(std::ptr::from_ref(view.as_ref()), first_view_ptr);
@@ -559,11 +565,11 @@ fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
             Ok(crate::backend::Viewed::Pdf(pdf3.clone())),
         ),
     );
-    match ws.viewers.get(diff_rel) {
+    match ws.tabs.viewers.get(diff_rel) {
         Some(super::viewer::Viewer::Pdf { view, banner }) => {
             assert_eq!(banner.as_ref(), Some(&banner2));
             assert_eq!(std::ptr::from_ref(view.as_ref()), first_view_ptr);
-            assert!(ws.pending_diff_banners.is_empty());
+            assert!(ws.tabs.pending_diff_banners.is_empty());
         }
         _ => panic!("expected Viewer::Pdf with banner2"),
     }
@@ -575,7 +581,7 @@ fn ov3_open_diff_viewer_reload_preserves_and_updates_diff_banner() {
         super::viewer::Action::OpenDiffTex(banner2.diff_tex.clone()),
     );
     assert_eq!(
-        ws.active.as_deref(),
+        ws.tabs.active.as_deref(),
         Some(".lemmata/build/latexdiff/diff.tex")
     );
 }
@@ -627,11 +633,11 @@ fn ov7_image_viewer_size_uses_jump_and_insert_in_editor() {
     let mut ed = super::Editor::new(main_tex, true);
     ed.path = "main.tex".into();
     ed.goto_line(6);
-    ws.buffers.loaded("main.tex", main_tex);
-    ws.editors.insert("main.tex".into(), ed);
-    ws.tabs = vec!["main.tex".into()];
-    ws.active = Some("main.tex".into());
-    ws.last_tex_editor = Some("main.tex".into());
+    ws.saves.buffers.loaded("main.tex", main_tex);
+    ws.tabs.editors.insert("main.tex".into(), ed);
+    ws.tabs.list = vec!["main.tex".into()];
+    ws.tabs.active = Some("main.tex".into());
+    ws.tabs.last_tex_editor = Some("main.tex".into());
 
     // Open `figures/plot.png` and let `read_viewer` + `refresh_image_uses_async` finish.
     ws.open_file(&backend, "figures/plot.png");
@@ -645,7 +651,7 @@ fn ov7_image_viewer_size_uses_jump_and_insert_in_editor() {
             size_bytes,
             uses,
             ..
-        }) = ws.viewers.get("figures/plot.png")
+        }) = ws.tabs.viewers.get("figures/plot.png")
             && uses.len() >= 2
         {
             assert_eq!(*size, [4, 3]);
@@ -676,13 +682,16 @@ fn ov7_image_viewer_size_uses_jump_and_insert_in_editor() {
             line: 2,
         },
     );
-    assert_eq!(ws.active.as_deref(), Some("chapters/sec.tex"));
-    assert_eq!(ws.pending_line.get("chapters/sec.tex").copied(), Some(2));
+    assert_eq!(ws.tabs.active.as_deref(), Some("chapters/sec.tex"));
+    assert_eq!(
+        ws.tabs.pending_line.get("chapters/sec.tex").copied(),
+        Some(2)
+    );
 
     // Switch back to the image viewer and test `InsertInEditor`.
-    ws.last_tex_editor = Some("main.tex".into());
-    ws.active = Some("figures/plot.png".into());
-    assert!(!ws.buffers.is_dirty("main.tex"));
+    ws.tabs.last_tex_editor = Some("main.tex".into());
+    ws.tabs.active = Some("figures/plot.png".into());
+    assert!(!ws.saves.buffers.is_dirty("main.tex"));
     let snippet = super::viewer::includegraphics_snippet("figures/plot.png");
     ws.handle_viewer_action(
         &backend,
@@ -692,16 +701,16 @@ fn ov7_image_viewer_size_uses_jump_and_insert_in_editor() {
             snippet: snippet.clone(),
         },
     );
-    assert_eq!(ws.active.as_deref(), Some("main.tex"));
-    assert!(ws.buffers.is_dirty("main.tex"));
+    assert_eq!(ws.tabs.active.as_deref(), Some("main.tex"));
+    assert!(ws.saves.buffers.is_dirty("main.tex"));
     assert!(
-        ws.editors["main.tex"].doc.text().contains(&snippet),
+        ws.tabs.editors["main.tex"].doc.text().contains(&snippet),
         "expected snippet inserted into main.tex"
     );
 
     // When no `.tex` editor tab is open, `InsertInEditor` notifies cleanly.
-    ws.editors.clear();
-    ws.last_tex_editor = None;
+    ws.tabs.editors.clear();
+    ws.tabs.last_tex_editor = None;
     ws.notices.clear();
     ws.handle_viewer_action(
         &backend,
@@ -766,19 +775,20 @@ fn ov6_arxiv_preflight_modal_renders_checks_options_and_triggers_export() {
     // Command palette routes both `export-arxiv` and `export-arxiv-flat` to the unified modal.
     ws.run_command(&ctx, "export-arxiv-flat", &backend, &mut settings);
     assert!(ws.modal_open());
-    assert!(ws.arxiv_preflight.as_ref().unwrap().flatten);
+    assert!(ws.overlays.arxiv_preflight.as_ref().unwrap().flatten);
     assert!(
-        ws.arxiv_preflight.as_ref().unwrap().include_readme,
+        ws.overlays.arxiv_preflight.as_ref().unwrap().include_readme,
         "OV-6: include_readme defaults to true"
     );
 
     ws.run_command(&ctx, "export-arxiv", &backend, &mut settings);
-    assert!(!ws.arxiv_preflight.as_ref().unwrap().flatten);
-    assert!(ws.arxiv_preflight.as_ref().unwrap().include_readme);
+    assert!(!ws.overlays.arxiv_preflight.as_ref().unwrap().flatten);
+    assert!(ws.overlays.arxiv_preflight.as_ref().unwrap().include_readme);
 
     // Wait for the off-thread `shell.preflight_arxiv()` job to deliver its report.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while ws
+        .overlays
         .arxiv_preflight
         .as_ref()
         .is_some_and(|p| p.report.is_none())
@@ -793,6 +803,7 @@ fn ov6_arxiv_preflight_modal_renders_checks_options_and_triggers_export() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let rep = ws
+        .overlays
         .arxiv_preflight
         .as_ref()
         .unwrap()
@@ -836,7 +847,15 @@ fn ov6_arxiv_preflight_modal_renders_checks_options_and_triggers_export() {
     // Expand collapsible included-files preview.
     h.get_by_label_contains("Included files").click();
     h.run_steps(2);
-    assert!(h.state().0.arxiv_preflight.as_ref().unwrap().files_open);
+    assert!(
+        h.state()
+            .0
+            .overlays
+            .arxiv_preflight
+            .as_ref()
+            .unwrap()
+            .files_open
+    );
     crate::testing::assert_ui_geometry(&h, "arxiv preflight modal files expanded");
 
     // Click "Include all chapters" & "Turn off draft".
@@ -851,16 +870,24 @@ fn ov6_arxiv_preflight_modal_renders_checks_options_and_triggers_export() {
     // Toggle flatten checkbox on, keep 00README.json checked, then click "Export…".
     h.get_by_label("Flatten sources into one .tex").click();
     h.run_steps(2);
-    assert!(h.state().0.arxiv_preflight.as_ref().unwrap().flatten);
+    assert!(
+        h.state()
+            .0
+            .overlays
+            .arxiv_preflight
+            .as_ref()
+            .unwrap()
+            .flatten
+    );
 
     h.get_by_label("Export…").click();
     h.run_steps(2);
     assert!(
-        h.state().0.arxiv_preflight.is_none(),
+        h.state().0.overlays.arxiv_preflight.is_none(),
         "Export… closes modal"
     );
     assert!(
-        !h.state().0.after_writes.is_empty(),
+        !h.state().0.saves.after_writes.is_empty(),
         "Export… queues Save::Arxiv build/export flow"
     );
 }
@@ -909,7 +936,7 @@ fn mk_nav_workspace(
         .open_project(project, proj.to_string_lossy().into_owned(), true)
         .unwrap();
     let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
-    ws.restoring = None;
+    ws.tabs.restoring = None;
     (tmp, ctx, backend, ws)
 }
 
@@ -977,67 +1004,72 @@ fn wf1_offline_definition_tie_breaks_labels_jumps_citations_and_resolves_files()
     // Open `main.tex` in memory.
     let mut ed = super::Editor::new(main_tex, true);
     ed.path = "main.tex".into();
-    ws.editors.insert("main.tex".into(), ed);
-    ws.tabs = vec!["main.tex".into()];
-    ws.active = Some("main.tex".into());
+    ws.tabs.editors.insert("main.tex".into(), ed);
+    ws.tabs.list = vec!["main.tex".into()];
+    ws.tabs.active = Some("main.tex".into());
 
     // Line 5 (0-based): `\input{chapters/inc}` -> opens `chapters/inc.tex`.
     assert!(ws.offline_definition(&backend, "main.tex", 5, 10));
-    assert_eq!(ws.active.as_deref(), Some("chapters/inc.tex"));
+    assert_eq!(ws.tabs.active.as_deref(), Some("chapters/inc.tex"));
 
     // Back to `main.tex`, line 6 (0-based):
-    ws.active = Some("main.tex".into());
-    let line6 = ws.editors["main.tex"].doc.line(6);
+    ws.tabs.active = Some("main.tex".into());
+    let line6 = ws.tabs.editors["main.tex"].doc.line(6);
 
     // 1. Duplicate label `dup:active` exists in `main.tex` AND `chapters/inc.tex` -> active file wins!
     let col_active = line6.find("dup:active").unwrap() + 2;
     assert!(ws.offline_definition(&backend, "main.tex", 6, col_active));
-    assert_eq!(ws.active.as_deref(), Some("main.tex"));
-    assert_eq!(ws.editors["main.tex"].cursor_line(), 8);
+    assert_eq!(ws.tabs.active.as_deref(), Some("main.tex"));
+    assert_eq!(ws.tabs.editors["main.tex"].cursor_line(), 8);
 
     // 2. Duplicate label `dup:graph` exists in `chapters/inc.tex` (in include graph) AND `unused/other.tex` -> include graph wins!
     let col_graph = line6.find("dup:graph").unwrap() + 2;
     assert!(ws.offline_definition(&backend, "main.tex", 6, col_graph));
-    assert_eq!(ws.active.as_deref(), Some("chapters/inc.tex"));
-    assert_eq!(ws.pending_line.get("chapters/inc.tex").copied(), Some(3));
+    assert_eq!(ws.tabs.active.as_deref(), Some("chapters/inc.tex"));
+    assert_eq!(
+        ws.tabs.pending_line.get("chapters/inc.tex").copied(),
+        Some(3)
+    );
 
-    // 3. Ambiguous label `dup:ambig` when two unincluded files compete (remove inc's copy) -> opens `self.references` picker!
-    ws.active = Some("main.tex".into());
-    ws.lookups
+    // 3. Ambiguous label `dup:ambig` when two unincluded files compete (remove inc's copy) -> opens `self.panels.references` picker!
+    ws.tabs.active = Some("main.tex".into());
+    ws.analysis
+        .lookups
         .labels
         .retain(|l| !(l.label == "dup:ambig" && l.file == "chapters/inc.tex"));
     let col_ambig = line6.find("dup:ambig").unwrap() + 2;
-    ws.references = None;
+    ws.panels.references = None;
     assert!(ws.offline_definition(&backend, "main.tex", 6, col_ambig));
     let picker = ws
+        .panels
         .references
         .as_ref()
         .expect("expected disambiguation picker");
     assert_eq!(picker.len(), 2);
 
     // 4. Citation `knuth84` jumps directly to `refs.bib` line 3!
-    ws.active = Some("main.tex".into());
+    ws.tabs.active = Some("main.tex".into());
     let col_cite = line6.find("knuth84").unwrap() + 2;
     assert!(ws.offline_definition(&backend, "main.tex", 6, col_cite));
-    assert_eq!(ws.active.as_deref(), Some("refs.bib"));
-    assert_eq!(ws.pending_line.get("refs.bib").copied(), Some(3));
+    assert_eq!(ws.tabs.active.as_deref(), Some("refs.bib"));
+    assert_eq!(ws.tabs.pending_line.get("refs.bib").copied(), Some(3));
 
     // 5. Dirty `.bib` edit shifts `knuth84` to line 6 -> offline F12 jumps to fresh line 6!
     let shifted_bib = "\n\n\n\n\n@book{knuth84,\n  title = {The TeXbook}\n}\n";
     let mut bib_ed = super::Editor::new(shifted_bib, false);
     bib_ed.path = "refs.bib".into();
-    ws.editors.insert("refs.bib".into(), bib_ed);
+    ws.tabs.editors.insert("refs.bib".into(), bib_ed);
     ws.sync_dirty_bib_lookups("refs.bib");
-    ws.active = Some("main.tex".into());
+    ws.tabs.active = Some("main.tex".into());
     assert!(ws.offline_definition(&backend, "main.tex", 6, col_cite));
-    assert_eq!(ws.active.as_deref(), Some("refs.bib"));
-    assert_eq!(ws.editors["refs.bib"].cursor_line(), 6);
+    assert_eq!(ws.tabs.active.as_deref(), Some("refs.bib"));
+    assert_eq!(ws.tabs.editors["refs.bib"].cursor_line(), 6);
 
     // 6. `\includegraphics{plot}` resolves via `\graphicspath{{figs/}}` to `figs/plot.png`.
-    ws.active = Some("main.tex".into());
+    ws.tabs.active = Some("main.tex".into());
     let col_img = line6.find("plot").unwrap() + 1;
     assert!(ws.offline_definition(&backend, "main.tex", 6, col_img));
-    assert_eq!(ws.active.as_deref(), Some("figs/plot.png"));
+    assert_eq!(ws.tabs.active.as_deref(), Some("figs/plot.png"));
 }
 
 #[test]
@@ -1052,14 +1084,16 @@ fn wf1_offline_references_finds_uses_across_disk_and_dirty_buffers() {
     let dirty_main = "\\documentclass{article}\n\\begin{document}\n\\label{sec:a}\nSee \\ref{sec:a} and \\eqref{sec:a}.\n\\end{document}\n";
     let mut ed = super::Editor::new(dirty_main, true);
     ed.path = "main.tex".into();
-    ws.editors.insert("main.tex".into(), ed);
-    ws.buffers.edit("main.tex", std::time::Instant::now(), 1000);
-    ws.active = Some("main.tex".into());
+    ws.tabs.editors.insert("main.tex".into(), ed);
+    ws.saves
+        .buffers
+        .edit("main.tex", std::time::Instant::now(), 1000);
+    ws.tabs.active = Some("main.tex".into());
 
     // Line 3 (0-based): `See \ref{sec:a} and \eqref{sec:a}.`
     assert!(ws.offline_references(&backend, "main.tex", 3, 10));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while ws.references.is_none() {
+    while ws.panels.references.is_none() {
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for offline references"
@@ -1069,12 +1103,12 @@ fn wf1_offline_references_finds_uses_across_disk_and_dirty_buffers() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let refs = ws.references.as_ref().unwrap();
+    let refs = ws.panels.references.as_ref().unwrap();
     // 3 in dirty `main.tex` (`\label`, `\ref`, `\eqref`) + 1 in `ch1.tex` (`\cref`).
     assert_eq!(refs.len(), 4, "{refs:?}");
     assert!(refs.iter().any(|r| r.0 == "ch1.tex" && r.1 == 1));
     assert_eq!(
-        ws.references_symbol,
+        ws.panels.references_symbol,
         Some((lemmata_project::symbols::Kind::Label, "sec:a".into()))
     );
 }
@@ -1092,17 +1126,17 @@ fn wf1_references_panel_supports_keyboard_navigation_and_rename_button() {
     for (p, t) in [("main.tex", main_tex), ("ch1.tex", ch1_tex)] {
         let mut ed = super::Editor::new(t, true);
         ed.path = p.into();
-        ws.editors.insert(p.into(), ed);
+        ws.tabs.editors.insert(p.into(), ed);
     }
-    ws.tabs = vec!["main.tex".into(), "ch1.tex".into()];
-    ws.active = Some("main.tex".into());
-    ws.references = Some(vec![
+    ws.tabs.list = vec!["main.tex".into(), "ch1.tex".into()];
+    ws.tabs.active = Some("main.tex".into());
+    ws.panels.references = Some(vec![
         ("main.tex".into(), 2, 7, "\\label{sec:a}".into()),
         ("ch1.tex".into(), 2, 5, "\\ref{sec:a}".into()),
     ]);
-    ws.references_selected = 0;
-    ws.references_focused = true;
-    ws.references_symbol = Some((lemmata_project::symbols::Kind::Label, "sec:a".into()));
+    ws.panels.references_selected = 0;
+    ws.panels.references_focused = true;
+    ws.panels.references_symbol = Some((lemmata_project::symbols::Kind::Label, "sec:a".into()));
 
     let mut h = crate::testing::cpu_harness_state(
         [900.0, 600.0],
@@ -1122,17 +1156,17 @@ fn wf1_references_panel_supports_keyboard_navigation_and_rename_button() {
     // ArrowDown selects row 1 (`ch1.tex:2`) and Enter jumps there!
     h.key_press(eframe::egui::Key::ArrowDown);
     h.run_steps(2);
-    assert_eq!(h.state().0.references_selected, 1);
+    assert_eq!(h.state().0.panels.references_selected, 1);
 
     h.key_press(eframe::egui::Key::Enter);
     h.run_steps(2);
-    assert_eq!(h.state().0.active.as_deref(), Some("ch1.tex"));
-    assert_eq!(h.state().0.editors["ch1.tex"].cursor_line(), 2);
+    assert_eq!(h.state().0.tabs.active.as_deref(), Some("ch1.tex"));
+    assert_eq!(h.state().0.tabs.editors["ch1.tex"].cursor_line(), 2);
 
     // Clicking `Rename (F2)` opens the RenameSymbol modal!
     h.get_by_label("Rename (F2)").click();
     h.run_steps(2);
-    assert!(h.state().0.rename.is_some());
+    assert!(h.state().0.overlays.rename.is_some());
 }
 
 #[test]
@@ -1147,13 +1181,13 @@ fn wf1_references_rename_prefills_panel_symbol_and_escape_defers_to_editor_popup
     ed.path = "main.tex".into();
     // Put cursor at line 1 col 0 (nowhere near `\cite{knuth84}`).
     ed.goto_line_col(1, 0);
-    ws.editors.insert("main.tex".into(), ed);
-    ws.tabs = vec!["main.tex".into()];
-    ws.active = Some("main.tex".into());
-    ws.references = Some(vec![("main.tex".into(), 3, 0, "\\cite{knuth84}".into())]);
-    ws.references_selected = 0;
-    ws.references_focused = false;
-    ws.references_symbol = Some((lemmata_project::symbols::Kind::Cite, "knuth84".into()));
+    ws.tabs.editors.insert("main.tex".into(), ed);
+    ws.tabs.list = vec!["main.tex".into()];
+    ws.tabs.active = Some("main.tex".into());
+    ws.panels.references = Some(vec![("main.tex".into(), 3, 0, "\\cite{knuth84}".into())]);
+    ws.panels.references_selected = 0;
+    ws.panels.references_focused = false;
+    ws.panels.references_symbol = Some((lemmata_project::symbols::Kind::Cite, "knuth84".into()));
 
     let mut h = crate::testing::cpu_harness_state(
         [900.0, 600.0],
@@ -1178,6 +1212,7 @@ fn wf1_references_rename_prefills_panel_symbol_and_escape_defers_to_editor_popup
         let rename = h
             .state()
             .0
+            .overlays
             .rename
             .as_ref()
             .expect("Rename dialog should open");
@@ -1189,8 +1224,8 @@ fn wf1_references_rename_prefills_panel_symbol_and_escape_defers_to_editor_popup
     // the References panel stays open.
     {
         let ws = &mut h.state_mut().0;
-        ws.rename = None;
-        ws.editors.get_mut("main.tex").unwrap().search =
+        ws.overlays.rename = None;
+        ws.tabs.editors.get_mut("main.tex").unwrap().search =
             Some(crate::editor::search::Search::open(None, "", false));
     }
     h.run_steps(2);
@@ -1199,11 +1234,11 @@ fn wf1_references_rename_prefills_panel_symbol_and_escape_defers_to_editor_popup
     h.key_press(eframe::egui::Key::Escape);
     h.run_steps(2);
     assert!(
-        h.state().0.editors["main.tex"].search.is_none(),
+        h.state().0.tabs.editors["main.tex"].search.is_none(),
         "first Escape should close the editor Find popup"
     );
     assert!(
-        h.state().0.references.is_some(),
+        h.state().0.panels.references.is_some(),
         "first Escape must not close References when an editor popup consumed it"
     );
 
@@ -1211,7 +1246,7 @@ fn wf1_references_rename_prefills_panel_symbol_and_escape_defers_to_editor_popup
     h.key_press(eframe::egui::Key::Escape);
     h.run_steps(2);
     assert!(
-        h.state().0.references.is_none(),
+        h.state().0.panels.references.is_none(),
         "second Escape should close the References panel"
     );
 }
@@ -1229,21 +1264,25 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
     ed_a.path = "main.tex".into();
     let mut ed_b = super::Editor::new("B1\nB2\nB3\n", true);
     ed_b.path = "b.tex".into();
-    ws.editors.insert("main.tex".into(), ed_a);
-    ws.editors.insert("b.tex".into(), ed_b);
-    ws.tabs = vec!["main.tex".into(), "b.tex".into()];
-    ws.active = Some("main.tex".into());
+    ws.tabs.editors.insert("main.tex".into(), ed_a);
+    ws.tabs.editors.insert("b.tex".into(), ed_b);
+    ws.tabs.list = vec!["main.tex".into(), "b.tex".into()];
+    ws.tabs.active = Some("main.tex".into());
 
     // Start at main.tex line 10, col 5 -> goto_col to b.tex line 2 -> records main.tex:10:5.
-    ws.editors.get_mut("main.tex").unwrap().goto_line_col(10, 5);
+    ws.tabs
+        .editors
+        .get_mut("main.tex")
+        .unwrap()
+        .goto_line_col(10, 5);
     ws.goto_col(&backend, "b.tex", 2, 1);
-    assert_eq!(ws.active.as_deref(), Some("b.tex"));
+    assert_eq!(ws.tabs.active.as_deref(), Some("b.tex"));
     assert_eq!(ws.nav.history.back_len(), 1);
 
     // Insert 3 new lines at the TOP of `main.tex` via `Doc::apply` (pushes to `Doc::journal`)
     // AND flush through `editor::view::flush_journal` to verify `nav_journal` preserves edits!
     {
-        let ed = ws.editors.get_mut("main.tex").unwrap();
+        let ed = ws.tabs.editors.get_mut("main.tex").unwrap();
         let cs =
             crate::editor::buffer::ChangeSet::new(vec![crate::editor::buffer::Change::insert(
                 0,
@@ -1257,15 +1296,15 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
 
     // Navigating back maps the stored offset/line/col cleanly from line 10 -> line 13, col 5!
     assert!(ws.nav_back(&backend));
-    assert_eq!(ws.active.as_deref(), Some("main.tex"));
-    assert_eq!(ws.editors["main.tex"].cursor_line(), 13);
-    assert_eq!(ws.editors["main.tex"].cursor_col(), 6); // 1-based col == 0-based 5 + 1
+    assert_eq!(ws.tabs.active.as_deref(), Some("main.tex"));
+    assert_eq!(ws.tabs.editors["main.tex"].cursor_line(), 13);
+    assert_eq!(ws.tabs.editors["main.tex"].cursor_col(), 6); // 1-based col == 0-based 5 + 1
     assert_eq!(ws.nav.history.forward_len(), 1);
 
     // Navigating forward returns to `b.tex` line 2, col 1.
     assert!(ws.nav_forward(&backend));
-    assert_eq!(ws.active.as_deref(), Some("b.tex"));
-    assert_eq!(ws.editors["b.tex"].cursor_line(), 2);
+    assert_eq!(ws.tabs.active.as_deref(), Some("b.tex"));
+    assert_eq!(ws.tabs.editors["b.tex"].cursor_line(), 2);
 
     // Cap enforcement: recording 120 distinct locations caps `back` at 100.
     let mut hist = super::NavHistory::default();

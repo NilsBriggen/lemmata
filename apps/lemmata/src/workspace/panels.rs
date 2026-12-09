@@ -299,7 +299,7 @@ impl Workspace {
         backend: &Backend,
         settings: &mut crate::store::Settings,
     ) -> bool {
-        self.side_panel = panel;
+        self.panels.side_panel = panel;
         self.focus_mode = false;
         settings.sidebar_open = true;
         settings.side_panel = panel.as_str().into();
@@ -308,10 +308,10 @@ impl Workspace {
             SidePanel::Git => self.load_git(backend),
             SidePanel::History => self.load_history(backend),
             SidePanel::Search => {
-                if self.search.is_none() {
-                    self.search = Some(Default::default());
+                if self.panels.search.is_none() {
+                    self.panels.search = Some(Default::default());
                 }
-                if let Some(s) = &mut self.search {
+                if let Some(s) = &mut self.panels.search {
                     s.focus();
                 }
             }
@@ -330,10 +330,10 @@ impl Workspace {
         backend: &Backend,
         settings: &mut crate::store::Settings,
     ) -> bool {
-        if settings.sidebar_open && !self.focus_mode && self.side_panel == panel {
+        if settings.sidebar_open && !self.focus_mode && self.panels.side_panel == panel {
             settings.sidebar_open = false;
-            self.comments.draft = None;
-            self.comments.want_sidebar = false;
+            self.panels.comments.draft = None;
+            self.panels.comments.want_sidebar = false;
             true
         } else {
             self.open_side(panel, backend, settings)
@@ -348,7 +348,7 @@ impl Workspace {
         backend: &Backend,
         settings: &mut crate::store::Settings,
     ) -> bool {
-        match self.side_panel {
+        match self.panels.side_panel {
             SidePanel::Files => chrome::files_panel(ui, p, self, settings, backend),
             SidePanel::Outline => {
                 chrome::outline_panel(ui, p, self, backend);
@@ -379,7 +379,7 @@ impl Workspace {
     // ── Comments ──────────────────────────────────────────────────────────
 
     pub fn load_comments(&mut self, backend: &Backend) {
-        let gen_then = self.comments.generation;
+        let gen_then = self.panels.comments.generation;
         let root = self.info.root.clone();
         let trusted = self.trusted;
         Self::job(
@@ -397,16 +397,16 @@ impl Workspace {
                 (threads, broken, author)
             },
             move |ws, _, (threads, broken, author)| {
-                if ws.comments.author.is_none() {
-                    ws.comments.author = author;
+                if ws.panels.comments.author.is_none() {
+                    ws.panels.comments.author = author;
                 }
                 // A save or another load came first: this read is older than what is held.
-                if ws.comments.generation != gen_then {
+                if ws.panels.comments.generation != gen_then {
                     return;
                 }
-                ws.comments.threads = threads;
-                ws.comments.broken = broken.clone();
-                ws.comments.generation += 1;
+                ws.panels.comments.threads = threads;
+                ws.panels.comments.broken = broken.clone();
+                ws.panels.comments.generation += 1;
                 if let Some(why) = broken {
                     ws.notice(
                         format!(
@@ -421,19 +421,22 @@ impl Workspace {
 
     fn enqueue_comment_op(&mut self, backend: &Backend, op: CommentOp) {
         let id = op.id().to_owned();
-        self.comments.pending_ops.retain(|prev| prev.id() != id);
-        self.comments.pending_ops.push_back(op);
+        self.panels
+            .comments
+            .pending_ops
+            .retain(|prev| prev.id() != id);
+        self.panels.comments.pending_ops.push_back(op);
         self.drain_comment_ops(backend);
     }
 
     fn drain_comment_ops(&mut self, backend: &Backend) {
-        if self.comments.saving {
+        if self.panels.comments.saving {
             return;
         }
-        let Some(op) = self.comments.pending_ops.pop_front() else {
+        let Some(op) = self.panels.comments.pending_ops.pop_front() else {
             return;
         };
-        self.comments.saving = true;
+        self.panels.comments.saving = true;
         let root = self.info.root.clone();
         let trusted = self.trusted;
         Self::job(
@@ -443,7 +446,7 @@ impl Workspace {
                 CommentOp::Delete(id) => review::delete_thread_file(&root, trusted, &id),
             },
             |ws, b, r| {
-                ws.comments.saving = false;
+                ws.panels.comments.saving = false;
                 if let Err(e) = r {
                     ws.notice(format!("Comments could not be saved: {e}"), Tone::Error);
                 }
@@ -456,6 +459,7 @@ impl Workspace {
     /// files under `.lemmata/comments/<id>.json` (`OV-10`).
     pub(super) fn save_comments(&mut self, backend: &Backend, threads: Vec<review::Thread>) {
         let old: HashMap<String, review::Thread> = self
+            .panels
             .comments
             .threads
             .iter()
@@ -474,8 +478,8 @@ impl Workspace {
                 ops.push(CommentOp::Save(t.clone()));
             }
         }
-        self.comments.threads = threads;
-        self.comments.generation += 1;
+        self.panels.comments.threads = threads;
+        self.panels.comments.generation += 1;
         for op in ops {
             self.enqueue_comment_op(backend, op);
         }
@@ -488,11 +492,12 @@ impl Workspace {
         settings: &mut crate::store::Settings,
     ) -> bool {
         let target = self
+            .tabs
             .active
             .clone()
             .filter(|a| !tree::is_viewer_file(a))
             .and_then(|a| {
-                let ed = self.editors.get(&a)?;
+                let ed = self.tabs.editors.get(&a)?;
                 let r = ed.doc.selection.main();
                 let n = ed.doc.line_of(r.from());
                 let quote = if r.is_empty() {
@@ -504,8 +509,8 @@ impl Workspace {
             });
         match target {
             Some(t) => {
-                self.comments.draft = Some(t);
-                self.comments.ui.clear_draft();
+                self.panels.comments.draft = Some(t);
+                self.panels.comments.ui.clear_draft();
                 self.open_side(SidePanel::Comments, backend, settings)
             }
             None => {
@@ -535,19 +540,20 @@ impl Workspace {
             trimmed.chars().take(2000).collect()
         };
         self.goto(backend, &file, line);
-        self.comments.draft = Some((file, line, draft_quote));
-        self.comments.ui.clear_draft();
-        self.comments.want_sidebar = true;
-        self.side_panel = SidePanel::Comments;
-        self.side_panel_loaded = true;
+        self.panels.comments.draft = Some((file, line, draft_quote));
+        self.panels.comments.ui.clear_draft();
+        self.panels.comments.want_sidebar = true;
+        self.panels.side_panel = SidePanel::Comments;
+        self.panels.side_panel_loaded = true;
         self.focus_mode = false;
     }
 
     /// Goes to a thread's text.
     pub fn show_thread(&mut self, backend: &Backend, t: &review::Thread) {
-        self.comments.active = Some(t.id.clone());
-        self.comments.generation += 1;
+        self.panels.comments.active = Some(t.id.clone());
+        self.panels.comments.generation += 1;
         let line = self
+            .tabs
             .editors
             .get(&t.file)
             .and_then(|e| review::locate_rope(&e.doc.rope, t.line, &t.quote))
@@ -557,10 +563,11 @@ impl Workspace {
 
     /// The open file's comment ranges (unresolved ones), for its editor.
     pub fn comment_ranges(&self, path: &str) -> Vec<crate::editor::view::CommentMark> {
-        let Some(ed) = self.editors.get(path) else {
+        let Some(ed) = self.tabs.editors.get(path) else {
             return Vec::new();
         };
         let mine: Vec<&review::Thread> = self
+            .panels
             .comments
             .threads
             .iter()
@@ -577,7 +584,7 @@ impl Workspace {
                     id: t.id.clone(),
                     from: a,
                     to: b,
-                    active: self.comments.active.as_deref() == Some(t.id.as_str()),
+                    active: self.panels.comments.active.as_deref() == Some(t.id.as_str()),
                 })
             })
             .collect()
@@ -586,7 +593,7 @@ impl Workspace {
     /// After a save: keep the anchors' lines current, so they're found again after big edits.
     pub fn move_comments(&mut self, backend: &Backend, path: &str, text: &str) {
         let mut changed = Vec::new();
-        for t in &mut self.comments.threads {
+        for t in &mut self.panels.comments.threads {
             if t.file == path
                 && let Some((_, _, line)) = review::locate(text, t.line, &t.quote)
                 && line != t.line
@@ -596,7 +603,7 @@ impl Workspace {
             }
         }
         if !changed.is_empty() {
-            self.comments.generation += 1;
+            self.panels.comments.generation += 1;
             for t in changed {
                 self.enqueue_comment_op(backend, CommentOp::Save(t));
             }
@@ -613,7 +620,7 @@ impl Workspace {
         for a in actions {
             match a {
                 review::Action::Add(body) => {
-                    if let Some((file, line, quote)) = self.comments.draft.take() {
+                    if let Some((file, line, quote)) = self.panels.comments.draft.take() {
                         let t = review::Thread {
                             id: review::new_id(now),
                             file,
@@ -622,49 +629,65 @@ impl Workspace {
                             body,
                             created: now,
                             resolved: false,
-                            author: self.comments.author.clone(),
+                            author: self.panels.comments.author.clone(),
                             replies: Vec::new(),
                         };
-                        self.comments.active = Some(t.id.clone());
-                        self.comments.threads.push(t.clone());
-                        self.comments.generation += 1;
+                        self.panels.comments.active = Some(t.id.clone());
+                        self.panels.comments.threads.push(t.clone());
+                        self.panels.comments.generation += 1;
                         self.enqueue_comment_op(backend, CommentOp::Save(t));
                     }
                 }
-                review::Action::CancelDraft => self.comments.draft = None,
+                review::Action::CancelDraft => self.panels.comments.draft = None,
                 review::Action::Select(t) => self.show_thread(backend, &t),
                 review::Action::Reply(id, body) => {
-                    let author = self.comments.author.clone();
-                    if review::append_reply(&mut self.comments.threads, &id, body, now, author) {
-                        self.comments.generation += 1;
-                        if let Some(updated) =
-                            self.comments.threads.iter().find(|t| t.id == id).cloned()
+                    let author = self.panels.comments.author.clone();
+                    if review::append_reply(
+                        &mut self.panels.comments.threads,
+                        &id,
+                        body,
+                        now,
+                        author,
+                    ) {
+                        self.panels.comments.generation += 1;
+                        if let Some(updated) = self
+                            .panels
+                            .comments
+                            .threads
+                            .iter()
+                            .find(|t| t.id == id)
+                            .cloned()
                         {
                             self.enqueue_comment_op(backend, CommentOp::Save(updated));
                         }
                     }
                 }
                 review::Action::Resolve(id, resolved) => {
-                    if review::set_resolved(&mut self.comments.threads, &id, resolved) {
-                        self.comments.generation += 1;
-                        if let Some(updated) =
-                            self.comments.threads.iter().find(|t| t.id == id).cloned()
+                    if review::set_resolved(&mut self.panels.comments.threads, &id, resolved) {
+                        self.panels.comments.generation += 1;
+                        if let Some(updated) = self
+                            .panels
+                            .comments
+                            .threads
+                            .iter()
+                            .find(|t| t.id == id)
+                            .cloned()
                         {
                             self.enqueue_comment_op(backend, CommentOp::Save(updated));
                         }
                     }
                 }
                 review::Action::Delete(id) => {
-                    if review::remove_thread(&mut self.comments.threads, &id) {
-                        if self.comments.active.as_deref() == Some(id.as_str()) {
-                            self.comments.active = None;
+                    if review::remove_thread(&mut self.panels.comments.threads, &id) {
+                        if self.panels.comments.active.as_deref() == Some(id.as_str()) {
+                            self.panels.comments.active = None;
                         }
-                        self.comments.generation += 1;
+                        self.panels.comments.generation += 1;
                         self.enqueue_comment_op(backend, CommentOp::Delete(id));
                     }
                 }
                 review::Action::CopyOpenMarkdown => {
-                    let md = review::format_open_markdown(&self.comments.threads);
+                    let md = review::format_open_markdown(&self.panels.comments.threads);
                     if !md.is_empty() {
                         ctx.copy_text(md);
                         self.notice("Copied open comments as Markdown.", Tone::Info);
@@ -718,13 +741,13 @@ impl Workspace {
         backend: &Backend,
         _settings: &mut crate::store::Settings,
     ) {
-        self.comments.want_sidebar = false;
-        let draft = self.comments.draft.clone();
-        let active = self.comments.active.clone();
-        let actions = self.comments.ui.show(
+        self.panels.comments.want_sidebar = false;
+        let draft = self.panels.comments.draft.clone();
+        let active = self.panels.comments.active.clone();
+        let actions = self.panels.comments.ui.show(
             ui,
             p,
-            &self.comments.threads,
+            &self.panels.comments.threads,
             active.as_deref(),
             draft.as_ref().map(|(f, l, q)| (f.as_str(), *l, q.as_str())),
         );
@@ -734,13 +757,13 @@ impl Workspace {
     // ── TODOs ─────────────────────────────────────────────────────────────
 
     pub fn load_todos(&mut self, backend: &Backend) {
-        self.todos.busy = true;
+        self.panels.todos.busy = true;
         Self::job(
             backend,
             |shell| shell.todos(),
             |ws, _, r| {
-                ws.todos.busy = false;
-                ws.todos.list = Some(r);
+                ws.panels.todos.busy = false;
+                ws.panels.todos.list = Some(r);
             },
         );
     }
@@ -750,12 +773,13 @@ impl Workspace {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.app);
         let count = self
+            .panels
             .todos
             .list
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .map_or(0, Vec::len);
-        let busy = self.todos.busy;
+        let busy = self.panels.todos.busy;
         let mut refresh = false;
         let rest = side_head(ui, p, "To-dos", |ui| {
             if Button::icon(icons::REFRESH_CW, "Refresh TODOs")
@@ -790,7 +814,7 @@ impl Workspace {
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        match &self.todos.list {
+                        match &self.panels.todos.list {
                             Some(Err(e)) => {
                                 ui.label(egui::RichText::new(e).size(12.5).color(p.error));
                             }
@@ -933,33 +957,33 @@ impl Workspace {
         if !self.trusted {
             return;
         }
-        if self.git.status_pending {
-            self.git.status_dirty = true;
+        if self.panels.git.status_pending {
+            self.panels.git.status_dirty = true;
             return;
         }
-        self.git.status_pending = true;
+        self.panels.git.status_pending = true;
         Self::job(
             backend,
             |shell| shell.git_status().unwrap_or_default(),
             |ws, b, list| {
-                ws.git.status_pending = false;
-                ws.git.status = list
+                ws.panels.git.status_pending = false;
+                ws.panels.git.status = list
                     .into_iter()
                     .map(|f| (f.path, f.status.to_string()))
                     .collect();
-                if std::mem::take(&mut ws.git.status_dirty) {
+                if std::mem::take(&mut ws.panels.git.status_dirty) {
                     ws.refresh_git_status(b);
                 }
             },
         );
-        if self.side_panel == SidePanel::Git && self.git.busy.is_none() {
+        if self.panels.side_panel == SidePanel::Git && self.panels.git.busy.is_none() {
             self.load_git(backend);
         }
     }
 
     /// Returns Git's active merge/rebase/cherry-pick operation for inline conflict labels (`OV-4`).
     pub(super) fn git_operation(&self) -> Option<String> {
-        match &self.git.overview {
+        match &self.panels.git.overview {
             Some(lemmata_git::Overview::Repo(repo)) => repo.operation.clone(),
             _ => None,
         }
@@ -972,7 +996,7 @@ impl Workspace {
         p: &Palette,
         _backend: &Backend,
     ) {
-        let Some((dpath, dstaged, dtext)) = self.git.expanded_diff.clone() else {
+        let Some((dpath, dstaged, dtext)) = self.panels.git.expanded_diff.clone() else {
             return;
         };
         let mut close = false;
@@ -1061,14 +1085,14 @@ impl Workspace {
             Some(&mut footer),
         );
         if r.closed || close {
-            self.git.expanded_diff = None;
+            self.panels.git.expanded_diff = None;
         }
     }
 
     pub fn load_git(&mut self, backend: &Backend) {
         // A restricted project never runs git in the workspace repository.
         if !self.trusted {
-            self.git.clear_repo();
+            self.panels.git.clear_repo();
             return;
         }
         Self::job_async(
@@ -1138,40 +1162,40 @@ impl Workspace {
             },
             |ws, _, (o, more)| {
                 if !ws.trusted {
-                    ws.git.clear_repo();
+                    ws.panels.git.clear_repo();
                     return;
                 }
                 match o {
                     Ok(o) => {
                         if let lemmata_git::Overview::Repo(repo) = &o {
                             if matches!(
-                                ws.git.overleaf_prompt,
+                                ws.panels.git.overleaf_prompt,
                                 Some(OverleafPrompt::Conflicts { .. })
                             ) && repo.conflicted.is_empty()
                                 && repo.operation.is_none()
                             {
-                                ws.git.overleaf_prompt = None;
+                                ws.panels.git.overleaf_prompt = None;
                             }
                             if matches!(
-                                ws.git.overleaf_prompt,
+                                ws.panels.git.overleaf_prompt,
                                 Some(OverleafPrompt::WrongBranch { .. })
                             ) && repo.branch.as_deref() == Some("master")
                             {
-                                ws.git.overleaf_prompt = None;
+                                ws.panels.git.overleaf_prompt = None;
                             }
                         }
-                        ws.git.overview = Some(o);
+                        ws.panels.git.overview = Some(o);
                     }
-                    Err(e) => ws.git.error = Some(e),
+                    Err(e) => ws.panels.git.error = Some(e),
                 }
                 if let Some((b, rb, c, st, origin_url, token_status, conflict_info)) = more {
-                    ws.git.branches = b;
-                    ws.git.remote_branches = rb;
-                    ws.git.commits = c;
-                    ws.git.stashes = st;
-                    ws.git.origin_url = origin_url;
-                    ws.git.overleaf_token_status = token_status;
-                    ws.git.conflict_info = conflict_info;
+                    ws.panels.git.branches = b;
+                    ws.panels.git.remote_branches = rb;
+                    ws.panels.git.commits = c;
+                    ws.panels.git.stashes = st;
+                    ws.panels.git.origin_url = origin_url;
+                    ws.panels.git.overleaf_token_status = token_status;
+                    ws.panels.git.conflict_info = conflict_info;
                 }
             },
         );
@@ -1188,28 +1212,28 @@ impl Workspace {
                 message,
                 restored_stash,
             } => {
-                self.git.overleaf_prompt = None;
+                self.panels.git.overleaf_prompt = None;
                 let note = if restored_stash {
                     format!("{message} Local changes restored.")
                 } else {
                     message
                 };
-                self.git.info = Some(note.clone());
+                self.panels.git.info = Some(note.clone());
                 self.notice(note, Tone::Ok);
                 self.after_git_change(backend);
                 self.load_git(backend);
                 self.refresh_git_status(backend);
             }
             SyncOutcome::UpToDate => {
-                self.git.overleaf_prompt = None;
+                self.panels.git.overleaf_prompt = None;
                 let note = "Already up to date with Overleaf.".to_owned();
-                self.git.info = Some(note.clone());
+                self.panels.git.info = Some(note.clone());
                 self.notice(note, Tone::Info);
                 self.load_git(backend);
                 self.refresh_git_status(backend);
             }
             SyncOutcome::WrongBranch { branch } => {
-                self.git.overleaf_prompt = Some(OverleafPrompt::WrongBranch { branch });
+                self.panels.git.overleaf_prompt = Some(OverleafPrompt::WrongBranch { branch });
                 self.load_git(backend);
             }
             SyncOutcome::DirtyTree {
@@ -1217,7 +1241,7 @@ impl Workspace {
                 unstaged,
                 untracked,
             } => {
-                self.git.overleaf_prompt = Some(OverleafPrompt::DirtyTree {
+                self.panels.git.overleaf_prompt = Some(OverleafPrompt::DirtyTree {
                     staged,
                     unstaged,
                     untracked,
@@ -1235,7 +1259,7 @@ impl Workspace {
                 } else {
                     "Overleaf sync paused with conflicts while restoring stashed changes. Resolve them below."
                 };
-                self.git.overleaf_prompt = Some(OverleafPrompt::Conflicts {
+                self.panels.git.overleaf_prompt = Some(OverleafPrompt::Conflicts {
                     conflicted,
                     operation,
                     stash_pending,
@@ -1254,26 +1278,26 @@ impl Workspace {
         settings: &crate::store::Settings,
         strategy: lemmata_shell::overleaf::SyncStrategy,
     ) {
-        if !self.trusted || self.git.busy.is_some() {
+        if !self.trusted || self.panels.git.busy.is_some() {
             return;
         }
-        self.git.error = None;
-        self.git.info = None;
-        self.git.busy = Some("Syncing with Overleaf…");
+        self.panels.git.error = None;
+        self.panels.git.info = None;
+        self.panels.git.busy = Some("Syncing with Overleaf…");
         self.after_saving(backend, settings, move |ws, b| {
             if !ws.trusted {
-                ws.git.busy = None;
+                ws.panels.git.busy = None;
                 return;
             }
             Self::job_async(
                 b,
                 move |shell| async move { shell.overleaf_sync(strategy).await },
                 |ws, b, r| {
-                    ws.git.busy = None;
+                    ws.panels.git.busy = None;
                     match r {
                         Ok(outcome) => ws.apply_overleaf_sync_outcome(b, outcome),
                         Err(e) => {
-                            ws.git.error = Some(e);
+                            ws.panels.git.error = Some(e);
                             ws.load_git(b);
                         }
                     }
@@ -1294,23 +1318,23 @@ impl Workspace {
         F: FnOnce(std::sync::Arc<lemmata_shell::Shell>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static,
     {
-        if !self.trusted || self.git.busy.is_some() {
+        if !self.trusted || self.panels.git.busy.is_some() {
             return;
         }
-        self.git.error = None;
-        self.git.info = None;
-        self.git.busy = Some(label);
+        self.panels.git.error = None;
+        self.panels.git.info = None;
+        self.panels.git.busy = Some(label);
         self.after_saving(backend, settings, move |ws, b| {
             if !ws.trusted {
-                ws.git.busy = None;
+                ws.panels.git.busy = None;
                 return;
             }
             Self::job_async(b, f, move |ws, b, r| {
-                ws.git.busy = None;
+                ws.panels.git.busy = None;
                 match r {
-                    Ok(Some(out)) => ws.git.info = Some(out),
+                    Ok(Some(out)) => ws.panels.git.info = Some(out),
                     Ok(None) => {}
-                    Err(e) => ws.git.error = Some(e),
+                    Err(e) => ws.panels.git.error = Some(e),
                 }
                 if changed {
                     ws.after_git_change(b);
@@ -1329,9 +1353,10 @@ impl Workspace {
             |ws, b, r| {
                 ws.on_info(b, r);
                 let open: Vec<String> = ws
+                    .tabs
                     .editors
                     .keys()
-                    .chain(ws.viewers.keys())
+                    .chain(ws.tabs.viewers.keys())
                     .cloned()
                     .collect();
                 for path in open {
@@ -1353,13 +1378,13 @@ impl Workspace {
     ) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.app);
-        let busy = self.git.busy;
+        let busy = self.panels.git.busy;
         if busy.is_none()
-            && let Some(sent) = self.git.sent.take()
-            && self.git.info.as_deref() != Some("Committed.")
-            && self.git.message.is_empty()
+            && let Some(sent) = self.panels.git.sent.take()
+            && self.panels.git.info.as_deref() != Some("Committed.")
+            && self.panels.git.message.is_empty()
         {
-            self.git.message = sent;
+            self.panels.git.message = sent;
         }
         let mut refresh = false;
         let trusted = self.trusted;
@@ -1427,10 +1452,10 @@ impl Workspace {
                     ui.add(egui::Label::new(egui::RichText::new(t).size(12.0).color(color)).wrap());
                 });
         };
-        if let Some(e) = self.git.error.clone() {
+        if let Some(e) = self.panels.git.error.clone() {
             note(&mut c, &e, p.error);
         }
-        if let Some(i) = self.git.info.clone() {
+        if let Some(i) = self.panels.git.info.clone() {
             note(&mut c, &i, p.muted);
         }
         let intro = |ui: &mut Ui, t: &str| {
@@ -1452,7 +1477,7 @@ impl Workspace {
                         });
                 });
         };
-        match self.git.overview.clone() {
+        match self.panels.git.overview.clone() {
             None => intro(&mut c, "Loading…"),
             Some(lemmata_git::Overview::NoGit { message }) => intro(&mut c, &message),
             Some(lemmata_git::Overview::NotARepo) => {
@@ -1498,8 +1523,9 @@ impl Workspace {
         settings: &crate::store::Settings,
         repo: &lemmata_git::Status,
     ) {
-        let busy = self.git.busy.is_some();
+        let busy = self.panels.git.busy.is_some();
         let is_overleaf = self
+            .panels
             .git
             .origin_url
             .as_deref()
@@ -1508,7 +1534,7 @@ impl Workspace {
         // cached on-disk scans populated by `load_git` (`OV-4`).
         let mut conflicted_meta: HashMap<String, ConflictFileInfo> = HashMap::new();
         for c in &repo.conflicted {
-            if let Some(ed) = self.editors.get_mut(&c.path) {
+            if let Some(ed) = self.tabs.editors.get_mut(&c.path) {
                 conflicted_meta.insert(
                     c.path.clone(),
                     ConflictFileInfo {
@@ -1517,7 +1543,7 @@ impl Workspace {
                         first_line: ed.first_conflict_line(),
                     },
                 );
-            } else if let Some(info) = self.git.conflict_info.get(&c.path) {
+            } else if let Some(info) = self.panels.git.conflict_info.get(&c.path) {
                 conflicted_meta.insert(c.path.clone(), info.clone());
             }
         }
@@ -1563,7 +1589,7 @@ impl Workspace {
                 // the Overleaf sync banner when Overleaf holds a pending stash).
                 let overleaf_conflict_active = is_overleaf
                     && matches!(
-                        self.git.overleaf_prompt,
+                        self.panels.git.overleaf_prompt,
                         Some(OverleafPrompt::Conflicts { .. })
                     );
                 if let Some(op) = repo.operation.as_deref()
@@ -1613,10 +1639,10 @@ impl Workspace {
                 }
                 // Overleaf Git bridge controls: token status, inline token editor & guided sync (`OV-5`).
                 if is_overleaf {
-                    let token_status = self.git.overleaf_token_status.clone();
+                    let token_status = self.panels.git.overleaf_token_status.clone();
                     let has_token = token_status.as_ref().is_some_and(|s| s.has_token);
-                    let mut token_input = self.git.overleaf_token_input.clone();
-                    let mut prompt = self.git.overleaf_prompt.clone();
+                    let mut token_input = self.panels.git.overleaf_token_input.clone();
+                    let mut prompt = self.panels.git.overleaf_prompt.clone();
                     section(ui, &mut |ui| {
                         ui.spacing_mut().item_spacing.y = 7.0;
                         ui.horizontal(|ui| {
@@ -1926,8 +1952,8 @@ impl Workspace {
                             prompt = keep_prompt;
                         }
                     });
-                    self.git.overleaf_token_input = token_input;
-                    self.git.overleaf_prompt = prompt;
+                    self.panels.git.overleaf_token_input = token_input;
+                    self.panels.git.overleaf_prompt = prompt;
                 }
                 // Branch selector, new branch button, upstream status & add remote.
                 let mut switch = None;
@@ -1940,7 +1966,7 @@ impl Workspace {
                         icons::show(ui, icons::GIT_BRANCH, 14.0, p.muted);
                         let mut cur = repo.branch.clone().unwrap_or_default();
                         let mut opts: Vec<(String, String)> = self
-                            .git
+                            .panels.git
                             .branches
                             .iter()
                             .map(|b| (b.clone(), b.clone()))
@@ -1982,7 +2008,7 @@ impl Workspace {
                             } else {
                                 ab
                             }
-                        } else if self.git.origin_url.is_some() || !self.git.remote_branches.is_empty() {
+                        } else if self.panels.git.origin_url.is_some() || !self.panels.git.remote_branches.is_empty() {
                             "not on the server yet: Push publishes it".to_owned()
                         } else {
                             "not connected to a server".to_owned()
@@ -2018,20 +2044,20 @@ impl Workspace {
                     );
                 }
                 if toggle_new {
-                    self.git.new_branch = if self.git.new_branch.is_some() {
+                    self.panels.git.new_branch = if self.panels.git.new_branch.is_some() {
                         None
                     } else {
                         Some(String::new())
                     };
                 }
                 if toggle_remote {
-                    self.git.add_remote = if self.git.add_remote.is_some() {
+                    self.panels.git.add_remote = if self.panels.git.add_remote.is_some() {
                         None
                     } else {
                         Some(("origin".into(), String::new()))
                     };
                 }
-                if let Some((mut rname, mut rurl)) = self.git.add_remote.clone() {
+                if let Some((mut rname, mut rurl)) = self.panels.git.add_remote.clone() {
                     let mut submit_remote = false;
                     let mut cancel_remote = false;
                     section(ui, &mut |ui| {
@@ -2070,9 +2096,9 @@ impl Workspace {
                             }
                         });
                     });
-                    self.git.add_remote = (!cancel_remote).then_some((rname.clone(), rurl.clone()));
+                    self.panels.git.add_remote = (!cancel_remote).then_some((rname.clone(), rurl.clone()));
                     if submit_remote && !rname.trim().is_empty() && !rurl.trim().is_empty() {
-                        self.git.add_remote = None;
+                        self.panels.git.add_remote = None;
                         self.git_act(
                             backend,
                             settings,
@@ -2086,7 +2112,7 @@ impl Workspace {
                         );
                     }
                 }
-                if dirty && self.git.branches.len() > 1 {
+                if dirty && self.panels.git.branches.len() > 1 {
                     egui::Frame::NONE
                         .inner_margin(Margin::symmetric(14, 4))
                         .show(ui, |ui| {
@@ -2099,7 +2125,7 @@ impl Workspace {
                             );
                         });
                 }
-                if let Some(mut name) = self.git.new_branch.clone() {
+                if let Some(mut name) = self.panels.git.new_branch.clone() {
                     let mut create = false;
                     let mut cancel = false;
                     section(ui, &mut |ui| {
@@ -2129,9 +2155,9 @@ impl Workspace {
                             }
                         });
                     });
-                    self.git.new_branch = (!cancel).then_some(name.clone());
+                    self.panels.git.new_branch = (!cancel).then_some(name.clone());
                     if create && !name.trim().is_empty() {
-                        self.git.new_branch = None;
+                        self.panels.git.new_branch = None;
                         self.git_act(
                             backend,
                             settings,
@@ -2163,8 +2189,8 @@ impl Workspace {
                         };
                         // Without a server, Pull and Push can't do anything: "Connect a server…" stands in.
                         let has_remote = repo.upstream.is_some()
-                            || self.git.origin_url.is_some()
-                            || !self.git.remote_branches.is_empty();
+                            || self.panels.git.origin_url.is_some()
+                            || !self.panels.git.remote_branches.is_empty();
                         // Pulling needs a branch on a server to pull from.
                         if has_remote
                             && Button::new(&pull)
@@ -2466,12 +2492,12 @@ impl Workspace {
                         backend,
                         move |s| async move { s.git_diff(Some(p_clone), staged).await },
                         move |ws, _, r| match r {
-                            Ok(diff) => ws.git.diff_view = Some((path, staged, diff)),
-                            Err(e) => ws.git.error = Some(e),
+                            Ok(diff) => ws.panels.git.diff_view = Some((path, staged, diff)),
+                            Err(e) => ws.panels.git.error = Some(e),
                         },
                     );
                 }
-                if let Some((dpath, dstaged, dtext)) = self.git.diff_view.clone() {
+                if let Some((dpath, dstaged, dtext)) = self.panels.git.diff_view.clone() {
                     let mut close_diff = false;
                     section(ui, &mut |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
@@ -2559,7 +2585,7 @@ impl Workspace {
                             });
                     });
                     if close_diff {
-                        self.git.diff_view = None;
+                        self.panels.git.diff_view = None;
                     }
                 }
                 if stage_all {
@@ -2582,7 +2608,7 @@ impl Workspace {
                 let mut commit = false;
                 let blocker = if repo.staged.is_empty() {
                     Some("Tick the files to include in the commit.")
-                } else if self.git.message.trim().is_empty() {
+                } else if self.panels.git.message.trim().is_empty() {
                     Some("Write a commit message.")
                 } else {
                     None
@@ -2595,7 +2621,7 @@ impl Workspace {
                     let r = widgets::text_area(
                         ui,
                         p,
-                        &mut self.git.message,
+                        &mut self.panels.git.message,
                         "Commit message (Ctrl+Enter to commit)",
                         3,
                         !busy,
@@ -2633,8 +2659,8 @@ impl Workspace {
                 });
                 }
                 if commit {
-                    let message = std::mem::take(&mut self.git.message);
-                    self.git.sent = Some(message.clone());
+                    let message = std::mem::take(&mut self.panels.git.message);
+                    self.panels.git.sent = Some(message.clone());
                     self.git_act(
                         backend,
                         settings,
@@ -2652,19 +2678,19 @@ impl Workspace {
                 let mut stash_pop = false;
                 let mut checkout_remote: Option<String> = None;
                 let mut delete_branch: Option<String> = None;
-                if dirty || !self.git.stashes.is_empty() {
+                if dirty || !self.panels.git.stashes.is_empty() {
                     section(ui, &mut |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         egui::CollapsingHeader::new(
-                            egui::RichText::new(format!("STASHES {}", self.git.stashes.len()))
+                            egui::RichText::new(format!("STASHES {}", self.panels.git.stashes.len()))
                                 .font(FontId::new(11.0, theme::font::sans_600()))
                                 .color(p.muted),
                         )
                         .id_salt("git-stashes")
-                        .default_open(!self.git.stashes.is_empty())
+                        .default_open(!self.panels.git.stashes.is_empty())
                         .show(ui, |ui| {
                             if dirty {
-                                if let Some(mut msg) = self.git.stash_msg.clone() {
+                                if let Some(mut msg) = self.panels.git.stash_msg.clone() {
                                     let mut go = false;
                                     let mut cancel = false;
                                     ui.horizontal(|ui| {
@@ -2697,13 +2723,13 @@ impl Workspace {
                                         }
                                     });
                                     if cancel {
-                                        self.git.stash_msg = None;
+                                        self.panels.git.stash_msg = None;
                                     } else if go {
-                                        self.git.stash_msg = None;
+                                        self.panels.git.stash_msg = None;
                                         let m = msg.trim();
                                         stash_push = Some((!m.is_empty()).then(|| m.to_owned()));
                                     } else {
-                                        self.git.stash_msg = Some(msg);
+                                        self.panels.git.stash_msg = Some(msg);
                                     }
                                 } else if Button::new("Stash changes")
                                     .size(Size::Sm)
@@ -2711,10 +2737,10 @@ impl Workspace {
                                     .show(ui, p)
                                     .clicked()
                                 {
-                                    self.git.stash_msg = Some(String::new());
+                                    self.panels.git.stash_msg = Some(String::new());
                                 }
                             }
-                            for (i, entry) in self.git.stashes.iter().enumerate() {
+                            for (i, entry) in self.panels.git.stashes.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::Label::new(
@@ -2746,13 +2772,13 @@ impl Workspace {
                     });
                 }
                 let other_local: Vec<String> = self
-                    .git
+                    .panels.git
                     .branches
                     .iter()
                     .filter(|b| repo.branch.as_deref() != Some(b.as_str()))
                     .cloned()
                     .collect();
-                if !other_local.is_empty() || !self.git.remote_branches.is_empty() {
+                if !other_local.is_empty() || !self.panels.git.remote_branches.is_empty() {
                     section(ui, &mut |ui| {
                         egui::CollapsingHeader::new(
                             egui::RichText::new("BRANCHES")
@@ -2776,7 +2802,7 @@ impl Workspace {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if self.git.confirm_delete_branch.as_deref()
+                                            if self.panels.git.confirm_delete_branch.as_deref()
                                                 == Some(b.as_str())
                                             {
                                                 if Button::new("Cancel")
@@ -2785,7 +2811,7 @@ impl Workspace {
                                                     .show(ui, p)
                                                     .clicked()
                                                 {
-                                                    self.git.confirm_delete_branch = None;
+                                                    self.panels.git.confirm_delete_branch = None;
                                                 }
                                                 if Button::new("Delete")
                                                     .kind(Kind::Danger)
@@ -2794,7 +2820,7 @@ impl Workspace {
                                                     .show(ui, p)
                                                     .clicked()
                                                 {
-                                                    self.git.confirm_delete_branch = None;
+                                                    self.panels.git.confirm_delete_branch = None;
                                                     delete_branch = Some(b.clone());
                                                 }
                                             } else if Button::icon(
@@ -2809,20 +2835,20 @@ impl Workspace {
                                             .on_hover_text("Delete merged branch")
                                             .clicked()
                                             {
-                                                self.git.confirm_delete_branch = Some(b.clone());
+                                                self.panels.git.confirm_delete_branch = Some(b.clone());
                                             }
                                         },
                                     );
                                 });
                             }
-                            if !self.git.remote_branches.is_empty() {
+                            if !self.panels.git.remote_branches.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new("REMOTE")
                                         .font(FontId::new(10.5, theme::font::sans_600()))
                                         .color(p.muted),
                                 );
-                                for rb in &self.git.remote_branches {
+                                for rb in &self.panels.git.remote_branches {
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::Label::new(
@@ -2891,21 +2917,21 @@ impl Workspace {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::CollapsingHeader::new(
-                            egui::RichText::new(format!("HISTORY {}", self.git.commits.len()))
+                            egui::RichText::new(format!("HISTORY {}", self.panels.git.commits.len()))
                                 .font(FontId::new(11.0, theme::font::sans_600()))
                                 .color(p.muted),
                         )
                         .id_salt("git-log")
                         .default_open(true)
                         .show(ui, |ui| {
-                            if self.git.commits.is_empty() {
+                            if self.panels.git.commits.is_empty() {
                                 ui.label(
                                     egui::RichText::new("No commits yet.")
                                         .size(12.0)
                                         .color(p.muted),
                                 );
                             }
-                            for c in &self.git.commits {
+                            for c in &self.panels.git.commits {
                                 ui.add_space(5.0);
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(&c.subject).color(p.ink))
@@ -2938,7 +2964,7 @@ impl Workspace {
                                     .icon_size(12.0)
                                     .kind(Kind::Ghost)
                                     .size(Size::Sm)
-                                    .enabled(self.history.busy.is_none())
+                                    .enabled(self.panels.history.busy.is_none())
                                     .show(ui, p)
                                     .clicked()
                                 {
@@ -2964,10 +2990,11 @@ impl Workspace {
                 move |shell| shell.overleaf_set_token(tok),
                 |ws, _, r| match r {
                     Ok(storage) => {
-                        ws.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
-                            has_token: true,
-                            storage: Some(storage),
-                        });
+                        ws.panels.git.overleaf_token_status =
+                            Some(lemmata_shell::overleaf::TokenStatus {
+                                has_token: true,
+                                storage: Some(storage),
+                            });
                         let msg = match storage {
                             lemmata_shell::overleaf::TokenStorage::Keyring => {
                                 "Overleaf token saved to keychain."
@@ -2978,7 +3005,7 @@ impl Workspace {
                         };
                         ws.notice(msg, Tone::Ok);
                     }
-                    Err(e) => ws.git.error = Some(e),
+                    Err(e) => ws.panels.git.error = Some(e),
                 },
             );
         }
@@ -2988,18 +3015,19 @@ impl Workspace {
                 |shell| shell.overleaf_clear_token(),
                 |ws, _, r| match r {
                     Ok(()) => {
-                        ws.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
-                            has_token: false,
-                            storage: None,
-                        });
+                        ws.panels.git.overleaf_token_status =
+                            Some(lemmata_shell::overleaf::TokenStatus {
+                                has_token: false,
+                                storage: None,
+                            });
                         ws.notice("Overleaf token cleared.", Tone::Info);
                     }
-                    Err(e) => ws.git.error = Some(e),
+                    Err(e) => ws.panels.git.error = Some(e),
                 },
             );
         }
         if overleaf_switch_master {
-            self.git.overleaf_prompt = None;
+            self.panels.git.overleaf_prompt = None;
             self.git_act(
                 backend,
                 settings,
@@ -3014,7 +3042,7 @@ impl Workspace {
             );
         }
         if overleaf_abort_req {
-            self.git.overleaf_prompt = None;
+            self.panels.git.overleaf_prompt = None;
             self.git_act(backend, settings, "Aborting sync…", true, |s| async move {
                 s.overleaf_abort_sync().await.map(Some)
             });
@@ -3031,7 +3059,7 @@ impl Workspace {
             });
         }
         if let Some(diff) = expand_diff {
-            self.git.expanded_diff = Some(diff);
+            self.panels.git.expanded_diff = Some(diff);
         }
         if let Some((rev, label)) = diff_commit {
             self.run_latexdiff_git(
@@ -3089,10 +3117,10 @@ mod tests {
         ws.open_file(&backend, "gone.tex");
         ws.open_file(&backend, "fig.png");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !ws.editors.contains_key("main.tex")
-            || !ws.editors.contains_key("gone.tex")
+        while !ws.tabs.editors.contains_key("main.tex")
+            || !ws.tabs.editors.contains_key("gone.tex")
             || !matches!(
-                ws.viewers.get("fig.png"),
+                ws.tabs.viewers.get("fig.png"),
                 Some(super::super::viewer::Viewer::Image { size: [1, 1], .. })
             )
         {
@@ -3119,10 +3147,10 @@ mod tests {
 
         ws.after_git_change(&backend);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ws.editors.contains_key("gone.tex")
-            || !ws.editors["main.tex"].doc.text().contains("FromGit")
+        while ws.tabs.editors.contains_key("gone.tex")
+            || !ws.tabs.editors["main.tex"].doc.text().contains("FromGit")
             || !matches!(
-                ws.viewers.get("fig.png"),
+                ws.tabs.viewers.get("fig.png"),
                 Some(super::super::viewer::Viewer::Image { size: [2, 1], .. })
             )
         {
@@ -3142,7 +3170,7 @@ mod tests {
         }
 
         assert!(
-            !ws.tabs.contains(&"gone.tex".to_owned()),
+            !ws.tabs.list.contains(&"gone.tex".to_owned()),
             "deleted tab must be closed cleanly"
         );
         assert!(
@@ -3179,12 +3207,12 @@ mod tests {
             .open_project(project, proj.to_string_lossy().into_owned(), true)
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new("Alpha beta gamma\n", true),
         );
-        ws.comments.active = Some("t1".into());
-        ws.comments.threads = vec![
+        ws.panels.comments.active = Some("t1".into());
+        ws.panels.comments.threads = vec![
             review::Thread {
                 id: "t1".into(),
                 file: "main.tex".into(),
@@ -3287,7 +3315,7 @@ mod tests {
         let settings = Settings::default();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ws.comments.threads.is_empty() {
+        while ws.panels.comments.threads.is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "timed out loading legacy comments"
@@ -3302,7 +3330,7 @@ mod tests {
         assert!(proj.join(review::MIGRATED_FILE).exists());
 
         // BUG-168: two mutations on the same thread in one frame (Reply + Resolve) must both stick.
-        ws.comments.author = Some("Ada".into());
+        ws.panels.comments.author = Some("Ada".into());
         ws.apply_review_actions(
             &ctx,
             &backend,
@@ -3312,7 +3340,7 @@ mod tests {
             ],
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ws.comments.saving || !ws.comments.pending_ops.is_empty() {
+        while ws.panels.comments.saving || !ws.panels.comments.pending_ops.is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "timed out saving per-thread update"
@@ -3322,12 +3350,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(ws.comments.threads.len(), 1);
-        assert!(ws.comments.threads[0].resolved);
-        assert_eq!(ws.comments.threads[0].replies.len(), 1);
-        assert_eq!(ws.comments.threads[0].replies[0].body, "Fixed");
+        assert_eq!(ws.panels.comments.threads.len(), 1);
+        assert!(ws.panels.comments.threads[0].resolved);
+        assert_eq!(ws.panels.comments.threads[0].replies.len(), 1);
+        assert_eq!(ws.panels.comments.threads[0].replies[0].body, "Fixed");
         assert_eq!(
-            ws.comments.threads[0].replies[0].author.as_deref(),
+            ws.panels.comments.threads[0].replies[0].author.as_deref(),
             Some("Ada")
         );
         let disk_raw =
@@ -3339,14 +3367,14 @@ mod tests {
         // Deleting removes `.lemmata/comments/t1.json`.
         ws.apply_review_actions(&ctx, &backend, vec![review::Action::Delete("t1".into())]);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ws.comments.saving || !ws.comments.pending_ops.is_empty() {
+        while ws.panels.comments.saving || !ws.panels.comments.pending_ops.is_empty() {
             assert!(Instant::now() < deadline, "timed out deleting thread file");
             while let Ok(msg) = backend.rx.try_recv() {
                 ws.on_msg(&backend, &settings, msg);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ws.comments.threads.is_empty());
+        assert!(ws.panels.comments.threads.is_empty());
         assert!(!proj.join(review::COMMENTS_DIR).join("t1.json").exists());
 
         // Damaged legacy file (`skipped == true`) must NOT be renamed to `.migrated`.
@@ -3376,7 +3404,7 @@ mod tests {
             .unwrap();
         let mut ws2 = Workspace::open(analysis2, &dirs, &backend, true, project2, true);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ws2.comments.generation == 0 {
+        while ws2.panels.comments.generation == 0 {
             assert!(
                 Instant::now() < deadline,
                 "timed out loading damaged legacy comments"
@@ -3386,7 +3414,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ws2.comments.broken.is_some());
+        assert!(ws2.panels.comments.broken.is_some());
         assert!(
             proj2.join(review::LEGACY_FILE).exists(),
             "damaged legacy comments.json must never be renamed/removed"
@@ -3442,29 +3470,29 @@ mod tests {
                 },
             ],
         };
-        ws.git.overview = Some(lemmata_git::Overview::Repo(Box::new(status)));
-        ws.git.branches = vec!["master".into()];
-        ws.git.origin_url = Some("https://git.overleaf.com/5f9a1b2c3d4e5f6a7b8c9d0e".into());
-        ws.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
+        ws.panels.git.overview = Some(lemmata_git::Overview::Repo(Box::new(status)));
+        ws.panels.git.branches = vec!["master".into()];
+        ws.panels.git.origin_url = Some("https://git.overleaf.com/5f9a1b2c3d4e5f6a7b8c9d0e".into());
+        ws.panels.git.overleaf_token_status = Some(lemmata_shell::overleaf::TokenStatus {
             has_token: true,
             storage: Some(lemmata_shell::overleaf::TokenStorage::Keyring),
         });
-        ws.git.diff_view = Some((
+        ws.panels.git.diff_view = Some((
             "main.tex".into(),
             false,
             "@@ -1,2 +1,2 @@\n-old\n+new\n".into(),
         ));
-        ws.git.commits = vec![lemmata_git::Commit {
+        ws.panels.git.commits = vec![lemmata_git::Commit {
             hash: "abc1234".into(),
             subject: "First draft".into(),
             author: "Ada".into(),
             date: "today".into(),
         }];
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n", true),
         );
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "clean.tex".into(),
             crate::editor::view::Editor::new("resolved text\n", true),
         );
@@ -3491,13 +3519,13 @@ mod tests {
         // Clicking Expand opens the wrapped diff modal rendered by show_git_overlays.
         h.get_by_label("Expand").click();
         h.run_steps(3);
-        assert!(h.state().0.git.expanded_diff.is_some());
+        assert!(h.state().0.panels.git.expanded_diff.is_some());
         h.get_all_by_label("Close")
             .next()
             .expect("Close button on expanded diff modal")
             .click();
         h.run_steps(2);
-        assert!(h.state().0.git.expanded_diff.is_none());
+        assert!(h.state().0.panels.git.expanded_diff.is_none());
 
         // Guided Overleaf sync outcomes render their recovery actions cleanly.
         {
@@ -3581,7 +3609,7 @@ mod tests {
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
         ws.focus_mode = true;
-        ws.side_panel = SidePanel::Files;
+        ws.panels.side_panel = SidePanel::Files;
 
         // With selected PDF quote: opens Comments, jumps to line 6, prefills trimmed quote.
         ws.add_comment_with_quote(
@@ -3590,12 +3618,12 @@ mod tests {
             6,
             "  Theorem statement.  ".into(),
         );
-        assert_eq!(ws.side_panel, SidePanel::Comments);
+        assert_eq!(ws.panels.side_panel, SidePanel::Comments);
         assert!(!ws.focus_mode);
-        assert!(ws.comments.want_sidebar);
-        assert_eq!(ws.active.as_deref(), Some("main.tex"));
+        assert!(ws.panels.comments.want_sidebar);
+        assert_eq!(ws.tabs.active.as_deref(), Some("main.tex"));
         assert_eq!(
-            ws.comments.draft,
+            ws.panels.comments.draft,
             Some(("main.tex".into(), 6, "Theorem statement.".into()))
         );
 
@@ -3605,16 +3633,19 @@ mod tests {
             &backend,
             vec![review::Action::Add("Tighten proof hypothesis".into())],
         );
-        assert_eq!(ws.comments.threads.len(), 1);
-        assert_eq!(ws.comments.threads[0].file, "main.tex");
-        assert_eq!(ws.comments.threads[0].line, 6);
-        assert_eq!(ws.comments.threads[0].quote, "Theorem statement.");
-        assert_eq!(ws.comments.threads[0].body, "Tighten proof hypothesis");
+        assert_eq!(ws.panels.comments.threads.len(), 1);
+        assert_eq!(ws.panels.comments.threads[0].file, "main.tex");
+        assert_eq!(ws.panels.comments.threads[0].line, 6);
+        assert_eq!(ws.panels.comments.threads[0].quote, "Theorem statement.");
+        assert_eq!(
+            ws.panels.comments.threads[0].body,
+            "Tighten proof hypothesis"
+        );
 
         // Empty quote creates a whole-line draft (empty quote string).
         ws.add_comment_with_quote(&backend, "main.tex".into(), 4, "   ".into());
         assert_eq!(
-            ws.comments.draft,
+            ws.panels.comments.draft,
             Some(("main.tex".into(), 4, String::new()))
         );
     }

@@ -641,7 +641,7 @@ impl Workspace {
             })
             .collect();
         let build_len = list.len();
-        let ed_ref = self.editors.get(path);
+        let ed_ref = self.tabs.editors.get(path);
         let mut seen: HashSet<(usize, u8, String)> = HashSet::new();
         for d in self.lsp.diagnostics.get(path).into_iter().flatten() {
             let sev = match d.severity {
@@ -738,7 +738,7 @@ impl Workspace {
                         });
                 if !masked {
                     let msg = if let (Some(a), Some(b), Some(ed)) =
-                        (d.start_col, d.end_col, self.editors.get(path))
+                        (d.start_col, d.end_col, self.tabs.editors.get(path))
                         && b > a
                         && d.line >= 1
                         && d.line <= ed.doc.line_count()
@@ -811,8 +811,12 @@ impl Workspace {
         if problems.is_empty() {
             return;
         }
-        let file = self.active.clone().unwrap_or_default();
-        let line = self.editors.get(&file).map_or(1, |ed| ed.cursor_line());
+        let file = self.tabs.active.clone().unwrap_or_default();
+        let line = self
+            .tabs
+            .editors
+            .get(&file)
+            .map_or(1, |ed| ed.cursor_line());
         let position = self
             .build
             .problem
@@ -876,7 +880,7 @@ impl Workspace {
         {
             return None;
         }
-        let active = self.active.as_deref()?;
+        let active = self.tabs.active.as_deref()?;
         let name = active.strip_suffix(".tex")?.trim_start_matches("./");
         let chapters = self.main_included_chapters();
         (chapters.len() > 1)
@@ -895,8 +899,8 @@ impl Workspace {
 
     /// Saves without the build a save would start.
     pub fn save_all_quietly(&mut self, backend: &Backend, settings: &Settings) {
-        for p in self.buffers.unsaved() {
-            self.no_build.insert(p.clone());
+        for p in self.saves.buffers.unsaved() {
+            self.saves.no_build.insert(p.clone());
             self.write(backend, &p, settings);
         }
     }
@@ -909,26 +913,26 @@ impl Workspace {
         then: impl FnOnce(&mut Workspace, &Backend) + 'static,
     ) {
         self.save_all_quietly(backend, settings);
-        self.after_writes.push(Box::new(move |ws, b| {
-            let left = ws.buffers.unsaved();
+        self.saves.after_writes.push(Box::new(move |ws, b| {
+            let left = ws.saves.buffers.unsaved();
             if left.is_empty() {
                 then(ws, b);
                 return;
             }
             ws.build.export_check = None;
-            ws.history.busy = None;
-            ws.git.busy = None;
-            if let Some(d) = &mut ws.project_settings {
+            ws.panels.history.busy = None;
+            ws.panels.git.busy = None;
+            if let Some(d) = &mut ws.overlays.project_settings {
                 d.busy = false;
             }
-            if let Some(d) = &mut ws.rename {
+            if let Some(d) = &mut ws.overlays.rename {
                 d.busy = false;
             }
-            if let Some(c) = &mut ws.cite {
+            if let Some(c) = &mut ws.overlays.cite {
                 c.adding = false;
                 c.adding_doi.clear();
             }
-            if let Some(m) = &mut ws.bib_manager {
+            if let Some(m) = &mut ws.overlays.bib_manager {
                 m.loading = false;
                 m.busy = false;
             }
@@ -1086,10 +1090,11 @@ impl Workspace {
 
     fn sync_forward_at(&mut self, backend: &Backend, file: &str, line: usize, col: Option<usize>) {
         let line = line.max(1);
-        if self.buffers.is_dirty(file) {
+        if self.saves.buffers.is_dirty(file) {
             self.notice(UNBUILT_EDITS, Tone::Info);
         }
         let lines: Option<Vec<String>> = self
+            .tabs
             .editors
             .get(file)
             .map(|e| (0..e.doc.line_count()).map(|i| e.doc.line(i)).collect());
@@ -1116,10 +1121,11 @@ impl Workspace {
 
     /// Show this line in the PDF (Ctrl+J, "Go to PDF").
     pub fn sync_forward(&mut self, backend: &Backend) {
-        let Some(path) = self.active.clone() else {
+        let Some(path) = self.tabs.active.clone() else {
             return;
         };
         let Some((line, col)) = self
+            .tabs
             .editors
             .get(&path)
             .map(|e| (e.cursor_line(), e.cursor_col().saturating_sub(1)))
@@ -1242,7 +1248,7 @@ impl Workspace {
         self.ensure_panel_diagnostics();
         let problems_open = settings.sidebar_open
             && !self.focus_mode
-            && self.side_panel == super::panels::SidePanel::Problems;
+            && self.panels.side_panel == super::panels::SidePanel::Problems;
         let build = &self.build;
         let combined_diags = build.panel_diagnostics_slice();
         let source = |f: &str, from: usize, to: usize| build.cached_source_excerpt(f, from, to);
@@ -1276,7 +1282,7 @@ impl Workspace {
                 PaneAction::RawLog(open) => {
                     self.build.raw_log_open = open;
                     if open {
-                        self.history.clear_viewer();
+                        self.panels.history.clear_viewer();
                         if settings.layout == "editor" {
                             settings.layout = "split".into();
                             settings_changed = true;
@@ -1311,7 +1317,7 @@ impl Workspace {
                                         Tone::Info,
                                     );
                                 } else {
-                                    if ws.buffers.is_dirty(&hit.path) {
+                                    if ws.saves.buffers.is_dirty(&hit.path) {
                                         ws.notice(UNBUILT_EDITS, Tone::Info);
                                     }
                                     ws.add_comment_with_quote(
@@ -1393,8 +1399,8 @@ impl Workspace {
     fn add_package(&mut self, backend: &Backend, settings: &Settings, pkg: String) {
         // The main file is saved first, so the package goes into what the user sees.
         let main = self.info.main.clone();
-        if self.buffers.is_dirty(&main) {
-            self.no_build.insert(main.clone());
+        if self.saves.buffers.is_dirty(&main) {
+            self.saves.no_build.insert(main.clone());
             self.write(backend, &main, settings);
             self.adding_package = Some(pkg);
         } else {
@@ -1406,8 +1412,8 @@ impl Workspace {
 
     /// A file was saved: the build it asks for, and a package waiting for the main file.
     pub fn after_save(&mut self, backend: &Backend, settings: &Settings, path: &str) {
-        let quiet = self.no_build.remove(path);
-        let auto = self.auto_writes.remove(path);
+        let quiet = self.saves.no_build.remove(path);
+        let auto = self.saves.auto_writes.remove(path);
         if settings.auto_compile && !quiet {
             self.build_soon(auto, false);
             if self.build.building {
@@ -1613,7 +1619,7 @@ impl Workspace {
                 let pause_count = self.build.pending_sync_pause.take();
                 if let Some((page, page_boxes)) = pick_forward_sync_boxes(&boxes, pause_count) {
                     self.build.raw_log_open = false;
-                    self.history.clear_viewer();
+                    self.panels.history.clear_viewer();
                     let ctx = backend.ctx().clone();
                     self.pane.view.show_boxes(&ctx, page, &page_boxes);
                 } else {
@@ -1634,7 +1640,7 @@ impl Workspace {
                 if !is_editable_source(&hit.path, hit.inside_project, &self.info.config.outdir) {
                     self.notice("That text comes from a generated or system file, not from your project.", Tone::Info);
                 } else {
-                    if self.buffers.is_dirty(&hit.path) {
+                    if self.saves.buffers.is_dirty(&hit.path) {
                         self.notice(UNBUILT_EDITS, Tone::Info);
                     }
                     self.goto(backend, &hit.path, hit.line as usize);
@@ -1857,13 +1863,14 @@ impl Workspace {
             NoticeAction::UndoFiles => self.undo_files(backend, settings),
             NoticeAction::ProjectSettings => self.open_project_trust_settings(),
             NoticeAction::PasteAsText(path, from, table, text) => {
-                if let Some(ed) = self.editors.get_mut(&path) {
+                if let Some(ed) = self.tabs.editors.get_mut(&path) {
                     let to = from.saturating_add(table.chars().count());
                     if to <= ed.doc.len() && ed.doc.slice(from, to) == table {
                         ed.replace_range(from, to, &text);
                         ed.refocus = true;
                         ed.mark_reported();
-                        self.buffers
+                        self.saves
+                            .buffers
                             .edit(&path, Instant::now(), Self::autosave_ms(settings));
                     }
                 }
@@ -1981,7 +1988,7 @@ impl Workspace {
         settings: &Settings,
         reason: &str,
     ) {
-        let stuck: Vec<String> = self.in_flight.iter().cloned().collect();
+        let stuck: Vec<String> = self.saves.in_flight.iter().cloned().collect();
         for path in stuck {
             let _ = self.on_msg(
                 backend,
@@ -2000,13 +2007,13 @@ impl Workspace {
     /// `Msg::FileWritten`, exercising `BUG-019`'s panic-to-`FileWritten(Err)` recovery end to end.
     #[cfg(test)]
     pub(crate) fn write_panicking(&mut self, backend: &Backend, path: &str) {
-        if self.in_flight.contains(path) {
+        if self.saves.in_flight.contains(path) {
             return;
         }
-        if self.buffers.begin_write(path).is_none() {
+        if self.saves.buffers.begin_write(path).is_none() {
             return;
         }
-        self.in_flight.insert(path.into());
+        self.saves.in_flight.insert(path.into());
         backend.spawn_project_write(self.project, path.to_owned(), |_| {
             panic!("simulated write worker panic")
         });
@@ -2016,7 +2023,7 @@ impl Workspace {
     /// calling `begin_write`, exercising `App::reconcile_stuck_writes`.
     #[cfg(test)]
     pub(crate) fn mark_orphaned_in_flight(&mut self, path: &str) {
-        self.in_flight.insert(path.into());
+        self.saves.in_flight.insert(path.into());
     }
 }
 
@@ -2212,7 +2219,7 @@ mod tests {
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
 
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new(
                 "\\documentclass{article}\n\\begin{document}\n\\badcmd\n\\end{document}\n",
@@ -2484,10 +2491,10 @@ mod tests {
         let main = "\\documentclass{book}\n\\begin{document}\n\\include{chapters/a}\n\\include{chapters/b}\n\\end{document}\n";
         let (_tmp, _ctx, backend, mut ws) = test_workspace_with(true, main);
         // The app reads the main file's chapters off-thread; the test gives them directly.
-        ws.cached_main_chapters = Some(lemmata_project::included_chapters(main));
-        ws.active = Some("chapters/a.tex".into());
+        ws.analysis.cached_main_chapters = Some(lemmata_project::included_chapters(main));
+        ws.tabs.active = Some("chapters/a.tex".into());
         assert_eq!(ws.focus_chapter().as_deref(), Some("chapters/a"));
-        ws.active = Some("main.tex".into());
+        ws.tabs.active = Some("main.tex".into());
         assert_eq!(ws.focus_chapter(), None, "the main file is no chapter");
 
         // Opening queued the first build, which covers everything.
@@ -2511,7 +2518,7 @@ mod tests {
         ws.save_all(&backend, &Settings::default());
         assert!(ws.build.deadline.is_some() && !ws.build.focus_ok);
 
-        ws.active = Some("chapters/a.tex".into());
+        ws.tabs.active = Some("chapters/a.tex".into());
         ws.info.config.include_only = vec!["chapters/b".into()];
         assert_eq!(ws.focus_chapter(), None, "the project's own filter wins");
     }
@@ -2537,14 +2544,17 @@ mod tests {
             "BD-8: must not silently enable shell_escape on untrusted project"
         );
         assert_eq!(
-            ws.project_settings.as_ref().map(|ps| ps.initial_section),
+            ws.overlays
+                .project_settings
+                .as_ref()
+                .map(|ps| ps.initial_section),
             Some(super::super::project_settings::ProjectSection::Trust),
             "BD-8: should open Project Settings on the Trust section"
         );
 
         // Trusted project: EnableShellEscape updates config directly.
         ws.trusted = true;
-        ws.project_settings = None;
+        ws.overlays.project_settings = None;
         ws.handle_pane_actions(
             &ctx,
             vec![PaneAction::EnableShellEscape],
@@ -2570,19 +2580,19 @@ mod tests {
 
         // Simulate an open editor and an in-flight build (as `run_build` leaves `deadline = None`).
         let text = "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n";
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new(text, true),
         );
-        ws.buffers.loaded("main.tex", text);
+        ws.saves.buffers.loaded("main.tex", text);
         ws.build.deadline = None;
         ws.build.seq = 1;
         ws.build.building = true;
 
         // 1. Editing during an in-flight build with `autosave_ms == 0.0` (manual save only) MUST
         // NOT cancel the in-flight build because no replacement build is scheduled (`BD-3`).
-        ws.editors.get_mut("main.tex").unwrap().doc.version += 1;
-        ws.buffers.edit("main.tex", Instant::now(), 0);
+        ws.tabs.editors.get_mut("main.tex").unwrap().doc.version += 1;
+        ws.saves.buffers.edit("main.tex", Instant::now(), 0);
         ws.poll_build(&ctx, &backend);
         assert!(
             ws.build.building && ws.build.cancelled_seq.is_none(),
@@ -2590,15 +2600,15 @@ mod tests {
         );
 
         // 2. Editing a conflicted file during an in-flight build MUST NOT cancel either.
-        ws.buffers.conflict("main.tex");
-        ws.editors.get_mut("main.tex").unwrap().doc.version += 1;
-        ws.buffers.edit("main.tex", Instant::now(), 600);
+        ws.saves.buffers.conflict("main.tex");
+        ws.tabs.editors.get_mut("main.tex").unwrap().doc.version += 1;
+        ws.saves.buffers.edit("main.tex", Instant::now(), 600);
         ws.poll_build(&ctx, &backend);
         assert!(
             ws.build.building && ws.build.cancelled_seq.is_none(),
             "BD-3: conflicted buffer edit must not cancel in-flight build"
         );
-        ws.buffers.resolve("main.tex", true);
+        ws.saves.buffers.resolve("main.tex", true);
 
         // 3. Saving while a build is running (`after_save` with `auto_compile = true`) cancels
         // immediately, keeps `building == true` until `Msg::Built` arrives, and arms the 300ms
@@ -2612,7 +2622,7 @@ mod tests {
             include_readme: true,
         };
         ws.build.arxiv = Some((2, req));
-        ws.auto_writes.insert("main.tex".into());
+        ws.saves.auto_writes.insert("main.tex".into());
         let before_save = Instant::now();
         ws.after_save(&backend, &settings, "main.tex");
         assert!(

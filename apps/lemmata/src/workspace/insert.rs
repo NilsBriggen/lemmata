@@ -123,7 +123,7 @@ impl Workspace {
     pub fn open_figure(&mut self) {
         let mut list = Vec::new();
         images(&self.info.tree, &mut list);
-        self.figure = Some(FigureDialog {
+        self.overlays.figure = Some(FigureDialog {
             path: list.first().cloned().unwrap_or_default(),
             caption: String::new(),
             label: String::new(),
@@ -135,7 +135,7 @@ impl Workspace {
     }
 
     pub fn open_table(&mut self) {
-        self.table = Some(TableDialog {
+        self.overlays.table = Some(TableDialog {
             rows: 3,
             cols: 3,
             rows_text: "3".into(),
@@ -165,11 +165,13 @@ impl Workspace {
                 Ok(rel) => {
                     ws.spawn(b, |shell| Msg::Info(shell.project_info_cmd()));
                     let indent = ws.indent;
-                    if let Some(ed) = ws.editors.get_mut(&file) {
+                    if let Some(ed) = ws.tabs.editors.get_mut(&file) {
                         insert_figure_snippet(ed, &rel, indent);
                         ed.mark_reported();
-                        let delay = ws.buffers.autosave_ms;
-                        ws.buffers.edit(&file, std::time::Instant::now(), delay);
+                        let delay = ws.saves.buffers.autosave_ms;
+                        ws.saves
+                            .buffers
+                            .edit(&file, std::time::Instant::now(), delay);
                     }
                     ws.needs_package(b, "graphicx".into());
                 }
@@ -181,7 +183,7 @@ impl Workspace {
     /// Applies a completed `format_document` result if `path` is still open and unchanged since
     /// formatting began, immediately marking the buffer dirty even if it is not the active tab.
     pub(crate) fn apply_formatted(&mut self, path: &str, before: &str, formatted: &str) -> bool {
-        let Some(ed) = self.editors.get_mut(path) else {
+        let Some(ed) = self.tabs.editors.get_mut(path) else {
             return false;
         };
         // Typing while it ran: the formatted text is out of date.
@@ -192,18 +194,25 @@ impl Workspace {
             ed.doc.replace_all(formatted);
             crate::editor::view::after_command(ed);
             ed.mark_reported();
-            let delay = self.buffers.autosave_ms;
-            self.buffers.edit(path, std::time::Instant::now(), delay);
+            let delay = self.saves.buffers.autosave_ms;
+            self.saves
+                .buffers
+                .edit(path, std::time::Instant::now(), delay);
         }
         true
     }
 
     /// Format document: latexindent or tex-fmt over the whole file, as one step Undo takes back.
     pub fn format_document(&mut self, backend: &Backend) {
-        let Some(path) = self.active.clone().filter(|a| self.editors.contains_key(a)) else {
+        let Some(path) = self
+            .tabs
+            .active
+            .clone()
+            .filter(|a| self.tabs.editors.contains_key(a))
+        else {
             return;
         };
-        let text = self.editors[&path].doc.text();
+        let text = self.tabs.editors[&path].doc.text();
         let unit = self.indent.unit();
         Workspace::job(
             backend,
@@ -233,7 +242,7 @@ impl Workspace {
     ) {
         let file = path.to_owned();
         // The drop point holds while the text is as it was; after typing, the figure goes to the cursor.
-        let version = self.editors.get(path).map(|e| e.doc.version);
+        let version = self.tabs.editors.get(path).map(|e| e.doc.version);
         Workspace::job(
             backend,
             move |s| {
@@ -250,7 +259,7 @@ impl Workspace {
                 for r in results {
                     match r {
                         Ok(rel) => {
-                            if let Some(ed) = ws.editors.get_mut(&file) {
+                            if let Some(ed) = ws.tabs.editors.get_mut(&file) {
                                 if let Some(at) = next {
                                     ed.doc.selection = crate::editor::buffer::Selection::cursor(
                                         usize::min(at, ed.doc.len()),
@@ -270,8 +279,10 @@ impl Workspace {
                     }
                 }
                 if edited {
-                    let delay = ws.buffers.autosave_ms;
-                    ws.buffers.edit(&file, std::time::Instant::now(), delay);
+                    let delay = ws.saves.buffers.autosave_ms;
+                    ws.saves
+                        .buffers
+                        .edit(&file, std::time::Instant::now(), delay);
                 }
                 ws.spawn(b, |shell| Msg::Info(shell.project_info_cmd()));
             },
@@ -280,7 +291,7 @@ impl Workspace {
 
     /// "Browse…": an image from the computer, copied into the project.
     fn browse_figure(&mut self, backend: &Backend) {
-        if let Some(f) = &mut self.figure {
+        if let Some(f) = &mut self.overlays.figure {
             f.busy = true;
             f.error = None;
         }
@@ -296,7 +307,9 @@ impl Workspace {
                 picked.map(|p| shell.import_figure(p))
             },
             |ws, _, r| {
-                let Some(f) = &mut ws.figure else { return };
+                let Some(f) = &mut ws.overlays.figure else {
+                    return;
+                };
                 f.busy = false;
                 match r {
                     Some(Ok(path)) => f.path = path,
@@ -308,12 +321,12 @@ impl Workspace {
     }
 
     pub(super) fn insert_dialogs(&mut self, ctx: &egui::Context, p: &Palette, backend: &Backend) {
-        if let Some(f) = &mut self.figure {
+        if let Some(f) = &mut self.overlays.figure {
             let mut list = Vec::new();
             images(&self.info.tree, &mut list);
             let root = self.info.root.clone();
             let trusted = self.trusted;
-            let generation = self.lookups.generation;
+            let generation = self.analysis.lookups.generation;
             let (mut insert, mut cancel, mut browse) = (false, false, false);
             let can = !f.path.is_empty() && !f.busy;
             let r = widgets::modal_editing(
@@ -346,17 +359,19 @@ impl Workspace {
                     placement: &f.placement,
                 });
                 let placement = std::mem::take(&mut f.placement);
-                self.figure = None;
+                self.overlays.figure = None;
                 let indent = self.indent;
-                if let Some(active) = self.active.clone()
-                    && let Some(ed) = self.editors.get_mut(&active)
+                if let Some(active) = self.tabs.active.clone()
+                    && let Some(ed) = self.tabs.editors.get_mut(&active)
                 {
                     let before = ed.doc.version;
                     ed.insert_literal_block(&format!("{text}\n"), indent);
                     if ed.doc.version != before {
                         ed.mark_reported();
-                        let delay = self.buffers.autosave_ms;
-                        self.buffers.edit(&active, std::time::Instant::now(), delay);
+                        let delay = self.saves.buffers.autosave_ms;
+                        self.saves
+                            .buffers
+                            .edit(&active, std::time::Instant::now(), delay);
                     }
                 }
                 self.needs_package(backend, "graphicx".into());
@@ -364,12 +379,12 @@ impl Workspace {
                     self.needs_package(backend, "float".into());
                 }
             } else if r.closed || cancel {
-                self.figure = None;
+                self.overlays.figure = None;
             } else if browse {
                 self.browse_figure(backend);
             }
         }
-        if let Some(t) = &mut self.table {
+        if let Some(t) = &mut self.overlays.table {
             let (mut insert, mut cancel) = (false, false);
             let cols_ok = t
                 .cols_text
@@ -420,10 +435,10 @@ impl Workspace {
                 };
                 let (text, has_fields) = table::table_block(&o, true);
                 let booktabs = t.booktabs;
-                self.table = None;
+                self.overlays.table = None;
                 let indent = self.indent;
-                if let Some(active) = self.active.clone()
-                    && let Some(ed) = self.editors.get_mut(&active)
+                if let Some(active) = self.tabs.active.clone()
+                    && let Some(ed) = self.tabs.editors.get_mut(&active)
                 {
                     let before = ed.doc.version;
                     if has_fields {
@@ -434,15 +449,17 @@ impl Workspace {
                     ed.refocus = true;
                     if ed.doc.version != before {
                         ed.mark_reported();
-                        let delay = self.buffers.autosave_ms;
-                        self.buffers.edit(&active, std::time::Instant::now(), delay);
+                        let delay = self.saves.buffers.autosave_ms;
+                        self.saves
+                            .buffers
+                            .edit(&active, std::time::Instant::now(), delay);
                     }
                 }
                 if booktabs {
                     self.needs_package(backend, "booktabs".into());
                 }
             } else if r.closed || cancel {
-                self.table = None;
+                self.overlays.table = None;
             }
         }
     }

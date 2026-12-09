@@ -517,7 +517,7 @@ pub(crate) fn in_article_edited(
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.total_words > 0)
+            .is_some_and(|ws| ws.analysis.total_words > 0)
     });
     h.run_steps(3);
     Some((h, project))
@@ -650,7 +650,7 @@ fn a_broken_document_lists_its_problems_with_the_source_around_them() {
     )
     .unwrap();
     wait_for(&mut h, "the outside change", |h| {
-        h.state().project.as_ref().unwrap().editors["main.tex"]
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .doc
             .text()
             .contains("notacommand")
@@ -668,7 +668,7 @@ fn a_broken_document_lists_its_problems_with_the_source_around_them() {
     });
     h.run_steps(2);
     {
-        let ed = &h.state().project.as_ref().unwrap().editors["main.tex"];
+        let ed = &h.state().project.as_ref().unwrap().tabs.editors["main.tex"];
         assert!(
             ed.problems.iter().any(|p| ed.doc.line_of(p.from) == 10),
             "the editor marks line 11"
@@ -679,8 +679,8 @@ fn a_broken_document_lists_its_problems_with_the_source_around_them() {
     // F8 steps from problem to problem (there is a warning on line 5 too).
     let location = |h: &Harness<App>| {
         let ws = h.state().project.as_ref().unwrap();
-        let path = ws.active.clone().unwrap();
-        let line = ws.editors[&path].cursor_line();
+        let path = ws.tabs.active.clone().unwrap();
+        let line = ws.tabs.editors[&path].cursor_line();
         (path, line)
     };
     let mut seen = Vec::new();
@@ -738,6 +738,7 @@ fn f8_navigates_build_problems_across_files() {
         .project
         .as_mut()
         .unwrap()
+        .tabs
         .editors
         .get_mut("main.tex")
         .unwrap()
@@ -745,8 +746,8 @@ fn f8_navigates_build_problems_across_files() {
     h.run_steps(1);
     let location = |h: &Harness<App>| {
         let ws = h.state().project.as_ref().unwrap();
-        let path = ws.active.clone().unwrap();
-        Some((path.clone(), ws.editors.get(&path)?.cursor_line()))
+        let path = ws.tabs.active.clone().unwrap();
+        Some((path.clone(), ws.tabs.editors.get(&path)?.cursor_line()))
     };
     for (file, line, status) in [
         ("main.tex", 3, "2 of 3 places with problems"),
@@ -813,7 +814,7 @@ fn an_svg_figure_opens_in_the_viewer_tab() {
         .open_file(backend, "figure.svg");
     wait_for(&mut h, "the decoded SVG viewer", |h| {
         matches!(
-            h.state().project.as_ref().unwrap().viewers.get("figure.svg"),
+            h.state().project.as_ref().unwrap().tabs.viewers.get("figure.svg"),
             Some(crate::workspace::viewer::Viewer::Image { size, .. }) if *size == [20, 10]
         )
     });
@@ -839,7 +840,13 @@ fn images_and_pdfs_of_the_project_open_in_a_viewer_tab() {
     }
     wait_for(&mut h, "the image", |h| {
         matches!(
-            h.state().project.as_ref().unwrap().viewers.get("plot.png"),
+            h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .tabs
+                .viewers
+                .get("plot.png"),
             Some(super::workspace::viewer::Viewer::Image { .. })
         )
     });
@@ -861,7 +868,7 @@ fn images_and_pdfs_of_the_project_open_in_a_viewer_tab() {
     wait_for(
         &mut h,
         "the PDF viewer",
-        |h| matches!(h.state().project.as_ref().unwrap().viewers.get("copy.pdf"), Some(super::workspace::viewer::Viewer::Pdf { view: v, .. }) if v.page_count() == 1),
+        |h| matches!(h.state().project.as_ref().unwrap().tabs.viewers.get("copy.pdf"), Some(super::workspace::viewer::Viewer::Pdf { view: v, .. }) if v.page_count() == 1),
     );
 }
 
@@ -965,10 +972,16 @@ fn the_symbol_palette_inserts_what_is_clicked() {
     h.get_by_label("\\alpha").click();
     h.run_steps(3);
     assert!(
-        h.state().project.as_ref().unwrap().symbols.is_none(),
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .overlays
+            .symbols
+            .is_none(),
         "a click closes it"
     );
-    let text = h.state().project.as_ref().unwrap().editors["main.tex"]
+    let text = h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
         .doc
         .text();
     assert!(text.contains("\\alpha"), "{text}");
@@ -988,6 +1001,7 @@ fn a_click_on_a_suggestion_accepts_it() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1012,7 +1026,7 @@ fn a_click_on_a_suggestion_accepts_it() {
         h.run_steps(1);
     }
     h.run_steps(2);
-    let ed = &h.state().project.as_ref().unwrap().editors["main.tex"];
+    let ed = &h.state().project.as_ref().unwrap().tabs.editors["main.tex"];
     assert!(
         ed.doc.line(10).starts_with("\\begin{"),
         "{}",
@@ -1041,6 +1055,7 @@ fn texlab_adds_commands_and_goes_to_definitions() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1051,7 +1066,7 @@ fn texlab_adds_commands_and_goes_to_definitions() {
     h.run_steps(2);
     h.get_by_label("Text of main.tex").type_text("\\sectionma");
     wait_for(&mut h, "texlab's completions", |h| {
-        h.state().project.as_ref().unwrap().editors["main.tex"]
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .completion
             .as_ref()
             .is_some_and(|c| {
@@ -1069,6 +1084,7 @@ fn texlab_adds_commands_and_goes_to_definitions() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1081,7 +1097,7 @@ fn texlab_adds_commands_and_goes_to_definitions() {
     h.run_steps(2);
     h.key_press(egui::Key::F12);
     wait_for(&mut h, "the definition", |h| {
-        h.state().project.as_ref().unwrap().active.as_deref() == Some("chapters/method.tex")
+        h.state().project.as_ref().unwrap().tabs.active.as_deref() == Some("chapters/method.tex")
     });
 }
 
@@ -1110,6 +1126,7 @@ fn misspelled_words_are_marked_and_can_be_added_to_the_dictionary() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1185,6 +1202,7 @@ fn the_review_todo_git_and_history_panels_work() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1214,7 +1232,7 @@ fn the_review_todo_git_and_history_panels_work() {
     });
     h.run_steps(3);
     assert!(
-        !h.state().project.as_ref().unwrap().editors["main.tex"]
+        !h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .comments
             .is_empty(),
         "the text is marked"
@@ -1267,6 +1285,7 @@ fn the_review_todo_git_and_history_panels_work() {
             .project
             .as_ref()
             .unwrap()
+            .panels
             .history
             .snapshots
             .is_empty()
@@ -1284,6 +1303,7 @@ fn the_review_todo_git_and_history_panels_work() {
             .project
             .as_ref()
             .unwrap()
+            .panels
             .history
             .snapshots
             .iter()
@@ -1295,6 +1315,7 @@ fn the_review_todo_git_and_history_panels_work() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1313,7 +1334,7 @@ fn the_review_todo_git_and_history_panels_work() {
     });
     {
         let app = h.state_mut();
-        let history = &mut app.project.as_mut().unwrap().history;
+        let history = &mut app.project.as_mut().unwrap().panels.history;
         history.since = history
             .snapshots
             .iter()
@@ -1359,6 +1380,7 @@ fn a_manual_entry_is_the_first_citation_and_sets_up_the_bibliography() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1386,6 +1408,7 @@ fn a_manual_entry_is_the_first_citation_and_sets_up_the_bibliography() {
             .project
             .as_ref()
             .unwrap()
+            .overlays
             .cite
             .as_ref()
             .unwrap()
@@ -1409,11 +1432,11 @@ fn a_manual_entry_is_the_first_citation_and_sets_up_the_bibliography() {
     h.run_steps(3);
     h.get_by_label("Add and cite").click();
     wait_for(&mut h, "the reference to go in", |h| {
-        h.state().project.as_ref().unwrap().cite.is_none()
+        h.state().project.as_ref().unwrap().overlays.cite.is_none()
     });
     let bib = std::fs::read_to_string(project.join("refs.bib")).unwrap();
     assert!(bib.starts_with(&format!("@software{{{key},")), "{bib}");
-    let text = h.state().project.as_ref().unwrap().editors["main.tex"]
+    let text = h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
         .doc
         .text();
     assert!(
@@ -1444,6 +1467,7 @@ fn citations_the_bibliography_and_project_search_work() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1463,10 +1487,10 @@ fn citations_the_bibliography_and_project_search_work() {
     h.key_press(egui::Key::Enter);
     h.run_steps(2);
     assert!(
-        h.state().project.as_ref().unwrap().cite.is_none(),
+        h.state().project.as_ref().unwrap().overlays.cite.is_none(),
         "the picker closed"
     );
-    let text = h.state().project.as_ref().unwrap().editors["main.tex"]
+    let text = h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
         .doc
         .text();
     assert!(
@@ -1523,6 +1547,7 @@ fn citations_the_bibliography_and_project_search_work() {
             .project
             .as_ref()
             .unwrap()
+            .panels
             .search
             .as_ref()
             .is_some_and(|s| s.previewed("as in Eq.~"))
@@ -1563,6 +1588,7 @@ fn figures_tables_and_pasted_cells_become_blocks() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("main.tex")
             .unwrap();
@@ -1572,7 +1598,7 @@ fn figures_tables_and_pasted_cells_become_blocks() {
         ed.doc.selection = crate::editor::buffer::Selection::cursor(ed.doc.line_end(n));
     };
     let text = |h: &Harness<App>| {
-        h.state().project.as_ref().unwrap().editors["main.tex"]
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .doc
             .text()
             .replace("\r\n", "\n")
@@ -1599,7 +1625,7 @@ fn figures_tables_and_pasted_cells_become_blocks() {
         "{t}"
     );
     assert_eq!(
-        h.state().project.as_ref().unwrap().editors["main.tex"].selected_text(),
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"].selected_text(),
         "Header 1"
     );
 
@@ -1660,6 +1686,7 @@ fn f2_renames_a_label_everywhere() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("chapters/method.tex")
             .unwrap();
@@ -1790,6 +1817,7 @@ fn project_settings_toolbar_opens_at_wide_and_narrow_widths() {
                 .project
                 .as_ref()
                 .unwrap()
+                .overlays
                 .project_settings
                 .is_some()
         );
@@ -1800,6 +1828,7 @@ fn project_settings_toolbar_opens_at_wide_and_narrow_widths() {
                 .project
                 .as_ref()
                 .unwrap()
+                .overlays
                 .project_settings
                 .is_none()
         );
@@ -1826,6 +1855,7 @@ fn status_bar_accessibility_activates_compiler_with_keyboard() {
                 .project
                 .as_ref()
                 .unwrap()
+                .overlays
                 .project_settings
                 .is_some(),
             "activation with {key:?}"
@@ -1837,6 +1867,7 @@ fn status_bar_accessibility_activates_compiler_with_keyboard() {
                 .project
                 .as_ref()
                 .unwrap()
+                .overlays
                 .project_settings
                 .is_none()
         );
@@ -1864,7 +1895,7 @@ fn status_bar_accessibility_activates_remaining_actions() {
     app.settings.sidebar_open = false;
     let ws = app.project.as_mut().unwrap();
     ws.build.building = false;
-    ws.side_panel = crate::workspace::panels::SidePanel::Files;
+    ws.panels.side_panel = crate::workspace::panels::SidePanel::Files;
     ws.build.outcome = Some(lemmata_tex::Outcome {
         status: lemmata_tex::Status::Failed,
         duration_ms: 0,
@@ -1884,7 +1915,7 @@ fn status_bar_accessibility_activates_remaining_actions() {
     h.run_steps(2);
     assert!(
         h.state().settings.sidebar_open
-            && h.state().project.as_ref().unwrap().side_panel
+            && h.state().project.as_ref().unwrap().panels.side_panel
                 == crate::workspace::panels::SidePanel::Problems
     );
 
@@ -1896,7 +1927,7 @@ fn status_bar_accessibility_activates_remaining_actions() {
     h.run_steps(1);
     h.key_press(egui::Key::Enter);
     h.run_steps(2);
-    assert!(h.state().project.as_ref().unwrap().words.is_some());
+    assert!(h.state().project.as_ref().unwrap().overlays.words.is_some());
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
 
@@ -1913,6 +1944,7 @@ fn status_bar_accessibility_activates_remaining_actions() {
             .project
             .as_ref()
             .unwrap()
+            .overlays
             .project_settings
             .is_some()
     );
@@ -2037,6 +2069,7 @@ fn the_palette_quick_open_sheets_and_presenting() {
             .project
             .as_ref()
             .unwrap()
+            .overlays
             .palette
             .as_ref()
             .map(|p| p.kind)
@@ -2076,7 +2109,7 @@ fn the_palette_quick_open_sheets_and_presenting() {
     assert!(
         h.query_by_label("Go to a section").is_none(),
         "the search filters: {:?}",
-        h.state().project.as_ref().unwrap().shortcut_sheet
+        h.state().project.as_ref().unwrap().overlays.shortcut_sheet
     );
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
@@ -2103,6 +2136,7 @@ fn the_palette_quick_open_sheets_and_presenting() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut("chapters/method.tex")
             .unwrap();
@@ -2121,7 +2155,7 @@ fn the_palette_quick_open_sheets_and_presenting() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(2);
-    let line = h.state().project.as_ref().unwrap().editors["chapters/method.tex"]
+    let line = h.state().project.as_ref().unwrap().tabs.editors["chapters/method.tex"]
         .doc
         .line(1);
     assert_eq!(line, "\\begin{center}");
@@ -2417,7 +2451,7 @@ fn files_drag_in_the_tree_and_drop_from_the_computer() {
         .push(std::sync::Arc::new(Dropped(img)));
     h.run_steps(2);
     wait_for(&mut h, "the figure", |h| {
-        h.state().project.as_ref().unwrap().editors["main.tex"]
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .doc
             .text()
             .contains("\\includegraphics[width=0.8\\linewidth]{")
@@ -2443,7 +2477,7 @@ fn a_second_launch_opens_its_file() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|w| w.active.as_deref() == Some("chapters/method.tex"))
+            .is_some_and(|w| w.tabs.active.as_deref() == Some("chapters/method.tex"))
     });
 }
 
@@ -2616,18 +2650,16 @@ fn reopening_the_same_project_preserves_save_ordering() {
     h.state_mut().handle_request(Request::Open(target));
     wait_for(&mut h, "the reopened project", |h| {
         h.state().open_generation > generation
-            && h.state()
-                .project
-                .as_ref()
-                .is_some_and(|ws| ws.root == project && ws.active.as_deref() == Some("main.tex"))
+            && h.state().project.as_ref().is_some_and(|ws| {
+                ws.root == project && ws.tabs.active.as_deref() == Some("main.tex")
+            })
     });
     let text = std::fs::read_to_string(project.join("main.tex")).unwrap();
     assert!(text.contains("% before reopen"), "{text}");
     assert!(
-        h.state()
-            .project
-            .as_ref()
-            .is_some_and(|ws| { ws.root == project && ws.active.as_deref() == Some("main.tex") })
+        h.state().project.as_ref().is_some_and(|ws| {
+            ws.root == project && ws.tabs.active.as_deref() == Some("main.tex")
+        })
     );
 }
 
@@ -2729,13 +2761,14 @@ fn an_image_tab_closes_when_its_file_is_deleted() {
             .project
             .as_ref()
             .unwrap()
+            .tabs
             .viewers
             .contains_key("plot.png")
     });
     std::fs::remove_file(project.join("plot.png")).unwrap();
     wait_for(&mut h, "the tab to close", |h| {
         let ws = h.state().project.as_ref().unwrap();
-        !ws.viewers.contains_key("plot.png") && !ws.tabs.iter().any(|t| t == "plot.png")
+        !ws.tabs.viewers.contains_key("plot.png") && !ws.tabs.list.iter().any(|t| t == "plot.png")
     });
 }
 
@@ -2774,6 +2807,7 @@ fn the_code_button_inserts_a_listing_in_the_chosen_language() {
             .project
             .as_ref()
             .unwrap()
+            .tabs
             .editors
             .get("main.tex")
             .is_some_and(|e| {
@@ -3004,13 +3038,14 @@ fn a_reload_keeps_unsaved_text_and_asks() {
             .project
             .as_ref()
             .unwrap()
+            .saves
             .buffers
             .conflicts
             .iter()
             .any(|c| c == "main.tex")
     });
     assert!(
-        h.state().project.as_ref().unwrap().editors["main.tex"]
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .doc
             .text()
             .contains("% mine")
@@ -3130,7 +3165,7 @@ fn manual_compile_build_and_export_writes_the_fresh_pdf_once() {
     let pdf = project.join(".lemmata/build/main.pdf");
     let old = std::fs::read(&pdf).unwrap();
     let ws = h.state_mut().project.as_mut().unwrap();
-    let ed = ws.editors.get_mut("main.tex").unwrap();
+    let ed = ws.tabs.editors.get_mut("main.tex").unwrap();
     let at = ed.doc.text().find("\\begin{document}").unwrap() + "\\begin{document}".len();
     ed.replace_range(at, at, "\nFreshExportMarker\n");
     wait_for(&mut h, "the quiet autosave", |_| {
@@ -3220,7 +3255,7 @@ fn manual_compile_zip_export_contains_fresh_source_and_pdf() {
         !ws.build.building && ws.build.deadline.is_none() && ws.pane.has_pdf()
     });
     let ws = h.state_mut().project.as_mut().unwrap();
-    let ed = ws.editors.get_mut("main.tex").unwrap();
+    let ed = ws.tabs.editors.get_mut("main.tex").unwrap();
     let at = ed.doc.text().find("\\begin{document}").unwrap() + "\\begin{document}".len();
     ed.replace_range(at, at, "\nFreshExportMarker\n");
     wait_for(&mut h, "the quiet autosave", |_| {
@@ -3441,7 +3476,7 @@ fn retry_save_recovers_without_compiling() {
     let settings = app.settings.clone();
     let backend = &app.backend;
     let ws = app.project.as_mut().unwrap();
-    let written = ws.editors["main.tex"].doc.text();
+    let written = ws.tabs.editors["main.tex"].doc.text();
     ws.on_msg(
         backend,
         &settings,
@@ -3461,11 +3496,11 @@ fn retry_save_recovers_without_compiling() {
             && h.state()
                 .project
                 .as_ref()
-                .is_some_and(|ws| ws.buffers.failed.is_empty())
+                .is_some_and(|ws| ws.saves.buffers.failed.is_empty())
     });
     let ws = h.state().project.as_ref().unwrap();
     assert_eq!(ws.build.seq, before);
-    assert!(ws.buffers.failed.is_empty());
+    assert!(ws.saves.buffers.failed.is_empty());
     assert!(ws.open_error.is_none());
 }
 
@@ -3499,7 +3534,7 @@ fn retry_save_preserves_edits_after_repeated_failure_and_conflict() {
     let backend = &app.backend;
     let ws = app.project.as_mut().unwrap();
     ws.open_error = None;
-    let written = ws.editors["main.tex"].doc.text();
+    let written = ws.tabs.editors["main.tex"].doc.text();
     ws.on_msg(
         backend,
         &settings,
@@ -3533,15 +3568,15 @@ fn retry_save_preserves_edits_after_repeated_failure_and_conflict() {
         !h.state().project.as_ref().unwrap().writing()
     });
     let ws = h.state().project.as_ref().unwrap();
-    assert!(ws.buffers.failed.contains(&"main.tex".into()));
-    assert!(ws.buffers.dirty.contains("main.tex"));
+    assert!(ws.saves.buffers.failed.contains(&"main.tex".into()));
+    assert!(ws.saves.buffers.dirty.contains("main.tex"));
     assert!(
-        ws.editors["main.tex"]
+        ws.tabs.editors["main.tex"]
             .doc
             .text()
             .contains("% conflict retry")
     );
-    assert!(ws.save_error.is_some());
+    assert!(ws.saves.save_error.is_some());
 
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(project.join("main.tex"), "external version\n").unwrap();
@@ -3549,7 +3584,7 @@ fn retry_save_preserves_edits_after_repeated_failure_and_conflict() {
         .click();
     wait_for(&mut h, "the conflict", |h| {
         let ws = h.state().project.as_ref().unwrap();
-        ws.buffers.conflicts.contains(&"main.tex".into()) && ws.save_error.is_none()
+        ws.saves.buffers.conflicts.contains(&"main.tex".into()) && ws.saves.save_error.is_none()
     });
     let ws = h.state().project.as_ref().unwrap();
     assert_eq!(
@@ -3557,12 +3592,12 @@ fn retry_save_preserves_edits_after_repeated_failure_and_conflict() {
         "external version\n"
     );
     assert!(
-        ws.editors["main.tex"]
+        ws.tabs.editors["main.tex"]
             .doc
             .text()
             .contains("% conflict retry")
     );
-    assert!(ws.save_error.is_none());
+    assert!(ws.saves.save_error.is_none());
     assert_eq!(ws.build.seq, before);
 }
 
@@ -3597,14 +3632,17 @@ fn an_outside_change_to_a_clean_file_is_taken_and_stays_saved() {
     let text = std::fs::read_to_string(&main).unwrap();
     std::fs::write(&main, format!("{text}% from another program\n")).unwrap();
     wait_for(&mut h, "the reload", |h| {
-        h.state().project.as_ref().unwrap().editors["main.tex"]
+        h.state().project.as_ref().unwrap().tabs.editors["main.tex"]
             .doc
             .text()
             .contains("% from another program")
     });
     h.run_steps(5);
     let ws = h.state().project.as_ref().unwrap();
-    assert!(!ws.buffers.is_dirty("main.tex"), "a reload is not an edit");
+    assert!(
+        !ws.saves.buffers.is_dirty("main.tex"),
+        "a reload is not an edit"
+    );
     assert!(h.query_by_label("Unsaved").is_none());
 }
 
@@ -3634,7 +3672,7 @@ fn an_outside_change_with_unsaved_edits_asks_which_version_to_keep() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|w| w.editors["main.tex"].doc.text().contains("% theirs"))
+            .is_some_and(|w| w.tabs.editors["main.tex"].doc.text().contains("% theirs"))
     });
 }
 
@@ -3703,7 +3741,12 @@ fn a_shortcut_gets_new_keys_in_the_sheet() {
         }
     }
     let _keys = DefaultKeys;
-    h.state_mut().project.as_mut().unwrap().shortcut_sheet = Some("reopen".into());
+    h.state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .overlays
+        .shortcut_sheet = Some("reopen".into());
     h.run_steps(2);
     h.get_by_label("Keys for Reopen the last closed tab")
         .click();
@@ -3723,7 +3766,13 @@ fn a_shortcut_gets_new_keys_in_the_sheet() {
     crate::shortcuts::choose(&Default::default());
     assert_eq!(chosen.as_deref(), Some("Mod-Alt-r"));
     assert!(
-        h.state().project.as_ref().unwrap().shortcut_sheet.is_some(),
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .overlays
+            .shortcut_sheet
+            .is_some(),
         "the sheet stays open"
     );
 }
@@ -3747,7 +3796,13 @@ fn the_active_tab_is_within_the_strip_with_many_files_open() {
         let ws = app.project.as_mut().unwrap();
         ws.open_file(&app.backend, n);
         wait_for(&mut h, "the file to open", |h| {
-            h.state().project.as_ref().unwrap().editors.contains_key(n)
+            h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .tabs
+                .editors
+                .contains_key(n)
         });
     }
     h.run_steps(3);
@@ -3777,7 +3832,13 @@ fn closing_a_tab_shows_its_neighbour() {
         let ws = app.project.as_mut().unwrap();
         ws.open_file(&app.backend, n);
         wait_for(&mut h, "the file to open", |h| {
-            h.state().project.as_ref().unwrap().editors.contains_key(n)
+            h.state()
+                .project
+                .as_ref()
+                .unwrap()
+                .tabs
+                .editors
+                .contains_key(n)
         });
     }
     let app = h.state_mut();
@@ -3785,9 +3846,9 @@ fn closing_a_tab_shows_its_neighbour() {
     let ws = app.project.as_mut().unwrap();
     ws.open_file(&app.backend, "c.tex");
     ws.close_tab(&app.backend, "c.tex", &settings);
-    assert_eq!(ws.active.as_deref(), Some("d.tex"));
+    assert_eq!(ws.tabs.active.as_deref(), Some("d.tex"));
     ws.close_tab(&app.backend, "d.tex", &settings);
-    assert_eq!(ws.active.as_deref(), Some("b.tex"));
+    assert_eq!(ws.tabs.active.as_deref(), Some("b.tex"));
 }
 
 /// A file in conflict can't be saved, so deleting it loses the typed text: it is said.
@@ -3812,17 +3873,19 @@ fn a_disk_version_that_cannot_be_read_keeps_the_conflict() {
             .project
             .as_ref()
             .unwrap()
+            .tabs
             .editors
             .contains_key(rel)
     });
     {
         let ws = h.state_mut().project.as_mut().unwrap();
-        ws.editors
+        ws.tabs
+            .editors
             .get_mut(rel)
             .unwrap()
             .replace_range(0, 0, "typed ");
-        ws.buffers.dirty.insert(rel.into());
-        ws.buffers.conflict(rel);
+        ws.saves.buffers.dirty.insert(rel.into());
+        ws.saves.buffers.conflict(rel);
     }
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&file).is_ok() {
@@ -3846,9 +3909,9 @@ fn a_disk_version_that_cannot_be_read_keeps_the_conflict() {
     });
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let ws = h.state().project.as_ref().unwrap();
-    assert!(ws.buffers.conflicts.iter().any(|c| c == rel));
-    assert!(ws.buffers.dirty.contains(rel));
-    assert!(ws.editors[rel].doc.text().starts_with("typed "));
+    assert!(ws.saves.buffers.conflicts.iter().any(|c| c == rel));
+    assert!(ws.saves.buffers.dirty.contains(rel));
+    assert!(ws.tabs.editors[rel].doc.text().starts_with("typed "));
 }
 
 #[test]
@@ -3869,17 +3932,19 @@ fn deleting_a_file_in_conflict_says_its_edits_are_gone() {
             .project
             .as_ref()
             .unwrap()
+            .tabs
             .editors
             .contains_key(rel)
     });
     let app = h.state_mut();
     let settings = app.settings.clone();
     let ws = app.project.as_mut().unwrap();
-    ws.editors
+    ws.tabs
+        .editors
         .get_mut(rel)
         .unwrap()
         .replace_range(0, 0, "typed ");
-    ws.buffers.conflict(rel);
+    ws.saves.buffers.conflict(rel);
     ws.trash(&app.backend, &settings, vec![rel.into()]);
     wait_for(&mut h, "the notice", |h| {
         h.state()
@@ -3891,7 +3956,7 @@ fn deleting_a_file_in_conflict_says_its_edits_are_gone() {
             .any(|n| n.text.contains("are not in the trash"))
     });
     let ws = h.state().project.as_ref().unwrap();
-    assert!(!ws.editors.contains_key(rel));
+    assert!(!ws.tabs.editors.contains_key(rel));
 }
 
 /// Hits are kept by line; lines added in the editor since the search would move them, and
@@ -3921,6 +3986,7 @@ fn replace_all_after_an_edit_searches_again_first() {
             .project
             .as_ref()
             .unwrap()
+            .tabs
             .editors
             .contains_key(rel)
     });
@@ -3931,6 +3997,7 @@ fn replace_all_after_an_edit_searches_again_first() {
             .project
             .as_mut()
             .unwrap()
+            .tabs
             .editors
             .get_mut(rel)
             .unwrap();
@@ -3946,6 +4013,7 @@ fn replace_all_after_an_edit_searches_again_first() {
             .project
             .as_ref()
             .unwrap()
+            .panels
             .search
             .as_ref()
             .unwrap()
@@ -3990,15 +4058,19 @@ fn replace_stops_when_its_pre_save_conflicts() {
     std::fs::write(&disk, &external).unwrap();
     let app = h.state_mut();
     let ws = app.project.as_mut().unwrap();
-    ws.buffers.edit(rel, std::time::Instant::now(), 0);
+    ws.saves.buffers.edit(rel, std::time::Instant::now(), 0);
     let settings = app.settings.clone();
     ws.replace_all(&app.backend, &settings);
-    assert!(!ws.after_writes.is_empty(), "the replace must be queued");
+    assert!(
+        !ws.saves.after_writes.is_empty(),
+        "the replace must be queued"
+    );
     wait_for(&mut h, "the save conflict", |h| {
         h.state()
             .project
             .as_ref()
             .unwrap()
+            .saves
             .buffers
             .conflicts
             .iter()
@@ -4013,7 +4085,15 @@ fn replace_stops_when_its_pre_save_conflicts() {
         h.query_by_label_contains("could not be saved").is_some(),
         "the blocked action was not explained"
     );
-    assert!(h.state().project.as_ref().unwrap().after_writes.is_empty());
+    assert!(
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .saves
+            .after_writes
+            .is_empty()
+    );
     assert_eq!(std::fs::read_to_string(disk).unwrap(), external);
 }
 
@@ -4059,10 +4139,10 @@ fn git_status_refreshes_are_coalesced() {
     };
     let app = h.state_mut();
     let ws = app.project.as_mut().unwrap();
-    ws.git.status_pending = true;
+    ws.panels.git.status_pending = true;
     ws.refresh_git_status(&app.backend);
-    assert!(ws.git.status_pending);
-    assert!(ws.git.status_dirty);
+    assert!(ws.panels.git.status_pending);
+    assert!(ws.panels.git.status_dirty);
 }
 
 #[test]
@@ -4167,7 +4247,7 @@ fn stale_project_messages_cannot_replace_current_state() {
             Box::new(Msg::FileRead("old.tex".into(), Ok("from A".into()))),
         ),
     );
-    assert!(!ws.editors.contains_key("old.tex"));
+    assert!(!ws.tabs.editors.contains_key("old.tex"));
     ws.on_msg(
         &app.backend,
         &app.settings,
@@ -4274,7 +4354,7 @@ fn minimal_project(
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.editors.contains_key("main.tex"))
+            .is_some_and(|ws| ws.tabs.editors.contains_key("main.tex"))
     });
     (h, project)
 }
@@ -4345,7 +4425,12 @@ fn tall_modals_and_drop_menu_stay_inside_900x560_viewport() {
         close_r.top() >= screen.top() && save_r.bottom() <= screen.bottom(),
         "Project settings escaped 900x560: close={close_r:?} save={save_r:?} screen={screen:?}"
     );
-    h.state_mut().project.as_mut().unwrap().project_settings = None;
+    h.state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .overlays
+        .project_settings = None;
     h.state_mut().prefs = None;
     h.run_steps(2);
 
@@ -4362,7 +4447,12 @@ fn tall_modals_and_drop_menu_stay_inside_900x560_viewport() {
     h.run_steps(2);
 
     // Keyboard shortcuts sheet stays inside 900x560.
-    h.state_mut().project.as_mut().unwrap().shortcut_sheet = Some(String::new());
+    h.state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .overlays
+        .shortcut_sheet = Some(String::new());
     h.run_steps(4);
     let close_r = h.get_by_label("Close").rect();
     let done_r = h.get_by_label("Done").rect();
@@ -4370,7 +4460,12 @@ fn tall_modals_and_drop_menu_stay_inside_900x560_viewport() {
         close_r.top() >= screen.top() && done_r.bottom() <= screen.bottom(),
         "Shortcuts escaped 900x560: close={close_r:?} done={done_r:?} screen={screen:?}"
     );
-    h.state_mut().project.as_mut().unwrap().shortcut_sheet = None;
+    h.state_mut()
+        .project
+        .as_mut()
+        .unwrap()
+        .overlays
+        .shortcut_sheet = None;
     h.run_steps(2);
 
     // Main menu at 900x560 is clamped to viewport height (scrollable).
@@ -4419,7 +4514,7 @@ fn edit_bar_and_editor_search_stay_visible_at_900x560_and_1400x900() {
         let ws = h.state_mut().project.as_mut().unwrap();
         // Dismiss any async startup toast (which renders at bottom-center) so it doesn't intercept clicks on the Find bar.
         ws.notices.clear();
-        let ed = ws.editors.get_mut("main.tex").unwrap();
+        let ed = ws.tabs.editors.get_mut("main.tex").unwrap();
         ed.search = Some(crate::editor::search::Search::open(
             ed.search.take(),
             "Hello",
@@ -4484,7 +4579,9 @@ fn restricted_project_blocks_git_panel_and_actions() {
     );
     let ws = h.state().project.as_ref().unwrap();
     assert!(
-        ws.git.overview.is_none() && ws.git.status.is_empty() && ws.git.busy.is_none(),
+        ws.panels.git.overview.is_none()
+            && ws.panels.git.status.is_empty()
+            && ws.panels.git.busy.is_none(),
         "restricted project must never invoke git"
     );
 }
@@ -4612,6 +4709,7 @@ fn bug019_open_project_as_leaves_dirty_project_before_swapping_generation() {
             .project
             .as_ref()
             .unwrap()
+            .saves
             .buffers
             .is_dirty("main.tex")
     );
@@ -4622,7 +4720,7 @@ fn bug019_open_project_as_leaves_dirty_project_before_swapping_generation() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.info.name == "other" && ws.editors.contains_key("main.tex"))
+            .is_some_and(|ws| ws.info.name == "other" && ws.tabs.editors.contains_key("main.tex"))
     });
     assert!(
         std::fs::read_to_string(project_a.join("main.tex"))
@@ -4692,8 +4790,8 @@ fn bug019_quit_saving_recovers_to_asking_when_file_write_panics() {
     {
         let ws = h.state().project.as_ref().unwrap();
         assert!(!ws.writing(), "in_flight must drain after panic");
-        assert!(ws.buffers.failed.contains(&"main.tex".into()));
-        assert!(ws.buffers.is_dirty("main.tex"));
+        assert!(ws.saves.buffers.failed.contains(&"main.tex".into()));
+        assert!(ws.saves.buffers.is_dirty("main.tex"));
     }
     h.get_by_label("Cancel").click();
     h.run_steps(2);
@@ -4703,7 +4801,7 @@ fn bug019_quit_saving_recovers_to_asking_when_file_write_panics() {
     // Path 2: safety net reconciles an orphaned in_flight entry with no active worker.
     {
         let app = h.state_mut();
-        app.project.as_mut().unwrap().buffers.failed.clear();
+        app.project.as_mut().unwrap().saves.buffers.failed.clear();
         app.project
             .as_mut()
             .unwrap()
@@ -4743,7 +4841,8 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
     }
     wait_for(&mut h, "other.tex to open and become active", |h| {
         h.state().project.as_ref().is_some_and(|ws| {
-            ws.active.as_deref() == Some("other.tex") && ws.editors.contains_key("other.tex")
+            ws.tabs.active.as_deref() == Some("other.tex")
+                && ws.tabs.editors.contains_key("other.tex")
         })
     });
 
@@ -4759,7 +4858,7 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
     }
     wait_for(&mut h, "paste_image to update background main.tex", |h| {
         h.state().project.as_ref().is_some_and(|ws| {
-            ws.editors["main.tex"]
+            ws.tabs.editors["main.tex"]
                 .doc
                 .text()
                 .contains("\\includegraphics")
@@ -4767,9 +4866,9 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
     });
     {
         let ws = h.state().project.as_ref().unwrap();
-        assert_eq!(ws.active.as_deref(), Some("other.tex"));
+        assert_eq!(ws.tabs.active.as_deref(), Some("other.tex"));
         assert!(
-            ws.buffers.is_dirty("main.tex"),
+            ws.saves.buffers.is_dirty("main.tex"),
             "background tab must be marked dirty immediately after paste_image"
         );
     }
@@ -4788,6 +4887,7 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
                 .project
                 .as_ref()
                 .unwrap()
+                .saves
                 .buffers
                 .is_dirty("main.tex")
     });
@@ -4814,13 +4914,13 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.editors["main.tex"].doc.text().contains("dropped"))
+            .is_some_and(|ws| ws.tabs.editors["main.tex"].doc.text().contains("dropped"))
     });
     {
         let ws = h.state().project.as_ref().unwrap();
-        assert_eq!(ws.active.as_deref(), Some("other.tex"));
+        assert_eq!(ws.tabs.active.as_deref(), Some("other.tex"));
         assert!(
-            ws.buffers.is_dirty("main.tex"),
+            ws.saves.buffers.is_dirty("main.tex"),
             "background tab must be marked dirty immediately after drop_figures"
         );
     }
@@ -4839,6 +4939,7 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
                 .project
                 .as_ref()
                 .unwrap()
+                .saves
                 .buffers
                 .is_dirty("main.tex")
     });
@@ -4854,7 +4955,7 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
         let settings = app.settings.clone();
         let backend = &app.backend;
         let ws = app.project.as_mut().unwrap();
-        let current = ws.editors["main.tex"].doc.text();
+        let current = ws.tabs.editors["main.tex"].doc.text();
         let prefix = current.lines().next().unwrap().to_owned();
         ws.notice_action(
             backend,
@@ -4866,15 +4967,15 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
                 "% pasted-as-text".into(),
             ),
         );
-        assert_eq!(ws.active.as_deref(), Some("other.tex"));
+        assert_eq!(ws.tabs.active.as_deref(), Some("other.tex"));
         assert!(
-            ws.editors["main.tex"]
+            ws.tabs.editors["main.tex"]
                 .doc
                 .text()
                 .starts_with("% pasted-as-text")
         );
         assert!(
-            ws.buffers.is_dirty("main.tex"),
+            ws.saves.buffers.is_dirty("main.tex"),
             "background tab must be marked dirty immediately after PasteAsText"
         );
     }
@@ -4895,24 +4996,25 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
                 .project
                 .as_ref()
                 .unwrap()
+                .saves
                 .buffers
                 .is_dirty("main.tex")
     });
     {
         let ws = h.state_mut().project.as_mut().unwrap();
-        let before = ws.editors["main.tex"].doc.text();
+        let before = ws.tabs.editors["main.tex"].doc.text();
         // Stale format result is ignored and leaves tab clean.
         assert!(!ws.apply_formatted("main.tex", "stale", "ignored"));
-        assert!(!ws.buffers.is_dirty("main.tex"));
+        assert!(!ws.saves.buffers.is_dirty("main.tex"));
         // Identical format result leaves tab clean.
         assert!(ws.apply_formatted("main.tex", &before, &before));
-        assert!(!ws.buffers.is_dirty("main.tex"));
+        assert!(!ws.saves.buffers.is_dirty("main.tex"));
         // Changed format result on background tab marks it dirty immediately.
         let formatted = format!("{before}% formatted\n");
         assert!(ws.apply_formatted("main.tex", &before, &formatted));
-        assert_eq!(ws.active.as_deref(), Some("other.tex"));
+        assert_eq!(ws.tabs.active.as_deref(), Some("other.tex"));
         assert!(
-            ws.buffers.is_dirty("main.tex"),
+            ws.saves.buffers.is_dirty("main.tex"),
             "background tab must be marked dirty immediately after format_document"
         );
     }
@@ -4933,6 +5035,7 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
                 .project
                 .as_ref()
                 .unwrap()
+                .saves
                 .buffers
                 .is_dirty("main.tex")
     });
@@ -4952,6 +5055,7 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
             .project
             .as_ref()
             .unwrap()
+            .saves
             .buffers
             .is_dirty("main.tex")
     );
@@ -4970,13 +5074,13 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
     h.run_steps(2);
     {
         let ws = h.state_mut().project.as_mut().unwrap();
-        assert_eq!(ws.active.as_deref(), Some("other.tex"));
-        let before = ws.editors["main.tex"].doc.text();
+        assert_eq!(ws.tabs.active.as_deref(), Some("other.tex"));
+        let before = ws.tabs.editors["main.tex"].doc.text();
         let formatted = format!("{before}% autosaved-background\n");
         assert!(ws.apply_formatted("main.tex", &before, &formatted));
-        assert!(ws.buffers.is_dirty("main.tex"));
+        assert!(ws.saves.buffers.is_dirty("main.tex"));
         assert!(
-            ws.buffers.next_deadline().is_some(),
+            ws.saves.buffers.next_deadline().is_some(),
             "background edit must schedule an autosave deadline when autosave_ms > 0"
         );
     }
@@ -4985,13 +5089,14 @@ fn bug024_async_background_tab_edits_mark_buffer_dirty_immediately() {
             .project
             .as_ref()
             .unwrap()
+            .saves
             .buffers
             .is_dirty("main.tex")
             && std::fs::read_to_string(project.join("main.tex"))
                 .is_ok_and(|t| t.contains("% autosaved-background"))
     });
     assert_eq!(
-        h.state().project.as_ref().unwrap().active.as_deref(),
+        h.state().project.as_ref().unwrap().tabs.active.as_deref(),
         Some("other.tex")
     );
 }
@@ -5009,24 +5114,24 @@ fn bug075_insert_citation_marks_clean_file_dirty_before_unsaved_check() {
         let settings = app.settings.clone();
         let backend = &app.backend;
         let ws = app.project.as_mut().unwrap();
-        assert!(ws.buffers.unsaved().is_empty());
+        assert!(ws.saves.buffers.unsaved().is_empty());
         ws.insert_citation(&["knuth1984".into()]);
         // Immediately (before any UI frame runs), unsaved() must include main.tex so
         // cite_from_zotero writes it to disk before running sync_zotero.
-        assert_eq!(ws.buffers.unsaved(), vec!["main.tex"]);
+        assert_eq!(ws.saves.buffers.unsaved(), vec!["main.tex"]);
         assert!(
-            ws.editors["main.tex"]
+            ws.tabs.editors["main.tex"]
                 .doc
                 .text()
                 .contains("\\cite{knuth1984}")
         );
-        for p in ws.buffers.unsaved() {
+        for p in ws.saves.buffers.unsaved() {
             ws.write(backend, &p, &settings);
         }
         let main_path = project.join("main.tex");
         let saw = saw_citation_on_disk.clone();
         let ran = callback_ran.clone();
-        ws.after_writes.push(Box::new(move |_, _| {
+        ws.saves.after_writes.push(Box::new(move |_, _| {
             let on_disk =
                 std::fs::read_to_string(&main_path).is_ok_and(|t| t.contains("\\cite{knuth1984}"));
             saw.store(on_disk, std::sync::atomic::Ordering::SeqCst);
@@ -5048,6 +5153,7 @@ fn bug075_insert_citation_marks_clean_file_dirty_before_unsaved_check() {
             .project
             .as_ref()
             .unwrap()
+            .saves
             .buffers
             .is_dirty("main.tex"),
         "saved citation must stay clean after subsequent frames"
@@ -5072,27 +5178,33 @@ fn bug019_concurrent_writes_panic_with_slow_unrelated_job_still_recovers() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.editors.contains_key("other.tex"))
+            .is_some_and(|ws| ws.tabs.editors.contains_key("other.tex"))
     });
 
     // Dirty both `main.tex` and `other.tex`.
     {
         let ws = h.state_mut().project.as_mut().unwrap();
         let now = std::time::Instant::now();
-        ws.editors
+        ws.tabs
+            .editors
             .get_mut("main.tex")
             .unwrap()
             .doc
             .replace_all("% main panics\n");
-        ws.editors.get_mut("main.tex").unwrap().mark_reported();
-        ws.buffers.edit("main.tex", now, 60_000);
-        ws.editors
+        ws.tabs.editors.get_mut("main.tex").unwrap().mark_reported();
+        ws.saves.buffers.edit("main.tex", now, 60_000);
+        ws.tabs
+            .editors
             .get_mut("other.tex")
             .unwrap()
             .doc
             .replace_all("% other saves\n");
-        ws.editors.get_mut("other.tex").unwrap().mark_reported();
-        ws.buffers.edit("other.tex", now, 60_000);
+        ws.tabs
+            .editors
+            .get_mut("other.tex")
+            .unwrap()
+            .mark_reported();
+        ws.saves.buffers.edit("other.tex", now, 60_000);
     }
 
     // Start a slow unrelated `spawn_project` job so `pending_project_jobs` stays > 0.
@@ -5196,10 +5308,9 @@ fn bug019_untrusted_switch_direct_opened_and_undispatchable_dirty() {
     });
     h.get_by_label("Open restricted").click();
     wait_for(&mut h, "untrusted B opened after A saved", |h| {
-        h.state()
-            .project
-            .as_ref()
-            .is_some_and(|ws| ws.info.name == "untrusted_b" && ws.editors.contains_key("main.tex"))
+        h.state().project.as_ref().is_some_and(|ws| {
+            ws.info.name == "untrusted_b" && ws.tabs.editors.contains_key("main.tex")
+        })
     });
     assert!(!h.state().project.as_ref().unwrap().trusted);
     assert!(
@@ -5223,7 +5334,9 @@ fn bug019_untrusted_switch_direct_opened_and_undispatchable_dirty() {
     {
         let app = h.state_mut();
         let ws = app.project.as_mut().unwrap();
-        ws.buffers.edit("main.tex", std::time::Instant::now(), 0);
+        ws.saves
+            .buffers
+            .edit("main.tex", std::time::Instant::now(), 0);
         app.quit = Quit::Saving;
         app.leaving = Some((LEAVE_PROJECT, Leaving::Then(Box::new(|_| {}))));
         let ctx = app.backend.ctx().clone();
@@ -5244,6 +5357,7 @@ fn bug019_untrusted_switch_direct_opened_and_undispatchable_dirty() {
         app.project
             .as_mut()
             .unwrap()
+            .saves
             .buffers
             .dirty
             .insert("ghost.tex".into());
@@ -5303,14 +5417,14 @@ fn bug021_tab_menu_close_to_right_survives_external_tab_deletion_live() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.tabs.len() == 3)
+            .is_some_and(|ws| ws.tabs.list.len() == 3)
     });
 
     // Case 1: Menu::Tab opened on `main.tex`, then every tab disappears before menu renders.
     let anchor = egui::Rect::from_min_size(egui::pos2(100.0, 60.0), egui::vec2(80.0, 24.0));
     {
         let ws = h.state_mut().project.as_mut().unwrap();
-        ws.tabs.clear();
+        ws.tabs.list.clear();
         ws.menu = Some(workspace::Menu::Tab("main.tex".into(), anchor));
     }
     h.run_steps(2);
@@ -5320,14 +5434,14 @@ fn bug021_tab_menu_close_to_right_survives_external_tab_deletion_live() {
     // must remain disabled and must not target `c.tex` via an `unwrap_or(0)` fallback.
     {
         let ws = h.state_mut().project.as_mut().unwrap();
-        ws.tabs = vec!["b.tex".into(), "c.tex".into()];
+        ws.tabs.list = vec!["b.tex".into(), "c.tex".into()];
         ws.menu = Some(workspace::Menu::Tab("main.tex".into(), anchor));
     }
     h.run_steps(2);
     h.get_by_label("Close to the right").click();
     h.run_steps(2);
     assert_eq!(
-        h.state().project.as_ref().unwrap().tabs,
+        h.state().project.as_ref().unwrap().tabs.list,
         vec!["b.tex".to_owned(), "c.tex".to_owned()],
         "missing tab must never close unrelated tabs to the right of index 0"
     );
@@ -5345,9 +5459,9 @@ fn bug024_symbol_palette_insert_marks_buffer_dirty_immediately() {
     h.get_by_label("\\alpha").click();
     h.step();
     let ws = h.state().project.as_ref().unwrap();
-    assert!(ws.editors["main.tex"].doc.text().contains("\\alpha"));
+    assert!(ws.tabs.editors["main.tex"].doc.text().contains("\\alpha"));
     assert!(
-        ws.buffers.is_dirty("main.tex"),
+        ws.saves.buffers.is_dirty("main.tex"),
         "symbol palette insert must mark active buffer dirty in the same frame"
     );
 }
@@ -5398,10 +5512,10 @@ fn bug068_cancelling_trust_dialog_does_not_leak_open_file_after_to_next_project(
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.editors.contains_key("main.tex"))
+            .is_some_and(|ws| ws.tabs.editors.contains_key("main.tex"))
     });
     assert_eq!(
-        h.state().project.as_ref().unwrap().active.as_deref(),
+        h.state().project.as_ref().unwrap().tabs.active.as_deref(),
         Some("main.tex")
     );
 }
@@ -5550,7 +5664,7 @@ fn ov11_switch_project_saves_dirty_project_before_opening_recent() {
         h.state()
             .project
             .as_ref()
-            .is_some_and(|ws| ws.info.name == "paper_b" && ws.editors.contains_key("main.tex"))
+            .is_some_and(|ws| ws.info.name == "paper_b" && ws.tabs.editors.contains_key("main.tex"))
     });
     assert!(
         std::fs::read_to_string(project_a.join("main.tex"))
@@ -5574,7 +5688,7 @@ fn ai_panel_header_and_composer_never_overlap() {
         a.settings.ai.active_profile = Some("claude-1".into());
         a.settings.sidebar_open = true;
         if let Some(ws) = a.project.as_mut() {
-            ws.side_panel = crate::workspace::panels::SidePanel::Ai;
+            ws.panels.side_panel = crate::workspace::panels::SidePanel::Ai;
         }
     }
     h.run_steps(3);

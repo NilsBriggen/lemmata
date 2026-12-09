@@ -983,8 +983,8 @@ impl Palette {
 impl Workspace {
     /// Active text editor's `(path, current_line_1based, total_lines)` for `:` Go to line mode.
     fn active_file_goto_info(&self) -> Option<(String, usize, usize)> {
-        let path = self.active.as_ref()?;
-        let ed = self.editors.get(path)?;
+        let path = self.tabs.active.as_ref()?;
+        let ed = self.tabs.editors.get(path)?;
         let cur_line = ed.doc.line_of(ed.doc.selection.main().head) + 1;
         let total = ed.doc.line_count().max(1);
         Some((path.clone(), cur_line, total))
@@ -998,11 +998,12 @@ impl Workspace {
                 let has_pdf = self.pane.view.shown_bytes().is_some();
                 // The editor's commands do nothing without an open file: not offered then.
                 let has_file = self
+                    .tabs
                     .active
                     .as_ref()
-                    .is_some_and(|a| self.editors.contains_key(a));
-                let is_tex = self.active.as_deref().is_some_and(|a| {
-                    self.editors.contains_key(a) && a.to_ascii_lowercase().ends_with(".tex")
+                    .is_some_and(|a| self.tabs.editors.contains_key(a));
+                let is_tex = self.tabs.active.as_deref().is_some_and(|a| {
+                    self.tabs.editors.contains_key(a) && a.to_ascii_lowercase().ends_with(".tex")
                 });
                 let ai_on = self.ai_enabled(settings);
                 COMMANDS
@@ -1091,6 +1092,7 @@ impl Workspace {
                 })
                 .collect(),
             Kind::Headings => self
+                .analysis
                 .headings
                 .iter()
                 .map(|h| Item {
@@ -1111,10 +1113,11 @@ impl Workspace {
                 })
                 .collect(),
             Kind::Symbols => {
-                // Synchronous from in-memory `self.lookups.labels` and `self.lookups.cites` (`WF-3`).
-                let mut out =
-                    Vec::with_capacity(self.lookups.labels.len() + self.lookups.cites.len());
-                for l in &self.lookups.labels {
+                // Synchronous from in-memory `self.analysis.lookups.labels` and `self.analysis.lookups.cites` (`WF-3`).
+                let mut out = Vec::with_capacity(
+                    self.analysis.lookups.labels.len() + self.analysis.lookups.cites.len(),
+                );
+                for l in &self.analysis.lookups.labels {
                     out.push(Item {
                         label: l.label.clone(),
                         detail: format_label_detail(l),
@@ -1124,7 +1127,7 @@ impl Workspace {
                         cmd: Cmd::Goto(l.file.clone(), (l.line as usize).max(1)),
                     });
                 }
-                for c in &self.lookups.cites {
+                for c in &self.analysis.lookups.cites {
                     out.push(Item {
                         label: c.key.clone(),
                         detail: format_cite_detail(c),
@@ -1170,7 +1173,7 @@ impl Workspace {
         if kind == Kind::GoToLine {
             pal.rebuild_goto_items();
         }
-        self.palette = Some(pal);
+        self.overlays.palette = Some(pal);
     }
 
     pub(super) fn palette_ui(
@@ -1180,11 +1183,11 @@ impl Workspace {
         backend: &Backend,
         settings: &mut Settings,
     ) -> Option<Action> {
-        let mut pal = self.palette.take()?;
+        let mut pal = self.overlays.palette.take()?;
         pal.active_file = self.active_file_goto_info();
         let picked = pal.show(ctx, p, |kind| self.build_palette_items(kind, settings));
         let Some(picked) = picked else {
-            self.palette = Some(pal);
+            self.overlays.palette = Some(pal);
             return None;
         };
         let refocus = |ws: &mut Workspace| {
@@ -1262,11 +1265,11 @@ impl Workspace {
             "figure" => self.open_figure(),
             "table" => self.open_table(),
             "snippets" => return Some(Action::Snippets),
-            "symbols" => self.symbols = Some(Default::default()),
+            "symbols" => self.overlays.symbols = Some(Default::default()),
             "wrap-env" => self.open_palette(Kind::Environments, settings),
             "words" => self.open_word_count(backend),
-            "shortcuts" => self.shortcut_sheet = Some(String::new()),
-            "snapshot" => self.history.label = Some(String::new()),
+            "shortcuts" => self.overlays.shortcut_sheet = Some(String::new()),
+            "snapshot" => self.panels.history.label = Some(String::new()),
             "history" => panel(self, SidePanel::History, settings),
             "comment" => {
                 if self.add_comment(backend, settings) {
@@ -1314,7 +1317,7 @@ impl Workspace {
             "rename-symbol" => self.open_rename(backend),
             "reopen-tab" => self.reopen_closed(backend),
             "reveal" => {
-                if let Some(a) = self.active.clone() {
+                if let Some(a) = self.tabs.active.clone() {
                     // Every folder above it opens, and the sidebar shows.
                     let mut at = a.as_str();
                     while let Some(i) = at.rfind('/') {
@@ -1323,7 +1326,7 @@ impl Workspace {
                     }
                     self.sel.selected = vec![a.clone()];
                     self.tree_cursor = Some(a);
-                    self.side_panel = SidePanel::Files;
+                    self.panels.side_panel = SidePanel::Files;
                     self.focus_mode = false;
                     settings.sidebar_open = true;
                     settings.side_panel = "files".into();
@@ -1361,7 +1364,7 @@ impl Workspace {
                 }
             }
             "close-tab" => {
-                if let Some(a) = self.active.clone() {
+                if let Some(a) = self.tabs.active.clone() {
                     self.close_tab(backend, &a, settings);
                 }
             }
@@ -1524,7 +1527,8 @@ mod tests {
         // No active editor yet: command is hidden from the palette.
         ws.open_palette(Kind::Commands, &settings);
         assert!(
-            !ws.palette
+            !ws.overlays
+                .palette
                 .as_ref()
                 .unwrap()
                 .items
@@ -1536,15 +1540,16 @@ mod tests {
         let mut ed = crate::editor::view::Editor::new(unaligned, true);
         ed.path = "main.tex".into();
         ed.goto_line(4);
-        ws.buffers.loaded("main.tex", unaligned);
-        ws.editors.insert("main.tex".into(), ed);
-        ws.tabs = vec!["main.tex".into()];
-        ws.active = Some("main.tex".into());
+        ws.saves.buffers.loaded("main.tex", unaligned);
+        ws.tabs.editors.insert("main.tex".into(), ed);
+        ws.tabs.list = vec!["main.tex".into()];
+        ws.tabs.active = Some("main.tex".into());
 
         // Offered in Command Palette with exact label "Align Table Columns".
         ws.open_palette(Kind::Commands, &settings);
         assert!(
-            ws.palette
+            ws.overlays
+                .palette
                 .as_ref()
                 .unwrap()
                 .items
@@ -1552,21 +1557,21 @@ mod tests {
                 .any(|i| i.cmd == Cmd::Command("align-table") && i.label == "Align Table Columns")
         );
 
-        assert!(!ws.buffers.is_dirty("main.tex"));
+        assert!(!ws.saves.buffers.is_dirty("main.tex"));
         ws.run_command(&ctx, "align-table", &backend, &mut settings);
-        let aligned = ws.editors["main.tex"].doc.text();
+        let aligned = ws.tabs.editors["main.tex"].doc.text();
         assert!(
             aligned.contains("  a      & 1  \\\\\n  longer & 22 \\\\"),
             "expected aligned columns, got:\n{aligned}"
         );
         assert!(
-            ws.buffers.is_dirty("main.tex"),
+            ws.saves.buffers.is_dirty("main.tex"),
             "align-table must mark buffer dirty via buffers.edit"
         );
 
         // Single undo restores the exact original table.
-        assert!(ws.editors.get_mut("main.tex").unwrap().doc.undo());
-        assert_eq!(ws.editors["main.tex"].doc.text(), unaligned);
+        assert!(ws.tabs.editors.get_mut("main.tex").unwrap().doc.undo());
+        assert_eq!(ws.tabs.editors["main.tex"].doc.text(), unaligned);
     }
 
     #[test]
@@ -1601,18 +1606,18 @@ mod tests {
         // recent projects (OV-11 zero-stat guarantee: must appear without touching disk!).
         let mut ed = crate::editor::view::Editor::new(main_tex, true);
         ed.path = "main.tex".into();
-        ws.buffers.loaded("main.tex", main_tex);
-        ws.editors.insert("main.tex".into(), ed);
-        ws.tabs = vec!["main.tex".into()];
-        ws.active = Some("main.tex".into());
-        ws.headings = vec![lemmata_project::Heading {
+        ws.saves.buffers.loaded("main.tex", main_tex);
+        ws.tabs.editors.insert("main.tex".into(), ed);
+        ws.tabs.list = vec!["main.tex".into()];
+        ws.tabs.active = Some("main.tex".into());
+        ws.analysis.headings = vec![lemmata_project::Heading {
             level: 2,
             title: "Introduction".into(),
             file: "main.tex".into(),
             line: 3,
             words: 10,
         }];
-        ws.lookups.labels = vec![lemmata_project::extras::Label {
+        ws.analysis.lookups.labels = vec![lemmata_project::extras::Label {
             label: "eq:loss".into(),
             file: "main.tex".into(),
             line: 4,
@@ -1621,7 +1626,7 @@ mod tests {
             snippet: "L = x^2".into(),
             graphic: String::new(),
         }];
-        ws.lookups.cites = vec![lemmata_bib::Entry {
+        ws.analysis.lookups.cites = vec![lemmata_bib::Entry {
             key: "knuth84".into(),
             kind: "book".into(),
             title: "The TeXbook".into(),
@@ -1647,6 +1652,7 @@ mod tests {
         // BUG-209: Quick Open (`Kind::Files`) includes viewer files (.png and .pdf) alongside .tex.
         ws.open_palette(Kind::Files, &settings);
         let file_labels: Vec<String> = ws
+            .overlays
             .palette
             .as_ref()
             .unwrap()
@@ -1668,36 +1674,51 @@ mod tests {
             (ws, backend, settings),
         );
         h.run_steps(2);
-        assert_eq!(h.state().0.palette.as_ref().unwrap().kind, Kind::Files);
+        assert_eq!(
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
+            Kind::Files
+        );
 
         // `>` switches to Commands.
-        h.state_mut().0.palette.as_mut().unwrap().query = ">switch".into();
+        h.state_mut().0.overlays.palette.as_mut().unwrap().query = ">switch".into();
         h.run_steps(2);
-        assert_eq!(h.state().0.palette.as_ref().unwrap().kind, Kind::Commands);
+        assert_eq!(
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
+            Kind::Commands
+        );
         assert!(h.query_by_label("Switch project…").is_some());
 
         // `@` switches to Headings.
-        h.state_mut().0.palette.as_mut().unwrap().query = "@intro".into();
+        h.state_mut().0.overlays.palette.as_mut().unwrap().query = "@intro".into();
         h.run_steps(2);
-        assert_eq!(h.state().0.palette.as_ref().unwrap().kind, Kind::Headings);
+        assert_eq!(
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
+            Kind::Headings
+        );
         assert!(h.query_by_label_contains("Introduction").is_some());
 
         // `#` switches to Symbols (synchronous labels + citations from lookups).
-        h.state_mut().0.palette.as_mut().unwrap().query = "#".into();
+        h.state_mut().0.overlays.palette.as_mut().unwrap().query = "#".into();
         h.run_steps(2);
-        assert_eq!(h.state().0.palette.as_ref().unwrap().kind, Kind::Symbols);
+        assert_eq!(
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
+            Kind::Symbols
+        );
         assert!(h.query_by_label("eq:loss").is_some());
         assert!(h.query_by_label("knuth84").is_some());
 
         // `:` switches to GoToLine and jumps to line:col on Enter.
-        h.state_mut().0.palette.as_mut().unwrap().query = ":4:6".into();
+        h.state_mut().0.overlays.palette.as_mut().unwrap().query = ":4:6".into();
         h.run_steps(2);
-        assert_eq!(h.state().0.palette.as_ref().unwrap().kind, Kind::GoToLine);
+        assert_eq!(
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
+            Kind::GoToLine
+        );
         assert!(h.query_by_label("Go to line 4, column 6").is_some());
         h.key_press(Key::Enter);
         h.run_steps(2);
-        assert!(h.state().0.palette.is_none());
-        let ed = &h.state().0.editors["main.tex"];
+        assert!(h.state().0.overlays.palette.is_none());
+        let ed = &h.state().0.tabs.editors["main.tex"];
         let head = ed.doc.selection.main().head;
         let line = ed.doc.line_of(head);
         assert_eq!(line + 1, 4);
@@ -1707,9 +1728,12 @@ mod tests {
         let s = h.state().2.clone();
         h.state_mut().0.open_palette(Kind::Files, &s);
         h.run_steps(2);
-        h.state_mut().0.palette.as_mut().unwrap().query = "~other".into();
+        h.state_mut().0.overlays.palette.as_mut().unwrap().query = "~other".into();
         h.run_steps(2);
-        assert_eq!(h.state().0.palette.as_ref().unwrap().kind, Kind::Projects);
+        assert_eq!(
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
+            Kind::Projects
+        );
         assert!(h.query_by_label("other-thesis").is_some());
         assert!(h.query_by_label("paper").is_none());
         h.key_press(Key::Enter);
@@ -1719,10 +1743,10 @@ mod tests {
         // Selection-scoped `Kind::Environments` does NOT switch modes when typing `>` / `~`.
         let s = h.state().2.clone();
         h.state_mut().0.open_palette(Kind::Environments, &s);
-        h.state_mut().0.palette.as_mut().unwrap().query = ">".into();
+        h.state_mut().0.overlays.palette.as_mut().unwrap().query = ">".into();
         h.run_steps(2);
         assert_eq!(
-            h.state().0.palette.as_ref().unwrap().kind,
+            h.state().0.overlays.palette.as_ref().unwrap().kind,
             Kind::Environments
         );
     }

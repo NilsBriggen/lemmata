@@ -64,8 +64,14 @@ pub fn rail(
     let errors = ws.build.errors();
     let warnings = ws.build.warnings();
     let issues = errors + warnings;
-    let git_changes = ws.git.status.len();
-    let open_comments = ws.comments.threads.iter().filter(|t| !t.resolved).count();
+    let git_changes = ws.panels.git.status.len();
+    let open_comments = ws
+        .panels
+        .comments
+        .threads
+        .iter()
+        .filter(|t| !t.resolved)
+        .count();
     let open = settings.sidebar_open && !ws.focus_mode;
 
     let nav_items: [(Icon, &str, &str, SidePanel); 3] = [
@@ -89,7 +95,7 @@ pub fn rail(
             p,
             icon,
             label,
-            open && ws.side_panel == panel,
+            open && ws.panels.side_panel == panel,
             true,
             None,
         )
@@ -164,7 +170,7 @@ pub fn rail(
             p,
             icon,
             label,
-            open && ws.side_panel == panel,
+            open && ws.panels.side_panel == panel,
             true,
             badge,
         )
@@ -185,7 +191,7 @@ pub fn rail(
             p,
             icons::SPARKLES,
             "AI",
-            open && ws.side_panel == SidePanel::Ai,
+            open && ws.panels.side_panel == SidePanel::Ai,
             true,
             ai_badge,
         )
@@ -366,7 +372,7 @@ pub fn toolbar(
             Some(Menu::Main(prect))
         };
     }
-    if let Some(active) = ws.active.as_deref()
+    if let Some(active) = ws.tabs.active.as_deref()
         && l.available_width() > 64.0
     {
         l.label(egui::RichText::new("/").size(13.0).color(p.faint));
@@ -658,10 +664,10 @@ pub fn files_panel(
 
     // Optional bottom Git branch footer when the project is a git repo.
     let branch_info = if ws.trusted {
-        match &ws.git.overview {
+        match &ws.panels.git.overview {
             Some(lemmata_git::Overview::Repo(r)) => Some((
                 r.branch.clone().unwrap_or_else(|| "detached".into()),
-                ws.git.status.len(),
+                ws.panels.git.status.len(),
             )),
             _ => None,
         }
@@ -1052,11 +1058,11 @@ pub(crate) fn filter_outline_with_floats(
 }
 
 /// Collects project figures/tables strictly in memory: cached per-version scan of open `.tex`
-/// editors combined with `ws.lookups.labels` for closed files (zero UI-thread disk I/O).
+/// editors combined with `ws.analysis.lookups.labels` for closed files (zero UI-thread disk I/O).
 fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFloat> {
     let mut floats = Vec::new();
     let mut open_tex: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (path, ed) in &ws.editors {
+    for (path, ed) in &ws.tabs.editors {
         if !tree::is_tex(path) {
             continue;
         }
@@ -1074,7 +1080,7 @@ fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFlo
         };
         floats.extend(list.iter().cloned());
     }
-    for l in &ws.lookups.labels {
+    for l in &ws.analysis.lookups.labels {
         if open_tex.contains(l.file.as_str()) {
             continue;
         }
@@ -1093,14 +1099,14 @@ fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFlo
 }
 
 /// Finds the `\label{...}` attached to heading `idx` purely in memory (open editor buffer or
-/// `ws.lookups.labels`), for *Copy `\ref{...}`* in the outline row context menu (`WF-5`).
+/// `ws.analysis.lookups.labels`), for *Copy `\ref{...}`* in the outline row context menu (`WF-5`).
 fn heading_label(ws: &Workspace, idx: usize) -> Option<String> {
-    let h = ws.headings.get(idx)?;
-    let next_line = ws.headings[idx + 1..]
+    let h = ws.analysis.headings.get(idx)?;
+    let next_line = ws.analysis.headings[idx + 1..]
         .iter()
         .find(|other| other.file == h.file)
         .map_or(u32::MAX, |other| other.line);
-    if let Some(ed) = ws.editors.get(&h.file) {
+    if let Some(ed) = ws.tabs.editors.get(&h.file) {
         let start = (h.line as usize).saturating_sub(1);
         let max_line = ((h.line.saturating_add(3)).min(next_line.saturating_sub(1)) as usize)
             .min(ed.doc.line_count());
@@ -1119,7 +1125,8 @@ fn heading_label(ws: &Workspace, idx: usize) -> Option<String> {
         }
         return None;
     }
-    ws.lookups
+    ws.analysis
+        .lookups
         .labels
         .iter()
         .find(|l| {
@@ -1140,7 +1147,7 @@ pub fn outline_panel(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Bac
     if ws.menu.is_some() {
         state.context = None;
     }
-    let words = ws.total_words;
+    let words = ws.analysis.total_words;
     let rest = super::panels::side_head(ui, p, "Outline", |ui| {
         // Right-to-left: search toggle button, Figs/Tables toggle pill, optional word count.
         let filter_active = state.filter_open || !state.filter.trim().is_empty();
@@ -1316,8 +1323,9 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
     // The git status is asked for every row every frame: indexed once here instead of a linear
     // search per row (and a `format!` per folder for the dot).
     let git_status: std::collections::HashMap<String, String> =
-        ws.git.status.iter().cloned().collect();
+        ws.panels.git.status.iter().cloned().collect();
     let git_dirs: std::collections::HashSet<String> = ws
+        .panels
         .git
         .status
         .iter()
@@ -1382,7 +1390,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 StrokeKind::Inside,
             );
         }
-        let active = ws.active.as_deref() == Some(e.path.as_str());
+        let active = ws.tabs.active.as_deref() == Some(e.path.as_str());
         let cursor = ws.tree_cursor.as_deref() == Some(e.path.as_str());
         let selected = ws.sel.is_selected(&e.path);
         r.widget_info(|| {
@@ -1847,11 +1855,11 @@ fn outline_rows(
         Vec::new()
     };
     let (before_floats, after_floats, top_level_floats) = if state.show_floats {
-        attach_floats_in_document_order(&ws.headings, &floats, &ws.info.main)
+        attach_floats_in_document_order(&ws.analysis.headings, &floats, &ws.info.main)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    if ws.headings.is_empty() && top_level_floats.is_empty() {
+    if ws.analysis.headings.is_empty() && top_level_floats.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.label(
@@ -1862,24 +1870,26 @@ fn outline_rows(
         });
         return;
     }
-    if ws.outline_meta.totals.len() != ws.headings.len() {
-        ws.outline_meta = OutlineMeta::from_headings(&ws.headings);
+    if ws.analysis.outline_meta.totals.len() != ws.analysis.headings.len() {
+        ws.analysis.outline_meta = OutlineMeta::from_headings(&ws.analysis.headings);
     }
     let filtering = !state.filter.trim().is_empty();
     let q_lower = state.filter.trim().to_lowercase();
     let (visible, direct) = filter_outline_with_floats(
-        &ws.headings,
+        &ws.analysis.headings,
         &before_floats,
         &after_floats,
         &state.filter,
         state.show_floats,
     );
-    let min_level = ws.outline_meta.min_level;
-    let totals = &ws.outline_meta.totals;
-    let keys = &ws.outline_meta.keys;
+    let min_level = ws.analysis.outline_meta.min_level;
+    let totals = &ws.analysis.outline_meta.totals;
+    let keys = &ws.analysis.outline_meta.keys;
     let current = ws.current_heading();
-    let has_children =
-        |i: usize| i + 1 < ws.headings.len() && ws.headings[i + 1].level > ws.headings[i].level;
+    let has_children = |i: usize| {
+        i + 1 < ws.analysis.headings.len()
+            && ws.analysis.headings[i + 1].level > ws.analysis.headings[i].level
+    };
     let w = ui.available_width();
     let mut hide_below: Option<u8> = None;
     let mut jump = None;
@@ -1902,7 +1912,7 @@ fn outline_rows(
             &mut ctx_menu,
         );
     }
-    for (i, h) in ws.headings.iter().enumerate() {
+    for (i, h) in ws.analysis.headings.iter().enumerate() {
         if !filtering {
             if let Some(l) = hide_below {
                 if h.level > l {
@@ -2124,13 +2134,13 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     let drag_id = egui::Id::unique("tab-drag");
     let dragging: Option<String> = ui.data(|d| d.get_temp(drag_id));
     let mut drop_at = None;
-    let tabs = ws.tabs.clone();
+    let tabs = ws.tabs.list.clone();
     let mut tab_rects = Vec::new();
     // Names and galleys are laid out once per tab-list/look change, not every frame (SH-12).
     let cache_id = egui::Id::unique("tab-strip-layout");
     let cached: Option<TabStrip> = ui.data(|d| d.get_temp(cache_id));
     let fresh = cached.as_ref().is_some_and(|c| {
-        c.tabs == tabs && c.active == ws.active && c.ink == p.ink && c.muted == p.muted
+        c.tabs == tabs && c.active == ws.tabs.active && c.ink == p.ink && c.muted == p.muted
     });
     let strip = if fresh {
         cached.unwrap()
@@ -2140,7 +2150,7 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
             .iter()
             .zip(&names)
             .map(|(t, name)| {
-                let on = ws.active.as_deref() == Some(t.as_str());
+                let on = ws.tabs.active.as_deref() == Some(t.as_str());
                 let ink = if on { p.ink } else { p.muted };
                 ui.painter().layout_no_wrap(
                     name.clone(),
@@ -2158,7 +2168,7 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
             .collect();
         let strip = TabStrip {
             tabs: tabs.clone(),
-            active: ws.active.clone(),
+            active: ws.tabs.active.clone(),
             ink: p.ink,
             muted: p.muted,
             names,
@@ -2173,9 +2183,16 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         .iter()
         .zip(label_galleys)
         .map(|(t, g)| {
-            let dirty_w = if ws.buffers.is_dirty(t) { 10.0 } else { 0.0 };
-            ((if ws.pinned.contains(t) { 10.0 } else { 14.0 })
-                + if tree::is_viewer_file(t) { 18.0 } else { 0.0 }
+            let dirty_w = if ws.saves.buffers.is_dirty(t) {
+                10.0
+            } else {
+                0.0
+            };
+            ((if ws.tabs.pinned.contains(t) {
+                10.0
+            } else {
+                14.0
+            }) + if tree::is_viewer_file(t) { 18.0 } else { 0.0 }
                 + g.size().x
                 + dirty_w
                 + 4.0
@@ -2198,8 +2215,8 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     let scroll_id = ui.make_persistent_id("tab-scroll");
     let (mut off, seen): (f32, Option<String>) =
         ui.data(|d| d.get_temp(scroll_id)).unwrap_or((0.0, None));
-    if seen != ws.active
-        && let Some(i) = tabs.iter().position(|t| Some(t) == ws.active.as_ref())
+    if seen != ws.tabs.active
+        && let Some(i) = tabs.iter().position(|t| Some(t) == ws.tabs.active.as_ref())
     {
         let (a0, a1) = (
             widths[..i].iter().sum::<f32>(),
@@ -2212,13 +2229,13 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         off -= d.x + d.y;
     }
     off = off.clamp(0.0, (full - rect.width()).max(0.0));
-    ui.data_mut(|d| d.insert_temp(scroll_id, (off, ws.active.clone())));
+    ui.data_mut(|d| d.insert_temp(scroll_id, (off, ws.tabs.active.clone())));
     let mut x = rect.left() - off;
     for (idx, t) in tabs.iter().enumerate() {
         let name = names[idx].clone();
         let viewer = tree::is_viewer_file(t);
-        let pinned = ws.pinned.contains(t);
-        let dirty = ws.buffers.is_dirty(t);
+        let pinned = ws.tabs.pinned.contains(t);
+        let dirty = ws.saves.buffers.is_dirty(t);
         let w = widths[idx];
         let tr = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height() - 1.0));
         tab_rects.push(tr);
@@ -2228,7 +2245,7 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
             x = tr.right();
             continue;
         }
-        let on = ws.active.as_deref() == Some(t.as_str());
+        let on = ws.tabs.active.as_deref() == Some(t.as_str());
         let r = ui.interact(
             tr,
             ui.make_persistent_id(("tab", t)),
@@ -2377,13 +2394,13 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         if !ui.input(|i| i.pointer.any_down()) {
             ui.data_mut(|d| d.remove::<String>(drag_id));
             if let Some((path, mut to)) = drop_at
-                && let Some(from) = ws.tabs.iter().position(|t| *t == path)
+                && let Some(from) = ws.tabs.list.iter().position(|t| *t == path)
             {
-                let t = ws.tabs.remove(from);
+                let t = ws.tabs.list.remove(from);
                 if to > from {
                     to -= 1;
                 }
-                ws.tabs.insert(to.min(ws.tabs.len()), t);
+                ws.tabs.list.insert(to.min(ws.tabs.list.len()), t);
                 ws.pin_first();
             }
         }
@@ -2423,11 +2440,12 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
         rect.bottom() - 0.5,
         Stroke::new(1.0, p.border),
     );
-    let disabled = !ws.active.as_deref().is_some_and(tree::is_tex);
+    let disabled = !ws.tabs.active.as_deref().is_some_and(tree::is_tex);
     let has_editor = ws
+        .tabs
         .active
         .as_deref()
-        .is_some_and(|a| ws.editors.contains_key(a));
+        .is_some_and(|a| ws.tabs.editors.contains_key(a));
     let avail_w = rect.width() - 20.0;
     // Compact mode uses icons for Cite/Comment/Show in PDF so nothing clips in Split layout;
     // overflow mode moves secondary insert/list buttons into a `…` menu at narrow widths (< 490 px).
@@ -2458,9 +2476,10 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
     let c = &mut bar;
     // Style picker ("Paragraph ▾" or current heading level; AccessKit label "Heading").
     let style_label = ws
+        .tabs
         .active
         .as_deref()
-        .and_then(|a| ws.editors.get(a))
+        .and_then(|a| ws.tabs.editors.get(a))
         .map(|ed| {
             let line = ed.doc.line(ed.doc.line_of(ed.doc.selection.main().head));
             let trimmed = line.trim_start();
@@ -2583,7 +2602,9 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
         .on_hover_text(tip("Math & LaTeX symbols", "symbols"))
         .clicked()
     {
-        todo = Some(Box::new(|ws| ws.symbols = Some(Default::default())));
+        todo = Some(Box::new(|ws| {
+            ws.overlays.symbols = Some(Default::default())
+        }));
     }
     if !overflow {
         if ibtn(c, icons::LINK, "Link")
@@ -2713,17 +2734,19 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
 /// Runs a command on the open file's editor with its indentation, and shows the result.
 fn with_editor(ws: &mut Workspace, f: impl FnOnce(&mut view::Editor, Indent)) {
     let indent = ws.indent;
-    let Some(active) = ws.active.clone() else {
+    let Some(active) = ws.tabs.active.clone() else {
         return;
     };
-    if let Some(ed) = ws.editors.get_mut(&active) {
+    if let Some(ed) = ws.tabs.editors.get_mut(&active) {
         let before = ed.doc.version;
         f(ed, indent);
         view::after_command(ed);
         if ed.doc.version != before {
             ed.mark_reported();
-            let delay = ws.buffers.autosave_ms;
-            ws.buffers.edit(&active, std::time::Instant::now(), delay);
+            let delay = ws.saves.buffers.autosave_ms;
+            ws.saves
+                .buffers
+                .edit(&active, std::time::Instant::now(), delay);
         }
     }
 }
@@ -2903,9 +2926,10 @@ pub fn status_bar(
             .color(color)
     };
     let is_editor = ws
+        .tabs
         .active
         .as_deref()
-        .is_some_and(|a| ws.editors.contains_key(a));
+        .is_some_and(|a| ws.tabs.editors.contains_key(a));
 
     // Precompute right-side Tier 1 Active Exceptions so they are always reserved and never
     // displaced by Tier 2/3/4 indicators.
@@ -2976,8 +3000,8 @@ pub fn status_bar(
             c.label(small(format!("{} selected", ws.selection_words), p.muted))
                 .on_hover_text("Words in the selection");
         }
-        if let Some(a) = ws.active.clone() {
-            let failed = ws.buffers.failed.contains(&a);
+        if let Some(a) = ws.tabs.active.clone() {
+            let failed = ws.saves.buffers.failed.contains(&a);
             if failed {
                 // Failed save is an active exception (Tier 1): always visible.
                 c.label(
@@ -2985,7 +3009,7 @@ pub fn status_bar(
                         .font(FontId::new(11.5, theme::font::sans_600())),
                 );
             } else if !tight {
-                let text = if ws.buffers.is_dirty(&a) {
+                let text = if ws.saves.buffers.is_dirty(&a) {
                     "Unsaved"
                 } else {
                     "Saved"
@@ -2993,7 +3017,7 @@ pub fn status_bar(
                 c.label(small(text.into(), p.faint));
             }
         }
-    } else if let Some(a) = ws.active.as_deref() {
+    } else if let Some(a) = ws.tabs.active.as_deref() {
         c.label(small(tree::base_name(a).to_owned(), p.muted));
     }
 
@@ -3050,7 +3074,7 @@ pub fn status_bar(
     // capped at `<= 160 px` and never crowding out Tier 1 exceptions.
     if show_breadcrumb
         && let Some(idx) = ws.current_heading()
-        && let Some(title) = ws.headings.get(idx).map(|h| h.title.clone())
+        && let Some(title) = ws.analysis.headings.get(idx).map(|h| h.title.clone())
     {
         let room = c.available_width() - tier1_right_w - 8.0;
         if room >= 48.0 {
@@ -3099,8 +3123,8 @@ pub fn status_bar(
             }
         }
         // Tier 2: Word count (`>= 340 px`, drops only if space needed for Tier 1).
-        if !tight && ws.total_words > 0 {
-            let words_txt = format!("{} words", super::sheets::group_digits(ws.total_words));
+        if !tight && ws.analysis.total_words > 0 {
+            let words_txt = format!("{} words", super::sheets::group_digits(ws.analysis.total_words));
             let need = text_w(c, &words_txt) + gap + remaining_t1;
             if c.available_width() >= need
                 && status_link(
@@ -3758,13 +3782,18 @@ pub fn menus(
         }
         Menu::Tree(entry, at) => ws.tree_menu(ctx, p, backend, settings, entry, at),
         Menu::Tab(path, anchor) => {
-            let pinned = ws.pinned.contains(&path);
-            let has_unpinned_others = ws.tabs.iter().any(|t| *t != path && !ws.pinned.contains(t));
-            let has_unpinned_right = tabs_to_the_right(&ws.tabs, &path)
+            let pinned = ws.tabs.pinned.contains(&path);
+            let has_unpinned_others = ws
+                .tabs
+                .list
                 .iter()
-                .any(|t| !ws.pinned.contains(t));
-            let has_unpinned_any = ws.tabs.iter().any(|t| !ws.pinned.contains(t));
+                .any(|t| *t != path && !ws.tabs.pinned.contains(t));
+            let has_unpinned_right = tabs_to_the_right(&ws.tabs.list, &path)
+                .iter()
+                .any(|t| !ws.tabs.pinned.contains(t));
+            let has_unpinned_any = ws.tabs.list.iter().any(|t| !ws.tabs.pinned.contains(t));
             let reopen = ws
+                .tabs
                 .closed
                 .first()
                 .map(|c| format!("Reopen {}", tree::base_name(c)));
@@ -3788,7 +3817,7 @@ pub fn menus(
                     // Closing "the others" or "all" leaves pinned tabs alone.
                     let unpinned = |ws: &Workspace, list: Vec<String>| {
                         list.into_iter()
-                            .filter(|t| !ws.pinned.contains(t))
+                            .filter(|t| !ws.tabs.pinned.contains(t))
                             .collect::<Vec<_>>()
                     };
                     let victims = match k {
@@ -3799,10 +3828,15 @@ pub fn menus(
                         2 => unpinned(ws, vec![path.clone()]),
                         3 => unpinned(
                             ws,
-                            ws.tabs.iter().filter(|t| **t != path).cloned().collect(),
+                            ws.tabs
+                                .list
+                                .iter()
+                                .filter(|t| **t != path)
+                                .cloned()
+                                .collect(),
                         ),
-                        4 => unpinned(ws, tabs_to_the_right(&ws.tabs, &path).to_vec()),
-                        5 => unpinned(ws, ws.tabs.clone()),
+                        4 => unpinned(ws, tabs_to_the_right(&ws.tabs.list, &path).to_vec()),
+                        5 => unpinned(ws, ws.tabs.list.clone()),
                         7 => {
                             ws.reopen_closed(backend);
                             vec![]
@@ -4278,8 +4312,8 @@ mod tests {
         // Populate main.tex editor live so chapters & live `\includeonly` are immediate.
         let mut ed = crate::editor::view::Editor::new(main_tex, true);
         ed.path = "main.tex".into();
-        ws.editors.insert("main.tex".into(), ed);
-        ws.active = Some("main.tex".into());
+        ws.tabs.editors.insert("main.tex".into(), ed);
+        ws.tabs.active = Some("main.tex".into());
         assert_eq!(
             ws.main_included_chapters(),
             vec!["ch1".to_owned(), "ch2".to_owned(), "ch3".to_owned()]
@@ -4464,7 +4498,7 @@ mod tests {
                 .iter()
                 .chain(&before)
                 .all(|b| b.iter().all(|f| f.file != "unused_draft.tex")),
-            "floats in files outside ws.headings must be omitted"
+            "floats in files outside ws.analysis.headings must be omitted"
         );
 
         // Filtering by "ablation" preserves ancestor chain: Chapter One -> Evaluation -> Ablation Study, hiding Chapter Two.
@@ -4539,9 +4573,9 @@ mod tests {
         let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
         let mut ed = crate::editor::view::Editor::new(main_tex, true);
         ed.path = "main.tex".into();
-        ws.editors.insert("main.tex".into(), ed);
-        ws.active = Some("main.tex".into());
-        ws.headings = vec![
+        ws.tabs.editors.insert("main.tex".into(), ed);
+        ws.tabs.active = Some("main.tex".into());
+        ws.analysis.headings = vec![
             lemmata_project::Heading {
                 level: 2,
                 title: "Intro".into(),
@@ -4635,12 +4669,12 @@ Body words here.
             let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, false);
             let mut ed = crate::editor::view::Editor::new(main_tex, true);
             ed.path = "main.tex".into();
-            ws.editors.insert("main.tex".into(), ed);
-            ws.active = Some("main.tex".into());
+            ws.tabs.editors.insert("main.tex".into(), ed);
+            ws.tabs.active = Some("main.tex".into());
             ws.cursor = ("main.tex".into(), 6);
             ws.cursor_col = 3;
-            ws.total_words = 1234;
-            ws.headings = vec![lemmata_project::Heading {
+            ws.analysis.total_words = 1234;
+            ws.analysis.headings = vec![lemmata_project::Heading {
                 level: 2,
                 title: "A Very Long Methodology Section Title That Must Truncate Cleanly".into(),
                 file: "main.tex".into(),
@@ -4742,7 +4776,7 @@ Body words here.
         crumb.click();
         h640.run_steps(2);
         assert_eq!(
-            h640.state().0.palette.as_ref().map(|p| p.kind),
+            h640.state().0.overlays.palette.as_ref().map(|p| p.kind),
             Some(super::super::palette::Kind::Headings),
             "clicking heading breadcrumb must open Headings palette"
         );

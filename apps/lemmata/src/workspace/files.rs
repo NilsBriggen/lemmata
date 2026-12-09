@@ -336,17 +336,19 @@ impl Workspace {
     fn renamed(&mut self, backend: &Backend, from: &str, to: &str) {
         let moved = |p: &str| remap(p, from, to);
         // A comment being written is for the file under its new name.
-        if let Some(d) = &mut self.comments.draft {
+        if let Some(d) = &mut self.panels.comments.draft {
             d.0 = moved(&d.0);
         }
         // Review comments name their file: they move with it.
         if self
+            .panels
             .comments
             .threads
             .iter()
             .any(|t| moved(&t.file) != t.file)
         {
             let threads = self
+                .panels
                 .comments
                 .threads
                 .iter()
@@ -358,30 +360,30 @@ impl Workspace {
                 .collect();
             self.save_comments(backend, threads);
         }
-        for map_keys in [self.editors.keys().cloned().collect::<Vec<_>>()] {
+        for map_keys in [self.tabs.editors.keys().cloned().collect::<Vec<_>>()] {
             for k in map_keys {
                 let n = moved(&k);
                 if n != k
-                    && let Some(mut ed) = self.editors.remove(&k)
+                    && let Some(mut ed) = self.tabs.editors.remove(&k)
                 {
                     ed.path = n.clone();
-                    self.editors.insert(n, ed);
+                    self.tabs.editors.insert(n, ed);
                 }
             }
         }
-        self.buffers.rename(from, to);
-        for k in self.viewers.keys().cloned().collect::<Vec<_>>() {
+        self.saves.buffers.rename(from, to);
+        for k in self.tabs.viewers.keys().cloned().collect::<Vec<_>>() {
             let n = moved(&k);
             if n != k
-                && let Some(v) = self.viewers.remove(&k)
+                && let Some(v) = self.tabs.viewers.remove(&k)
             {
-                self.viewers.insert(n, v);
+                self.tabs.viewers.insert(n, v);
             }
         }
         for list in [
-            &mut self.tabs,
-            &mut self.pinned,
-            &mut self.closed,
+            &mut self.tabs.list,
+            &mut self.tabs.pinned,
+            &mut self.tabs.closed,
             &mut self.sel.selected,
         ] {
             for p in list.iter_mut() {
@@ -389,7 +391,7 @@ impl Workspace {
             }
         }
         for p in [
-            &mut self.active,
+            &mut self.tabs.active,
             &mut self.tree_cursor,
             &mut self.sel.anchor,
         ]
@@ -398,7 +400,7 @@ impl Workspace {
         {
             *p = moved(p);
         }
-        if let Some((tabs, active)) = &mut self.restoring {
+        if let Some((tabs, active)) = &mut self.tabs.restoring {
             for p in tabs.iter_mut() {
                 *p = moved(p);
             }
@@ -409,33 +411,41 @@ impl Workspace {
         self.collapsed = self.collapsed.drain().map(|k| moved(&k)).collect();
         self.tree_rows = None;
         self.cursor.0 = moved(&self.cursor.0);
-        self.reloading = self.reloading.drain().map(|k| moved(&k)).collect();
-        self.no_build = self.no_build.drain().map(|k| moved(&k)).collect();
-        self.auto_writes = self.auto_writes.drain().map(|k| moved(&k)).collect();
-        self.history.remap(from, to);
+        self.saves.reloading = self.saves.reloading.drain().map(|k| moved(&k)).collect();
+        self.saves.no_build = self.saves.no_build.drain().map(|k| moved(&k)).collect();
+        self.saves.auto_writes = self.saves.auto_writes.drain().map(|k| moved(&k)).collect();
+        self.panels.history.remap(from, to);
         self.build.remap(from, to);
-        self.pending_line = self
+        self.tabs.pending_line = self
+            .tabs
             .pending_line
             .drain()
             .map(|(k, v)| (moved(&k), v))
             .collect();
-        self.pending_col = self
+        self.tabs.pending_col = self
+            .tabs
             .pending_col
             .drain()
             .map(|(k, v)| (moved(&k), v))
             .collect();
-        self.pending_folds = self
+        self.tabs.pending_folds = self
+            .tabs
             .pending_folds
             .drain()
             .map(|(k, v)| (moved(&k), v))
             .collect();
-        self.closing_after_save = self.closing_after_save.drain().map(|k| moved(&k)).collect();
+        self.saves.closing_after_save = self
+            .saves
+            .closing_after_save
+            .drain()
+            .map(|k| moved(&k))
+            .collect();
         self.deleted_conflicts = self.deleted_conflicts.drain().map(|k| moved(&k)).collect();
         self.conflict_deferred = self.conflict_deferred.drain().map(|k| moved(&k)).collect();
-        if let Some((p, _)) = &mut self.save_error {
+        if let Some((p, _)) = &mut self.saves.save_error {
             *p = moved(p);
         }
-        if let Some(refs) = &mut self.references {
+        if let Some(refs) = &mut self.panels.references {
             for r in refs.iter_mut() {
                 r.0 = moved(&r.0);
             }
@@ -451,16 +461,16 @@ impl Workspace {
                 .any(|t| p == t || p.starts_with(&format!("{t}/")))
         };
         self.sel.selected.retain(|p| !gone(p));
-        self.closed.retain(|p| !gone(p));
+        self.tabs.closed.retain(|p| !gone(p));
         if self.tree_cursor.as_deref().is_some_and(gone) {
             self.tree_cursor = None;
         }
         if self.sel.anchor.as_deref().is_some_and(gone) {
             self.sel.anchor = None;
         }
-        self.pending_line.retain(|p, _| !gone(p));
-        self.pending_col.retain(|p, _| !gone(p));
-        self.pending_folds.retain(|p, _| !gone(p));
+        self.tabs.pending_line.retain(|p, _| !gone(p));
+        self.tabs.pending_col.retain(|p, _| !gone(p));
+        self.tabs.pending_folds.retain(|p, _| !gone(p));
         self.deleted_conflicts.retain(|p| !gone(p));
         self.conflict_deferred.retain(|p| !gone(p));
     }
@@ -649,10 +659,11 @@ impl Workspace {
     /// Closing an editor whose file is in conflict or whose last save failed drops its edits.
     fn warn_unsaved_lost(&mut self, paths: &[String]) {
         let lost: Vec<String> = self
+            .saves
             .buffers
             .conflicts
             .iter()
-            .chain(&self.buffers.failed)
+            .chain(&self.saves.buffers.failed)
             .filter(|f| {
                 paths
                     .iter()
@@ -674,7 +685,7 @@ impl Workspace {
     fn run_trash(&mut self, _backend: &Backend, paths: Vec<String>, system: bool) {
         // Wait for any in-flight save to land before closing the buffers and trashing the files
         // so edits typed right before deleting are captured in the trash and no late save races.
-        self.after_writes.push(Box::new(move |ws, backend| {
+        self.saves.after_writes.push(Box::new(move |ws, backend| {
             ws.warn_unsaved_lost(&paths);
             ws.trashed(backend, &paths);
             Workspace::job(
@@ -854,7 +865,7 @@ impl Workspace {
         // As for any delete or move: edits saved first, and the files changed only once no save
         // is under way, or a late save would bring a file back (or leave a copy at an old name).
         self.save_all_quietly(backend, settings);
-        self.after_writes.push(Box::new(move |ws, backend| {
+        self.saves.after_writes.push(Box::new(move |ws, backend| {
             if let Undo::Trash(paths) = &step {
                 ws.warn_unsaved_lost(paths);
                 ws.trashed(backend, paths);
@@ -2006,36 +2017,44 @@ mod tests {
 
         let mut ed = crate::editor::view::Editor::new("\\input{ch/b}\n", true);
         ed.path = "ch/a.tex".into();
-        ws.editors.insert("ch/a.tex".into(), ed);
-        ws.buffers.loaded("ch/a.tex", "\\input{ch/b}\n");
+        ws.tabs.editors.insert("ch/a.tex".into(), ed);
+        ws.saves.buffers.loaded("ch/a.tex", "\\input{ch/b}\n");
         ws.collapsed.insert("ch".into());
         ws.collapsed.insert("ch/sub".into());
         ws.collapsed.insert("other".into());
         ws.cursor = ("ch/a.tex".into(), 3);
-        ws.reloading.insert("ch/a.tex".into());
-        ws.no_build.insert("ch/a.tex".into());
-        ws.auto_writes.insert("ch/a.tex".into());
-        ws.restoring = Some((
+        ws.saves.reloading.insert("ch/a.tex".into());
+        ws.saves.no_build.insert("ch/a.tex".into());
+        ws.saves.auto_writes.insert("ch/a.tex".into());
+        ws.tabs.restoring = Some((
             vec!["ch/a.tex".into(), "main.tex".into()],
             Some("ch/a.tex".into()),
         ));
 
         ws.renamed(&backend, "ch", "chapters");
 
-        assert!(ws.editors.contains_key("chapters/a.tex"));
-        assert_eq!(ws.editors["chapters/a.tex"].path, "chapters/a.tex");
-        assert!(ws.buffers.last_saved.contains_key("chapters/a.tex"));
+        assert!(ws.tabs.editors.contains_key("chapters/a.tex"));
+        assert_eq!(ws.tabs.editors["chapters/a.tex"].path, "chapters/a.tex");
+        assert!(ws.saves.buffers.last_saved.contains_key("chapters/a.tex"));
         assert!(ws.collapsed.contains("chapters"));
         assert!(ws.collapsed.contains("chapters/sub"));
         assert!(ws.collapsed.contains("other"));
         assert!(!ws.collapsed.contains("ch"));
         assert!(!ws.collapsed.contains("ch/sub"));
         assert_eq!(ws.cursor, ("chapters/a.tex".into(), 3));
-        assert!(ws.reloading.contains("chapters/a.tex") && !ws.reloading.contains("ch/a.tex"));
-        assert!(ws.no_build.contains("chapters/a.tex") && !ws.no_build.contains("ch/a.tex"));
-        assert!(ws.auto_writes.contains("chapters/a.tex") && !ws.auto_writes.contains("ch/a.tex"));
+        assert!(
+            ws.saves.reloading.contains("chapters/a.tex")
+                && !ws.saves.reloading.contains("ch/a.tex")
+        );
+        assert!(
+            ws.saves.no_build.contains("chapters/a.tex") && !ws.saves.no_build.contains("ch/a.tex")
+        );
+        assert!(
+            ws.saves.auto_writes.contains("chapters/a.tex")
+                && !ws.saves.auto_writes.contains("ch/a.tex")
+        );
         assert_eq!(
-            ws.restoring,
+            ws.tabs.restoring,
             Some((
                 vec!["chapters/a.tex".into(), "main.tex".into()],
                 Some("chapters/a.tex".into())

@@ -107,8 +107,8 @@ fn is_bib_path(path: &str) -> bool {
 impl Workspace {
     /// F2: the dialog, filled in with the label or key under the cursor.
     pub fn open_rename(&mut self, backend: &Backend) {
-        let at = self.active.clone().and_then(|path| {
-            let ed = self.editors.get(&path)?;
+        let at = self.tabs.active.clone().and_then(|path| {
+            let ed = self.tabs.editors.get(&path)?;
             let head = ed.doc.selection.main().head;
             let n = ed.doc.line_of(head);
             symbol_at(
@@ -125,7 +125,7 @@ impl Workspace {
     /// References panel `Rename (F2)` button (`WF-1`) so it always targets the symbol displayed in
     /// the panel header regardless of cursor position.
     pub fn open_rename_symbol(&mut self, backend: &Backend, kind: SymbolKind, name: String) {
-        self.rename = Some(RenameSymbol {
+        self.overlays.rename = Some(RenameSymbol {
             kind,
             old: name.clone(),
             new: name,
@@ -140,7 +140,7 @@ impl Workspace {
             backend,
             |s| s.symbol_defs(),
             |ws, _, r| {
-                if let (Some(d), Ok(defs)) = (&mut ws.rename, r) {
+                if let (Some(d), Ok(defs)) = (&mut ws.overlays.rename, r) {
                     let mut names: Vec<String> = defs
                         .into_iter()
                         .map(|o| format!("{}\u{0}{}", o.kind == SymbolKind::Cite, o.name))
@@ -154,7 +154,9 @@ impl Workspace {
     }
 
     fn lookup_uses(&mut self, backend: &Backend) {
-        let Some(d) = &mut self.rename else { return };
+        let Some(d) = &mut self.overlays.rename else {
+            return;
+        };
         let key = (d.kind, d.old.trim().to_owned());
         if d.looked_up.as_ref() == Some(&key) {
             return;
@@ -168,7 +170,9 @@ impl Workspace {
             backend,
             move |s| s.symbol_uses(key.0, key.1.clone()).map(|u| (key, u)),
             |ws, _, r| {
-                let Some(d) = &mut ws.rename else { return };
+                let Some(d) = &mut ws.overlays.rename else {
+                    return;
+                };
                 match r {
                     Ok((key, u)) if d.looked_up.as_ref() == Some(&key) => d.uses = u,
                     Ok(_) => {}
@@ -179,7 +183,9 @@ impl Workspace {
     }
 
     fn apply_rename(&mut self, backend: &Backend, settings: &Settings) {
-        let Some(d) = &mut self.rename else { return };
+        let Some(d) = &mut self.overlays.rename else {
+            return;
+        };
         let (kind, old, new) = (d.kind, d.old.trim().to_owned(), d.new.trim().to_owned());
         if !can_rename(&old, &new, !d.uses.is_empty(), d.busy) {
             return;
@@ -197,7 +203,7 @@ impl Workspace {
                 },
                 |ws, b, r| match r {
                     Ok((files, old, new, saved)) => {
-                        ws.rename = None;
+                        ws.overlays.rename = None;
                         for f in &files {
                             ws.reload(b, f);
                         }
@@ -218,7 +224,7 @@ impl Workspace {
                         ws.build_soon(false, false);
                     }
                     Err(e) => {
-                        if let Some(d) = &mut ws.rename {
+                        if let Some(d) = &mut ws.overlays.rename {
                             d.error = Some(e);
                             d.busy = false;
                         }
@@ -235,12 +241,14 @@ impl Workspace {
         backend: &Backend,
         settings: &Settings,
     ) {
-        if self.rename.is_none() {
+        if self.overlays.rename.is_none() {
             return;
         }
         self.lookup_uses(backend);
-        let history_on = self.history.on;
-        let Some(d) = &mut self.rename else { return };
+        let history_on = self.panels.history.on;
+        let Some(d) = &mut self.overlays.rename else {
+            return;
+        };
         let files = {
             let mut f: Vec<&str> = d.uses.iter().map(|u| u.file.as_str()).collect();
             f.sort();
@@ -356,7 +364,7 @@ impl Workspace {
         );
         if r.closed || cancel {
             if !busy {
-                self.rename = None;
+                self.overlays.rename = None;
             }
         } else if (apply || enter) && ok {
             self.apply_rename(backend, settings);
@@ -513,7 +521,7 @@ mod tests {
             .open_project(project, proj.to_string_lossy().into_owned(), true)
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
-        ws.rename = Some(RenameSymbol {
+        ws.overlays.rename = Some(RenameSymbol {
             kind: SymbolKind::Label,
             old: "sec:a".into(),
             new: "sec:b".into(),
@@ -541,16 +549,16 @@ mod tests {
         h.key_press(egui::Key::Escape);
         h.run_steps(2);
         assert!(
-            h.state().0.rename.is_some(),
+            h.state().0.overlays.rename.is_some(),
             "BUG-207: busy rename_dialog must not close on Escape"
         );
 
-        h.state_mut().0.rename.as_mut().unwrap().busy = false;
+        h.state_mut().0.overlays.rename.as_mut().unwrap().busy = false;
         h.run_steps(2);
         h.key_press(egui::Key::Escape);
         h.run_steps(2);
         assert!(
-            h.state().0.rename.is_none(),
+            h.state().0.overlays.rename.is_none(),
             "rename_dialog should close once no longer busy"
         );
     }

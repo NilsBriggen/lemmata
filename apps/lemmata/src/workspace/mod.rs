@@ -3,6 +3,7 @@
 //! of toolbar, sidebar, code column and PDF pane.
 
 pub mod ai;
+mod analysis;
 mod bib;
 pub mod buffers;
 mod build;
@@ -13,16 +14,20 @@ mod history;
 mod insert;
 mod language;
 mod nav;
+mod overlays;
 pub mod palette;
 pub mod panels;
 mod presentation;
 pub mod project_settings;
 mod rename;
+mod saves;
 mod search;
 pub mod session;
 mod sheets;
+mod sidebar;
 mod spelling;
 mod symbols;
+mod tabs;
 mod timers;
 pub mod tree;
 pub mod viewer;
@@ -346,49 +351,14 @@ impl NavHistory {
 pub struct Workspace {
     pub info: ProjectInfo,
     pub root: String,
-    pub tabs: Vec<String>,
-    pub active: Option<String>,
-    pub pinned: Vec<String>,
-    /// Recently closed tabs, newest first.
-    pub closed: Vec<String>,
-    pub editors: HashMap<String, Editor>,
-    /// Images and PDFs open in tabs.
-    pub viewers: HashMap<String, viewer::Viewer>,
-    /// Pending `latexdiff` banners to attach when `Msg::Viewed` loads/reloads a diff PDF (`OV-3`).
-    pending_diff_banners: HashMap<String, viewer::DiffBanner>,
-    /// Most recently focused `.tex` editor tab, targeted by `"Insert in editor"` from `Viewer::Image` (`OV-7`).
-    last_tex_editor: Option<String>,
-    pub buffers: Buffers,
-    /// Writes under way, so a file is never written twice at once.
-    in_flight: HashSet<String>,
-    /// Tabs that close once their save succeeds.
-    closing_after_save: HashSet<String>,
+    /// The open-file set: tabs, editors, viewers and session restore.
+    pub tabs: tabs::Tabs,
+    /// Write lifecycle: buffers, in-flight saves, deferred closes and reloads.
+    pub saves: saves::Saves,
     /// The project is read and analysed again at this time: saves come in bursts while typing.
     timers: timers::Timers,
-    /// Last project-analysis `macro_text` (included preamble files + main preamble, `WR-1`).
-    analysis_macro_text: String,
-    /// On-disk preamble of `info.main` so live main edits replace it cleanly while preserving
-    /// `\input`'d preamble files (`WR-1`).
-    disk_main_preamble: Option<String>,
-    /// Last on-disk contents of non-main `.tex`/`.sty`/`.cls` preamble buffers (`WR-1`).
-    disk_preamble_files: HashMap<String, String>,
-    /// Non-main buffers that have contributed live macro definitions (so deleting their last
-    /// definition still re-syncs cleanly, `WR-1`).
-    live_preamble_paths: HashSet<String>,
-    /// Last combined macro source sent to `writing::render::set_macro_defs` (`WR-1`).
-    last_synced_macro_text: String,
-    pub headings: Vec<Heading>,
-    /// Precomputed O(N) outline subtree totals and fold keys (`BUG-162`).
-    pub outline_meta: chrome::OutlineMeta,
-    pub total_words: u32,
-    /// Cached `\include` chapters from `info.main` so Project Settings and the Chapters menu avoid
-    /// UI-thread disk I/O when `main.tex` is closed (`BUG-163`, `OV-8`).
-    cached_main_chapters: Option<Vec<String>>,
-    /// Cached detection of an uncommented `\includeonly{...}` in `info.main` when closed (`OV-8`).
-    cached_main_has_includeonly: bool,
-    /// Per-version cache of `(main_path, doc_version, included_chapters, has_live_includeonly)`
-    /// for an open `main.tex` buffer (`OV-8`).
-    live_main_scan: std::cell::RefCell<Option<LiveMainScan>>,
+    /// Derived project analysis: headings, outline, word count, lookups and caches.
+    pub analysis: analysis::Analysis,
     pub collapsed: HashSet<String>,
     /// The file tree's rows as last drawn, until the tree, its order or the open folders change.
     pub tree_rows: Option<tree::Rows>,
@@ -400,7 +370,6 @@ pub struct Workspace {
     pub files: files::FileActions,
     pub outline_folded: HashSet<String>,
     pub open_error: Option<String>,
-    pub save_error: Option<(String, String)>,
     pub selection_words: usize,
     pub focus_mode: bool,
     pub menu: Option<Menu>,
@@ -420,14 +389,7 @@ pub struct Workspace {
     pub cursor: (String, usize),
     /// The 1-based char column on the cursor's line, for the status bar.
     pub cursor_col: usize,
-    /// Lines and optional 0-based char columns the session or LSP wants the cursor on, applied when the file opens.
-    pending_line: HashMap<String, usize>,
-    pending_col: HashMap<String, usize>,
-    /// Folds the session remembers for files not open yet (first lines, 1-based).
-    pending_folds: HashMap<String, Vec<usize>>,
     session_pdf: serde_json::Value,
-    /// Files to open when the session is restored, in order, and which is active.
-    restoring: Option<(Vec<String>, Option<String>)>,
     pub pane: crate::pdf::pane::Pane,
     pub build: build::BuildState,
     pub pdf_current: bool,
@@ -438,84 +400,37 @@ pub struct Workspace {
     pub tex_outdated: bool,
     /// Whether the Tectonic engine binary is available on this machine.
     pub tectonic_installed: bool,
-    /// Saves that don't start a build (Recompile, exports and settings changes build themselves).
-    no_build: HashSet<String>,
-    /// Saves the autosave timer started; their build waits a little longer.
-    auto_writes: HashSet<String>,
     /// A `\usepackage` to add once the main file is saved.
     adding_package: Option<String>,
     /// The indentation setting, for edits made from outside the editor (toolbar, dialogs).
     pub indent: Indent,
-    /// Labels, citation keys, packages, files and snippets, for completion and hover cards.
-    pub lookups: crate::editor::complete::Lookups,
     /// Packages already offered this session, so the offer comes once.
     offered: HashSet<String>,
-    /// Files whose disk version the user chose over theirs, until it's read.
-    reloading: HashSet<String>,
     /// A lemmata.toml write is under way, and pending writes waiting behind it.
     config_writing: bool,
     config_queued: VecDeque<ConfigWrite>,
     /// A settings change made on screen whose write waits for the saves before it.
     config_waiting: bool,
-    /// The symbol palette, while open.
-    pub symbols: Option<symbols::SymbolPalette>,
-    pub cite: Option<bib::CitePicker>,
-    /// Project search, in the sidebar's place.
-    pub search: Option<search::ProjectSearch>,
-    pub bib_manager: Option<bib::BibManager>,
-    pub figure: Option<insert::FigureDialog>,
-    pub rename: Option<rename::RenameSymbol>,
-    pub project_settings: Option<project_settings::ProjectSettings>,
-    /// Unified `Export for arXiv…` submission preflight modal (`OV-6`).
-    pub arxiv_preflight: Option<ArxivPreflight>,
+    /// Modal dialogs and pickers drawn over the editor.
+    pub overlays: overlays::Overlays,
+    /// Left-sidebar tool state: active panel, its data and the References selection.
+    pub panels: sidebar::Panels,
     /// Set once the project's linked Zotero collection has auto-synced on open (`OV-1`).
     pub(super) zotero_auto_synced: bool,
     /// Set once an async project-settings save finishes, so the unified Settings window closes.
     pub project_settings_saved: bool,
     /// True while an app-level modal (Settings, Snippets, SaveTemplate, Report, Quit) is open.
     pub app_modal_open: bool,
-    pub palette: Option<palette::Palette>,
     /// Presentation mode and its follow-up export.
     pub presenting: presentation::Presenting,
-    pub words: Option<sheets::Words>,
-    /// The shortcuts sheet, with its search.
-    pub shortcut_sheet: Option<String>,
-    pub table: Option<insert::TableDialog>,
-    /// Run once every write in flight has finished (changes on disk that must not lose edits).
-    pub after_writes: Vec<AfterWrites>,
     /// The user trusts the project: it may run programs (see `Settings::trusted_projects`).
     pub trusted: bool,
     /// `Backend::project` for this project: results tagged otherwise are dropped.
     pub project: u64,
     /// Spelling and grammar state shared by the editors.
     pub spelling: spelling::Spelling,
-    /// The main file's language from babel or polyglossia, for "auto".
-    detected: &'static str,
-    /// The active tool or navigation panel in the left sidebar.
-    pub side_panel: panels::SidePanel,
-    side_panel_loaded: bool,
-    pub comments: panels::Comments,
-    pub todos: panels::Todos,
-    pub git: panels::Git,
-    pub history: history::History,
     /// texlab: completion, hover, definitions and references.
     pub lsp: crate::lsp::Lsp,
-    /// Find references' list: file, line (1-based), column, and the line's text.
-    pub references: Option<Vec<(String, usize, usize, String)>>,
-    /// Active row index in the References panel (`WF-1`).
-    pub references_selected: usize,
-    /// Scroll the selected row of the References panel into view on the next frame.
-    references_scroll: bool,
-    /// True while arrow/Enter keys drive the References panel (`WF-1`).
-    references_focused: bool,
-    /// Symbol `(kind, name)` shown in the References panel header (`WF-1`).
-    references_symbol: Option<(lemmata_project::symbols::Kind, String)>,
-    /// Pending LSP definition/references query `(file, 0-based line, 0-based col, is_refs)` so an
-    /// empty LSP answer falls back to offline resolution (`WF-1`).
-    pending_goto: Option<(String, usize, usize, bool)>,
-    /// Cached `\input`/`\include`/`\subfile` include graph of `info.main` for offline duplicate-label
-    /// tie-breaking without UI-thread disk I/O (`WF-1`).
-    target_include_graph: HashSet<String>,
     /// Bounded editor back/forward navigation history, palette MRU lists and project switching.
     pub nav: nav::Nav,
     /// Messages to texlab go through one task, so they arrive in the order they were made.
@@ -615,29 +530,13 @@ impl Workspace {
         let mut ws = Self {
             info,
             root,
-            tabs: Vec::new(),
-            active: None,
-            pinned: Vec::new(),
-            closed: Vec::new(),
-            editors: HashMap::new(),
-            viewers: HashMap::new(),
-            pending_diff_banners: HashMap::new(),
-            last_tex_editor: None,
-            buffers: Buffers::default(),
-            in_flight: HashSet::new(),
-            closing_after_save: HashSet::new(),
+            tabs: tabs::Tabs::default(),
+            saves: saves::Saves::default(),
             timers: timers::Timers::default(),
-            analysis_macro_text: String::new(),
-            disk_main_preamble: None,
-            disk_preamble_files: HashMap::new(),
-            live_preamble_paths: HashSet::new(),
-            last_synced_macro_text: String::new(),
-            headings: Vec::new(),
-            outline_meta: chrome::OutlineMeta::default(),
-            total_words: 0,
-            cached_main_chapters: None,
-            cached_main_has_includeonly: false,
-            live_main_scan: std::cell::RefCell::new(None),
+            analysis: analysis::Analysis {
+                detected: "en",
+                ..Default::default()
+            },
             collapsed: HashSet::new(),
             tree_rows: None,
             tree_cursor: None,
@@ -647,7 +546,6 @@ impl Workspace {
             files: Default::default(),
             outline_folded: HashSet::new(),
             open_error: None,
-            save_error: None,
             selection_words: 0,
             focus_mode: false,
             menu: None,
@@ -660,11 +558,7 @@ impl Workspace {
             conflict_deferred: HashSet::new(),
             cursor: (String::new(), 1),
             cursor_col: 1,
-            pending_line: HashMap::new(),
-            pending_col: HashMap::new(),
-            pending_folds: HashMap::new(),
             session_pdf: serde_json::Value::Null,
-            restoring: None,
             pane: crate::pdf::pane::Pane::new(backend.ctx()),
             build: build::BuildState::default(),
             pdf_current: true,
@@ -673,51 +567,22 @@ impl Workspace {
             tex_known: tex_ready,
             tex_outdated: false,
             tectonic_installed,
-            no_build: HashSet::new(),
-            auto_writes: HashSet::new(),
             adding_package: None,
             indent: Indent::Spaces(2),
-            lookups: Default::default(),
             offered: HashSet::new(),
-            reloading: HashSet::new(),
             config_writing: false,
             config_queued: VecDeque::new(),
             config_waiting: false,
-            symbols: None,
-            cite: None,
-            search: None,
-            bib_manager: None,
-            figure: None,
-            rename: None,
-            project_settings: None,
-            arxiv_preflight: None,
+            overlays: overlays::Overlays::default(),
+            panels: sidebar::Panels::default(),
             zotero_auto_synced: false,
             project_settings_saved: false,
             app_modal_open: false,
-            palette: None,
             presenting: presentation::Presenting::default(),
-            words: None,
-            shortcut_sheet: None,
-            table: None,
-            after_writes: Vec::new(),
             trusted,
             project,
             spelling: spelling::Spelling::default(),
-            detected: "en",
-            side_panel: panels::SidePanel::Files,
-            side_panel_loaded: false,
-            comments: Default::default(),
-            todos: Default::default(),
-            git: Default::default(),
-            history: Default::default(),
             lsp: crate::lsp::Lsp::new(&root_for_lsp),
-            references: None,
-            references_selected: 0,
-            references_scroll: false,
-            references_focused: false,
-            references_symbol: None,
-            pending_goto: None,
-            target_include_graph: HashSet::new(),
             nav: nav::Nav::default(),
             lsp_tx: None,
             ai: ai::AiState::new(dirs, &root_for_lsp),
@@ -726,11 +591,11 @@ impl Workspace {
         let (tabs, active) = match saved {
             Some(s) if !s.tabs.is_empty() => {
                 ws.collapsed = s.collapsed.unwrap_or_default().into_iter().collect();
-                ws.pinned = s.pinned.unwrap_or_default();
-                ws.pending_folds = s.folds.clone().unwrap_or_default().into_iter().collect();
+                ws.tabs.pinned = s.pinned.unwrap_or_default();
+                ws.tabs.pending_folds = s.folds.clone().unwrap_or_default().into_iter().collect();
                 ws.session_pdf = s.pdf;
                 if let Some(a) = &s.active {
-                    ws.pending_line.insert(a.clone(), s.line);
+                    ws.tabs.pending_line.insert(a.clone(), s.line);
                 }
                 // Files deleted since aren't reopened.
                 let exists = |p: &String| tree::find(&ws.info.tree, p).is_some();
@@ -743,7 +608,7 @@ impl Workspace {
         for t in &tabs {
             ws.load(backend, t);
         }
-        ws.restoring = Some((tabs, active));
+        ws.tabs.restoring = Some((tabs, active));
         // A session of images and PDFs only has no text file to wait for.
         ws.finish_restore();
         ws.apply_analysis(backend, analysis, true);
@@ -779,13 +644,13 @@ impl Workspace {
                     return;
                 }
                 if let Some((detected, chapters, has_includeonly, preamble)) = info {
-                    if detected != "en" || ws.detected == "en" {
-                        ws.detected = detected;
+                    if detected != "en" || ws.analysis.detected == "en" {
+                        ws.analysis.detected = detected;
                     }
-                    ws.cached_main_chapters = Some(chapters);
-                    ws.cached_main_has_includeonly = has_includeonly;
-                    if ws.disk_main_preamble.is_none() {
-                        ws.disk_main_preamble = Some(preamble);
+                    ws.analysis.cached_main_chapters = Some(chapters);
+                    ws.analysis.cached_main_has_includeonly = has_includeonly;
+                    if ws.analysis.disk_main_preamble.is_none() {
+                        ws.analysis.disk_main_preamble = Some(preamble);
                     }
                 }
             },
@@ -795,7 +660,9 @@ impl Workspace {
         ws.ensure_history(backend);
         ws.refresh_git_status(backend);
         ws.pane.view.set_position(&ws.session_pdf);
-        ws.target_include_graph.insert(ws.info.main.clone());
+        ws.analysis
+            .target_include_graph
+            .insert(ws.info.main.clone());
         ws.refresh_include_graph(backend);
         ws.refresh_synctex_flag(backend);
         // The PDF on disk shows right away; it is only built again when something changed since.
@@ -810,13 +677,14 @@ impl Workspace {
     /// Opens Project Search and prefills it with the active single-line selection (`WF-4`).
     pub(super) fn open_search_with_selection(&mut self, _backend: &Backend) {
         let selected = self
+            .tabs
             .active
             .as_deref()
-            .and_then(|p| self.editors.get(p))
+            .and_then(|p| self.tabs.editors.get(p))
             .map(|ed| ed.selected_text())
             .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'));
         self.open_search(None);
-        if let (Some(q), Some(search)) = (selected, &mut self.search) {
+        if let (Some(q), Some(search)) = (selected, &mut self.panels.search) {
             search.prefill_query(q);
         }
     }
@@ -833,7 +701,9 @@ impl Workspace {
             self.read(backend, path.into());
             return;
         }
-        self.viewers.insert(path.into(), viewer::Viewer::Loading);
+        self.tabs
+            .viewers
+            .insert(path.into(), viewer::Viewer::Loading);
         self.read_viewer(backend, path);
     }
 
@@ -862,18 +732,20 @@ impl Workspace {
         pdf_rel: &str,
         banner: viewer::DiffBanner,
     ) {
-        self.pending_diff_banners
+        self.tabs
+            .pending_diff_banners
             .insert(pdf_rel.to_owned(), banner.clone());
-        if let Some(v) = self.viewers.get_mut(pdf_rel) {
+        if let Some(v) = self.tabs.viewers.get_mut(pdf_rel) {
             v.set_diff_banner(Some(banner));
         } else {
-            self.viewers
+            self.tabs
+                .viewers
                 .insert(pdf_rel.to_owned(), viewer::Viewer::Loading);
         }
-        if !self.tabs.iter().any(|t| t == pdf_rel) {
-            self.tabs.push(pdf_rel.to_owned());
+        if !self.tabs.list.iter().any(|t| t == pdf_rel) {
+            self.tabs.list.push(pdf_rel.to_owned());
         }
-        self.active = Some(pdf_rel.to_owned());
+        self.tabs.active = Some(pdf_rel.to_owned());
         self.read_viewer(backend, pdf_rel);
     }
 
@@ -928,10 +800,10 @@ impl Workspace {
         let loads = |set: &HashSet<String>| {
             set.contains(&pkg) || (pkg == "graphicx" && set.contains("beamer"))
         };
-        if loads(&self.lookups.loaded_packages) {
+        if loads(&self.analysis.lookups.loaded_packages) {
             return;
         }
-        if let Some(ed) = self.editors.get(&self.info.main)
+        if let Some(ed) = self.tabs.editors.get(&self.info.main)
             && loads(&crate::editor::complete::buffer_loaded_packages(
                 &ed.doc, None,
             ))
@@ -959,8 +831,8 @@ impl Workspace {
     pub fn set_trusted(&mut self, backend: &Backend, settings: &mut Settings, trusted: bool) {
         settings.set_trust(&self.root, Some(trusted));
         self.trusted = trusted;
-        self.lookups.trusted = trusted;
-        self.lookups.generation += 1;
+        self.analysis.lookups.trusted = trusted;
+        self.analysis.lookups.generation += 1;
         // Before any job below starts, so none runs with the old answer.
         backend.shell.set_trusted(trusted);
         let project = self.project;
@@ -971,7 +843,7 @@ impl Workspace {
         if trusted {
             self.refresh_git_status(backend);
         } else {
-            self.git.clear_repo();
+            self.panels.git.clear_repo();
         }
         // A store the project brought (or its own repository) may be used now, or no longer.
         self.ensure_history(backend);
@@ -1015,19 +887,21 @@ impl Workspace {
                 self.info = info;
                 self.tree_rows = None;
                 if main_changed {
-                    self.live_main_scan.borrow_mut().take();
-                    self.cached_main_chapters = None;
-                    self.cached_main_has_includeonly = false;
-                    if !self.editors.contains_key(&self.info.main) {
+                    self.analysis.live_main_scan.borrow_mut().take();
+                    self.analysis.cached_main_chapters = None;
+                    self.analysis.cached_main_has_includeonly = false;
+                    if !self.tabs.editors.contains_key(&self.info.main) {
                         self.refresh_main_chapters_async(backend);
                     }
-                    self.target_include_graph.clear();
-                    self.target_include_graph.insert(self.info.main.clone());
+                    self.analysis.target_include_graph.clear();
+                    self.analysis
+                        .target_include_graph
+                        .insert(self.info.main.clone());
                     self.refresh_include_graph(backend);
                     self.refresh_synctex_flag(backend);
                 }
                 self.refresh_lookups(backend, false);
-                if self.arxiv_preflight.is_some() {
+                if self.overlays.arxiv_preflight.is_some() {
                     self.refresh_arxiv_preflight(backend);
                 }
                 if std::mem::take(&mut self.build.after_config) {
@@ -1071,49 +945,56 @@ impl Workspace {
                 },
             );
         }
-        self.headings = analysis.outline.headings;
-        self.outline_meta = chrome::OutlineMeta::from_headings(&self.headings);
-        self.total_words = analysis.outline.total_words;
-        self.lookups.labels = analysis.labels;
-        self.lookups.cites = analysis.cites;
+        self.analysis.headings = analysis.outline.headings;
+        self.analysis.outline_meta = chrome::OutlineMeta::from_headings(&self.analysis.headings);
+        self.analysis.total_words = analysis.outline.total_words;
+        self.analysis.lookups.labels = analysis.labels;
+        self.analysis.lookups.cites = analysis.cites;
         // Preserve live entry line numbers for any dirty open `.bib` buffers (`WF-1`).
         let dirty_bibs: Vec<(String, String)> = self
+            .tabs
             .editors
             .iter()
-            .filter(|(p, _)| p.to_ascii_lowercase().ends_with(".bib") && self.buffers.is_dirty(p))
+            .filter(|(p, _)| {
+                p.to_ascii_lowercase().ends_with(".bib") && self.saves.buffers.is_dirty(p)
+            })
             .map(|(p, ed)| (p.clone(), ed.doc.text()))
             .collect();
         for (p, text) in dirty_bibs {
-            self.lookups.sync_dirty_bib(&p, &text);
+            self.analysis.lookups.sync_dirty_bib(&p, &text);
         }
-        for h in &self.headings {
-            self.target_include_graph.insert(h.file.clone());
+        for h in &self.analysis.headings {
+            self.analysis.target_include_graph.insert(h.file.clone());
         }
-        self.target_include_graph.insert(self.info.main.clone());
+        self.analysis
+            .target_include_graph
+            .insert(self.info.main.clone());
         self.refresh_include_graph(backend);
-        self.lookups.loaded_packages = analysis.loaded_packages.into_iter().collect();
-        self.analysis_macro_text = analysis.macro_text;
-        let has_dirty_preamble = self.buffers.is_dirty(&self.info.main)
+        self.analysis.lookups.loaded_packages = analysis.loaded_packages.into_iter().collect();
+        self.analysis.analysis_macro_text = analysis.macro_text;
+        let has_dirty_preamble = self.saves.buffers.is_dirty(&self.info.main)
             || self
+                .analysis
                 .live_preamble_paths
                 .iter()
-                .chain(self.disk_preamble_files.keys())
-                .any(|p| self.buffers.is_dirty(p));
+                .chain(self.analysis.disk_preamble_files.keys())
+                .any(|p| self.saves.buffers.is_dirty(p));
         if has_dirty_preamble {
             let main = self.info.main.clone();
             self.sync_live_macros(&main);
         } else {
-            self.last_synced_macro_text = self.analysis_macro_text.clone();
+            self.analysis.last_synced_macro_text = self.analysis.analysis_macro_text.clone();
             crate::writing::render::set_macro_defs(crate::writing::math::collect_macro_defs(
-                &self.analysis_macro_text,
+                &self.analysis.analysis_macro_text,
             ));
         }
-        self.lookups.graphicspaths =
-            parse_graphicspaths(&self.last_synced_macro_text, &self.info.main);
-        if !self.analysis_macro_text.is_empty() {
-            let detected = crate::writing::spell::detect_language(&self.analysis_macro_text);
-            if detected != "en" || self.detected == "en" {
-                self.detected = detected;
+        self.analysis.lookups.graphicspaths =
+            parse_graphicspaths(&self.analysis.last_synced_macro_text, &self.info.main);
+        if !self.analysis.analysis_macro_text.is_empty() {
+            let detected =
+                crate::writing::spell::detect_language(&self.analysis.analysis_macro_text);
+            if detected != "en" || self.analysis.detected == "en" {
+                self.analysis.detected = detected;
             }
         }
         self.pdf_current = analysis.pdf_current;
@@ -1128,10 +1009,10 @@ impl Workspace {
         }
         let mut f = Vec::new();
         files(&self.info.tree, &mut f);
-        self.lookups.files = f;
-        self.lookups.root = self.info.root.clone();
-        self.lookups.trusted = self.trusted;
-        self.lookups.generation += 1;
+        self.analysis.lookups.files = f;
+        self.analysis.lookups.root = self.info.root.clone();
+        self.analysis.lookups.trusted = self.trusted;
+        self.analysis.lookups.generation += 1;
         if build && !self.pdf_current {
             self.build_soon(false, false);
         }
@@ -1163,34 +1044,38 @@ impl Workspace {
 
     fn record_disk_tex_snapshot(&mut self, path: &str, text: &str) {
         if path == self.info.main {
-            self.disk_main_preamble = Some(
+            self.analysis.disk_main_preamble = Some(
                 crate::writing::math::preamble_of(text)
                     .unwrap_or(text)
                     .to_owned(),
             );
-            self.cached_main_chapters = Some(lemmata_project::included_chapters(text));
-            self.cached_main_has_includeonly = has_live_includeonly(text);
+            self.analysis.cached_main_chapters = Some(lemmata_project::included_chapters(text));
+            self.analysis.cached_main_has_includeonly = has_live_includeonly(text);
         } else if tree::is_tex(path) && text.len() <= 256 * 1024 {
             let snap = crate::writing::math::preamble_of(text).unwrap_or(text);
             if path.ends_with(".sty")
                 || path.ends_with(".cls")
-                || (!snap.is_empty() && self.analysis_macro_text.contains(snap))
+                || (!snap.is_empty() && self.analysis.analysis_macro_text.contains(snap))
                 || contains_macro_def_keyword(snap)
             {
-                self.disk_preamble_files
+                self.analysis
+                    .disk_preamble_files
                     .insert(path.to_owned(), snap.to_owned());
             }
         }
     }
 
     fn included_macro_prefix(&self) -> String {
-        if let Some(disk_main) = &self.disk_main_preamble
-            && let Some(prefix) = self.analysis_macro_text.strip_suffix(disk_main.as_str())
+        if let Some(disk_main) = &self.analysis.disk_main_preamble
+            && let Some(prefix) = self
+                .analysis
+                .analysis_macro_text
+                .strip_suffix(disk_main.as_str())
         {
             return prefix.to_owned();
         }
-        if let Some(idx) = self.analysis_macro_text.rfind("\\documentclass") {
-            return self.analysis_macro_text[..idx].to_owned();
+        if let Some(idx) = self.analysis.analysis_macro_text.rfind("\\documentclass") {
+            return self.analysis.analysis_macro_text[..idx].to_owned();
         }
         String::new()
     }
@@ -1198,31 +1083,32 @@ impl Workspace {
     fn sync_live_macros(&mut self, edited_path: &str) {
         let mut combined = self.included_macro_prefix();
         let mut non_main: Vec<String> = self
+            .tabs
             .editors
             .keys()
             .filter(|p| {
                 p.as_str() != self.info.main
                     && tree::is_tex(p)
                     && (p.as_str() == edited_path
-                        || self.live_preamble_paths.contains(p.as_str())
-                        || self.disk_preamble_files.contains_key(p.as_str()))
+                        || self.analysis.live_preamble_paths.contains(p.as_str())
+                        || self.analysis.disk_preamble_files.contains_key(p.as_str()))
             })
             .cloned()
             .collect();
         non_main.sort();
         for path in non_main {
-            let Some(ed) = self.editors.get(&path) else {
+            let Some(ed) = self.tabs.editors.get(&path) else {
                 continue;
             };
             let is_style_or_known = path.ends_with(".sty")
                 || path.ends_with(".cls")
-                || self.live_preamble_paths.contains(&path)
-                || self.disk_preamble_files.contains_key(&path);
+                || self.analysis.live_preamble_paths.contains(&path)
+                || self.analysis.disk_preamble_files.contains_key(&path);
             let Some(live_part) = extract_live_preamble(&ed.doc, false, is_style_or_known) else {
                 continue;
             };
-            self.live_preamble_paths.insert(path.clone());
-            if let Some(old_disk) = self.disk_preamble_files.get(&path)
+            self.analysis.live_preamble_paths.insert(path.clone());
+            if let Some(old_disk) = self.analysis.disk_preamble_files.get(&path)
                 && !old_disk.is_empty()
                 && let Some(pos) = combined.find(old_disk.as_str())
             {
@@ -1235,41 +1121,41 @@ impl Workspace {
                 combined.push('\n');
             }
         }
-        if let Some(main_ed) = self.editors.get(&self.info.main) {
+        if let Some(main_ed) = self.tabs.editors.get(&self.info.main) {
             if let Some(live_main) = extract_live_preamble(&main_ed.doc, true, true) {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
                 combined.push_str(&live_main);
             }
-        } else if let Some(disk_main) = &self.disk_main_preamble {
+        } else if let Some(disk_main) = &self.analysis.disk_main_preamble {
             if !combined.is_empty() && !combined.ends_with('\n') {
                 combined.push('\n');
             }
             combined.push_str(disk_main);
         } else if combined.is_empty() {
-            combined = self.analysis_macro_text.clone();
+            combined = self.analysis.analysis_macro_text.clone();
         }
-        if combined == self.last_synced_macro_text {
+        if combined == self.analysis.last_synced_macro_text {
             return;
         }
-        self.last_synced_macro_text = combined;
-        let defs = crate::writing::math::collect_macro_defs(&self.last_synced_macro_text);
+        self.analysis.last_synced_macro_text = combined;
+        let defs = crate::writing::math::collect_macro_defs(&self.analysis.last_synced_macro_text);
         crate::writing::render::set_macro_defs(defs);
-        let gpaths = parse_graphicspaths(&self.last_synced_macro_text, &self.info.main);
-        if gpaths != self.lookups.graphicspaths {
-            self.lookups.graphicspaths = gpaths;
-            self.lookups.generation += 1;
+        let gpaths = parse_graphicspaths(&self.analysis.last_synced_macro_text, &self.info.main);
+        if gpaths != self.analysis.lookups.graphicspaths {
+            self.analysis.lookups.graphicspaths = gpaths;
+            self.analysis.lookups.generation += 1;
         }
     }
 
     /// Aligns `&` and `\\` columns inside the `tabular`-family environment around the cursor as
     /// a single undoable edit (`WR-5`). Returns `true` when the active document was updated.
     pub fn align_table_columns(&mut self, settings: &Settings) -> bool {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.tabs.active.clone() else {
             return false;
         };
-        let Some(ed) = self.editors.get_mut(&active) else {
+        let Some(ed) = self.tabs.editors.get_mut(&active) else {
             return false;
         };
         let cursor_line = ed.doc.line_of(ed.doc.selection.main().head);
@@ -1301,7 +1187,8 @@ impl Workspace {
         crate::editor::view::after_command(ed);
         ed.mark_reported();
         ed.refocus = true;
-        self.buffers
+        self.saves
+            .buffers
             .edit(&active, Instant::now(), Self::autosave_ms(settings));
         true
     }
@@ -1313,7 +1200,7 @@ impl Workspace {
             backend,
             move |_| full.exists(),
             move |ws, _, exists| {
-                if !exists && ws.buffers.conflicts.iter().any(|c| c == &path) {
+                if !exists && ws.saves.buffers.conflicts.iter().any(|c| c == &path) {
                     ws.deleted_conflicts.insert(path);
                 }
             },
@@ -1329,23 +1216,24 @@ impl Workspace {
     ) {
         match result {
             Ok(disk) => {
-                self.reloading.remove(&path);
-                let current = self.editors.get(&path).map(|e| e.doc.text());
+                self.saves.reloading.remove(&path);
+                let current = self.tabs.editors.get(&path).map(|e| e.doc.text());
                 if self
+                    .saves
                     .buffers
                     .outside_change(&path, &disk, current.as_deref())
                     == OutsideChange::Reload
-                    && let Some(ed) = self.editors.get_mut(&path)
+                    && let Some(ed) = self.tabs.editors.get_mut(&path)
                 {
                     // One undo step, so an outside change can be undone like any edit.
                     ed.doc.replace_all(&disk);
                     ed.doc.break_group();
                     ed.mark_reported();
-                    self.buffers.loaded(&path, &disk);
-                    self.buffers.dirty.remove(&path);
+                    self.saves.buffers.loaded(&path, &disk);
+                    self.saves.buffers.dirty.remove(&path);
                     self.record_disk_tex_snapshot(&path, &disk);
                     if path == self.info.main {
-                        self.detected = crate::writing::spell::detect_language(&disk);
+                        self.analysis.detected = crate::writing::spell::detect_language(&disk);
                         // Reads main.tex: on a worker, whose `EngineChanged` event applies it.
                         backend.spawn(|shell| {
                             shell.sync_magic_engine();
@@ -1362,9 +1250,9 @@ impl Workspace {
             Err(e) => {
                 // "Load the version on disk" that can't be read: the editor still has the user's
                 // text, so it is theirs again to keep or (if deleted) discard.
-                if self.reloading.remove(&path) {
-                    self.buffers.dirty.insert(path.clone());
-                    self.buffers.conflict(&path);
+                if self.saves.reloading.remove(&path) {
+                    self.saves.buffers.dirty.insert(path.clone());
+                    self.saves.buffers.conflict(&path);
                     self.conflict_deferred.remove(&path);
                     self.check_deleted_conflict(backend, path.clone());
                 }
@@ -1436,65 +1324,65 @@ impl Workspace {
     }
 
     fn open_file_inner(&mut self, backend: &Backend, path: &str, record_nav: bool) {
-        let switching = self.active.as_deref() != Some(path);
+        let switching = self.tabs.active.as_deref() != Some(path);
         if path.to_ascii_lowercase().ends_with(".tex") {
-            self.last_tex_editor = Some(path.into());
+            self.tabs.last_tex_editor = Some(path.into());
         }
-        if self.editors.contains_key(path) || self.viewers.contains_key(path) {
-            if record_nav && switching && self.restoring.is_none() {
+        if self.tabs.editors.contains_key(path) || self.tabs.viewers.contains_key(path) {
+            if record_nav && switching && self.tabs.restoring.is_none() {
                 self.sync_nav_history_edits();
                 self.record_nav_location();
             }
-            if !self.tabs.iter().any(|t| t == path) {
-                self.tabs.push(path.into());
+            if !self.tabs.list.iter().any(|t| t == path) {
+                self.tabs.list.push(path.into());
             }
-            self.active = Some(path.into());
+            self.tabs.active = Some(path.into());
             self.nav.record_recent_file(path);
             return;
         }
         if !tree::is_text_file(path) && !tree::is_viewer_file(path) {
             return;
         }
-        if record_nav && switching && self.restoring.is_none() {
+        if record_nav && switching && self.tabs.restoring.is_none() {
             self.sync_nav_history_edits();
             self.record_nav_location();
         }
-        if !self.tabs.iter().any(|t| t == path) {
-            self.tabs.push(path.into());
+        if !self.tabs.list.iter().any(|t| t == path) {
+            self.tabs.list.push(path.into());
         }
-        self.active = Some(path.into());
+        self.tabs.active = Some(path.into());
         self.nav.record_recent_file(path);
         self.load(backend, path);
     }
 
     /// The session's tabs, shown in their order once every text file of it is in (or couldn't be read).
     fn finish_restore(&mut self) {
-        if let Some((tabs, active)) = &self.restoring
+        if let Some((tabs, active)) = &self.tabs.restoring
             && tabs
                 .iter()
-                .all(|t| self.editors.contains_key(t) || !tree::is_text_file(t))
+                .all(|t| self.tabs.editors.contains_key(t) || !tree::is_text_file(t))
         {
             let mut merged = tabs.clone();
-            for t in &self.tabs {
+            for t in &self.tabs.list {
                 if !merged.contains(t) {
                     merged.push(t.clone());
                 }
             }
-            let active = self.active.clone().or_else(|| active.clone());
-            self.tabs = merged;
-            self.active = active.clone();
+            let active = self.tabs.active.clone().or_else(|| active.clone());
+            self.tabs.list = merged;
+            self.tabs.active = active.clone();
             if let Some(a) = active {
                 self.nav.record_recent_file(&a);
             }
             self.pin_first();
-            self.restoring = None;
+            self.tabs.restoring = None;
         }
     }
 
     /// A file the OS asked to open with the project: it joins the session's tabs being restored
     /// and is the one shown.
     pub fn open_requested(&mut self, backend: &Backend, path: &str) {
-        if let Some((tabs, active)) = &mut self.restoring {
+        if let Some((tabs, active)) = &mut self.tabs.restoring {
             if !tabs.iter().any(|t| t == path) {
                 tabs.push(path.into());
             }
@@ -1505,8 +1393,8 @@ impl Workspace {
 
     /// Current cursor position in the active open editor, for [`NavHistory`] (`WF-2`).
     fn current_nav_loc(&self) -> Option<NavLoc> {
-        let file = self.active.as_ref()?;
-        let ed = self.editors.get(file)?;
+        let file = self.tabs.active.as_ref()?;
+        let ed = self.tabs.editors.get(file)?;
         let offset = ed.doc.selection.main().head;
         let n = ed.doc.line_of(offset);
         let col = offset.saturating_sub(ed.doc.line_start(n));
@@ -1527,7 +1415,7 @@ impl Workspace {
     /// Maps every stored [`NavHistory`] offset/line/col through pending `Doc::journal` edits
     /// for all open buffers (`WF-2`).
     pub fn sync_nav_history_edits(&mut self) {
-        for (path, ed) in &mut self.editors {
+        for (path, ed) in &mut self.tabs.editors {
             if !ed.doc.journal.is_empty() {
                 view::flush_journal(ed);
             }
@@ -1543,7 +1431,7 @@ impl Workspace {
         self.sync_nav_history_edits();
         let current = self.current_nav_loc();
         while let Some(target) = self.nav.history.go_back(current.clone()) {
-            if !self.editors.contains_key(&target.file)
+            if !self.tabs.editors.contains_key(&target.file)
                 && tree::find(&self.info.tree, &target.file).is_none()
             {
                 continue;
@@ -1561,7 +1449,7 @@ impl Workspace {
         self.sync_nav_history_edits();
         let current = self.current_nav_loc();
         while let Some(target) = self.nav.history.go_forward(current.clone()) {
-            if !self.editors.contains_key(&target.file)
+            if !self.tabs.editors.contains_key(&target.file)
                 && tree::find(&self.info.tree, &target.file).is_none()
             {
                 continue;
@@ -1574,13 +1462,13 @@ impl Workspace {
         false
     }
 
-    /// Refreshes `.bib` entry lines in `self.lookups` when `path` is an open `.bib` buffer (`WF-1`).
+    /// Refreshes `.bib` entry lines in `self.analysis.lookups` when `path` is an open `.bib` buffer (`WF-1`).
     fn sync_dirty_bib_lookups(&mut self, path: &str) {
         if path.to_ascii_lowercase().ends_with(".bib")
-            && let Some(ed) = self.editors.get(path)
+            && let Some(ed) = self.tabs.editors.get(path)
         {
             let text = ed.doc.text();
-            self.lookups.sync_dirty_bib(path, &text);
+            self.analysis.lookups.sync_dirty_bib(path, &text);
         }
     }
 
@@ -1591,9 +1479,10 @@ impl Workspace {
         let main_rel = self.info.main.clone();
         // Only buffers with unsaved edits differ from the disk: the worker reads the rest itself.
         let open_editors: HashMap<String, String> = self
+            .tabs
             .editors
             .iter()
-            .filter(|(k, _)| tree::is_tex(k) && self.buffers.is_dirty(k))
+            .filter(|(k, _)| tree::is_tex(k) && self.saves.buffers.is_dirty(k))
             .map(|(k, e)| (k.clone(), e.doc.text()))
             .collect();
         let main_for_job = main_rel.clone();
@@ -1606,7 +1495,7 @@ impl Workspace {
             },
             move |ws, _, graph| {
                 if ws.info.main == main_rel {
-                    ws.target_include_graph = graph;
+                    ws.analysis.target_include_graph = graph;
                 }
             },
         );
@@ -1615,9 +1504,9 @@ impl Workspace {
     /// Live active target include graph combining the cached off-thread graph, headings, and any
     /// open editor buffers (zero UI-thread disk I/O, `WF-1`).
     fn active_include_graph(&self) -> HashSet<String> {
-        let mut graph = self.target_include_graph.clone();
+        let mut graph = self.analysis.target_include_graph.clone();
         graph.insert(self.info.main.clone());
-        for h in &self.headings {
+        for h in &self.analysis.headings {
             graph.insert(h.file.clone());
         }
         // Overlay live `\input`/`\include`/`\subfile` edges from open editors in memory.
@@ -1629,13 +1518,13 @@ impl Workspace {
                 continue;
             }
             graph.insert(cur.clone());
-            if let Some(ed) = self.editors.get(&cur) {
+            if let Some(ed) = self.tabs.editors.get(&cur) {
                 for child in extract_include_targets(&ed.doc.text()) {
                     if let Some(resolved) = crate::editor::hover::resolve_file(
                         &child,
                         Some(cur.as_str()),
                         &[],
-                        &self.lookups.files,
+                        &self.analysis.lookups.files,
                         crate::editor::hover::INPUT_EXTS,
                     ) {
                         if graph.insert(resolved.clone()) {
@@ -1656,7 +1545,7 @@ impl Workspace {
         line_0based: usize,
         col_0based: usize,
     ) -> Option<(lemmata_project::symbols::Kind, String)> {
-        let ed = self.editors.get(path)?;
+        let ed = self.tabs.editors.get(path)?;
         if line_0based >= ed.doc.line_count() {
             return None;
         }
@@ -1688,6 +1577,7 @@ impl Workspace {
         col_0based: usize,
     ) -> bool {
         let Some(line_text) = self
+            .tabs
             .editors
             .get(path)
             .filter(|ed| line_0based < ed.doc.line_count())
@@ -1724,6 +1614,7 @@ impl Workspace {
         match target.kind {
             crate::editor::hover::Kind::Ref => {
                 let matches: Vec<lemmata_project::extras::Label> = self
+                    .analysis
                     .lookups
                     .labels
                     .iter()
@@ -1777,15 +1668,17 @@ impl Workspace {
                         (l.file, (l.line as usize).max(1), 0, preview)
                     })
                     .collect();
-                self.references = Some(rows);
-                self.references_selected = 0;
-                self.references_focused = true;
-                self.references_scroll = true;
-                self.references_symbol = Some((lemmata_project::symbols::Kind::Label, target.name));
+                self.panels.references = Some(rows);
+                self.panels.references_selected = 0;
+                self.panels.references_focused = true;
+                self.panels.references_scroll = true;
+                self.panels.references_symbol =
+                    Some((lemmata_project::symbols::Kind::Label, target.name));
                 true
             }
             crate::editor::hover::Kind::Cite => {
                 let exact: Vec<lemmata_bib::Entry> = self
+                    .analysis
                     .lookups
                     .cites
                     .iter()
@@ -1795,7 +1688,8 @@ impl Workspace {
                 let matches = if !exact.is_empty() {
                     exact
                 } else {
-                    self.lookups
+                    self.analysis
+                        .lookups
                         .cites
                         .iter()
                         .filter(|e| e.key.eq_ignore_ascii_case(&target.name))
@@ -1821,11 +1715,12 @@ impl Workspace {
                         (e.file, (e.line as usize).max(1), 0, preview)
                     })
                     .collect();
-                self.references = Some(rows);
-                self.references_selected = 0;
-                self.references_focused = true;
-                self.references_scroll = true;
-                self.references_symbol = Some((lemmata_project::symbols::Kind::Cite, target.name));
+                self.panels.references = Some(rows);
+                self.panels.references_selected = 0;
+                self.panels.references_focused = true;
+                self.panels.references_scroll = true;
+                self.panels.references_symbol =
+                    Some((lemmata_project::symbols::Kind::Cite, target.name));
                 true
             }
             crate::editor::hover::Kind::Input => {
@@ -1833,7 +1728,7 @@ impl Workspace {
                     &target.name,
                     Some(path),
                     &[],
-                    &self.lookups.files,
+                    &self.analysis.lookups.files,
                     crate::editor::hover::INPUT_EXTS,
                 ) else {
                     return false;
@@ -1845,8 +1740,8 @@ impl Workspace {
                 let Some(f) = crate::editor::hover::resolve_file(
                     &target.name,
                     Some(path),
-                    &self.lookups.graphicspaths,
-                    &self.lookups.files,
+                    &self.analysis.lookups.graphicspaths,
+                    &self.analysis.lookups.files,
                     crate::editor::hover::GRAPHIC_EXTS,
                 ) else {
                     return false;
@@ -1872,9 +1767,10 @@ impl Workspace {
         self.timers.references_seq = self.timers.references_seq.wrapping_add(1);
         let seq = self.timers.references_seq;
         let dirty_open: HashMap<String, String> = self
+            .tabs
             .editors
             .iter()
-            .filter(|(p, _)| self.buffers.is_dirty(p))
+            .filter(|(p, _)| self.saves.buffers.is_dirty(p))
             .map(|(p, ed)| (p.clone(), ed.doc.text()))
             .collect();
         let name_for_cb = name.clone();
@@ -1921,11 +1817,11 @@ impl Workspace {
                             .into_iter()
                             .map(|o| (o.file, (o.line as usize).max(1), o.col as usize, o.text))
                             .collect();
-                        ws.references = Some(rows);
-                        ws.references_selected = 0;
-                        ws.references_focused = true;
-                        ws.references_scroll = true;
-                        ws.references_symbol = Some((kind, name_for_cb));
+                        ws.panels.references = Some(rows);
+                        ws.panels.references_selected = 0;
+                        ws.panels.references_focused = true;
+                        ws.panels.references_scroll = true;
+                        ws.panels.references_symbol = Some((kind, name_for_cb));
                     }
                     Err(e) => ws.notice(e, Tone::Error),
                 }
@@ -1937,22 +1833,22 @@ impl Workspace {
     /// Goes to a line and 0-based char column of a file, opening it first when needed.
     pub fn goto_col(&mut self, backend: &Backend, file: &str, line: usize, col: usize) {
         self.sync_nav_history_edits();
-        if self.restoring.is_none() {
+        if self.tabs.restoring.is_none() {
             self.record_nav_location();
         }
-        match self.editors.get_mut(file) {
+        match self.tabs.editors.get_mut(file) {
             Some(ed) => ed.goto_line_col(line, col),
             None => {
-                self.pending_line.insert(file.into(), line);
+                self.tabs.pending_line.insert(file.into(), line);
                 if col > 0 {
-                    self.pending_col.insert(file.into(), col);
+                    self.tabs.pending_col.insert(file.into(), col);
                 } else {
-                    self.pending_col.remove(file);
+                    self.tabs.pending_col.remove(file);
                 }
             }
         }
         self.open_file_inner(backend, file, false);
-        if let Some(ed) = self.editors.get(file) {
+        if let Some(ed) = self.tabs.editors.get(file) {
             self.cursor = (file.to_owned(), ed.cursor_line());
             self.cursor_col = ed.cursor_col();
         }
@@ -1966,33 +1862,35 @@ impl Workspace {
     /// Pinned tabs always come first, in the order they were pinned.
     fn pin_first(&mut self) {
         let pinned: Vec<String> = self
+            .tabs
             .pinned
             .iter()
-            .filter(|p| self.tabs.contains(p))
+            .filter(|p| self.tabs.list.contains(p))
             .cloned()
             .collect();
         let rest: Vec<String> = self
             .tabs
+            .list
             .iter()
-            .filter(|t| !self.pinned.contains(t))
+            .filter(|t| !self.tabs.pinned.contains(t))
             .cloned()
             .collect();
-        self.tabs = pinned.into_iter().chain(rest).collect();
+        self.tabs.list = pinned.into_iter().chain(rest).collect();
     }
 
     pub fn toggle_pin(&mut self, path: &str) {
-        if self.pinned.iter().any(|p| p == path) {
-            self.pinned.retain(|p| p != path);
+        if self.tabs.pinned.iter().any(|p| p == path) {
+            self.tabs.pinned.retain(|p| p != path);
         } else {
-            self.pinned.push(path.into());
+            self.tabs.pinned.push(path.into());
         }
         self.pin_first();
     }
 
     /// Closes a tab, saving it first; a failed save keeps the tab and its text.
     pub fn close_tab(&mut self, backend: &Backend, path: &str, settings: &Settings) {
-        if self.buffers.is_dirty(path) {
-            if self.buffers.conflicts.iter().any(|c| c == path) {
+        if self.saves.buffers.is_dirty(path) {
+            if self.saves.buffers.conflicts.iter().any(|c| c == path) {
                 self.conflict_deferred.remove(path);
                 self.notice(
                     format!(
@@ -2004,31 +1902,32 @@ impl Workspace {
             }
             // Saved now; the tab closes once the write succeeds.
             self.write(backend, path, settings);
-            self.closing_after_save.insert(path.into());
+            self.saves.closing_after_save.insert(path.into());
             return;
         }
         self.drop_tab(backend, path);
     }
 
     fn drop_tab(&mut self, backend: &Backend, path: &str) {
-        if self.tabs.iter().any(|t| t == path) {
-            self.closed.retain(|c| c != path);
-            self.closed.insert(0, path.into());
-            self.closed.truncate(10);
+        if self.tabs.list.iter().any(|t| t == path) {
+            self.tabs.closed.retain(|c| c != path);
+            self.tabs.closed.insert(0, path.into());
+            self.tabs.closed.truncate(10);
         }
-        self.pinned.retain(|p| p != path);
-        let at = self.tabs.iter().position(|t| t == path).unwrap_or(0);
-        self.tabs.retain(|t| t != path);
-        self.buffers.forget(path);
-        self.editors.remove(path);
-        self.viewers.remove(path);
-        self.pending_diff_banners.remove(path);
-        if self.active.as_deref() == Some(path) {
-            self.active = None;
+        self.tabs.pinned.retain(|p| p != path);
+        let at = self.tabs.list.iter().position(|t| t == path).unwrap_or(0);
+        self.tabs.list.retain(|t| t != path);
+        self.saves.buffers.forget(path);
+        self.tabs.editors.remove(path);
+        self.tabs.viewers.remove(path);
+        self.tabs.pending_diff_banners.remove(path);
+        if self.tabs.active.as_deref() == Some(path) {
+            self.tabs.active = None;
             // The neighbour that took its place, not the last tab.
             if let Some(next) = self
                 .tabs
-                .get(at.min(self.tabs.len().saturating_sub(1)))
+                .list
+                .get(at.min(self.tabs.list.len().saturating_sub(1)))
                 .cloned()
             {
                 self.open_file(backend, &next);
@@ -2037,8 +1936,8 @@ impl Workspace {
     }
 
     pub fn reopen_closed(&mut self, backend: &Backend) {
-        while !self.closed.is_empty() {
-            let path = self.closed.remove(0);
+        while !self.tabs.closed.is_empty() {
+            let path = self.tabs.closed.remove(0);
             // A file deleted since can't come back.
             if tree::find(&self.info.tree, &path).is_some() {
                 self.open_file(backend, &path);
@@ -2054,20 +1953,21 @@ impl Workspace {
 
     /// Starts writing `path` if it has unsaved edits and isn't in conflict.
     pub fn write(&mut self, backend: &Backend, path: &str, settings: &Settings) {
-        if self.in_flight.contains(path) {
+        if self.saves.in_flight.contains(path) {
             // Saved again once the write under way ends.
-            self.buffers
+            self.saves
+                .buffers
                 .schedule(path, Instant::now(), Self::autosave_ms(settings).max(50));
             return;
         }
-        let Some(ed) = self.editors.get(path) else {
+        let Some(ed) = self.tabs.editors.get(path) else {
             return;
         };
-        let Some(expected) = self.buffers.begin_write(path) else {
+        let Some(expected) = self.saves.buffers.begin_write(path) else {
             return;
         };
         let text = ed.doc.text();
-        self.in_flight.insert(path.into());
+        self.saves.in_flight.insert(path.into());
         let p = path.to_owned();
         let (root, project) = (self.info.root.clone(), self.project);
         backend.spawn_project_write(project, p.clone(), move |shell| {
@@ -2082,29 +1982,29 @@ impl Workspace {
     }
 
     pub fn retry_save(&mut self, backend: &Backend, settings: &Settings) {
-        let Some((path, _)) = &self.save_error else {
+        let Some((path, _)) = &self.saves.save_error else {
             return;
         };
-        if self.in_flight.contains(path) {
+        if self.saves.in_flight.contains(path) {
             return;
         }
         let path = path.clone();
-        if self.buffers.conflicts.iter().any(|c| c == &path) {
+        if self.saves.buffers.conflicts.iter().any(|c| c == &path) {
             self.conflict_deferred.remove(&path);
-            self.save_error = None;
+            self.saves.save_error = None;
             self.open_error = None;
-            self.no_build.remove(&path);
-            self.closing_after_save.remove(&path);
+            self.saves.no_build.remove(&path);
+            self.saves.closing_after_save.remove(&path);
             return;
         }
-        self.no_build.insert(path.clone());
+        self.saves.no_build.insert(path.clone());
         self.write(backend, &path, settings);
     }
 
     /// Ctrl+S: every unsaved file now.
     pub fn save_all(&mut self, backend: &Backend, settings: &Settings) {
         self.conflict_deferred.clear();
-        let unsaved = self.buffers.unsaved();
+        let unsaved = self.saves.buffers.unsaved();
         // Everything was saved already, but the PDF covers one chapter: build them all now.
         if unsaved.is_empty() && self.build.partial.is_some() {
             self.build_soon(false, false);
@@ -2116,27 +2016,29 @@ impl Workspace {
 
     /// A write is under way.
     pub fn writing(&self) -> bool {
-        !self.in_flight.is_empty()
+        !self.saves.in_flight.is_empty()
     }
 
     /// The session to remember for this project.
     pub fn session(&self) -> session::Session {
         let line = self
+            .tabs
             .active
             .as_ref()
-            .and_then(|a| self.editors.get(a))
+            .and_then(|a| self.tabs.editors.get(a))
             .map_or(1, |e| e.cursor_line());
         session::Session {
-            tabs: self.tabs.clone(),
-            active: self.active.clone(),
+            tabs: self.tabs.list.clone(),
+            active: self.tabs.active.clone(),
             line,
             collapsed: Some(self.collapsed.iter().cloned().collect()),
-            pinned: Some(self.pinned.clone()),
+            pinned: Some(self.tabs.pinned.clone()),
             folds: Some(
-                self.editors
+                self.tabs
+                    .editors
                     .iter()
                     .map(|(p, e)| (p.clone(), e.folds.lines(&e.doc)))
-                    .chain(self.pending_folds.clone())
+                    .chain(self.tabs.pending_folds.clone())
                     .filter(|(_, l)| !l.is_empty())
                     .collect(),
             ),
@@ -2163,12 +2065,13 @@ impl Workspace {
         };
         match msg {
             // Read twice (two quick opens): the editor from the first read keeps what was typed in it.
-            Msg::FileRead(path, Ok(_)) if self.editors.contains_key(&path) => {}
+            Msg::FileRead(path, Ok(_)) if self.tabs.editors.contains_key(&path) => {}
             // Tab was closed or deleted externally (`close_gone`) while `FileRead` was in flight:
             // ignore both late `Ok` (no zombie editor) and late `Err` (no stale `open_error`, `BUG-083`).
             Msg::FileRead(path, _)
-                if !self.tabs.iter().any(|t| t == &path)
+                if !self.tabs.list.iter().any(|t| t == &path)
                     && !self
+                        .tabs
                         .restoring
                         .as_ref()
                         .is_some_and(|(tabs, _)| tabs.iter().any(|t| t == &path)) => {}
@@ -2176,30 +2079,30 @@ impl Workspace {
                 let tex = tree::is_tex(&path);
                 let mut ed = Editor::new(&text, tex);
                 ed.path = path.clone();
-                if let Some(lines) = self.pending_folds.remove(&path) {
+                if let Some(lines) = self.tabs.pending_folds.remove(&path) {
                     ed.set_folds(&lines);
                 }
-                if let Some(line) = self.pending_line.remove(&path) {
-                    let col = self.pending_col.remove(&path).unwrap_or(0);
+                if let Some(line) = self.tabs.pending_line.remove(&path) {
+                    let col = self.tabs.pending_col.remove(&path).unwrap_or(0);
                     ed.goto_line_col(line.max(1), col);
                 } else {
-                    self.pending_col.remove(&path);
+                    self.tabs.pending_col.remove(&path);
                 }
-                self.buffers.loaded(&path, &text);
+                self.saves.buffers.loaded(&path, &text);
                 self.record_disk_tex_snapshot(&path, &text);
                 if path == self.info.main {
-                    self.detected = crate::writing::spell::detect_language(&text);
+                    self.analysis.detected = crate::writing::spell::detect_language(&text);
                 }
-                self.editors.insert(path.clone(), ed);
+                self.tabs.editors.insert(path.clone(), ed);
                 self.finish_restore();
             }
             Msg::Viewed(path, result) => {
-                if self.viewers.contains_key(&path) {
+                if self.tabs.viewers.contains_key(&path) {
                     match result {
                         Ok(crate::backend::Viewed::Pdf(bytes)) => {
-                            let pending_banner = self.pending_diff_banners.remove(&path);
+                            let pending_banner = self.tabs.pending_diff_banners.remove(&path);
                             if let Some(v @ viewer::Viewer::Pdf { .. }) =
-                                self.viewers.get_mut(&path)
+                                self.tabs.viewers.get_mut(&path)
                             {
                                 v.reload_pdf_bytes(bytes);
                                 if let Some(b) = pending_banner {
@@ -2211,7 +2114,7 @@ impl Workspace {
                                     egui::Id::unique(("viewer", &path)),
                                 );
                                 view.load(bytes);
-                                self.viewers.insert(
+                                self.tabs.viewers.insert(
                                     path,
                                     viewer::Viewer::Pdf {
                                         view: Box::new(view),
@@ -2222,11 +2125,11 @@ impl Workspace {
                         }
                         Ok(crate::backend::Viewed::Image(img, size, size_bytes)) => {
                             let actual = matches!(
-                                self.viewers.get(&path),
+                                self.tabs.viewers.get(&path),
                                 Some(viewer::Viewer::Image { actual: true, .. })
                             );
                             let uses = self.image_uses(&path);
-                            self.viewers.insert(
+                            self.tabs.viewers.insert(
                                 path.clone(),
                                 viewer::Viewer::Image {
                                     size,
@@ -2241,18 +2144,18 @@ impl Workspace {
                             self.refresh_image_uses_async(backend, &path);
                         }
                         Err(e) => {
-                            self.pending_diff_banners.remove(&path);
-                            self.viewers.insert(path, viewer::Viewer::Error(e));
+                            self.tabs.pending_diff_banners.remove(&path);
+                            self.tabs.viewers.insert(path, viewer::Viewer::Error(e));
                         }
                     }
                 }
             }
             Msg::FileRead(path, Err(e)) => {
-                self.tabs.retain(|t| t != &path);
-                if self.active.as_deref() == Some(path.as_str()) {
-                    self.active = self.tabs.last().cloned();
+                self.tabs.list.retain(|t| t != &path);
+                if self.tabs.active.as_deref() == Some(path.as_str()) {
+                    self.tabs.active = self.tabs.list.last().cloned();
                 }
-                if let Some((tabs, active)) = &mut self.restoring {
+                if let Some((tabs, active)) = &mut self.tabs.restoring {
                     tabs.retain(|t| t != &path);
                     if active.as_deref() == Some(path.as_str()) {
                         *active = tabs.last().cloned();
@@ -2269,13 +2172,14 @@ impl Workspace {
                 result,
                 ..
             } => {
-                self.in_flight.remove(&path);
+                self.saves.in_flight.remove(&path);
                 let current = self
+                    .tabs
                     .editors
                     .get(&path)
                     .map(|e| e.doc.text())
                     .unwrap_or_else(|| written.clone());
-                match self.buffers.finish_write(
+                match self.saves.buffers.finish_write(
                     &path,
                     &written,
                     &current,
@@ -2284,8 +2188,13 @@ impl Workspace {
                     Self::autosave_ms(settings),
                 ) {
                     WriteResult::Saved => {
-                        if self.save_error.as_ref().is_some_and(|(p, _)| p == &path) {
-                            self.save_error = None;
+                        if self
+                            .saves
+                            .save_error
+                            .as_ref()
+                            .is_some_and(|(p, _)| p == &path)
+                        {
+                            self.saves.save_error = None;
                             self.open_error = None;
                         }
                         self.after_save(backend, settings, &path);
@@ -2303,16 +2212,17 @@ impl Workspace {
                         }
                         self.record_disk_tex_snapshot(&path, &written);
                         if path == self.info.main {
-                            self.detected = crate::writing::spell::detect_language(&written);
+                            self.analysis.detected =
+                                crate::writing::spell::detect_language(&written);
                             // `% !TeX program` is re-read by `write_text` itself, on the worker
                             // that wrote the file; its `EngineChanged` event applies it here.
                         }
-                        if self.closing_after_save.contains(&path) {
-                            if self.buffers.is_dirty(&path) {
+                        if self.saves.closing_after_save.contains(&path) {
+                            if self.saves.buffers.is_dirty(&path) {
                                 // Typed while it saved: once more, then it closes.
                                 self.write(backend, &path, settings);
                             } else {
-                                self.closing_after_save.remove(&path);
+                                self.saves.closing_after_save.remove(&path);
                                 self.drop_tab(backend, &path);
                             }
                         }
@@ -2320,17 +2230,17 @@ impl Workspace {
                     WriteResult::Conflict => {
                         self.conflict_deferred.remove(&path);
                         self.check_deleted_conflict(backend, path.clone());
-                        self.save_error = None;
+                        self.saves.save_error = None;
                         self.open_error = None;
-                        self.no_build.remove(&path);
-                        self.closing_after_save.remove(&path);
+                        self.saves.no_build.remove(&path);
+                        self.saves.closing_after_save.remove(&path);
                     }
                     WriteResult::Error(e) => {
-                        self.no_build.remove(&path);
+                        self.saves.no_build.remove(&path);
                         self.adding_package = None;
-                        self.closing_after_save.remove(&path);
+                        self.saves.closing_after_save.remove(&path);
                         self.notice(format!("{path} was not saved: {e}"), Tone::Error);
-                        self.save_error = Some((path.clone(), e.clone()));
+                        self.saves.save_error = Some((path.clone(), e.clone()));
                         self.open_error = Some(e);
                     }
                 }
@@ -2356,11 +2266,12 @@ impl Workspace {
                         match a {
                             crate::lsp::Answer::Locations { references, places } => {
                                 let pending = if self
+                                    .panels
                                     .pending_goto
                                     .as_ref()
                                     .is_some_and(|p| p.3 == references)
                                 {
-                                    self.pending_goto.take()
+                                    self.panels.pending_goto.take()
                                 } else {
                                     None
                                 };
@@ -2384,11 +2295,11 @@ impl Workspace {
                                     }
                                 } else {
                                     if references {
-                                        self.references_selected = 0;
-                                        self.references_focused = true;
-                                        self.references_scroll = true;
+                                        self.panels.references_selected = 0;
+                                        self.panels.references_focused = true;
+                                        self.panels.references_scroll = true;
                                         if let Some((path, line, col, _)) = pending {
-                                            self.references_symbol =
+                                            self.panels.references_symbol =
                                                 self.symbol_at_pos(&path, line, col);
                                         }
                                     }
@@ -2411,8 +2322,8 @@ impl Workspace {
             | Msg::SpellDownloaded(..)
             | Msg::GrammarFound(..)) => self.on_check_msg(backend, msg),
             Msg::Packages(p) => {
-                self.lookups.packages = p;
-                self.lookups.generation += 1;
+                self.analysis.lookups.packages = p;
+                self.analysis.lookups.generation += 1;
             }
             Msg::HasPackage(pkg, has) => {
                 if !has {
@@ -2450,12 +2361,12 @@ impl Workspace {
                         crate::writing::images::invalidate_path(&self.info.root.join(&path));
                         crate::writing::images::invalidate_path(std::path::Path::new(&path));
                     }
-                    if self.editors.contains_key(&path) {
+                    if self.tabs.editors.contains_key(&path) {
                         let p = path.clone();
                         self.spawn(backend, move |shell| {
                             Msg::DiskText(p.clone(), shell.read_text(p))
                         });
-                    } else if self.viewers.contains_key(&path) {
+                    } else if self.tabs.viewers.contains_key(&path) {
                         // A figure regenerated by a script, or a PDF exported again.
                         self.read_viewer(backend, &path);
                     }
@@ -2495,19 +2406,20 @@ impl Workspace {
                 .any(|r| p == r || p.starts_with(&format!("{r}/")))
         };
         let kept: Vec<String> = self
+            .tabs
             .editors
             .keys()
-            .filter(|p| keep_dirty && in_removed(p) && self.buffers.is_dirty(p))
+            .filter(|p| keep_dirty && in_removed(p) && self.saves.buffers.is_dirty(p))
             .cloned()
             .collect();
         for p in &kept {
-            self.buffers.conflict(p);
+            self.saves.buffers.conflict(p);
             self.deleted_conflicts.insert(p.clone());
             self.conflict_deferred.remove(p);
         }
         let gone = |p: &str| in_removed(p) && !kept.iter().any(|k| k == p);
         let mut restoring_removed = false;
-        if let Some((tabs, active)) = &mut self.restoring {
+        if let Some((tabs, active)) = &mut self.tabs.restoring {
             let before = tabs.len();
             tabs.retain(|t| !gone(t));
             if active.as_deref().is_some_and(gone) {
@@ -2516,11 +2428,12 @@ impl Workspace {
             restoring_removed = tabs.len() != before;
         }
         let closing: Vec<String> = self
+            .tabs
             .editors
             .keys()
-            .chain(self.viewers.keys())
-            .chain(self.tabs.iter())
-            .chain(self.pinned.iter())
+            .chain(self.tabs.viewers.keys())
+            .chain(self.tabs.list.iter())
+            .chain(self.tabs.pinned.iter())
             .filter(|p| gone(p))
             .cloned()
             .collect();
@@ -2531,26 +2444,28 @@ impl Workspace {
             return !kept.is_empty() || restoring_removed;
         }
         for p in &closing {
-            self.buffers.forget(p);
-            self.editors.remove(p);
-            self.viewers.remove(p);
-            self.pending_diff_banners.remove(p);
+            self.saves.buffers.forget(p);
+            self.tabs.editors.remove(p);
+            self.tabs.viewers.remove(p);
+            self.tabs.pending_diff_banners.remove(p);
         }
-        self.pinned.retain(|t| !gone(t));
-        let was_active = self.active.clone();
+        self.tabs.pinned.retain(|t| !gone(t));
+        let was_active = self.tabs.active.clone();
         let at = self
             .tabs
+            .list
             .iter()
             .position(|t| Some(t) == was_active.as_ref())
             .unwrap_or(0);
-        let before = self.tabs[..at].iter().filter(|t| gone(t)).count();
-        self.tabs.retain(|t| !gone(t));
+        let before = self.tabs.list[..at].iter().filter(|t| gone(t)).count();
+        self.tabs.list.retain(|t| !gone(t));
         if was_active.as_deref().is_some_and(gone) {
-            self.active = None;
+            self.tabs.active = None;
             let at = at - before;
             if let Some(next) = self
                 .tabs
-                .get(at.min(self.tabs.len().saturating_sub(1)))
+                .list
+                .get(at.min(self.tabs.list.len().saturating_sub(1)))
                 .cloned()
             {
                 self.open_file(backend, &next);
@@ -2565,7 +2480,8 @@ impl Workspace {
     /// Index of the heading the cursor is under.
     pub fn current_heading(&self) -> Option<usize> {
         let (file, line) = &self.cursor;
-        self.headings
+        self.analysis
+            .headings
             .iter()
             .enumerate()
             .rfind(|(_, h)| &h.file == file && h.line as usize <= *line)
@@ -2575,11 +2491,11 @@ impl Workspace {
     /// Autosave deadlines that passed.
     fn run_autosaves(&mut self, ui: &Ui, backend: &Backend, settings: &Settings) {
         let now = Instant::now();
-        for p in self.buffers.due(now) {
-            self.auto_writes.insert(p.clone());
+        for p in self.saves.buffers.due(now) {
+            self.saves.auto_writes.insert(p.clone());
             self.write(backend, &p, settings);
         }
-        if let Some(t) = self.buffers.next_deadline() {
+        if let Some(t) = self.saves.buffers.next_deadline() {
             ui.ctx()
                 .request_repaint_after(t.saturating_duration_since(now));
         }
@@ -2587,26 +2503,28 @@ impl Workspace {
 
     /// A dialog is open over the workspace.
     pub fn modal_open(&self) -> bool {
-        self.symbols.is_some()
-            || self.cite.is_some()
-            || self.bib_manager.is_some()
-            || self.figure.is_some()
-            || self.table.is_some()
-            || self.rename.is_some()
+        self.overlays.symbols.is_some()
+            || self.overlays.cite.is_some()
+            || self.overlays.bib_manager.is_some()
+            || self.overlays.figure.is_some()
+            || self.overlays.table.is_some()
+            || self.overlays.rename.is_some()
             || self.files.dialog.is_some()
-            || self.project_settings.is_some()
-            || self.arxiv_preflight.is_some()
-            || self.palette.is_some()
+            || self.overlays.project_settings.is_some()
+            || self.overlays.arxiv_preflight.is_some()
+            || self.overlays.palette.is_some()
             || self.presenting.presentation.is_some()
             || self.presenting.post_present_export.is_some()
-            || self.words.is_some()
-            || self.shortcut_sheet.is_some()
-            || self.history.label.is_some()
+            || self.overlays.words.is_some()
+            || self.overlays.shortcut_sheet.is_some()
+            || self.panels.history.label.is_some()
             || self
+                .panels
                 .search
                 .as_ref()
                 .is_some_and(|s| s.confirm_replace.is_some())
             || self
+                .saves
                 .buffers
                 .conflicts
                 .iter()
@@ -2629,7 +2547,7 @@ impl Workspace {
             }
         }
         if crate::shortcuts::consume(&ctx, "close-tab")
-            && let Some(a) = self.active.clone()
+            && let Some(a) = self.tabs.active.clone()
         {
             self.close_tab(backend, &a, settings);
         }
@@ -2637,14 +2555,15 @@ impl Workspace {
             self.recompile(backend, settings);
         }
         let has_editor = self
+            .tabs
             .active
             .as_deref()
-            .is_some_and(|a| self.editors.contains_key(a));
+            .is_some_and(|a| self.tabs.editors.contains_key(a));
         if has_editor && crate::shortcuts::consume(&ctx, "symbols") {
-            self.symbols = Some(Default::default());
+            self.overlays.symbols = Some(Default::default());
         }
         if crate::shortcuts::consume(&ctx, "snapshot") {
-            self.history.label = Some(String::new());
+            self.panels.history.label = Some(String::new());
         }
         if has_editor
             && crate::shortcuts::consume(&ctx, "add-comment")
@@ -2669,15 +2588,18 @@ impl Workspace {
             }
         }
         if crate::shortcuts::consume(&ctx, "shortcuts") {
-            self.shortcut_sheet = Some(String::new());
+            self.overlays.shortcut_sheet = Some(String::new());
         }
         if crate::shortcuts::consume(&ctx, "search") {
             self.open_search_with_selection(backend);
         }
         for (id, delta) in [("next-search-result", 1isize), ("prev-search-result", -1)] {
             if crate::shortcuts::consume(&ctx, id)
-                && let Some((file, line, col, _)) =
-                    self.search.as_mut().and_then(|s| s.step_result(delta))
+                && let Some((file, line, col, _)) = self
+                    .panels
+                    .search
+                    .as_mut()
+                    .and_then(|s| s.step_result(delta))
             {
                 self.goto_col(backend, &file, line, col);
             }
@@ -2714,11 +2636,11 @@ impl Workspace {
         }
         for (id, step) in [("next-tab", 1isize), ("prev-tab", -1)] {
             if crate::shortcuts::consume(&ctx, id)
-                && let Some(a) = &self.active
-                && let Some(i) = self.tabs.iter().position(|t| t == a)
+                && let Some(a) = &self.tabs.active
+                && let Some(i) = self.tabs.list.iter().position(|t| t == a)
             {
-                let n = self.tabs.len() as isize;
-                let next = self.tabs[((i as isize + step).rem_euclid(n)) as usize].clone();
+                let n = self.tabs.list.len() as isize;
+                let next = self.tabs.list[((i as isize + step).rem_euclid(n)) as usize].clone();
                 self.open_file(backend, &next);
             }
         }
@@ -2747,6 +2669,7 @@ impl Workspace {
         self.apply_language(backend, settings);
         self.maybe_auto_sync_zotero(backend, settings);
         if self
+            .overlays
             .project_settings
             .as_ref()
             .is_some_and(|ps| ps.chapters_pending)
@@ -2756,9 +2679,9 @@ impl Workspace {
         if self.presenting.pending_present_notes {
             self.load_present_notes(backend);
         }
-        if self.lookups.snippets != settings.snippets {
-            self.lookups.snippets = settings.snippets.clone();
-            self.lookups.generation += 1;
+        if self.analysis.lookups.snippets != settings.snippets {
+            self.analysis.lookups.snippets = settings.snippets.clone();
+            self.analysis.lookups.generation += 1;
         }
         self.run_autosaves(ui, backend, settings);
         self.poll_macro_sync(ui.ctx(), Instant::now());
@@ -2766,7 +2689,7 @@ impl Workspace {
             let now = Instant::now();
             if now >= due {
                 self.timers.analysis_due = None;
-                if self.side_panel == panels::SidePanel::Todos {
+                if self.panels.side_panel == panels::SidePanel::Todos {
                     self.load_todos(backend);
                 }
                 self.refresh_analysis(backend);
@@ -2779,16 +2702,16 @@ impl Workspace {
         self.poll_ai();
         self.sync_ai_mcp(backend, settings);
         self.pane.problems.ai_enabled = self.ai_enabled(settings);
-        if self.side_panel == panels::SidePanel::Ai && !self.ai_enabled(settings) {
-            self.side_panel = panels::SidePanel::Files;
+        if self.panels.side_panel == panels::SidePanel::Ai && !self.ai_enabled(settings) {
+            self.panels.side_panel = panels::SidePanel::Files;
         }
 
         // Restore persisted sidebar panel on first frame.
-        if !self.side_panel_loaded {
-            self.side_panel = panels::SidePanel::from_str(&settings.side_panel);
-            self.side_panel_loaded = true;
+        if !self.panels.side_panel_loaded {
+            self.panels.side_panel = panels::SidePanel::from_str(&settings.side_panel);
+            self.panels.side_panel_loaded = true;
             if settings.sidebar_open {
-                match self.side_panel {
+                match self.panels.side_panel {
                     panels::SidePanel::Todos => self.load_todos(backend),
                     panels::SidePanel::Git => self.load_git(backend),
                     panels::SidePanel::History => self.load_history(backend),
@@ -2800,7 +2723,7 @@ impl Workspace {
             self.open_side(panels::SidePanel::Problems, backend, settings);
             action = Some(Action::Settings);
         }
-        if std::mem::take(&mut self.comments.want_sidebar) {
+        if std::mem::take(&mut self.panels.comments.want_sidebar) {
             self.open_side(panels::SidePanel::Comments, backend, settings);
             action = Some(Action::Settings);
         }
@@ -2819,16 +2742,21 @@ impl Workspace {
             self.shortcuts(&ctx, backend, settings, &mut action);
         }
         self.snapshot_timer(backend);
-        if !self.writing() && !self.after_writes.is_empty() {
-            for then in std::mem::take(&mut self.after_writes) {
+        if !self.writing() && !self.saves.after_writes.is_empty() {
+            for then in std::mem::take(&mut self.saves.after_writes) {
                 then(self, backend);
             }
         }
 
         // Search lives in the sidebar: ensure it is open and active when just triggered.
-        if self.search.as_ref().is_some_and(|s| s.wants_sidebar()) {
-            self.side_panel = panels::SidePanel::Search;
-            self.side_panel_loaded = true;
+        if self
+            .panels
+            .search
+            .as_ref()
+            .is_some_and(|s| s.wants_sidebar())
+        {
+            self.panels.side_panel = panels::SidePanel::Search;
+            self.panels.side_panel_loaded = true;
             if !settings.sidebar_open || settings.side_panel != "search" {
                 settings.sidebar_open = true;
                 settings.side_panel = "search".into();
@@ -2875,12 +2803,12 @@ impl Workspace {
         let show_pdf = settings.layout != "editor" && !self.focus_mode;
         let show_sidebar = settings.sidebar_open && !self.focus_mode;
         let drawer_mode = full.width() <= 1000.0;
-        let wide_side = self.side_panel.is_wide();
+        let wide_side = self.panels.side_panel.is_wide();
         let side_min_w = if wide_side { 240.0 } else { 180.0 };
         let side_max_w = 480.0_f32
             .min((panes.width() - 360.0).max(side_min_w))
             .min((panes.width() * 0.45).max(side_min_w));
-        let raw_side_w = if self.side_panel == panels::SidePanel::Ai {
+        let raw_side_w = if self.panels.side_panel == panels::SidePanel::Ai {
             settings.ai.sidebar_width as f32
         } else if wide_side {
             settings.tool_sidebar_width as f32
@@ -2958,7 +2886,7 @@ impl Workspace {
         if show_pdf && pdf.width() > 2.0 {
             widgets::paint_card_bg(ui, p, pdf);
             let inner = pdf.shrink(1.0);
-            if self.history.has_viewer() {
+            if self.panels.history.has_viewer() {
                 self.show_history_viewer(
                     &mut ui.new_child(egui::UiBuilder::new().max_rect(inner)),
                     p,
@@ -2990,7 +2918,7 @@ impl Workspace {
                 "Resize the file panel",
             ) {
                 widgets::SplitterChange::Reset => {
-                    if self.side_panel == panels::SidePanel::Ai {
+                    if self.panels.side_panel == panels::SidePanel::Ai {
                         settings.ai.sidebar_width = Settings::default().ai.sidebar_width;
                     } else if wide_side {
                         settings.tool_sidebar_width = Settings::default().tool_sidebar_width;
@@ -3000,7 +2928,7 @@ impl Workspace {
                     action = Some(Action::Settings);
                 }
                 widgets::SplitterChange::Dragged(w) => {
-                    if self.side_panel == panels::SidePanel::Ai {
+                    if self.panels.side_panel == panels::SidePanel::Ai {
                         settings.ai.sidebar_width = w as f64;
                     } else if wide_side {
                         settings.tool_sidebar_width = w as f64;
@@ -3067,7 +2995,7 @@ impl Workspace {
                 drawer.y_range(),
                 Stroke::new(1.0, p.border),
             );
-            let before_nav = (self.active.clone(), self.pending_line.clone());
+            let before_nav = (self.tabs.active.clone(), self.tabs.pending_line.clone());
             if self.show_side_panel(
                 &mut ui.new_child(egui::UiBuilder::new().max_rect(drawer)),
                 p,
@@ -3076,7 +3004,8 @@ impl Workspace {
             ) {
                 action = Some(Action::Settings);
             }
-            let navigated = self.active != before_nav.0 || self.pending_line != before_nav.1;
+            let navigated =
+                self.tabs.active != before_nav.0 || self.tabs.pending_line != before_nav.1;
             let esc = !self.modal_open()
                 && !self.app_modal_open
                 && self.menu.is_none()
@@ -3156,29 +3085,32 @@ impl Workspace {
             action = Some(Action::SwitchProject(path));
         }
         self.snapshot_dialog(&ctx, p, backend);
-        if let Some(pal) = &mut self.symbols {
+        if let Some(pal) = &mut self.overlays.symbols {
             match pal.show(&ctx, p) {
                 symbols::Picked::None => {}
-                symbols::Picked::Close => self.symbols = None,
+                symbols::Picked::Close => self.overlays.symbols = None,
                 symbols::Picked::Insert(tex, pkg, keep) => {
                     let template = crate::editor::complete::template_of(&tex);
                     let indent = self.indent;
-                    if let Some(active) = self.active.clone()
-                        && let Some(ed) = self.editors.get_mut(&active)
+                    if let Some(active) = self.tabs.active.clone()
+                        && let Some(ed) = self.tabs.editors.get_mut(&active)
                     {
                         let before = ed.doc.version;
                         ed.insert_template(&template, indent);
                         if ed.doc.version != before {
                             ed.mark_reported();
-                            self.buffers
-                                .edit(&active, Instant::now(), Self::autosave_ms(settings));
+                            self.saves.buffers.edit(
+                                &active,
+                                Instant::now(),
+                                Self::autosave_ms(settings),
+                            );
                         }
                     }
                     if let Some(pkg) = pkg {
                         self.needs_package(backend, pkg.to_owned());
                     }
                     if !keep {
-                        self.symbols = None;
+                        self.overlays.symbols = None;
                     }
                 }
             }
@@ -3212,9 +3144,10 @@ impl Workspace {
             y = strip.bottom();
         }
         let is_viewer = self
+            .tabs
             .active
             .as_ref()
-            .is_some_and(|a| self.viewers.contains_key(a));
+            .is_some_and(|a| self.tabs.viewers.contains_key(a));
         if !is_viewer {
             let bar = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 40.0));
             let (sync, comment, cite) = chrome::edit_bar(
@@ -3234,7 +3167,7 @@ impl Workspace {
             y = bar.bottom();
         }
         // In-editor AI hunk review bar + line diff shading when the active file has unreviewed AI edits.
-        if let Some(active_path) = self.active.clone() {
+        if let Some(active_path) = self.tabs.active.clone() {
             let hunks = self.sync_ai_diff_lines(&active_path);
             if !hunks.is_empty() {
                 let first = hunks[0].clone();
@@ -3328,8 +3261,8 @@ impl Workspace {
                     .max_rect(r.shrink2(vec2(8.0, 0.0)))
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
             );
-            if let Some((path, _)) = self.save_error.clone() {
-                let writing = self.in_flight.contains(&path);
+            if let Some((path, _)) = self.saves.save_error.clone() {
+                let writing = self.saves.in_flight.contains(&path);
                 if Button::new("Retry save")
                     .size(widgets::Size::Sm)
                     .enabled(!writing)
@@ -3346,7 +3279,7 @@ impl Workspace {
                 .clicked()
             {
                 self.open_error = None;
-                self.save_error = None;
+                self.saves.save_error = None;
             }
             c.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
@@ -3359,7 +3292,7 @@ impl Workspace {
         // .cm-lsp-reference-panel: Find references' list, under the text (`WF-1`).
         // Taken (not cloned) and put back below: the list holds a line of text per match, and a
         // deep clone of it every frame is pure copy.
-        if let Some(refs) = self.references.take() {
+        if let Some(refs) = self.panels.references.take() {
             let row = 13.0 * 1.4;
             let header_h = 24.0;
             let mut files = refs.iter().map(|r| &r.0).collect::<Vec<_>>();
@@ -3378,9 +3311,10 @@ impl Workspace {
             let mut close_refs = false;
             let mut trigger_rename = false;
             if !refs.is_empty() {
-                self.references_selected = self.references_selected.min(refs.len() - 1);
+                self.panels.references_selected =
+                    self.panels.references_selected.min(refs.len() - 1);
             } else {
-                self.references_selected = 0;
+                self.panels.references_selected = 0;
             }
 
             // Clicking inside the editor body outside the references panel returns arrow keys to
@@ -3391,7 +3325,7 @@ impl Workspace {
                         .interact_pos()
                         .is_some_and(|pt| body.contains(pt) && !panel.contains(pt))
             }) {
-                self.references_focused = false;
+                self.panels.references_focused = false;
             }
 
             // 24 px header with title, Rename (F2) button, and close button.
@@ -3425,7 +3359,7 @@ impl Workspace {
                 trigger_rename = true;
             }
             hc.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let title = match &self.references_symbol {
+                let title = match &self.panels.references_symbol {
                     Some((_, name)) if !name.is_empty() => {
                         format!("References ({}) · {name}", refs.len())
                     }
@@ -3444,22 +3378,23 @@ impl Workspace {
             if !self.modal_open()
                 && !self.app_modal_open
                 && self.menu.is_none()
-                && self.references_focused
+                && self.panels.references_focused
                 && !refs.is_empty()
             {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-                    self.references_selected = (self.references_selected + 1) % refs.len();
-                    self.references_scroll = true;
+                    self.panels.references_selected =
+                        (self.panels.references_selected + 1) % refs.len();
+                    self.panels.references_scroll = true;
                 } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
                 {
-                    self.references_selected = if self.references_selected == 0 {
+                    self.panels.references_selected = if self.panels.references_selected == 0 {
                         refs.len() - 1
                     } else {
-                        self.references_selected - 1
+                        self.panels.references_selected - 1
                     };
-                    self.references_scroll = true;
+                    self.panels.references_scroll = true;
                 } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                    && let Some((path, line, col, _)) = refs.get(self.references_selected)
+                    && let Some((path, line, col, _)) = refs.get(self.panels.references_selected)
                 {
                     go = Some((path.clone(), *line, *col));
                 }
@@ -3468,8 +3403,8 @@ impl Workspace {
             let list_rect = Rect::from_min_max(pos2(panel.left(), head.bottom()), panel.max);
             let mut c =
                 ui.new_child(egui::UiBuilder::new().max_rect(list_rect.shrink2(vec2(6.0, 3.0))));
-            let selected = self.references_selected;
-            let want_scroll = std::mem::take(&mut self.references_scroll);
+            let selected = self.panels.references_selected;
+            let want_scroll = std::mem::take(&mut self.panels.references_scroll);
             egui::ScrollArea::vertical()
                 .id_salt("references")
                 .auto_shrink([false, false])
@@ -3519,24 +3454,25 @@ impl Workspace {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.references_selected = i;
-                            self.references_focused = true;
+                            self.panels.references_selected = i;
+                            self.panels.references_focused = true;
                             go = Some((path.clone(), *line, *col));
                         }
                     }
                 });
             if close_refs {
-                self.references_focused = false;
-                self.references_symbol = None;
+                self.panels.references_focused = false;
+                self.panels.references_symbol = None;
             } else {
                 // Back for the next frame (see the `take` above).
-                self.references = Some(refs);
+                self.panels.references = Some(refs);
             }
             if let Some((path, line, col)) = go {
                 self.goto_col(backend, &path, line, col);
             }
             if trigger_rename {
                 if let Some((kind, name)) = self
+                    .panels
                     .references_symbol
                     .clone()
                     .filter(|(_, n)| !n.is_empty())
@@ -3549,33 +3485,38 @@ impl Workspace {
         }
         let mut editor_consumed_escape = false;
         match self
+            .tabs
             .active
             .clone()
-            .and_then(|a| self.editors.contains_key(&a).then_some(a))
+            .and_then(|a| self.tabs.editors.contains_key(&a).then_some(a))
         {
             Some(path) => {
                 if path.to_ascii_lowercase().ends_with(".tex") {
-                    self.last_tex_editor = Some(path.clone());
+                    self.tabs.last_tex_editor = Some(path.clone());
                 }
                 let style = editor_style(ui.ctx(), settings, self.focus_mode);
-                if self.editors[&path].problems_gen != self.build.diag_gen {
+                if self.tabs.editors[&path].problems_gen != self.build.diag_gen {
                     let list = self.problems_of(&path);
                     let generation = self.build.diag_gen;
-                    self.editors
+                    self.tabs
+                        .editors
                         .get_mut(&path)
                         .unwrap()
                         .set_problems(generation, &list);
                 }
-                let key = (self.comments.generation, self.editors[&path].doc.version);
-                if self.editors[&path].comments_key != key {
+                let key = (
+                    self.panels.comments.generation,
+                    self.tabs.editors[&path].doc.version,
+                );
+                if self.tabs.editors[&path].comments_key != key {
                     let ranges = self.comment_ranges(&path);
-                    let ed = self.editors.get_mut(&path).unwrap();
+                    let ed = self.tabs.editors.get_mut(&path).unwrap();
                     ed.comments = ranges;
                     ed.comments_key = key;
                 }
                 let conflict_operation = self.git_operation();
                 let prev_loc = self.current_nav_loc().filter(|l| l.file == path);
-                let ed = self.editors.get_mut(&path).unwrap();
+                let ed = self.tabs.editors.get_mut(&path).unwrap();
                 ed.conflict_operation = conflict_operation;
                 if self.build.problem_focus.as_deref() == Some(path.as_str()) {
                     ed.refocus = true;
@@ -3589,7 +3530,7 @@ impl Workspace {
                     &style,
                     egui::Id::unique(("editor", &path)),
                     &format!("Text of {}", tree::base_name(&path)),
-                    &self.lookups,
+                    &self.analysis.lookups,
                     &mut self.spelling.checks,
                 );
                 editor_consumed_escape = out.consumed_escape;
@@ -3618,7 +3559,9 @@ impl Workspace {
                 let cur_col_after = ed.cursor_col();
                 let changed_now = out.changed.then(Instant::now);
                 if let Some(now) = changed_now {
-                    self.buffers.edit(&path, now, Self::autosave_ms(settings));
+                    self.saves
+                        .buffers
+                        .edit(&path, now, Self::autosave_ms(settings));
                 }
                 if let Some(line) = out.cursor_line {
                     self.cursor = (path.clone(), line);
@@ -3680,8 +3623,8 @@ impl Workspace {
                     None => {}
                 }
                 if let Some(id) = comment_click {
-                    self.comments.active = Some(id);
-                    self.comments.generation += 1;
+                    self.panels.comments.active = Some(id);
+                    self.panels.comments.generation += 1;
                     if self.open_side(panels::SidePanel::Comments, backend, settings) {
                         changed = true;
                     }
@@ -3711,7 +3654,7 @@ impl Workspace {
                 self.pump_grammar(backend);
                 if let Some(action) = lsp_asks.4 {
                     for (rel, edits) in action.edits {
-                        if let Some(target_ed) = self.editors.get_mut(&rel) {
+                        if let Some(target_ed) = self.tabs.editors.get_mut(&rel) {
                             let mut changes = Vec::new();
                             for e in edits {
                                 let lines = target_ed.doc.line_count();
@@ -3738,15 +3681,17 @@ impl Workspace {
                                     crate::editor::buffer::EditKind::Other,
                                 );
                                 let now = Instant::now();
-                                self.buffers.edit(&rel, now, Self::autosave_ms(settings));
+                                self.saves
+                                    .buffers
+                                    .edit(&rel, now, Self::autosave_ms(settings));
                                 self.schedule_macro_sync(&rel, now);
                             }
                         }
                     }
-                    self.lookups.code_actions = None;
+                    self.analysis.lookups.code_actions = None;
                 }
                 self.lsp_sync(backend);
-                let ed = &self.editors[&path];
+                let ed = &self.tabs.editors[&path];
                 let doc_ver = ed.doc.version;
                 let at = |line: usize, col: usize| crate::lsp::utf16_col(&ed.doc.line(line), col);
                 let mut msgs = Vec::new();
@@ -3757,6 +3702,7 @@ impl Workspace {
                 }
                 if let Some((line, col)) = lsp_asks.1
                     && self
+                        .analysis
                         .lookups
                         .hover
                         .as_ref()
@@ -3765,13 +3711,14 @@ impl Workspace {
                     let u = at(line, col);
                     let hover_msgs = self.lsp.hover(&path, doc_ver, line, u, col);
                     if !hover_msgs.is_empty() {
-                        self.lookups.hover =
+                        self.analysis.lookups.hover =
                             Some((path.clone(), doc_ver, line, col, String::new()));
                         msgs.extend(hover_msgs);
                     }
                 }
                 if let Some((line, c0, c1)) = lsp_asks.3
                     && self
+                        .analysis
                         .lookups
                         .code_actions
                         .as_ref()
@@ -3779,7 +3726,8 @@ impl Workspace {
                 {
                     let (u0, u1) = (at(line, c0), at(line, c1));
                     if let Some(msg) = self.lsp.code_actions(&path, doc_ver, line, u0, u1) {
-                        self.lookups.code_actions = Some((path.clone(), doc_ver, line, Vec::new()));
+                        self.analysis.lookups.code_actions =
+                            Some((path.clone(), doc_ver, line, Vec::new()));
                         msgs.push(msg);
                     }
                 }
@@ -3793,7 +3741,7 @@ impl Workspace {
                         self.lsp.definition(&path, line, at(line, col))
                     };
                     if let Some(msg) = asked {
-                        self.pending_goto = Some((path.clone(), line, col, references));
+                        self.panels.pending_goto = Some((path.clone(), line, col, references));
                         msgs.push(msg);
                     } else {
                         let handled = if references {
@@ -3827,13 +3775,14 @@ impl Workspace {
                 }
             }
             None if self
+                .tabs
                 .active
                 .as_ref()
-                .is_some_and(|a| self.viewers.contains_key(a)) =>
+                .is_some_and(|a| self.tabs.viewers.contains_key(a)) =>
             {
-                let path = self.active.clone().unwrap();
+                let path = self.tabs.active.clone().unwrap();
                 let viewer_action = {
-                    let v = self.viewers.get_mut(&path).unwrap();
+                    let v = self.tabs.viewers.get_mut(&path).unwrap();
                     viewer::show_actions(
                         &mut ui.new_child(egui::UiBuilder::new().max_rect(body)),
                         p,
@@ -3845,7 +3794,7 @@ impl Workspace {
                     self.handle_viewer_action(backend, settings, act);
                 }
             }
-            None if self.active.is_none() => {
+            None if self.tabs.active.is_none() => {
                 // .no-file
                 let mut c = ui.new_child(
                     egui::UiBuilder::new()
@@ -3866,15 +3815,15 @@ impl Workspace {
             None => {}
         }
         if !editor_consumed_escape
-            && self.references.is_some()
+            && self.panels.references.is_some()
             && !self.modal_open()
             && !self.app_modal_open
             && self.menu.is_none()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.references = None;
-            self.references_focused = false;
-            self.references_symbol = None;
+            self.panels.references = None;
+            self.panels.references_focused = false;
+            self.panels.references_symbol = None;
         }
         if chrome::status_bar(
             &mut ui.new_child(egui::UiBuilder::new().max_rect(status)),
@@ -3897,6 +3846,7 @@ impl Workspace {
     ) {
         // Another program changed or deleted a file with unsaved edits: the user picks a version.
         if let Some(path) = self
+            .saves
             .buffers
             .conflicts
             .iter()
@@ -3972,22 +3922,22 @@ impl Workspace {
                 Some(1) => {
                     self.deleted_conflicts.remove(&path);
                     self.conflict_deferred.remove(&path);
-                    self.buffers.resolve(&path, true);
+                    self.saves.buffers.resolve(&path, true);
                     self.write(backend, &path, settings);
                 }
                 Some(2) => {
                     self.deleted_conflicts.remove(&path);
                     self.conflict_deferred.remove(&path);
-                    self.buffers.resolve(&path, false);
+                    self.saves.buffers.resolve(&path, false);
                     self.drop_tab(backend, &path);
                 }
                 Some(0) => {
-                    self.reloading.insert(path.clone());
+                    self.saves.reloading.insert(path.clone());
                     self.deleted_conflicts.remove(&path);
                     self.conflict_deferred.remove(&path);
-                    self.buffers.resolve(&path, false);
+                    self.saves.buffers.resolve(&path, false);
                     // Read again; the editor takes the disk's text as one undo step.
-                    self.buffers.dirty.remove(&path);
+                    self.saves.buffers.dirty.remove(&path);
                     let pth = path.clone();
                     self.spawn(backend, move |shell| {
                         Msg::DiskText(pth.clone(), shell.read_text(pth))
@@ -4216,6 +4166,7 @@ impl Workspace {
         let main_rel = self.info.main.clone();
         let outdir = self.info.config.outdir.clone();
         let open_editors: HashMap<String, String> = self
+            .tabs
             .editors
             .iter()
             .filter(|(k, _)| tree::is_tex(k))
@@ -4437,8 +4388,8 @@ impl Workspace {
 
     /// The editor of the open file.
     pub fn active_editor(&mut self) -> Option<&mut Editor> {
-        let a = self.active.clone()?;
-        self.editors.get_mut(&a)
+        let a = self.tabs.active.clone()?;
+        self.tabs.editors.get_mut(&a)
     }
 
     // ── OV-7: Image viewer usages & actions ───────────────────────────────────
@@ -4449,19 +4400,20 @@ impl Workspace {
     pub(crate) fn image_uses(&self, path: &str) -> Vec<viewer::ImageUse> {
         let mut uses = Vec::new();
         let mut open_tex: Vec<&String> = self
+            .tabs
             .editors
             .keys()
             .filter(|k| k.to_ascii_lowercase().ends_with(".tex"))
             .collect();
         open_tex.sort();
         for file in open_tex {
-            let text = self.editors[file].doc.text();
+            let text = self.tabs.editors[file].doc.text();
             uses.extend(scan_image_uses_in_text(
                 path,
                 file,
                 &text,
-                &self.lookups.graphicspaths,
-                &self.lookups.files,
+                &self.analysis.lookups.graphicspaths,
+                &self.analysis.lookups.files,
             ));
         }
         uses.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
@@ -4475,9 +4427,10 @@ impl Workspace {
         let target = image_path.to_owned();
         let root = self.info.root.clone();
         let trusted = self.trusted;
-        let graphicspaths = self.lookups.graphicspaths.clone();
-        let project_files = self.lookups.files.clone();
+        let graphicspaths = self.analysis.lookups.graphicspaths.clone();
+        let project_files = self.analysis.lookups.files.clone();
         let open_tex: HashMap<String, String> = self
+            .tabs
             .editors
             .iter()
             .filter(|(k, _)| k.to_ascii_lowercase().ends_with(".tex"))
@@ -4525,7 +4478,7 @@ impl Workspace {
                 (target, uses)
             },
             move |ws, _, (path, uses)| {
-                if let Some(v) = ws.viewers.get_mut(&path) {
+                if let Some(v) = ws.tabs.viewers.get_mut(&path) {
                     v.set_image_uses(uses);
                 }
             },
@@ -4534,6 +4487,7 @@ impl Workspace {
 
     fn refresh_open_image_viewers_uses(&self, backend: &Backend) {
         let image_tabs: Vec<String> = self
+            .tabs
             .viewers
             .iter()
             .filter(|(_, v)| matches!(v, viewer::Viewer::Image { .. }))
@@ -4547,21 +4501,24 @@ impl Workspace {
     /// Last active `.tex` editor tab (falling back to open `info.main` or the latest open `.tex`
     /// tab) for `"Insert in editor"` from an image viewer (`OV-7`).
     fn target_tex_editor(&self) -> Option<String> {
-        if let Some(p) = &self.last_tex_editor
-            && self.editors.contains_key(p)
+        if let Some(p) = &self.tabs.last_tex_editor
+            && self.tabs.editors.contains_key(p)
             && p.to_ascii_lowercase().ends_with(".tex")
         {
             return Some(p.clone());
         }
-        if self.editors.contains_key(&self.info.main)
+        if self.tabs.editors.contains_key(&self.info.main)
             && self.info.main.to_ascii_lowercase().ends_with(".tex")
         {
             return Some(self.info.main.clone());
         }
         self.tabs
+            .list
             .iter()
             .rev()
-            .find(|t| self.editors.contains_key(*t) && t.to_ascii_lowercase().ends_with(".tex"))
+            .find(|t| {
+                self.tabs.editors.contains_key(*t) && t.to_ascii_lowercase().ends_with(".tex")
+            })
             .cloned()
     }
 
@@ -4588,20 +4545,23 @@ impl Workspace {
                     return;
                 };
                 let indent = self.indent;
-                if let Some(ed) = self.editors.get_mut(&target) {
+                if let Some(ed) = self.tabs.editors.get_mut(&target) {
                     let before = ed.doc.version;
                     ed.insert_literal_block(&snippet, indent);
                     if ed.doc.version != before {
                         ed.mark_reported();
-                        self.buffers
-                            .edit(&target, Instant::now(), Self::autosave_ms(settings));
+                        self.saves.buffers.edit(
+                            &target,
+                            Instant::now(),
+                            Self::autosave_ms(settings),
+                        );
                     }
                 }
-                if !self.tabs.iter().any(|t| t == &target) {
-                    self.tabs.push(target.clone());
+                if !self.tabs.list.iter().any(|t| t == &target) {
+                    self.tabs.list.push(target.clone());
                 }
-                self.active = Some(target.clone());
-                self.last_tex_editor = Some(target);
+                self.tabs.active = Some(target.clone());
+                self.tabs.last_tex_editor = Some(target);
                 self.needs_package(backend, "graphicx".into());
             }
         }
@@ -4611,33 +4571,39 @@ impl Workspace {
 
     /// `\include` chapters declared in `info.main` without blocking UI-thread disk I/O (`OV-8`).
     pub(crate) fn main_included_chapters(&self) -> Vec<String> {
-        if let Some(ed) = self.editors.get(&self.info.main) {
+        if let Some(ed) = self.tabs.editors.get(&self.info.main) {
             self.ensure_live_main_scan(ed);
             return self
+                .analysis
                 .live_main_scan
                 .borrow()
                 .as_ref()
                 .map(|scan| scan.chapters.clone())
                 .unwrap_or_default();
         }
-        self.cached_main_chapters.clone().unwrap_or_default()
+        self.analysis
+            .cached_main_chapters
+            .clone()
+            .unwrap_or_default()
     }
 
     /// True if `info.main` contains an uncommented `\includeonly{...}` command (`OV-8`).
     pub(crate) fn main_has_live_includeonly(&self) -> bool {
-        if let Some(ed) = self.editors.get(&self.info.main) {
+        if let Some(ed) = self.tabs.editors.get(&self.info.main) {
             self.ensure_live_main_scan(ed);
             return self
+                .analysis
                 .live_main_scan
                 .borrow()
                 .as_ref()
                 .is_some_and(|scan| scan.has_includeonly);
         }
-        self.cached_main_has_includeonly
+        self.analysis.cached_main_has_includeonly
     }
 
     fn ensure_live_main_scan(&self, ed: &Editor) {
         let needs = self
+            .analysis
             .live_main_scan
             .borrow()
             .as_ref()
@@ -4646,7 +4612,7 @@ impl Workspace {
             let text = ed.doc.text();
             let chapters = lemmata_project::included_chapters(&text);
             let has_includeonly = has_live_includeonly(&text);
-            *self.live_main_scan.borrow_mut() = Some(LiveMainScan {
+            *self.analysis.live_main_scan.borrow_mut() = Some(LiveMainScan {
                 path: self.info.main.clone(),
                 version: ed.doc.version,
                 chapters,
@@ -4673,8 +4639,8 @@ impl Workspace {
                     return;
                 }
                 if let Some((chapters, has_inc)) = info {
-                    ws.cached_main_chapters = Some(chapters);
-                    ws.cached_main_has_includeonly = has_inc;
+                    ws.analysis.cached_main_chapters = Some(chapters);
+                    ws.analysis.cached_main_has_includeonly = has_inc;
                 }
             },
         );
@@ -4769,7 +4735,7 @@ impl Workspace {
             self.info.config.engine,
             &self.info.tree,
         );
-        self.arxiv_preflight = Some(ArxivPreflight {
+        self.overlays.arxiv_preflight = Some(ArxivPreflight {
             report: None,
             flatten,
             include_readme,
@@ -4783,7 +4749,7 @@ impl Workspace {
     fn refresh_arxiv_preflight(&mut self, backend: &Backend) {
         self.timers.arxiv_preflight_seq += 1;
         let seq = self.timers.arxiv_preflight_seq;
-        if let Some(p) = &mut self.arxiv_preflight {
+        if let Some(p) = &mut self.overlays.arxiv_preflight {
             p.report = None;
             p.seq = seq;
             self.spawn_arxiv_preflight_job(backend, seq);
@@ -4795,7 +4761,7 @@ impl Workspace {
             backend,
             |shell| shell.preflight_arxiv(),
             move |ws, _, res| {
-                if let Some(p) = &mut ws.arxiv_preflight
+                if let Some(p) = &mut ws.overlays.arxiv_preflight
                     && p.seq == seq
                 {
                     if let Ok(ref rep) = res
@@ -4816,14 +4782,20 @@ impl Workspace {
         backend: &Backend,
         settings: &Settings,
     ) {
-        let Some(mut state) = self.arxiv_preflight.take() else {
+        let Some(mut state) = self.overlays.arxiv_preflight.take() else {
             return;
         };
         let draft_active = self.info.config.draft;
         let include_only = self.info.config.include_only.clone();
         let chapters = self.main_included_chapters();
         let live_includeonly = self.main_has_live_includeonly();
-        let live_open_comments = self.comments.threads.iter().filter(|t| !t.resolved).count();
+        let live_open_comments = self
+            .panels
+            .comments
+            .threads
+            .iter()
+            .filter(|t| !t.resolved)
+            .count();
         let build_errors = self.build.errors();
         let build_failed = self.build.failed();
         let building = self.build.building;
@@ -4833,7 +4805,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|o| o.status == lemmata_tex::Status::Success);
         let has_pdf = self.pane.has_pdf();
-        let has_unsaved = !self.buffers.unsaved().is_empty();
+        let has_unsaved = !self.saves.buffers.unsaved().is_empty();
         let pdf_current = self.pdf_current;
 
         let mut do_export = false;
@@ -5271,10 +5243,10 @@ impl Workspace {
 
         if turn_off_draft {
             self.set_config(backend, settings, |c| c.draft = false);
-            self.arxiv_preflight = Some(state);
+            self.overlays.arxiv_preflight = Some(state);
         } else if include_all {
             self.clear_include_only(backend, settings);
-            self.arxiv_preflight = Some(state);
+            self.overlays.arxiv_preflight = Some(state);
         } else if do_export {
             self.export(
                 backend,
@@ -5285,7 +5257,7 @@ impl Workspace {
                 },
             );
         } else if !r.closed && !cancel {
-            self.arxiv_preflight = Some(state);
+            self.overlays.arxiv_preflight = Some(state);
         }
     }
 }

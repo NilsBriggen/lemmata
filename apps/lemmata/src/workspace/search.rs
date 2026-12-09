@@ -580,31 +580,32 @@ fn check(
 impl Workspace {
     /// Ctrl+Shift+F, or "Search the project" on a hover card with the name to look for.
     pub fn open_search(&mut self, query: Option<String>) {
-        let mut s = self.search.take().unwrap_or_default();
+        let mut s = self.panels.search.take().unwrap_or_default();
         if let Some(q) = query {
             s.prefill_query(q);
         } else {
             s.focus = true;
             s.results_focus = false;
         }
-        self.search = Some(s);
-        self.side_panel = super::panels::SidePanel::Search;
+        self.panels.search = Some(s);
+        self.panels.side_panel = super::panels::SidePanel::Search;
         self.focus_mode = false;
     }
 
     /// Snapshot of currently dirty open text buffers for `WF-4` live search overlay.
     fn dirty_text_overrides(&self) -> HashMap<String, String> {
-        self.editors
+        self.tabs
+            .editors
             .iter()
-            .filter(|(p, _)| self.buffers.is_dirty(p) && tree::is_text_file(p))
+            .filter(|(p, _)| self.saves.buffers.is_dirty(p) && tree::is_text_file(p))
             .map(|(p, e)| (p.clone(), e.doc.text()))
             .collect()
     }
 
     /// Clears a stuck `waiting_save`/`busy` flag if `after_saving` aborted on a save failure/conflict.
     fn heal_search_busy(&mut self) {
-        let saves_idle = self.after_writes.is_empty() && self.in_flight.is_empty();
-        if let Some(s) = &mut self.search
+        let saves_idle = self.saves.after_writes.is_empty() && self.saves.in_flight.is_empty();
+        if let Some(s) = &mut self.panels.search
             && s.waiting_save
             && saves_idle
         {
@@ -621,7 +622,9 @@ impl Workspace {
         let root = std::path::PathBuf::from(&self.info.root);
         let outdir = self.info.config.outdir.clone();
         let trusted = self.trusted;
-        let Some(s) = &mut self.search else { return };
+        let Some(s) = &mut self.panels.search else {
+            return;
+        };
         s.due = None;
         s.seq += 1;
         let (seq, options, key) = (s.seq, s.options(), s.key());
@@ -651,7 +654,9 @@ impl Workspace {
                 )
             },
             move |ws, _, r| {
-                let Some(s) = &mut ws.search else { return };
+                let Some(s) = &mut ws.panels.search else {
+                    return;
+                };
                 if s.seq != seq {
                     return;
                 }
@@ -673,7 +678,8 @@ impl Workspace {
 
     /// Each open editor's text version.
     fn editor_versions(&self) -> HashMap<String, u64> {
-        self.editors
+        self.tabs
+            .editors
             .iter()
             .map(|(p, e)| (p.clone(), e.doc.version))
             .collect()
@@ -682,7 +688,9 @@ impl Workspace {
     pub(crate) fn replace_all(&mut self, backend: &Backend, settings: &Settings) {
         self.heal_search_busy();
         let versions = self.editor_versions();
-        let Some(s) = &mut self.search else { return };
+        let Some(s) = &mut self.panels.search else {
+            return;
+        };
         // BUG-078: prevent concurrent `replace_all` invocations while one is in flight.
         if s.busy {
             return;
@@ -703,13 +711,13 @@ impl Workspace {
         // Unsaved edits not covered by the search's dirty-buffer overlay: save and search first.
         let unsaved_unsearched = targets
             .iter()
-            .any(|t| self.buffers.is_dirty(&t.path) && !s.searched_dirty.contains(&t.path));
+            .any(|t| self.saves.buffers.is_dirty(&t.path) && !s.searched_dirty.contains(&t.path));
         if moved || unsaved_unsearched {
             let note = Some(
                 "The files changed since the search, so the results were updated. Check them and Replace again."
                     .to_owned(),
             );
-            let any_unsaved = targets.iter().any(|t| self.buffers.is_dirty(&t.path));
+            let any_unsaved = targets.iter().any(|t| self.saves.buffers.is_dirty(&t.path));
             if any_unsaved {
                 self.after_saving(backend, settings, move |ws, b| ws.run_search(b, note));
             } else {
@@ -735,7 +743,7 @@ impl Workspace {
                 .iter()
                 .any(|(p, &v)| current_versions.get(p).copied().unwrap_or(0) != v);
             if diverged {
-                if let Some(s) = &mut ws.search {
+                if let Some(s) = &mut ws.panels.search {
                     s.busy = false;
                     s.waiting_save = false;
                 }
@@ -746,7 +754,7 @@ impl Workspace {
                 ws.run_search(b, note);
                 return;
             }
-            if let Some(s) = &mut ws.search {
+            if let Some(s) = &mut ws.panels.search {
                 s.waiting_save = false;
             }
             let root = std::path::PathBuf::from(&ws.info.root);
@@ -777,8 +785,8 @@ impl Workspace {
                     if n.is_ok() {
                         for p in &paths {
                             let expected = expected_versions.get(p).copied().unwrap_or(0);
-                            let now = ws.editors.get(p).map(|e| e.doc.version).unwrap_or(0);
-                            if ws.editors.contains_key(p) && now != expected {
+                            let now = ws.tabs.editors.get(p).map(|e| e.doc.version).unwrap_or(0);
+                            if ws.tabs.editors.contains_key(p) && now != expected {
                                 mid_flight_changed.push(p.clone());
                             } else {
                                 ws.reload(b, p);
@@ -797,7 +805,7 @@ impl Workspace {
                     }
                     let latest_versions = ws.editor_versions();
                     let mut rerun_needed = false;
-                    if let Some(s) = &mut ws.search {
+                    if let Some(s) = &mut ws.panels.search {
                         s.busy = false;
                         s.waiting_save = false;
                         s.excluded.clear();
@@ -848,6 +856,7 @@ impl Workspace {
     ) {
         self.heal_search_busy();
         if self
+            .panels
             .search
             .as_ref()
             .and_then(|s| s.due)
@@ -855,11 +864,13 @@ impl Workspace {
         {
             self.run_search(backend, None);
         }
-        if self.search.is_none() {
-            self.search = Some(ProjectSearch::default());
+        if self.panels.search.is_none() {
+            self.panels.search = Some(ProjectSearch::default());
         }
         let modal_open = self.modal_open() || self.app_modal_open;
-        let Some(s) = &mut self.search else { return };
+        let Some(s) = &mut self.panels.search else {
+            return;
+        };
         if let Some(d) = s.due {
             ui.ctx()
                 .request_repaint_after(d.saturating_duration_since(Instant::now()));
@@ -1366,7 +1377,7 @@ impl Workspace {
                 }
                 ui.add_space(12.0);
             });
-        if replace && let Some(s) = &mut self.search {
+        if replace && let Some(s) = &mut self.panels.search {
             let (targets, count) = s.chosen();
             if !s.busy && !targets.is_empty() && s.due.is_none() && s.got == s.seq {
                 s.confirm_replace = Some((count, targets.len()));
@@ -1384,10 +1395,11 @@ impl Workspace {
         backend: &Backend,
         settings: &Settings,
     ) {
-        let Some((count, files)) = self.search.as_ref().and_then(|s| s.confirm_replace) else {
+        let Some((count, files)) = self.panels.search.as_ref().and_then(|s| s.confirm_replace)
+        else {
             return;
         };
-        let history_on = self.history.on;
+        let history_on = self.panels.history.on;
         let title = format!(
             "Replace {count} occurrence{} in {files} file{}?",
             if count == 1 { "" } else { "s" },
@@ -1437,12 +1449,12 @@ impl Workspace {
             }),
         );
         if confirm {
-            if let Some(s) = &mut self.search {
+            if let Some(s) = &mut self.panels.search {
                 s.confirm_replace = None;
             }
             self.replace_all(backend, settings);
         } else if (r.closed || cancel)
-            && let Some(s) = &mut self.search
+            && let Some(s) = &mut self.panels.search
         {
             s.confirm_replace = None;
         }
@@ -1609,8 +1621,8 @@ mod tests {
 
         let mut ed = crate::editor::view::Editor::new(main_tex, true);
         ed.path = "main.tex".into();
-        ws.buffers.loaded("main.tex", main_tex);
-        ws.editors.insert("main.tex".into(), ed);
+        ws.saves.buffers.loaded("main.tex", main_tex);
+        ws.tabs.editors.insert("main.tex".into(), ed);
 
         let re = regex::Regex::new("oldterm").unwrap();
         let mut ps = ProjectSearch {
@@ -1632,26 +1644,27 @@ mod tests {
         // Busy flag blocks replace_all from queuing after_writes.
         ps.busy = true;
         assert!(ps.is_busy());
-        ws.search = Some(ps);
+        ws.panels.search = Some(ps);
         ws.replace_all(&backend, &settings);
         assert!(
-            ws.after_writes.is_empty(),
+            ws.saves.after_writes.is_empty(),
             "BUG-078: busy guard must block concurrent replace_all"
         );
 
         // Clearing busy and mutating doc.version triggers re-search instead of replacing stale lines.
-        ws.search.as_mut().unwrap().busy = false;
-        ws.editors
+        ws.panels.search.as_mut().unwrap().busy = false;
+        ws.tabs
+            .editors
             .get_mut("main.tex")
             .unwrap()
             .replace_range(0, 0, "% shifted\n");
         ws.replace_all(&backend, &settings);
         assert!(
-            ws.search.as_ref().unwrap().seq > 5,
+            ws.panels.search.as_ref().unwrap().seq > 5,
             "doc.version mismatch must bump seq for fresh re-search instead of replacing"
         );
         assert!(
-            !ws.search.as_ref().unwrap().is_busy(),
+            !ws.panels.search.as_ref().unwrap().is_busy(),
             "re-search redirect must not latch busy"
         );
     }
@@ -1699,7 +1712,7 @@ mod tests {
                 matches: lemmata_shell::files::search_in("alpha line 1\nalpha line 2\n", &re),
             }],
         );
-        ws.search = Some(ps);
+        ws.panels.search = Some(ps);
 
         let mut h = crate::testing::cpu_harness_state(
             [280.0, 500.0],
@@ -1721,10 +1734,16 @@ mod tests {
         h.run_steps(1);
         h.key_press(Key::ArrowDown);
         h.run_steps(2);
-        assert_eq!(h.state().0.search.as_ref().unwrap().selected, Some(0));
-        assert!(h.state().0.search.as_ref().unwrap().results_focus);
+        assert_eq!(
+            h.state().0.panels.search.as_ref().unwrap().selected,
+            Some(0)
+        );
+        assert!(h.state().0.panels.search.as_ref().unwrap().results_focus);
         h.key_press(Key::ArrowDown);
         h.run_steps(2);
-        assert_eq!(h.state().0.search.as_ref().unwrap().selected, Some(1));
+        assert_eq!(
+            h.state().0.panels.search.as_ref().unwrap().selected,
+            Some(1)
+        );
     }
 }

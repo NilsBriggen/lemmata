@@ -339,6 +339,7 @@ impl ToolBridge for WorkspaceToolBridge {
                             let mut paths = Vec::new();
                             collect_tree_paths(&ws.info.tree, &mut paths);
                             let live: std::collections::HashMap<String, String> = ws
+                                .tabs
                                 .editors
                                 .iter()
                                 .map(|(p, e)| (p.clone(), e.doc.text()))
@@ -360,7 +361,8 @@ impl ToolBridge for WorkspaceToolBridge {
                 }
                 "get_outline" => match self
                     .run_on_ui(|ws, _| {
-                        ws.headings
+                        ws.analysis
+                            .headings
                             .iter()
                             .map(|h| format!("{}:{}  {}", h.file, h.line, h.title))
                             .collect::<Vec<_>>()
@@ -538,10 +540,11 @@ impl ToolBridge for WorkspaceToolBridge {
                 }
                 "list_comments" => match self
                     .run_on_ui(|ws, _| {
-                        if ws.comments.threads.is_empty() {
+                        if ws.panels.comments.threads.is_empty() {
                             return "No review comments.".into();
                         }
-                        ws.comments
+                        ws.panels
+                            .comments
                             .threads
                             .iter()
                             .map(|t| {
@@ -1220,8 +1223,8 @@ impl Workspace {
         if !self.ai_enabled(settings) {
             return;
         }
-        if let Some(path) = self.active.clone()
-            && let Some(ed) = self.editors.get(&path)
+        if let Some(path) = self.tabs.active.clone()
+            && let Some(ed) = self.tabs.editors.get(&path)
         {
             let sel = ed.doc.selection.main();
             if sel.from() != sel.to() {
@@ -1269,7 +1272,7 @@ impl Workspace {
         if lemmata_env::fs::inside_rel(path).is_none() {
             return Err(format!("Path `{path}` escapes project root."));
         }
-        if let Some(ed) = self.editors.get(path) {
+        if let Some(ed) = self.tabs.editors.get(path) {
             return Ok(ed.doc.text());
         }
         // Always enforce containment under project_root for AI reads, even in trusted projects.
@@ -1285,7 +1288,7 @@ impl Workspace {
     /// Saves every unsaved buffer; the first failure is returned after trying them all.
     fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) -> Result<(), String> {
         let mut first_err = Ok(());
-        for p in self.buffers.unsaved() {
+        for p in self.saves.buffers.unsaved() {
             if let Err(e) = self.ai_write_buffer_to_disk(&p, backend) {
                 first_err = first_err.and(Err(e));
             }
@@ -1296,7 +1299,7 @@ impl Workspace {
     /// On failure the buffer stays dirty, so autosave retries and the tab shows it unsaved.
     fn ai_write_buffer_to_disk(&mut self, path: &str, backend: &Backend) -> Result<(), String> {
         let _ = backend;
-        let Some(ed) = self.editors.get(path) else {
+        let Some(ed) = self.tabs.editors.get(path) else {
             return Ok(());
         };
         let text = ed.doc.text();
@@ -1306,8 +1309,8 @@ impl Workspace {
             .map_err(|e| format!("Could not save `{path}`: {e}"))?;
         lemmata_env::fs::write_atomic(&full, text.as_bytes())
             .map_err(|e| format!("Could not save `{path}`: {e}"))?;
-        self.buffers.loaded(path, &text);
-        self.buffers.dirty.remove(path);
+        self.saves.buffers.loaded(path, &text);
+        self.saves.buffers.dirty.remove(path);
         Ok(())
     }
 
@@ -1343,21 +1346,24 @@ impl Workspace {
             .entry(path.to_owned())
             .or_insert_with(|| current.clone());
 
-        if !self.editors.contains_key(path) {
-            self.editors.insert(
+        if !self.tabs.editors.contains_key(path) {
+            self.tabs.editors.insert(
                 path.to_owned(),
                 crate::editor::view::Editor::new(&current, true),
             );
-            self.buffers.loaded(path, &current);
+            self.saves.buffers.loaded(path, &current);
         }
-        if let Some(ed) = self.editors.get_mut(path) {
+        if let Some(ed) = self.tabs.editors.get_mut(path) {
             ed.doc.replace_all(&updated);
         }
-        if !self.tabs.iter().any(|t| t == path) {
-            self.tabs.push(path.to_owned());
+        if !self.tabs.list.iter().any(|t| t == path) {
+            self.tabs.list.push(path.to_owned());
         }
-        self.buffers
-            .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
+        self.saves.buffers.edit(
+            path,
+            std::time::Instant::now(),
+            self.saves.buffers.autosave_ms,
+        );
         self.ai_write_buffer_to_disk(path, backend)
             .map_err(|e| format!("{e}. The change is in the editor buffer but not on disk."))?;
         Ok(format!("Updated `{path}` in live editor buffer."))
@@ -1392,15 +1398,15 @@ impl Workspace {
         }
         lemmata_env::fs::write_atomic(&full, content.as_bytes())
             .map_err(|e| format!("Could not write `{path}`: {e}"))?;
-        self.editors.insert(
+        self.tabs.editors.insert(
             path.to_owned(),
             crate::editor::view::Editor::new(content, true),
         );
-        self.buffers.loaded(path, content);
-        if !self.tabs.iter().any(|t| t == path) {
-            self.tabs.push(path.to_owned());
+        self.saves.buffers.loaded(path, content);
+        if !self.tabs.list.iter().any(|t| t == path) {
+            self.tabs.list.push(path.to_owned());
         }
-        self.active = Some(path.to_owned());
+        self.tabs.active = Some(path.to_owned());
         self.spawn(backend, |s| Msg::Info(s.project_info_cmd()));
         Ok(format!("Created `{path}`."))
     }
@@ -1423,7 +1429,7 @@ impl Workspace {
             replies: Vec::new(),
             resolved: false,
         };
-        self.comments.threads.push(thread.clone());
+        self.panels.comments.threads.push(thread.clone());
         let root = self.info.root.clone();
         let trusted = self.trusted;
         Self::job(
@@ -1486,7 +1492,7 @@ impl Workspace {
         let Some(base) = self.ai.pending_edits.get(path) else {
             return Arc::new(Vec::new());
         };
-        let Some(ed) = self.editors.get(path) else {
+        let Some(ed) = self.tabs.editors.get(path) else {
             return Arc::new(Vec::new());
         };
         let version = ed.doc.version;
@@ -1527,7 +1533,7 @@ impl Workspace {
         };
         let applied = self.ai.hunk_lines_applied.borrow().get(path).copied();
         if applied != Some(generation) {
-            if let Some(ed) = self.editors.get_mut(path) {
+            if let Some(ed) = self.tabs.editors.get_mut(path) {
                 ed.ai_diff_lines.clear();
                 if let Some(lines) = &lines {
                     ed.ai_diff_lines.extend(lines.iter().copied());
@@ -1545,7 +1551,7 @@ impl Workspace {
         let Some(base) = self.ai.pending_edits.get(path).cloned() else {
             return;
         };
-        let Some(ed) = self.editors.get(path) else {
+        let Some(ed) = self.tabs.editors.get(path) else {
             return;
         };
         let current = ed.doc.text();
@@ -1567,7 +1573,7 @@ impl Workspace {
         let Some(base) = self.ai.pending_edits.get(path).cloned() else {
             return;
         };
-        let Some(ed) = self.editors.get_mut(path) else {
+        let Some(ed) = self.tabs.editors.get_mut(path) else {
             return;
         };
         let current = ed.doc.text();
@@ -1579,8 +1585,11 @@ impl Workspace {
             if restored == base {
                 self.ai.pending_edits.remove(path);
             }
-            self.buffers
-                .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
+            self.saves.buffers.edit(
+                path,
+                std::time::Instant::now(),
+                self.saves.buffers.autosave_ms,
+            );
             let _ = self.ai_write_buffer_to_disk(path, backend);
         }
     }
@@ -1592,10 +1601,13 @@ impl Workspace {
     pub fn ai_revert_all(&mut self, backend: &Backend) {
         let edits = std::mem::take(&mut self.ai.pending_edits);
         for (path, orig) in edits {
-            if let Some(ed) = self.editors.get_mut(&path) {
+            if let Some(ed) = self.tabs.editors.get_mut(&path) {
                 ed.doc.replace_all(&orig);
-                self.buffers
-                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
+                self.saves.buffers.edit(
+                    &path,
+                    std::time::Instant::now(),
+                    self.saves.buffers.autosave_ms,
+                );
                 let _ = self.ai_write_buffer_to_disk(&path, backend);
             }
         }
@@ -1605,12 +1617,12 @@ impl Workspace {
         for (path, orig) in &cp.files {
             match orig {
                 Some(text) => {
-                    if let Some(ed) = self.editors.get_mut(path) {
+                    if let Some(ed) = self.tabs.editors.get_mut(path) {
                         ed.doc.replace_all(text);
-                        self.buffers.edit(
+                        self.saves.buffers.edit(
                             path,
                             std::time::Instant::now(),
-                            self.buffers.autosave_ms,
+                            self.saves.buffers.autosave_ms,
                         );
                         let _ = self.ai_write_buffer_to_disk(path, backend);
                     } else {
@@ -1674,8 +1686,9 @@ impl Workspace {
             .get(&profile.id, profile.env_var.as_deref())
             .map(|(k, _)| k);
 
-        let active_cursor = self.active.as_deref().and_then(|p| {
-            self.editors
+        let active_cursor = self.tabs.active.as_deref().and_then(|p| {
+            self.tabs
+                .editors
                 .get(p)
                 .map(|ed| ed.doc.rope.char_to_line(ed.doc.selection.main().head) + 1)
         });
@@ -1689,10 +1702,11 @@ impl Workspace {
         let auto_context = lemmata_ai::types::AutoContext {
             project_name: self.info.name.clone(),
             main_file: Some(self.info.main.clone()),
-            active_file: self.active.clone(),
+            active_file: self.tabs.active.clone(),
             cursor_line: active_cursor,
-            open_tabs: self.tabs.clone(),
+            open_tabs: self.tabs.list.clone(),
             outline_summary: self
+                .analysis
                 .headings
                 .iter()
                 .map(|h| format!("{} ({}:{})", h.title, h.file, h.line))
@@ -2274,6 +2288,7 @@ impl Workspace {
                             }
                         }
                         for h in self
+                            .analysis
                             .headings
                             .iter()
                             .filter(|h| q.is_empty() || h.title.to_lowercase().contains(&q))
@@ -2371,7 +2386,7 @@ impl Workspace {
                     // Context row: active file chip on the left, compact `+` attach icon on the right.
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if let Some(active) = &self.active {
+                        if let Some(active) = &self.tabs.active {
                             let base = active.rsplit(['/', '\\']).next().unwrap_or(active);
                             chip_badge(ui, p, base);
                         }
@@ -2493,13 +2508,16 @@ impl Workspace {
             self.ai_restore_checkpoint(&cp, backend);
         }
         if let Some(code) = insert_snippet
-            && let Some(path) = self.active.clone()
+            && let Some(path) = self.tabs.active.clone()
         {
             let indent = self.indent;
-            if let Some(ed) = self.editors.get_mut(&path) {
+            if let Some(ed) = self.tabs.editors.get_mut(&path) {
                 ed.insert_literal_block(&code, indent);
-                self.buffers
-                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
+                self.saves.buffers.edit(
+                    &path,
+                    std::time::Instant::now(),
+                    self.saves.buffers.autosave_ms,
+                );
             }
         }
         if open_first_changed && let Some(first) = self.ai.pending_edits.keys().next().cloned() {
@@ -2891,7 +2909,7 @@ mod tests {
             .open_project(project, proj.to_string_lossy().into_owned(), true)
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new("a\nb\n", false),
         );
@@ -2904,16 +2922,17 @@ mod tests {
         // The editor shading is rebuilt when the hunks change, not on every frame (SH-03).
         let synced = ws.sync_ai_diff_lines("main.tex");
         assert!(std::sync::Arc::ptr_eq(&synced, &first));
-        let shaded = ws.editors["main.tex"].ai_diff_lines.clone();
+        let shaded = ws.tabs.editors["main.tex"].ai_diff_lines.clone();
         assert!(!shaded.is_empty());
         let again = ws.sync_ai_diff_lines("main.tex");
         assert!(
             std::sync::Arc::ptr_eq(&again, &synced),
             "an unchanged hunk list must not be recomputed"
         );
-        assert_eq!(ws.editors["main.tex"].ai_diff_lines, shaded);
+        assert_eq!(ws.tabs.editors["main.tex"].ai_diff_lines, shaded);
 
-        ws.editors
+        ws.tabs
+            .editors
             .get_mut("main.tex")
             .unwrap()
             .doc
