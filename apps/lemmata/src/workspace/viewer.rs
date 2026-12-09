@@ -1,5 +1,7 @@
 //! FileViewer.svelte: images and PDFs of the project open read-only in a tab.
 
+use super::*;
+
 use crate::icons;
 use crate::pdf::view::PdfView;
 use crate::theme::Palette;
@@ -619,6 +621,189 @@ fn checkerboard(painter: &egui::Painter, rect: Rect, dark: bool) {
             x += 16.0;
         }
         row += 1;
+    }
+}
+
+impl Workspace {
+    /// The editor of the open file.
+    pub fn active_editor(&mut self) -> Option<&mut Editor> {
+        let a = self.tabs.active.clone()?;
+        self.tabs.editors.get_mut(&a)
+    }
+
+    // ── OV-7: Image viewer usages & actions ───────────────────────────────────
+
+    /// Finds `\includegraphics` / `\includesvg` references to `path` across currently open `.tex`
+    /// editors (instantaneous, zero UI-thread disk I/O). Closed `.tex` files are scanned off-thread
+    /// by [`Self::refresh_image_uses_async`].
+    pub(crate) fn image_uses(&self, path: &str) -> Vec<viewer::ImageUse> {
+        let mut uses = Vec::new();
+        let mut open_tex: Vec<&String> = self
+            .tabs
+            .editors
+            .keys()
+            .filter(|k| k.to_ascii_lowercase().ends_with(".tex"))
+            .collect();
+        open_tex.sort();
+        for file in open_tex {
+            let text = self.tabs.editors[file].doc.text();
+            uses.extend(scan_image_uses_in_text(
+                path,
+                file,
+                &text,
+                &self.analysis.lookups.graphicspaths,
+                &self.analysis.lookups.files,
+            ));
+        }
+        uses.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
+        uses.dedup();
+        uses
+    }
+
+    /// Scans all project `.tex` files off-thread (preferring unsaved open editor buffers) and
+    /// updates `Viewer::Image`'s `"Used in N places"` list without blocking the UI thread (`OV-7`).
+    pub(super) fn refresh_image_uses_async(&self, backend: &Backend, image_path: &str) {
+        let target = image_path.to_owned();
+        let root = self.info.root.clone();
+        let trusted = self.trusted;
+        let graphicspaths = self.analysis.lookups.graphicspaths.clone();
+        let project_files = self.analysis.lookups.files.clone();
+        let open_tex: HashMap<String, String> = self
+            .tabs
+            .editors
+            .iter()
+            .filter(|(k, _)| k.to_ascii_lowercase().ends_with(".tex"))
+            .map(|(k, ed)| (k.clone(), ed.doc.text()))
+            .collect();
+        let mut tex_files: Vec<String> = project_files
+            .iter()
+            .filter(|f| f.to_ascii_lowercase().ends_with(".tex"))
+            .cloned()
+            .collect();
+        for k in open_tex.keys() {
+            if !tex_files.contains(k) {
+                tex_files.push(k.clone());
+            }
+        }
+        tex_files.sort();
+        Self::job(
+            backend,
+            move |_| {
+                let mut uses = Vec::new();
+                for file in &tex_files {
+                    let text = if let Some(open) = open_tex.get(file) {
+                        open.clone()
+                    } else {
+                        let Ok(disk) = lemmata_env::fs::read_project_text(
+                            &root,
+                            trusted,
+                            std::path::Path::new(file),
+                            lemmata_env::fs::TEXT_LIMIT,
+                        ) else {
+                            continue;
+                        };
+                        disk
+                    };
+                    uses.extend(scan_image_uses_in_text(
+                        &target,
+                        file,
+                        &text,
+                        &graphicspaths,
+                        &project_files,
+                    ));
+                }
+                uses.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
+                uses.dedup();
+                (target, uses)
+            },
+            move |ws, _, (path, uses)| {
+                if let Some(v) = ws.tabs.viewers.get_mut(&path) {
+                    v.set_image_uses(uses);
+                }
+            },
+        );
+    }
+
+    pub(super) fn refresh_open_image_viewers_uses(&self, backend: &Backend) {
+        let image_tabs: Vec<String> = self
+            .tabs
+            .viewers
+            .iter()
+            .filter(|(_, v)| matches!(v, viewer::Viewer::Image { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for path in image_tabs {
+            self.refresh_image_uses_async(backend, &path);
+        }
+    }
+
+    /// Last active `.tex` editor tab (falling back to open `info.main` or the latest open `.tex`
+    /// tab) for `"Insert in editor"` from an image viewer (`OV-7`).
+    fn target_tex_editor(&self) -> Option<String> {
+        if let Some(p) = &self.tabs.last_tex_editor
+            && self.tabs.editors.contains_key(p)
+            && p.to_ascii_lowercase().ends_with(".tex")
+        {
+            return Some(p.clone());
+        }
+        if self.tabs.editors.contains_key(&self.info.main)
+            && self.info.main.to_ascii_lowercase().ends_with(".tex")
+        {
+            return Some(self.info.main.clone());
+        }
+        self.tabs
+            .list
+            .iter()
+            .rev()
+            .find(|t| {
+                self.tabs.editors.contains_key(*t) && t.to_ascii_lowercase().ends_with(".tex")
+            })
+            .cloned()
+    }
+
+    /// Dispatches actions returned by [`viewer::show_actions`] (`OV-3`, `OV-7`).
+    pub(crate) fn handle_viewer_action(
+        &mut self,
+        backend: &Backend,
+        settings: &Settings,
+        action: viewer::Action,
+    ) {
+        match action {
+            viewer::Action::OpenUrl(url) => {
+                self.spawn(backend, move |shell| Msg::Done(shell.open_url(url)));
+            }
+            viewer::Action::OpenDiffTex(tex_rel) => {
+                self.open_file(backend, &tex_rel);
+            }
+            viewer::Action::JumpToUse { file, line } => {
+                self.goto(backend, &file, line);
+            }
+            viewer::Action::InsertInEditor { path: _, snippet } => {
+                let Some(target) = self.target_tex_editor() else {
+                    self.notice("Open a .tex file first to insert this figure.", Tone::Info);
+                    return;
+                };
+                let indent = self.indent;
+                if let Some(ed) = self.tabs.editors.get_mut(&target) {
+                    let before = ed.doc.version;
+                    ed.insert_literal_block(&snippet, indent);
+                    if ed.doc.version != before {
+                        ed.mark_reported();
+                        self.saves.buffers.edit(
+                            &target,
+                            Instant::now(),
+                            Self::autosave_ms(settings),
+                        );
+                    }
+                }
+                if !self.tabs.list.iter().any(|t| t == &target) {
+                    self.tabs.list.push(target.clone());
+                }
+                self.tabs.active = Some(target.clone());
+                self.tabs.last_tex_editor = Some(target);
+                self.needs_package(backend, "graphicx".into());
+            }
+        }
     }
 }
 
