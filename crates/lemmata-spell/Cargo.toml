@@ -5,15 +5,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 spellbook = "0.4"
 flate2.workspace = true
 serde.workspace = true
 # Same reqwest/rustls line as lemmata-bib: ring is the only TLS crypto stack.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "gzip"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-ring = "0.17"
+reqwest = { workspace = true, features = ["gzip"] }
+rustls.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 # What the two legacy encodings in remote.rs are checked against.

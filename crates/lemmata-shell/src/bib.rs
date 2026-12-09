@@ -778,6 +778,7 @@ impl Shell {
 
 /// A link out of the project is written through only in a trusted one.
 fn writable(p: &lemmata_project::Project, path: &std::path::Path) -> CmdResult<()> {
+    crate::files::refuse_lossy(&p.root, path)?;
     lemmata_env::fs::may_write(&p.root, p.trusted, path).map_err(|e| format!("{e}."))
 }
 

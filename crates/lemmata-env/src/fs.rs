@@ -157,6 +157,78 @@ pub fn inside_rel(rel: &str) -> Option<PathBuf> {
     plain.then(|| p.to_path_buf())
 }
 
+/// The user-facing reason a path can't be used as a `String`: the UI and every
+/// project-relative API address files by text, and a lossy conversion of this name would
+/// address a different file.
+pub const NON_UTF8_PATH: &str =
+    "This file/folder name isn't valid UTF-8; Lemmata can't safely edit it. Rename it to open it.";
+
+/// `path` as text only when that text names the same file: the exact conversion, never
+/// `to_string_lossy`.
+pub fn exact_str(path: &Path) -> Option<&str> {
+    path.to_str()
+}
+
+/// `path` for a message or a label: invalid bytes are shown as `\xNN` (and a Windows lone
+/// surrogate as its WTF-8 bytes), so two look-alike names still differ.
+pub fn display_escaped(path: &Path) -> String {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                return out;
+            }
+            Err(e) => {
+                let (valid, after) = rest.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                let bad = e.error_len().unwrap_or(after.len());
+                for b in &after[..bad] {
+                    out.push_str(&format!("\\x{b:02x}"));
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+}
+
+/// [`NON_UTF8_PATH`] naming `path` in [`display_escaped`] form.
+pub fn non_utf8_error(path: &Path) -> String {
+    format!("{NON_UTF8_PATH} ({})", display_escaped(path))
+}
+
+/// A child of `parent` whose name is not valid UTF-8 but reads as `name` when converted
+/// lossily: acting on `name` would open, save over or move that other file. `name` must
+/// itself be UTF-8 (it came from a `String` path).
+pub fn lossy_shadow(parent: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let wanted = name.to_str()?;
+    let read = std::fs::read_dir(parent).ok()?;
+    read.flatten().find_map(|e| {
+        let real = e.file_name();
+        (real.to_str().is_none() && real.to_string_lossy() == wanted).then(|| e.path())
+    })
+}
+
+/// [`lossy_shadow`] for every component of `rel` under `root`: `Some` when any folder or file
+/// on the way is only nameable in lossy form, with its real path. Checked even when the exact
+/// path exists: with both `bad\xff.tex` and `bad\u{fffd}.tex` present, either name is ambiguous
+/// and neither should be touched.
+pub fn shadow_in_path(root: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        if let Some(shadow) = lossy_shadow(&cur, name) {
+            return Some(shadow);
+        }
+        cur.push(name);
+    }
+    None
+}
+
 /// `path` canonicalized, on Windows without the `\\?\` prefix `canonicalize` adds.
 fn canonical_clean(path: &Path) -> Option<PathBuf> {
     let real = path.canonicalize().ok()?;
@@ -718,6 +790,47 @@ mod tests {
         // A colon is a drive letter only on Windows; elsewhere it is a name like any other.
         assert_eq!(inside_rel("C:x").is_none(), cfg!(windows));
         assert_eq!(inside_rel("Fig: a.pdf").is_none(), cfg!(windows));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_name_is_escaped_and_never_looks_exact() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(OsStr::from_bytes(b"dir/bad\xff.tex"));
+        assert_eq!(exact_str(bad), None);
+        assert_eq!(display_escaped(bad), "dir/bad\\xff.tex");
+        assert!(non_utf8_error(bad).contains("isn't valid UTF-8"));
+        assert!(non_utf8_error(bad).contains("bad\\xff.tex"));
+
+        let good = Path::new("dir/ok.tex");
+        assert_eq!(exact_str(good), Some("dir/ok.tex"));
+        assert_eq!(display_escaped(good), "dir/ok.tex");
+
+        // A real file and the U+FFFD name its lossy conversion gives: the exact-looking
+        // name is ambiguous and must be refused, with the real file named.
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
+        std::fs::write(&real, "real").unwrap();
+        assert_eq!(
+            shadow_in_path(d.path(), Path::new("bad\u{fffd}.tex")),
+            Some(real.clone())
+        );
+        std::fs::write(d.path().join("bad\u{fffd}.tex"), "look").unwrap();
+        assert_eq!(
+            shadow_in_path(d.path(), Path::new("bad\u{fffd}.tex")),
+            Some(real)
+        );
+        assert_eq!(shadow_in_path(d.path(), Path::new("other.tex")), None);
+
+        // Also for a folder on the way, not just the final name.
+        let dir = d.path().join(OsStr::from_bytes(b"ch\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.tex"), "a").unwrap();
+        assert_eq!(
+            shadow_in_path(d.path(), Path::new("ch\u{fffd}/a.tex")),
+            Some(dir)
+        );
     }
 
     #[test]

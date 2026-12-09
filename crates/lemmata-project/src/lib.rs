@@ -476,7 +476,17 @@ pub fn main_inside(root: &Path, main: &Path) -> bool {
 pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let p = path.canonicalize()?;
     #[cfg(windows)]
-    let p = PathBuf::from(strip_verbatim(&p.to_string_lossy()));
+    let p = match p.to_str() {
+        Some(s) => PathBuf::from(strip_verbatim(s)),
+        // A name with a lone surrogate has no exact text form: re-parsing the
+        // lossy string would point at another file (F10).
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                lemmata_env::fs::non_utf8_error(&p),
+            ));
+        }
+    };
     Ok(p)
 }
 
@@ -769,7 +779,9 @@ pub fn resolve_root_for(root: &Path, active_file: &Path) -> Option<PathBuf> {
     } else {
         normalize(active_file)
     };
-    let start_str = start.to_string_lossy().replace('\\', "/");
+    // Exact text only: a lossy name could name a different file, whose directive
+    // would then be followed (F10).
+    let start_str = start.to_str().map(|s| s.replace('\\', "/"))?;
     let start = lemmata_env::fs::inside_rel(&start_str)?;
     if !main_inside(&root_canon, &start) {
         return None;
@@ -779,7 +791,7 @@ pub fn resolve_root_for(root: &Path, active_file: &Path) -> Option<PathBuf> {
         let raw_norm = raw.replace('\\', "/");
         let dir = cur.parent().unwrap_or(Path::new(""));
         let next = normalize(&dir.join(&raw_norm));
-        let next_str = next.to_string_lossy().replace('\\', "/");
+        let next_str = next.to_str().map(|s| s.replace('\\', "/"))?;
         if let Some(rel) = lemmata_env::fs::inside_rel(&next_str)
             && main_inside(&root_canon, &rel)
         {
@@ -789,7 +801,7 @@ pub fn resolve_root_for(root: &Path, active_file: &Path) -> Option<PathBuf> {
             let mut with_tex = next.into_os_string();
             with_tex.push(".tex");
             let with_tex = PathBuf::from(with_tex);
-            let with_tex_str = with_tex.to_string_lossy().replace('\\', "/");
+            let with_tex_str = with_tex.to_str().map(|s| s.replace('\\', "/"))?;
             if let Some(rel) = lemmata_env::fs::inside_rel(&with_tex_str)
                 && main_inside(&root_canon, &rel)
             {
@@ -1240,12 +1252,15 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
         let mut entries: Vec<Entry> = read
             .filter_map(|e| e.ok())
             .filter(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                !name.starts_with('.')
-                    && name != "node_modules"
+                let name = e.file_name();
+                // A name that isn't UTF-8 has no exact String form, and the UI hands paths
+                // back as Strings: showing it lossily could open or overwrite another file
+                // (F10). It is left out of the tree instead.
+                name.to_str()
+                    .is_some_and(|name| !name.starts_with('.') && name != "node_modules")
                     && !is_outdir(root, &e.path(), outdir)
             })
-            .map(|e| {
+            .filter_map(|e| {
                 let path = e.path();
                 // file_type() doesn't follow links. A linked folder is shown as
                 // a folder but never entered: a link to "." or to ~ would loop
@@ -1273,16 +1288,17 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
                     e.metadata().ok()
                 };
                 let is_dir = real_dir || (is_symlink && meta.as_ref().is_some_and(|m| m.is_dir()));
-                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+                // Exact, never lossy: the filter above proved every component is UTF-8.
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_str()?;
                 // Only Windows separates with `\`; elsewhere it is part of a name, and
                 // `a\..\..\x` must not become a path that climbs out of the project.
                 let rel = if cfg!(windows) {
                     rel.replace('\\', "/")
                 } else {
-                    rel.into_owned()
+                    rel.to_string()
                 };
-                Entry {
-                    name: e.file_name().to_string_lossy().into_owned(),
+                Some(Entry {
+                    name: e.file_name().to_str()?.to_string(),
                     path: rel,
                     is_dir,
                     size: meta
@@ -1299,7 +1315,7 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
                     } else {
                         Vec::new()
                     },
-                }
+                })
             })
             .collect();
         entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
@@ -2489,6 +2505,26 @@ mod tests {
         let names: Vec<_> = t.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["figures", "main.tex"]);
         assert_eq!(t[0].children[0].path, "figures/a.png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_skips_names_that_are_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "main.tex", "\\documentclass{article}");
+        fs::write(d.path().join(OsStr::from_bytes(b"bad\xff.tex")), "x").unwrap();
+        let dir = d.path().join(OsStr::from_bytes(b"ch\xff"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inside.tex"), "x").unwrap();
+        let t = tree(d.path(), ".lemmata/build");
+        let names: Vec<_> = t.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["main.tex"],
+            "a lossy name could address another file"
+        );
     }
 
     #[test]

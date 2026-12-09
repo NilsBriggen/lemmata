@@ -947,13 +947,21 @@ impl Workspace {
         Workspace::job_async(
             backend,
             |shell| async move {
-                let picked: Vec<String> = rfd::AsyncFileDialog::new()
+                let picked: Vec<std::path::PathBuf> = rfd::AsyncFileDialog::new()
                     .set_title("Add files to the project")
                     .pick_files()
                     .await
                     .unwrap_or_default()
                     .iter()
-                    .map(|h| h.path().to_string_lossy().into_owned())
+                    .map(|h| h.path().to_path_buf())
+                    .collect();
+                // Exact only: a lossy name could copy another file (F10).
+                if let Some(bad) = picked.iter().find(|p| p.to_str().is_none()) {
+                    return Some(Err(lemmata_env::fs::non_utf8_error(bad)));
+                }
+                let picked: Vec<String> = picked
+                    .iter()
+                    .map(|p| p.to_str().unwrap_or_default().to_string())
                     .collect();
                 (!picked.is_empty()).then(|| shell.add_files(picked, folder))
             },

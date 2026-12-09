@@ -45,8 +45,19 @@ fn main() -> eframe::Result {
     // builds, so a test build can run next to an installed Lemmata.
     #[cfg(not(debug_assertions))]
     {
+        // Exact arguments only: the single-instance message carries them as text, and
+        // opening the lossy form of a non-UTF-8 path could open a different file (F10).
         let args: Vec<String> = std::env::args_os()
-            .map(|a| a.to_string_lossy().into_owned())
+            .filter_map(|a| match a.into_string() {
+                Ok(s) => Some(s),
+                Err(bad) => {
+                    eprintln!(
+                        "{}",
+                        lemmata_env::fs::non_utf8_error(std::path::Path::new(&bad))
+                    );
+                    None
+                }
+            })
             .collect();
         let cwd = std::env::current_dir().unwrap_or_default();
         if instance::forward(&store::Dirs::system().cache, &args, &cwd) {

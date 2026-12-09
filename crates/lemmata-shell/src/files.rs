@@ -22,6 +22,26 @@ pub(crate) fn safe_rel(rel: &str) -> CmdResult<PathBuf> {
         .ok_or_else(|| format!("{rel} isn't a path inside the project."))
 }
 
+/// [`safe_rel`] for a path that is about to be used under `root`: also refuses a name
+/// that exists only in lossy form (a non-UTF-8 sibling that reads the same), so an
+/// operation can never land on the file the UI showed as `rel` (F10).
+pub(crate) fn safe_project_rel(root: &Path, rel: &str) -> CmdResult<PathBuf> {
+    let path = safe_rel(rel)?;
+    if let Some(shadow) = lemmata_env::fs::shadow_in_path(root, &path) {
+        return Err(lemmata_env::fs::non_utf8_error(&shadow));
+    }
+    Ok(path)
+}
+
+/// Refuses `full` (under `root`) when a non-UTF-8 sibling would also read as it.
+pub(crate) fn refuse_lossy(root: &Path, full: &Path) -> CmdResult<()> {
+    let rel = full.strip_prefix(root).unwrap_or(full);
+    match lemmata_env::fs::shadow_in_path(root, rel) {
+        Some(shadow) => Err(lemmata_env::fs::non_utf8_error(&shadow)),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn text_files(project: &lemmata_project::Project) -> Vec<String> {
     text_files_in(&lemmata_project::tree_with_trust(
         &project.root,
@@ -281,7 +301,7 @@ fn replace_across(
     let mut count = 0;
     let mut writes = Vec::new();
     for (rel, lines) in by_file {
-        let target = safe_rel(&rel)?;
+        let target = safe_project_rel(&p.root, &rel)?;
         let path = p.root.join(&target);
         let text = lemmata_env::fs::read_project_text(
             &p.root,
@@ -310,6 +330,7 @@ fn write_all_atomic(
 ) -> CmdResult<()> {
     let mut staged = Vec::with_capacity(writes.len());
     for (path, text) in writes {
+        refuse_lossy(&p.root, path)?;
         lemmata_env::fs::may_write(&p.root, p.trusted, path)
             .map_err(|e| format!("Could not save {}: {e}.", path.display()))?;
         let bytes = lemmata_env::fs::encode_like_disk(path, text)
@@ -406,7 +427,7 @@ impl Shell {
         let mut changed = Vec::new();
         let mut writes = Vec::new();
         for f in files {
-            let target = safe_rel(&f)?;
+            let target = safe_project_rel(&p.root, &f)?;
             let path = p.root.join(&target);
             let text = lemmata_env::fs::read_project_text(
                 &p.root,
@@ -427,7 +448,7 @@ impl Shell {
 
     pub fn create_path(&self, path: String, dir: bool) -> CmdResult<()> {
         let p = project(self)?;
-        let full = p.root.join(safe_rel(&path)?);
+        let full = p.root.join(safe_project_rel(&p.root, &path)?);
         lemmata_env::fs::may_write(&p.root, p.trusted, &full).map_err(err)?;
         if full.exists() {
             return Err(format!("{path} already exists."));
@@ -507,7 +528,10 @@ impl Shell {
     /// Copies a file or folder inside the project.
     pub fn copy_path(&self, from: String, to: String) -> CmdResult<()> {
         let p = project(self)?;
-        let (src, dest) = (p.root.join(safe_rel(&from)?), p.root.join(safe_rel(&to)?));
+        let (src, dest) = (
+            p.root.join(safe_project_rel(&p.root, &from)?),
+            p.root.join(safe_project_rel(&p.root, &to)?),
+        );
         if src.symlink_metadata().is_err() {
             return Err(format!("{from} does not exist."));
         }
@@ -549,7 +573,7 @@ impl Shell {
     /// A project file's bytes, for the image and PDF viewers.
     pub fn read_binary(&self, path: String) -> CmdResult<Vec<u8>> {
         let p = project(self)?;
-        let rel = safe_rel(&path)?;
+        let rel = safe_project_rel(&p.root, &path)?;
         match lemmata_env::fs::read_project_bytes(&p.root, p.trusted, &rel, MAX_BINARY) {
             Ok(bytes) => Ok(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -562,7 +586,7 @@ impl Shell {
     /// Moves a file or folder to the system trash, so it can be recovered.
     pub fn trash_path(&self, path: String) -> CmdResult<()> {
         let p = project(self)?;
-        let full = p.root.join(safe_rel(&path)?);
+        let full = p.root.join(safe_project_rel(&p.root, &path)?);
         check_trash_target(&p.root, p.trusted, &full)?;
         trash::delete(&full).map_err(|e| format!("Could not move {path} to the trash: {e}"))?;
         self.latin1.lock_safe().retain(|k| !k.starts_with(&full));
@@ -822,8 +846,8 @@ fn rename_one(
     to: &str,
     update_references: bool,
 ) -> CmdResult<usize> {
-    let src = p.root.join(safe_rel(from)?);
-    let dst = p.root.join(safe_rel(to)?);
+    let src = p.root.join(safe_project_rel(&p.root, from)?);
+    let dst = p.root.join(safe_project_rel(&p.root, to)?);
     lemmata_env::fs::may_write(&p.root, p.trusted, &src).map_err(err)?;
     lemmata_env::fs::may_write(&p.root, p.trusted, &dst).map_err(err)?;
     rename_on_disk(&src, &dst, to)?;
@@ -879,29 +903,49 @@ fn rename_one(
 }
 
 /// `path` after `from` was renamed to `to`, if it was `from` or inside it.
-fn path_after_rename(path: &str, from: &str, to: &str) -> Option<String> {
-    let path = path.replace('\\', "/");
-    let path = path.trim_start_matches("./");
+/// Compared by path components, never through a lossy string, so a rename of a
+/// different file can't repoint a non-UTF-8 main file (F10).
+fn path_after_rename(path: &Path, from: &str, to: &str) -> Option<PathBuf> {
+    let path = normalized(path);
+    let from = normalized(Path::new(from));
     if path == from {
-        Some(to.to_string())
-    } else {
-        let rest = path.strip_prefix(from)?.strip_prefix('/')?;
-        Some(format!("{to}/{rest}"))
+        return Some(PathBuf::from(to));
     }
+    path.strip_prefix(&from)
+        .ok()
+        .map(|rest| Path::new(to).join(rest))
+}
+
+/// `p` without `.` components, so `./a.tex` and `a.tex` compare equal.
+fn normalized(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Rewrites the main file and every target's main file that sat at or inside
 /// `from`. True when something changed and the config needs saving.
 fn repoint_config(proj: &mut lemmata_project::Project, from: &str, to: &str) -> bool {
     let mut changed = false;
-    if let Some(new) = path_after_rename(&proj.main.to_string_lossy(), from, to) {
-        proj.main = PathBuf::from(&new);
-        proj.config.main = Some(new);
+    if let Some(new) = path_after_rename(&proj.main, from, to) {
+        // lemmata.toml is TOML (UTF-8 only): a non-UTF-8 main keeps its old
+        // configured value instead of a lossy one that would name another file.
+        if let Some(text) = new.to_str() {
+            proj.config.main = Some(text.to_string());
+        }
+        proj.main = new;
         changed = true;
     }
     for t in &mut proj.config.targets {
-        if let Some(new) = path_after_rename(&t.main, from, to) {
-            t.main = new;
+        if let Some(new) = path_after_rename(Path::new(&t.main), from, to)
+            && let Some(new) = new.to_str()
+        {
+            t.main = new.to_string();
             changed = true;
         }
     }
@@ -938,8 +982,11 @@ fn rename_on_disk(src: &Path, dst: &Path, to: &str) -> CmdResult<()> {
 fn is_same_file(a: &Path, b: &Path) -> bool {
     // Full Unicode case-folding so non-ASCII case-only renames like `Übung.tex` -> `übung.tex`
     // reach the canonical/inode identity check on case-insensitive filesystems (`BUG-132`).
-    if a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
-        return false;
+    // A name that isn't UTF-8 has no exact lowercase form, and comparing lossy text could
+    // equate two different files, so only the identity checks below decide (F10).
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) if a.to_lowercase() == b.to_lowercase() => {}
+        _ => return false,
     }
     let sym_a = std::fs::symlink_metadata(a).ok();
     let sym_b = std::fs::symlink_metadata(b).ok();
@@ -1028,11 +1075,11 @@ impl Shell {
 /// What moving `paths` into `folder` would do, or why it can't be done.
 pub fn plan_moves(root: &Path, paths: &[String], folder: &str) -> CmdResult<Vec<Moved>> {
     if !folder.is_empty() {
-        safe_rel(folder)?;
+        safe_project_rel(root, folder)?;
     }
     let mut plan: Vec<Moved> = Vec::new();
     for from in top_level(paths) {
-        safe_rel(&from)?;
+        safe_project_rel(root, &from)?;
         let name = from.rsplit('/').next().unwrap_or(&from).to_string();
         let to = join_rel(folder, &name);
         if to == from {
@@ -1122,7 +1169,7 @@ fn trash_into_with(root: &Path, trusted: bool, paths: &[String]) -> CmdResult<Tr
     let batch = trash_dir.join(&id);
     let paths = top_level(paths);
     for rel in &paths {
-        let safe = safe_rel(rel)?;
+        let safe = safe_project_rel(root, rel)?;
         let full = root.join(safe);
         check_trash_target(root, trusted, &full)?;
         // A link counts, even one pointing nowhere.
@@ -1203,7 +1250,7 @@ pub fn restore_from(root: &Path, id: &str) -> CmdResult<Vec<String>> {
     )
     .map_err(err)?;
     for rel in &manifest.paths {
-        safe_rel(rel)?;
+        safe_project_rel(root, rel)?;
         let dest = root.join(rel);
         lemmata_env::fs::may_write(root, false, &dest).map_err(err)?;
         if dest.exists() {
@@ -1295,7 +1342,11 @@ impl Shell {
                     .flatten()
             })
             .collect();
-        let main = p.main.to_string_lossy().replace('\\', "/");
+        let main = p
+            .main
+            .to_str()
+            .map(|m| m.replace('\\', "/"))
+            .unwrap_or_default();
         let mut unused = unused_in(&all_files_in(&tree), &sources, &main);
         // The main files of the other build targets are not referred to by name, and still used.
         unused.retain(|f| {
@@ -1405,7 +1456,16 @@ pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf])
         let Ok(rel) = abs.strip_prefix(root) else {
             continue;
         };
-        let p = rel.to_string_lossy().replace('\\', "/");
+        // Only names that are exactly text: a lossy one would be fed back as a
+        // path and could reload or overwrite a different file (F10).
+        let Some(rel) = rel.to_str() else {
+            continue;
+        };
+        let p = if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel.to_string()
+        };
         // Inside hidden folders, only what changes git status or the shared comments counts.
         if matches!(p.as_str(), ".git/index" | ".git/HEAD" | ".git/MERGE_HEAD")
             || (p.starts_with(".git/refs/") && !p.ends_with(".lock"))
@@ -2111,6 +2171,108 @@ mod tests {
             std::fs::read_to_string(r.join("sub/chap.tex")).unwrap(),
             "\\input{intro}"
         );
+    }
+
+    /// F10: a file whose name isn't UTF-8 can only reach the UI in lossy form. Every
+    /// operation on that form must refuse instead of touching another file.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_name_is_never_acted_on_through_its_lossy_form() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let r = d.path().join("p");
+        std::fs::create_dir_all(&r).unwrap();
+        let r = lemmata_project::canonical(&r).unwrap();
+        touch(&r, "main.tex", "\\documentclass{article}");
+        touch(&r, "notes.tex", "notes");
+        let bad = r.join(OsStr::from_bytes(b"bad\xff.tex"));
+        std::fs::write(&bad, "original").unwrap();
+        // What the tree or a dialog could show: the invalid byte becomes U+FFFD.
+        let lossy = "bad\u{FFFD}.tex";
+        assert!(!r.join(lossy).exists());
+
+        let dirs = crate::Dirs {
+            resources: d.path().into(),
+            data: d.path().into(),
+            cache: d.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, r.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        let refuses = |e: String| {
+            assert!(e.contains("isn't valid UTF-8"), "{e}");
+            assert!(e.contains("bad\\xff.tex"), "it names the real file: {e}");
+        };
+
+        // Write through the mangled name: refused, nothing created, real file unchanged.
+        refuses(
+            shell
+                .write_text(&r, lossy.into(), "hijacked".into(), None)
+                .unwrap_err(),
+        );
+        assert!(!r.join(lossy).exists());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"original");
+
+        // Rename: refused, nothing moved.
+        refuses(
+            shell
+                .rename_path(lossy.into(), "renamed.tex".into(), false)
+                .unwrap_err(),
+        );
+        assert!(bad.exists() && !r.join("renamed.tex").exists());
+
+        // Trash, move plans and reads: refused, file still there.
+        refuses(shell.trash_paths(vec![lossy.into()]).unwrap_err());
+        refuses(plan_moves(&r, &[lossy.into()], "").unwrap_err());
+        refuses(shell.read_text(lossy.into()).unwrap_err());
+        assert!(bad.exists());
+
+        // Even when a file with the lossy name exists, both names are ambiguous and
+        // neither is touched.
+        std::fs::write(r.join(lossy), "look-alike").unwrap();
+        refuses(
+            shell
+                .write_text(&r, lossy.into(), "hijacked".into(), None)
+                .unwrap_err(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join(lossy)).unwrap(),
+            "look-alike"
+        );
+        assert_eq!(std::fs::read(&bad).unwrap(), b"original");
+
+        // Everything else keeps working: edit, rename, trash and restore.
+        shell
+            .write_text(&r, "notes.tex".into(), "edited".into(), None)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.join("notes.tex")).unwrap(),
+            "edited"
+        );
+        shell
+            .rename_path("notes.tex".into(), "notes-2.tex".into(), false)
+            .unwrap();
+        assert!(r.join("notes-2.tex").exists());
+        let batch = shell.trash_paths(vec!["notes-2.tex".into()]).unwrap();
+        shell.restore_trash(batch.id).unwrap();
+        assert!(r.join("notes-2.tex").exists());
+    }
+
+    /// The watcher must not publish a lossy path the app would then reload or save.
+    #[cfg(unix)]
+    #[test]
+    fn the_watcher_skips_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let f = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
+        std::fs::write(&f, "x").unwrap();
+        let written: Written = Default::default();
+        assert_eq!(classify(d.path(), "", &written, &[f]), Changes::default());
     }
 
     #[test]

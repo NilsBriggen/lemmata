@@ -478,6 +478,8 @@ impl Shell {
         path: String,
         trusted: bool,
     ) -> CmdResult<ProjectAnalysis> {
+        // Opening a project through a lossy name would open a different folder (F10).
+        exact_path(&path)?;
         self.generation
             .fetch_max(generation, std::sync::atomic::Ordering::Relaxed);
         // Before the lock: a running build holds it for its whole run. An open already
@@ -520,14 +522,26 @@ impl Shell {
 /// Why the Git panel is off in a restricted project.
 pub const NEEDS_TRUST_GIT: &str = "Git is off for this restricted project: a repository can bring hooks and filters that run programs. Trust the project in its settings to use Git here.";
 
+/// Refuses a path whose last component the UI may only know in lossy form: a non-UTF-8
+/// sibling that reads the same would be the file actually opened or deleted (F10).
+fn exact_path(path: &str) -> CmdResult<PathBuf> {
+    let p = Path::new(path);
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+        && let Some(shadow) = lemmata_env::fs::lossy_shadow(parent, name)
+    {
+        return Err(lemmata_env::fs::non_utf8_error(&shadow));
+    }
+    Ok(p.to_path_buf())
+}
+
 /// Opens a file or a web address with the system's program for it. From an AppImage it goes
 /// through xdg-open with the user's environment: the plain opener would hand the AppImage's
 /// libraries on to the PDF viewer or browser, which can then crash.
-fn open_external(target: &str) -> Result<(), String> {
+fn open_external(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("APPDIR").is_some() {
         let mut child = lemmata_env::host(&mut std::process::Command::new("xdg-open"))
-            .arg(target)
+            .arg(target.as_ref())
             .spawn()
             .map_err(|e| e.to_string())?;
         std::thread::spawn(move || child.wait());
@@ -552,19 +566,20 @@ impl Shell {
         let p = project(self)?;
         let pdf = lemmata_tex::usable_pdf(&p)
             .ok_or("There is no PDF yet. Compile the document first.")?;
-        open_external(&pdf.to_string_lossy()).map_err(|e| format!("Could not open the PDF: {e}"))
+        open_external(&pdf).map_err(|e| format!("Could not open the PDF: {e}"))
     }
 
     /// Opens a file inside the project (e.g. the PDF of tracked changes) with the system's default program.
     pub fn open_project_file(&self, path: String) -> CmdResult<()> {
         let root = project(self)?.root;
+        files::refuse_lossy(&root, Path::new(&path))?;
         let full = lemmata_project::canonical(Path::new(&path))
             .map_err(|e| format!("Could not open {path}: {e}"))?;
         // Only files of the open project, never an arbitrary path the page sends.
         if !full.starts_with(&root) || !full.is_file() {
             return Err(format!("{path} is not a file of this project."));
         }
-        open_external(&full.to_string_lossy()).map_err(|e| format!("Could not open {path}: {e}"))
+        open_external(&full).map_err(|e| format!("Could not open {path}: {e}"))
     }
 
     /// The user trusted the open project, or took the trust back. The caller restarts texlab
@@ -679,7 +694,7 @@ pub(crate) fn project(state: &Shell) -> CmdResult<Project> {
 fn resolve(state: &Shell, rel: &str) -> CmdResult<PathBuf> {
     let guard = state.project.lock_safe();
     let root = &guard.as_ref().ok_or("No project is open.")?.root;
-    Ok(root.join(files::safe_rel(rel)?))
+    Ok(root.join(files::safe_project_rel(root, rel)?))
 }
 
 /// The open project's root and trust, cloned so the lock is released before any file work.
@@ -694,7 +709,7 @@ impl Shell {
         // A data file of hundreds of megabytes would make the editor unusable, not editable.
         const MAX_TEXT: u64 = 32 * 1024 * 1024;
         let (root, trusted) = project_root(self)?;
-        let rel = files::safe_rel(&path)?;
+        let rel = files::safe_project_rel(&root, &path)?;
         // Same sandbox as the write path: in an untrusted project a link out of it is refused.
         let bytes = match lemmata_env::fs::read_project_bytes(&root, trusted, &rel, MAX_TEXT) {
             Ok(bytes) => bytes,
@@ -728,7 +743,7 @@ impl Shell {
         content: String,
         expected: Option<u32>,
     ) -> CmdResult<()> {
-        let abs = root.join(files::safe_rel(&path)?);
+        let abs = root.join(files::safe_project_rel(root, &path)?);
         // Check trust/symlink boundaries BEFORE creating any parent directories so an untrusted
         // project cannot create folders outside itself through a symlinked directory.
         let trusted = self
@@ -1067,14 +1082,21 @@ impl Shell {
         };
         // Plain form, like the project root: with `\\?\` it would never be inside the project on Windows.
         let file = lemmata_project::canonical(&loc.file).unwrap_or(loc.file);
-        let (path, inside_project) = match file.strip_prefix(&root) {
-            Ok(rel) => (rel_string(rel), true),
-            Err(_) => (file.to_string_lossy().into_owned(), false),
+        let rel = file.strip_prefix(&root).ok();
+        // A jump to a file whose name isn't UTF-8 has no exact tab path: refuse
+        // loudly instead of opening the file its lossy name points at (F10).
+        let Some(shown) = rel.unwrap_or(&file).to_str() else {
+            return Err(lemmata_env::fs::non_utf8_error(&file));
+        };
+        let path = if cfg!(windows) {
+            shown.replace('\\', "/")
+        } else {
+            shown.to_string()
         };
         Ok(Some(SourceHit {
             path,
             line: loc.line,
-            inside_project,
+            inside_project: rel.is_some(),
         }))
     }
 }
@@ -1231,7 +1253,7 @@ impl Shell {
         let rel = if folder.is_empty() {
             PathBuf::new()
         } else {
-            files::safe_rel(&folder)?
+            files::safe_project_rel(&p.root, &folder)?
         };
         let dest_dir = p.root.join(&rel);
         // Check symlink/trust boundaries before creating destination directories or copying.
@@ -1256,12 +1278,15 @@ impl Shell {
             let dest = dest_dir.join(name);
             lemmata_env::fs::copy(&src, &dest)
                 .map_err(|e| format!("Could not copy {path_str}: {e}"))?;
-            added.push(
-                dest.strip_prefix(&p.root)
-                    .unwrap_or(&dest)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
+            let added_rel = dest.strip_prefix(&p.root).unwrap_or(&dest);
+            let Some(added_rel) = added_rel.to_str() else {
+                return Err(lemmata_env::fs::non_utf8_error(&dest));
+            };
+            added.push(if cfg!(windows) {
+                added_rel.replace('\\', "/")
+            } else {
+                added_rel.to_string()
+            });
         }
         Ok(added)
     }
@@ -1290,20 +1315,23 @@ fn thumbnail_key(canonical_root: &str) -> String {
     out
 }
 
-fn thumbnail_file_for(state: &Shell, root: &str) -> PathBuf {
+fn thumbnail_file_for(state: &Shell, root: &Path) -> CmdResult<PathBuf> {
     // The library asks with the path as it was opened, the project saves with its canonical root:
     // on Windows a short name (RUNNER~1) or another case would otherwise miss the thumbnail.
-    let root = lemmata_project::canonical(Path::new(root))
-        .map_or_else(|_| root.to_owned(), |p| p.to_string_lossy().into_owned());
-    state
+    let root = lemmata_project::canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    // A lossy key would let one project show (or overwrite) another's thumbnail.
+    let exact = root
+        .to_str()
+        .ok_or_else(|| lemmata_env::fs::non_utf8_error(&root))?;
+    Ok(state
         .dirs
         .cache
         .join("thumbnails")
-        .join(format!("{}.png", thumbnail_key(&root)))
+        .join(format!("{}.png", thumbnail_key(exact))))
 }
 
 fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
-    let path = thumbnail_file_for(state, root);
+    let path = thumbnail_file_for(state, Path::new(root))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(err)?;
     }
@@ -1311,7 +1339,7 @@ fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
 }
 
 fn existing_thumbnail_bytes(state: &Shell, root: &Path) -> Option<Vec<u8>> {
-    let path = thumbnail_file_for(state, &root.to_string_lossy());
+    let path = thumbnail_file_for(state, root).ok()?;
     lemmata_env::fs::read(path).ok().filter(|b| !b.is_empty())
 }
 
@@ -1332,6 +1360,8 @@ impl Shell {
 
     /// Moves a whole project folder to the system trash, from the library.
     pub fn trash_project(&self, path: String) -> CmdResult<()> {
+        // Deleting through a lossy name could delete a different project (F10).
+        exact_path(&path)?;
         let dir = projects::deletable_project(Path::new(&path), self.dirs.home.as_deref())?;
         let is_open = || {
             self.project

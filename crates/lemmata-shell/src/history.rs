@@ -187,13 +187,13 @@ impl Shell {
     }
 
     pub fn history_file(&self, id: String, path: String) -> CmdResult<Option<String>> {
-        crate::files::safe_rel(&path)?;
+        crate::files::safe_project_rel(&crate::project(self)?.root, &path)?;
         let id = snapshot_id(&id)?;
         with(self, |h| h.file_at(id, &path))
     }
 
     pub fn history_restore(&self, id: String, path: String) -> CmdResult<()> {
-        crate::files::safe_rel(&path)?;
+        crate::files::safe_project_rel(&crate::project(self)?.root, &path)?;
         let id = snapshot_id(&id)?;
         with(self, |h| h.restore_file(id, &path))
     }

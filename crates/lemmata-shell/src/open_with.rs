@@ -203,14 +203,14 @@ fn target_from_path(path: &Path) -> Option<OpenTarget> {
     }
     let project_root = project_root_of(path);
     let rel = path.strip_prefix(&project_root).ok()?;
-    let file = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        // Exact only: a lossy component could open a different file (F10).
+        parts.push(c.as_os_str().to_str()?);
+    }
     Some(OpenTarget {
         project_root,
-        file: Some(file),
+        file: Some(parts.join("/")),
     })
 }
 
@@ -240,9 +240,11 @@ pub(crate) struct OpenRequest {
 impl OpenRequest {
     /// Remembers the target from this launch's command line.
     pub(crate) fn from_command_line() -> Self {
+        // Exact arguments only: opening the lossy form of a non-UTF-8 path could open a
+        // different file. Such an argument is skipped (F10).
         let args: Vec<String> = std::env::args_os()
             .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
+            .filter_map(|a| a.into_string().ok())
             .collect();
         let cwd = std::env::current_dir().unwrap_or_default();
         OpenRequest {
@@ -277,16 +279,21 @@ impl Shell {
 
     /// Call when the OS hands over files or links as URLs (macOS Apple Events).
     pub fn on_opened(&self, urls: &[url::Url]) {
-        // file:// URLs for opened files, lemmata:// for links.
-        let args: Vec<String> = urls
-            .iter()
-            .map(|u| match u.to_file_path() {
-                Ok(p) if u.scheme() == "file" => p.to_string_lossy().into_owned(),
-                _ => u.to_string(),
-            })
-            .collect();
-        if let Some(t) = request_from_args(&args, Path::new("/")) {
-            self.deliver(t);
+        // file:// URLs for opened files, lemmata:// for links. The file path is kept as a
+        // Path, never round-tripped through a lossy String (F10).
+        for u in urls {
+            let target = if u.scheme() == "file" {
+                match u.to_file_path() {
+                    Ok(p) => target_from_path(&normalize(&p)).map(Request::Open),
+                    Err(_) => None,
+                }
+            } else {
+                from_link(u.as_str())
+            };
+            if let Some(t) = target {
+                self.deliver(t);
+                return;
+            }
         }
     }
 
@@ -320,6 +327,19 @@ mod tests {
             project_root: root.to_path_buf(),
             file: file.map(String::from),
         }))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_not_opened_through_a_lossy_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let f = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
+        fs::write(&f, "x").unwrap();
+        assert_eq!(target_from_path(&f), None);
+        // And the mangled name names nothing: no other file is opened for it.
+        assert_eq!(target_from_path(&d.path().join("bad\u{FFFD}.tex")), None);
     }
 
     #[test]

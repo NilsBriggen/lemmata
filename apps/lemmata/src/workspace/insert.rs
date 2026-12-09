@@ -303,8 +303,15 @@ impl Workspace {
                     .add_filter("Images", &IMAGE_EXTS)
                     .pick_file()
                     .await
-                    .map(|h| h.path().to_string_lossy().into_owned());
-                picked.map(|p| shell.import_figure(p))
+                    .map(|h| h.path().to_path_buf());
+                match picked {
+                    // Exact only: a lossy name could copy another file (F10).
+                    Some(p) => match p.to_str() {
+                        Some(p) => Some(shell.import_figure(p.to_string())),
+                        None => Some(Err(lemmata_env::fs::non_utf8_error(&p))),
+                    },
+                    None => None,
+                }
             },
             |ws, _, r| {
                 let Some(f) = &mut ws.overlays.figure else {

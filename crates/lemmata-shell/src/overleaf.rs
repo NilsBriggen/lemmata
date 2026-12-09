@@ -868,7 +868,11 @@ impl Shell {
             let cloned = run_with_askpass(&token, |auth| {
                 g::clone_with_auth(&normalized, Path::new(&parent), &name, auth)
             })?;
-            Ok(cloned.to_string_lossy().into_owned())
+            // The app opens this path as a String: a lossy one could open another project (F10).
+            match cloned.to_str() {
+                Some(path) => Ok(path.to_string()),
+                None => Err(lemmata_env::fs::non_utf8_error(&cloned)),
+            }
         })
         .await
         .map_err(err)?

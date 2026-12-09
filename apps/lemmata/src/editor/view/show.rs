@@ -1469,13 +1469,22 @@ pub fn show(
                 .input(|i| i.pointer.latest_pos())
                 .filter(|pt| visible.contains(*pt))
         {
-            let files: Vec<String> = ui.input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .map(|f| f.path().to_string_lossy().into_owned())
-                    .collect()
+            let (files, bad): (Vec<String>, Option<std::path::PathBuf>) = ui.input(|i| {
+                let mut files = Vec::new();
+                let mut bad = None;
+                for f in &i.raw.dropped_files {
+                    let path = f.path();
+                    // Exact only: a lossy name could copy another file (F10).
+                    match path.to_str() {
+                        Some(text) => files.push(text.to_string()),
+                        None => bad = Some(path.to_path_buf()),
+                    }
+                }
+                (files, bad)
             });
+            if let Some(bad) = bad {
+                out.drop_error = Some(lemmata_env::fs::non_utf8_error(&bad));
+            }
             if !files.is_empty() {
                 let (at, _, _) = hit(&mut geo, ui, &ed.doc, pos);
                 out.dropped_files = Some((files, at));

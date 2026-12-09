@@ -980,6 +980,9 @@ impl Workspace {
                 if let Some((files, at)) = dropped_files {
                     self.drop_figures(backend, &path, files, at);
                 }
+                if let Some(e) = out.drop_error.clone() {
+                    self.push_notice(Notice::new(e, Tone::Error));
+                }
                 if let Some(img) = pasted_image {
                     self.paste_image(backend, &path, &img);
                 }

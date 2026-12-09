@@ -457,9 +457,24 @@ impl Settings {
 pub fn trust_key(path: &str) -> String {
     let p = Path::new(path);
     let canonical = |p: &Path| lemmata_project::canonical(p).ok();
-    canonical(p)
-        .or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?)))
-        .map_or_else(|| path.to_owned(), |c| c.to_string_lossy().into_owned())
+    match canonical(p).or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?))) {
+        Some(c) if c.to_str().is_some() => c.to_string_lossy().into_owned(),
+        // A JSON key is text, but the path isn't: encode its exact bytes so two
+        // projects can never share a lossy key and one be trusted in place of
+        // the other (F10). NUL is illegal in a path, so no real path collides.
+        Some(c) => lossless_key(&c),
+        None => path.to_owned(),
+    }
+}
+
+/// A text key for a path that isn't UTF-8: NUL plus the exact encoded bytes in hex.
+fn lossless_key(p: &Path) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("\u{0}hex:");
+    for b in p.as_os_str().as_encoded_bytes() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Settings saved by hand or by older versions may hold anything.
@@ -903,6 +918,28 @@ mod tests {
         assert!(key.ends_with("real/proj"), "{key}");
         std::fs::remove_dir_all(real.join("proj")).unwrap();
         assert_eq!(trust_key(&via_link), key);
+    }
+
+    /// Two folders whose names differ only in invalid bytes have the same lossy
+    /// text: their trust keys must still differ, or one gets trusted as the other.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_projects_get_distinct_trust_keys() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        for (real, link) in [(b"a\xff".as_slice(), "one"), (b"a\xfe".as_slice(), "two")] {
+            let dir = tmp.path().join(OsStr::from_bytes(real));
+            std::fs::create_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(&dir, tmp.path().join(link)).unwrap();
+        }
+        let one = trust_key(tmp.path().join("one").to_str().unwrap());
+        let two = trust_key(tmp.path().join("two").to_str().unwrap());
+        assert!(
+            one.starts_with('\u{0}') && two.starts_with('\u{0}'),
+            "{one} {two}"
+        );
+        assert_ne!(one, two);
     }
 
     #[test]

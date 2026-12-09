@@ -143,11 +143,15 @@ impl Shell {
     /// Clones into `parent/name` (the name defaults to the URL's last part) and returns the new folder.
     /// Needs no open project: it runs from the start screen.
     pub async fn git_clone(&self, url: String, parent: String, name: String) -> CmdResult<String> {
-        tokio::task::spawn_blocking(move || g::clone(&url, parent.as_ref(), &name))
+        let cloned = tokio::task::spawn_blocking(move || g::clone(&url, parent.as_ref(), &name))
             .await
             .map_err(err)?
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(err)
+            .map_err(err)?;
+        // The app opens this path as a String: a lossy one could open another project (F10).
+        match cloned.to_str() {
+            Some(path) => Ok(path.to_string()),
+            None => Err(lemmata_env::fs::non_utf8_error(&cloned)),
+        }
     }
 }
 

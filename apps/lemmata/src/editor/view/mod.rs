@@ -118,6 +118,8 @@ pub struct Output {
     pub needs_package: Option<String>,
     /// Files dropped from the computer, and where in the text.
     pub dropped_files: Option<(Vec<String>, usize)>,
+    /// A dropped file was skipped because its name isn't UTF-8.
+    pub drop_error: Option<String>,
     /// A screenshot was pasted, to save in the project and insert as a figure.
     pub pasted_image: Option<std::sync::Arc<egui::ColorImage>>,
     /// Pasted cells became a table: where, the table, and the text as it was pasted.

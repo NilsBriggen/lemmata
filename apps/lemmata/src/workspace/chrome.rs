@@ -1311,13 +1311,22 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
     let mut click = None;
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());
-    let dropped: Vec<String> = ui.input(|i| {
-        i.raw
-            .dropped_files
-            .iter()
-            .map(|f| f.path().to_string_lossy().into_owned())
-            .collect()
+    let (dropped, bad_drop): (Vec<String>, Option<std::path::PathBuf>) = ui.input(|i| {
+        let mut exact = Vec::new();
+        let mut bad = None;
+        for f in &i.raw.dropped_files {
+            let path = f.path();
+            // Exact only: a lossy name could copy another file (F10).
+            match path.to_str() {
+                Some(text) => exact.push(text.to_string()),
+                None => bad = Some(path.to_path_buf()),
+            }
+        }
+        (exact, bad)
     });
+    if let Some(bad) = bad_drop {
+        ws.notice(lemmata_env::fs::non_utf8_error(&bad), Tone::Error);
+    }
     // What the pointer is over this frame, for the next one's highlight.
     let mut over_folder: Option<String> = None;
     // The git status is asked for every row every frame: indexed once here instead of a linear

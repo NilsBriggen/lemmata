@@ -12,8 +12,12 @@ use std::sync::LazyLock;
 /// Drops the `\\?\` prefix Windows puts on verbatim paths, so they compare
 /// equal to the plain `C:\...` form latexmk writes in the `.fls` file.
 fn plain(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    match p.to_str() {
+        Some(s) => PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s)),
+        // No exact text form: leave the path as it is rather than re-parse a
+        // lossy string into a different name (F10).
+        None => p.to_path_buf(),
+    }
 }
 
 /// Project files the last build read, from latexmk's `.fls` recorder file.
@@ -43,7 +47,10 @@ pub fn used_files(fls: &str, root: &Path, outdir: &str) -> BTreeSet<PathBuf> {
             .collect();
         // Whole path components: "build" must not match "buildings.tex".
         let in_outdir = !outdir.is_empty() && rel.starts_with(outdir);
-        (!in_outdir && !rel.to_string_lossy().starts_with('.') && rel.as_os_str() != "")
+        // A name that isn't UTF-8 can't be written as a zip entry faithfully:
+        // it is left out rather than exported under a different name (F10).
+        let exact = rel.to_str();
+        (!in_outdir && exact.is_some_and(|text| !text.starts_with('.') && !text.is_empty()))
             .then_some(rel)
     };
 

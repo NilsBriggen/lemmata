@@ -46,11 +46,16 @@ fn slug(stem: &str) -> String {
     if s.is_empty() { "figure".into() } else { s }
 }
 
-fn rel(p: &lemmata_project::Project, abs: &Path) -> String {
-    abs.strip_prefix(&p.root)
-        .unwrap_or(abs)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn rel(p: &lemmata_project::Project, abs: &Path) -> CmdResult<String> {
+    let rel = abs.strip_prefix(&p.root).unwrap_or(abs);
+    let Some(text) = rel.to_str() else {
+        return Err(lemmata_env::fs::non_utf8_error(rel));
+    };
+    Ok(if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.to_string()
+    })
 }
 
 /// A figures folder or a name in it that links out of the project is written through only in a
@@ -79,7 +84,7 @@ impl Shell {
         if let Ok(canon) = lemmata_project::canonical(&src)
             && canon.starts_with(&p.root)
         {
-            return Ok(rel(&p, &canon));
+            return rel(&p, &canon);
         }
         let dir = p.root.join(&p.config.figures_dir);
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("figure");
@@ -87,7 +92,7 @@ impl Shell {
         writable(&p, &dest)?;
         std::fs::create_dir_all(&dir).map_err(err)?;
         lemmata_env::fs::copy(&src, &dest).map_err(|e| format!("Could not copy the image: {e}"))?;
-        Ok(rel(&p, &dest))
+        rel(&p, &dest)
     }
 
     /// Saves a pasted image (PNG bytes).
@@ -126,7 +131,7 @@ impl Shell {
                         let _ = std::fs::remove_file(&dest);
                         return Err(err(e));
                     }
-                    return Ok(rel(&p, &dest));
+                    return rel(&p, &dest);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     n += 1;
