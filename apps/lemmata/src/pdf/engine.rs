@@ -20,9 +20,9 @@ use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::{Affine, BezPath, Point, Shape};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 #[cfg(test)]
 thread_local! {
@@ -92,7 +92,7 @@ pub enum Job {
         width: f32,
     },
     /// Evicts a closed viewer's parsed `Pdf`, `RenderCache`, and cached bytes from worker threads.
-    Unload(u64),
+    Unload,
 }
 
 pub enum Done {
@@ -120,7 +120,8 @@ pub enum Done {
     },
 }
 
-/// One bounded pool for every viewer; each worker owns at most one parsed document.
+/// One bounded pool for every viewer: any worker serves any document, so a slow page never
+/// pins a whole PDF to one thread.
 fn workers() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 3))
 }
@@ -128,11 +129,223 @@ fn workers() -> usize {
 /// Document id: its viewer, where answers go, the viewer's egui context, and whether it has
 /// loaded. A viewer's loaded document stays served until the next one loads, so a PDF that fails
 /// to parse changes nothing.
-type Routes = Arc<std::sync::Mutex<HashMap<u64, (u64, Sender<Done>, egui::Context, bool)>>>;
+type Routes = Arc<Mutex<HashMap<u64, (u64, Sender<Done>, egui::Context, bool)>>>;
+
+/// A document in the pool: parsed once, then used by every worker.
+enum DocState {
+    /// A load is queued; no worker has parsed it yet.
+    Queued,
+    /// One worker is parsing it; the others wait for it.
+    Parsing,
+    Ready {
+        pdf: Arc<Pdf>,
+        sizes: Arc<Vec<Vec2>>,
+        index: Arc<HashMap<(u32, i32), usize>>,
+    },
+    Failed,
+}
+
+/// What serving a document needs, cloned out of [`DocTable`].
+struct ReadyDoc {
+    pdf: Arc<Pdf>,
+    sizes: Arc<Vec<Vec2>>,
+    index: Arc<HashMap<(u32, i32), usize>>,
+}
+
+/// The parsed documents and the signal for workers waiting on one.
+#[derive(Default)]
+struct DocTable {
+    docs: Mutex<HashMap<u64, DocState>>,
+    changed: Condvar,
+}
+
+impl DocTable {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, DocState>> {
+        self.docs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes that `doc` has a load queued (an already parsed entry is kept).
+    fn queued(&self, doc: u64) {
+        self.lock().entry(doc).or_insert(DocState::Queued);
+    }
+
+    /// Claims the parse of `doc` for this worker: false when it is done or was retired.
+    fn take_parse(&self, doc: u64) -> bool {
+        let mut docs = self.lock();
+        match docs.get_mut(&doc) {
+            Some(state @ DocState::Queued) => {
+                *state = DocState::Parsing;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn publish(&self, doc: u64, ready: ReadyDoc) {
+        let mut docs = self.lock();
+        if let Some(slot) = docs.get_mut(&doc) {
+            *slot = DocState::Ready {
+                pdf: ready.pdf,
+                sizes: ready.sizes,
+                index: ready.index,
+            };
+        }
+        drop(docs);
+        self.changed.notify_all();
+    }
+
+    fn fail(&self, doc: u64) {
+        let mut docs = self.lock();
+        if docs.contains_key(&doc) {
+            docs.insert(doc, DocState::Failed);
+        }
+        drop(docs);
+        self.changed.notify_all();
+    }
+
+    /// Drops every document no route refers to any more, waking the workers waiting on them.
+    fn retain(&self, live: &HashSet<u64>) {
+        let mut docs = self.lock();
+        docs.retain(|doc, _| live.contains(doc));
+        drop(docs);
+        self.changed.notify_all();
+    }
+
+    /// The parsed document, waiting while one is being parsed; None when it failed or was retired.
+    fn wait(&self, doc: u64) -> Option<ReadyDoc> {
+        let mut docs = self.lock();
+        loop {
+            match docs.get(&doc)? {
+                DocState::Ready { pdf, sizes, index } => {
+                    return Some(ReadyDoc {
+                        pdf: pdf.clone(),
+                        sizes: sizes.clone(),
+                        index: index.clone(),
+                    });
+                }
+                DocState::Failed => return None,
+                DocState::Queued | DocState::Parsing => {
+                    docs = self.changed.wait(docs).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+}
+
+/// The pool's work queue: one FIFO every worker pulls from.
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Job>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, job: Job) {
+        self.lock().push_back(job);
+        self.ready.notify_one();
+    }
+
+    /// The next job, waiting until there is one. A queued load goes first: a worker waiting
+    /// on a document must never be starved by other documents' work (`PDF-18`).
+    fn pop(&self) -> Job {
+        let mut jobs = self.lock();
+        loop {
+            let at = jobs
+                .iter()
+                .position(|j| matches!(j, Job::Load { .. }))
+                .unwrap_or(0);
+            if !jobs.is_empty() {
+                return jobs.remove(at).expect("a job was there");
+            }
+            jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The next queued job for `doc`, renders before text layers; None when there is none.
+    /// Any worker may take any document's work: that is what spreads renders over the pool.
+    fn take_for(&self, doc: u64) -> Option<Job> {
+        let mut jobs = self.lock();
+        let mine = |j: &Job| match j {
+            Job::Render { doc: d, .. } | Job::Decorate { doc: d, .. } | Job::Png { doc: d, .. } => {
+                *d == doc
+            }
+            Job::Load { .. } | Job::Unload => false,
+        };
+        let at = jobs
+            .iter()
+            .position(|j| mine(j) && !matches!(j, Job::Decorate { .. }))
+            .or_else(|| jobs.iter().position(mine))?;
+        jobs.remove(at)
+    }
+
+    /// Drops queued work for documents no route refers to any more.
+    fn retain(&self, live: &HashSet<u64>) {
+        self.lock().retain(|j| match j {
+            Job::Render { doc, .. } | Job::Decorate { doc, .. } | Job::Png { doc, .. } => {
+                live.contains(doc)
+            }
+            Job::Load { .. } | Job::Unload => true,
+        });
+    }
+}
+
+/// One job of a document being served.
+enum Work {
+    Render {
+        page: usize,
+        scale: f32,
+        dark: bool,
+        epoch: Option<(Arc<AtomicU64>, u64)>,
+        thumb: bool,
+    },
+    Decorate {
+        page: usize,
+        epoch: Option<(Arc<AtomicU64>, u64)>,
+    },
+    Png {
+        width: f32,
+    },
+}
+
+impl Work {
+    /// The work in `job` if it is for `doc` (the queue hands out nothing else).
+    fn of(job: Job, doc: u64) -> Option<Self> {
+        match job {
+            Job::Render {
+                doc: d,
+                page,
+                scale,
+                dark,
+                epoch,
+                thumb,
+            } if d == doc => Some(Self::Render {
+                page,
+                scale,
+                dark,
+                epoch,
+                thumb,
+            }),
+            Job::Decorate {
+                doc: d,
+                page,
+                epoch,
+            } if d == doc => Some(Self::Decorate { page, epoch }),
+            Job::Png { doc: d, width } if d == doc => Some(Self::Png { width }),
+            _ => None,
+        }
+    }
+}
 
 struct Pool {
-    tx: Vec<Sender<Job>>,
+    /// The work every worker pulls from.
+    queue: Arc<Queue>,
     routes: Routes,
+    /// The parsed documents, shared by every worker.
+    docs: Arc<DocTable>,
     next_owner: AtomicU64,
     next_doc: AtomicU64,
 }
@@ -140,21 +353,22 @@ struct Pool {
 fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let routes = Routes::default();
-        let tx = (0..workers())
-            .map(|n| {
-                let (tx, jobs) = channel();
-                let routes = routes.clone();
-                std::thread::Builder::new()
-                    .name(format!("pdf-{n}"))
-                    .spawn(move || run(jobs, routes))
-                    .expect("the PDF thread starts");
-                tx
-            })
-            .collect();
+        let (routes, docs, queue) = (
+            Routes::default(),
+            Arc::new(DocTable::default()),
+            Arc::new(Queue::default()),
+        );
+        for n in 0..workers() {
+            let (queue, routes, docs) = (queue.clone(), routes.clone(), docs.clone());
+            std::thread::Builder::new()
+                .name(format!("pdf-{n}"))
+                .spawn(move || run(queue, routes, docs))
+                .expect("the PDF thread starts");
+        }
         Box::leak(Box::new(Pool {
-            tx,
+            queue,
             routes,
+            docs,
             next_owner: AtomicU64::new(1),
             next_doc: AtomicU64::new(1),
         }))
@@ -201,346 +415,381 @@ impl Engine {
     }
 
     pub fn send(&self, job: Job) {
-        let page = match &job {
-            Job::Load { doc, .. } => {
+        if let Job::Load { doc, .. } = &job {
+            let live: HashSet<u64> = {
                 let mut routes = self.pool.routes.lock().unwrap_or_else(|e| e.into_inner());
                 routes.retain(|_, (owner, _, _, loaded)| *owner != self.owner || *loaded);
                 routes.insert(
                     *doc,
                     (self.owner, self.done.clone(), self.ctx.clone(), false),
                 );
-                drop(routes);
-                for tx in &self.pool.tx {
-                    let _ = tx.send(job.clone());
-                }
-                return;
-            }
-            Job::Unload(_) => {
-                for tx in &self.pool.tx {
-                    let _ = tx.send(job.clone());
-                }
-                return;
-            }
-            Job::Render { page, .. } | Job::Decorate { page, .. } => *page,
-            Job::Png { .. } => 0,
-        };
-        let _ = self.pool.tx[page % self.pool.tx.len()].send(job);
+                routes.keys().copied().collect()
+            };
+            self.pool.docs.retain(&live);
+            self.pool.docs.queued(*doc);
+        }
+        // One queue for every worker: no `page % workers` routing (`PDF-18`).
+        self.pool.queue.push(job);
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.pool
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, (owner, _, _, _)| *owner != self.owner);
-        for tx in &self.pool.tx {
-            let _ = tx.send(Job::Unload(self.owner));
-        }
+        let live: HashSet<u64> = {
+            let mut routes = self.pool.routes.lock().unwrap_or_else(|e| e.into_inner());
+            routes.retain(|_, (owner, _, _, _)| *owner != self.owner);
+            routes.keys().copied().collect()
+        };
+        self.pool.docs.retain(&live);
+        self.pool.queue.retain(&live);
+        // Wakes the workers, which also drop whatever they still hold.
+        self.pool.queue.push(Job::Unload);
     }
 }
 
-/// One worker. Whichever worker finishes parsing a document first reports the load (the route's
-/// `loaded` flag is a shared test-and-set), so a busy worker 0 can't delay a new PDF's display.
-fn run(jobs: Receiver<Job>, routes: Routes) {
-    let send = |d: Done| {
-        let doc = match &d {
-            Done::Loaded { doc, .. }
-            | Done::Rendered { doc, .. }
-            | Done::Decorated { doc, .. }
-            | Done::Png { doc, .. } => *doc,
-        };
+fn is_stale_epoch(epoch: &Option<(Arc<AtomicU64>, u64)>) -> bool {
+    epoch
+        .as_ref()
+        .is_some_and(|(cur, expected)| *expected != cur.load(Ordering::Relaxed))
+}
+
+/// Sends an answer to its viewer (if it is still on screen) and asks for a repaint.
+fn deliver(routes: &Routes, docs: &DocTable, d: Done) {
+    let doc = match &d {
+        Done::Loaded { doc, .. }
+        | Done::Rendered { doc, .. }
+        | Done::Decorated { doc, .. }
+        | Done::Png { doc, .. } => *doc,
+    };
+    let (dest, live) = {
         let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
         let dest = routes
             .get(&doc)
             .map(|(_, tx, ctx, _)| (tx.clone(), ctx.clone()));
+        let mut retired = false;
         if let Done::Loaded { result, .. } = &d {
             if result.is_err() {
-                routes.remove(&doc);
+                retired = routes.remove(&doc).is_some();
             } else if let Some(r) = routes.get_mut(&doc) {
                 r.3 = true;
                 let owner = r.0;
+                let before = routes.len();
                 // The viewer has moved on to this document: its older ones are done with.
                 routes.retain(|id, (o, _, _, loaded)| !(*o == owner && *loaded && *id < doc));
+                retired |= routes.len() != before;
             }
         }
-        drop(routes);
-        if let Some((tx, ctx)) = dest {
-            let _ = tx.send(d);
-            ctx.request_repaint();
-        }
+        (
+            dest,
+            retired.then(|| routes.keys().copied().collect::<HashSet<u64>>()),
+        )
     };
-    let is_stale_epoch = |epoch: &Option<(Arc<AtomicU64>, u64)>| {
-        epoch
-            .as_ref()
-            .is_some_and(|(cur, expected)| *expected != cur.load(Ordering::Relaxed))
-    };
-    let active_docs = || -> std::collections::HashSet<u64> {
-        routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
-    };
-    let mut queue: VecDeque<Job> = VecDeque::new();
-    let mut documents = HashMap::new();
+    if let Some(live) = live {
+        docs.retain(&live);
+    }
+    if let Some((tx, ctx)) = dest {
+        let _ = tx.send(d);
+        ctx.request_repaint();
+    }
+}
+
+/// One worker: parse what it is first asked for, then serve any document's queued jobs.
+fn run(queue: Arc<Queue>, routes: Routes, docs: Arc<DocTable>) {
     loop {
-        // Wait for a document.
-        let (doc, bytes) = loop {
-            let job = match queue.pop_front() {
-                Some(j) => j,
-                None => match jobs.recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
-                },
-            };
-            let active = |doc: &u64| {
-                routes
+        match queue.pop() {
+            Job::Load { doc, bytes } => load(&routes, &docs, doc, bytes),
+            Job::Unload => {
+                let live: HashSet<u64> = routes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(doc)
-            };
-            match job {
-                Job::Load { doc, bytes } => {
-                    if active(&doc) {
-                        documents.insert(doc, bytes.clone());
-                        break (doc, bytes);
-                    }
-                }
-                Job::Unload(owner) => {
-                    let _ = owner;
-                    let live = active_docs();
-                    documents.retain(|doc, _| live.contains(doc));
-                }
-                // Between documents (a load came, for a viewer that has moved on since): a job
-                // for a document this worker has must not be lost, or its page stays blank.
-                Job::Render { doc, ref epoch, .. } | Job::Decorate { doc, ref epoch, .. } => {
-                    if !is_stale_epoch(epoch)
-                        && active(&doc)
-                        && let Some(bytes) = documents.get(&doc).cloned()
-                    {
-                        queue.push_front(job);
-                        queue.push_front(Job::Load { doc, bytes });
-                    }
-                }
-                Job::Png { doc, .. } => {
-                    if active(&doc)
-                        && let Some(bytes) = documents.get(&doc).cloned()
-                    {
-                        queue.push_front(job);
-                        queue.push_front(Job::Load { doc, bytes });
-                    }
-                }
+                    .keys()
+                    .copied()
+                    .collect();
+                docs.retain(&live);
+                queue.retain(&live);
             }
-        };
-        let active = active_docs();
-        documents.retain(|doc, _| active.contains(doc));
-        // Whichever worker got here first reports the load; later ones just serve jobs.
-        let announce = {
-            let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
-            match routes.get_mut(&doc) {
-                Some(r) if !r.3 => {
-                    r.3 = true;
-                    true
-                }
-                _ => false,
-            }
-        };
-        let pdf = match guard(|| Pdf::new(bytes.clone())) {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => {
-                if announce {
-                    send(Done::Loaded {
+            Job::Render {
+                doc,
+                page,
+                scale,
+                dark,
+                epoch,
+                thumb,
+            } => {
+                if !is_stale_epoch(&epoch)
+                    && let Some(ready) = docs.wait(doc)
+                {
+                    serve(
+                        &queue,
+                        &routes,
+                        &docs,
                         doc,
-                        result: Err(format!("This PDF could not be read ({e:?}).")),
-                    });
+                        ready,
+                        Work::Render {
+                            page,
+                            scale,
+                            dark,
+                            epoch,
+                            thumb,
+                        },
+                    );
                 }
-                continue;
             }
-            None => {
-                if announce {
-                    send(Done::Loaded {
+            Job::Decorate { doc, page, epoch } => {
+                if !is_stale_epoch(&epoch)
+                    && let Some(ready) = docs.wait(doc)
+                {
+                    serve(
+                        &queue,
+                        &routes,
+                        &docs,
                         doc,
-                        result: Err("This PDF could not be read.".into()),
-                    });
+                        ready,
+                        Work::Decorate { page, epoch },
+                    );
                 }
-                continue;
             }
-        };
-        // The page tree is parsed lazily, here: guard it like every other hayro call, or a panic
-        // ends this worker and the document spins forever.
-        let Some((pages, index, sizes)) = guard(|| {
-            let pages = pdf.pages();
-            let index: HashMap<(u32, i32), usize> = pages
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    p.raw()
-                        .obj_id()
-                        .map(|id| ((id.obj_number, id.gen_number), i))
-                })
-                .collect();
-            let sizes: Vec<Vec2> = pages
-                .iter()
-                .map(|p| {
-                    let (w, h) = p.render_dimensions();
-                    let w = if w.is_finite() && w > 0.0 { w } else { 1.0 };
-                    let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
-                    vec2(w, h)
-                })
-                .collect();
-            (pages, index, sizes)
-        }) else {
-            if announce {
-                send(Done::Loaded {
+            Job::Png { doc, width } => {
+                if let Some(ready) = docs.wait(doc) {
+                    serve(&queue, &routes, &docs, doc, ready, Work::Png { width });
+                }
+            }
+        }
+    }
+}
+
+/// The only parse of a document: the worker that popped its load owns it, publishes the result
+/// to every worker and reports it to the viewer. `Pdf` is `Send + Sync`, so the parsed document
+/// is shared instead of being parsed again by each worker (`PDF-18`).
+fn load(routes: &Routes, docs: &DocTable, doc: u64, bytes: Arc<Vec<u8>>) {
+    if !docs.take_parse(doc) {
+        return;
+    }
+    #[cfg(test)]
+    probe::parsed(doc);
+    let pdf = match guard(|| Pdf::new(bytes.clone())) {
+        Some(Ok(pdf)) => pdf,
+        Some(Err(e)) => {
+            docs.fail(doc);
+            deliver(
+                routes,
+                docs,
+                Done::Loaded {
+                    doc,
+                    result: Err(format!("This PDF could not be read ({e:?}).")),
+                },
+            );
+            return;
+        }
+        None => {
+            docs.fail(doc);
+            deliver(
+                routes,
+                docs,
+                Done::Loaded {
                     doc,
                     result: Err("This PDF could not be read.".into()),
-                });
-            }
-            continue;
-        };
-        let dests = Dests {
+                },
+            );
+            return;
+        }
+    };
+    // The page tree is parsed lazily, here: guard it like every other hayro call, or a panic
+    // ends this worker and the document spins forever.
+    let Some((index, sizes)) = guard(|| {
+        let pages = pdf.pages();
+        let index: HashMap<(u32, i32), usize> = pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.raw()
+                    .obj_id()
+                    .map(|id| ((id.obj_number, id.gen_number), i))
+            })
+            .collect();
+        let sizes: Vec<Vec2> = pages
+            .iter()
+            .map(|p| {
+                let (w, h) = p.render_dimensions();
+                let w = if w.is_finite() && w > 0.0 { w } else { 1.0 };
+                let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
+                vec2(w, h)
+            })
+            .collect();
+        (index, sizes)
+    }) else {
+        docs.fail(doc);
+        deliver(
+            routes,
+            docs,
+            Done::Loaded {
+                doc,
+                result: Err("This PDF could not be read.".into()),
+            },
+        );
+        return;
+    };
+    let outline = guard(|| {
+        Dests {
             pdf: &pdf,
             index: &index,
-        };
-        if announce {
-            let outline = guard(|| dests.outline()).unwrap_or_default();
-            send(Done::Loaded {
-                doc,
-                result: Ok((sizes.clone(), outline)),
-            });
         }
+        .outline()
+    })
+    .unwrap_or_default();
+    let (sizes, index) = (Arc::new(sizes), Arc::new(index));
+    let page_sizes = sizes.to_vec();
+    docs.publish(
+        doc,
+        ReadyDoc {
+            pdf: Arc::new(pdf),
+            sizes: sizes.clone(),
+            index,
+        },
+    );
+    deliver(
+        routes,
+        docs,
+        Done::Loaded {
+            doc,
+            result: Ok((page_sizes, outline)),
+        },
+    );
+}
 
-        let cache = RenderCache::new();
-        let settings = InterpreterSettings::default();
-        // Serve jobs for this document until another one loads.
-        loop {
-            if queue.is_empty() {
-                match jobs.recv() {
-                    Ok(j) => queue.push_back(j),
-                    Err(_) => return,
-                }
-            }
-            while let Ok(j) = jobs.try_recv() {
-                queue.push_back(j);
-            }
-            // Loads and renders first: text layers can wait (a search asks for one per page).
-            let at = queue
-                .iter()
-                .position(|j| !matches!(j, Job::Decorate { .. }))
-                .unwrap_or(0);
-            let Some(job) = queue.remove(at) else {
-                continue;
-            };
-            let other_doc = match &job {
-                Job::Render { doc: d, epoch, .. } | Job::Decorate { doc: d, epoch, .. } => {
-                    if is_stale_epoch(epoch) {
-                        continue;
-                    }
-                    (*d != doc).then_some(*d)
-                }
-                Job::Png { doc: d, .. } => (*d != doc).then_some(*d),
-                Job::Load { .. } | Job::Unload(_) => None,
-            };
-            if let Some(d) = other_doc {
-                let Some(bytes) = documents.get(&d).cloned() else {
-                    continue;
-                };
-                queue.push_front(job);
-                queue.push_front(Job::Load { doc: d, bytes });
-                break;
-            }
-            match job {
-                Job::Load { doc, bytes } => {
-                    queue.push_front(Job::Load { doc, bytes });
-                    break;
-                }
-                Job::Unload(_) => {
-                    let live = active_docs();
-                    documents.retain(|d, _| live.contains(d));
-                    queue.retain(|j| match j {
-                        Job::Load { doc: d, .. }
-                        | Job::Render { doc: d, .. }
-                        | Job::Decorate { doc: d, .. }
-                        | Job::Png { doc: d, .. } => live.contains(d),
-                        Job::Unload(_) => true,
-                    });
-                    if !live.contains(&doc) {
-                        break;
-                    }
-                }
-                Job::Render {
-                    doc: _,
-                    page,
-                    scale,
-                    dark,
-                    epoch: e,
-                    thumb,
-                } => {
-                    if is_stale_epoch(&e) {
-                        continue;
-                    }
-                    let Some(pg) = pages.get(page) else { continue };
+/// Serves `first` and then every queued job for the same document, so one worker keeps its
+/// render cache warm while that work lasts. Any worker may do this: nothing is pinned.
+fn serve(queue: &Queue, routes: &Routes, docs: &DocTable, doc: u64, ready: ReadyDoc, first: Work) {
+    let ReadyDoc { pdf, sizes, index } = ready;
+    let pages = pdf.pages();
+    let dests = Dests {
+        pdf: &pdf,
+        index: &index,
+    };
+    let cache = RenderCache::new();
+    let settings = InterpreterSettings::default();
+    let mut next = Some(first);
+    while let Some(work) = next {
+        match work {
+            Work::Render {
+                page,
+                scale,
+                dark,
+                epoch,
+                thumb,
+            } => {
+                if !is_stale_epoch(&epoch)
+                    && let Some(pg) = pages.get(page)
+                {
+                    #[cfg(test)]
+                    probe::rendering(doc);
                     // A page hayro can't draw stays blank rather than taking the app down.
-                    let image = guard(|| draw(pg, &cache, &settings, scale, dark))
-                        .unwrap_or_else(|| blank(sizes[page], scale));
-                    send(Done::Rendered {
-                        doc,
-                        page,
-                        scale,
-                        dark,
-                        thumb,
-                        image,
-                    });
+                    let image =
+                        guard(|| draw(pg, &cache, &settings, scale, dark)).unwrap_or_else(|| {
+                            blank(sizes.get(page).copied().unwrap_or(vec2(1.0, 1.0)), scale)
+                        });
+                    deliver(
+                        routes,
+                        docs,
+                        Done::Rendered {
+                            doc,
+                            page,
+                            scale,
+                            dark,
+                            thumb,
+                            image,
+                        },
+                    );
                 }
-                Job::Decorate {
-                    doc: d,
-                    page,
-                    epoch: e,
-                } => {
-                    if d != doc || is_stale_epoch(&e) {
-                        continue;
-                    }
-                    let Some(pg) = pages.get(page) else { continue };
-                    let (g, l) = guard(|| (glyphs(pg), dests.links(pg))).unwrap_or_default();
-                    send(Done::Decorated {
-                        doc,
-                        page,
-                        glyphs: g,
-                        links: l,
-                    });
+            }
+            Work::Decorate { page, epoch } => {
+                if !is_stale_epoch(&epoch)
+                    && let Some(pg) = pages.get(page)
+                {
+                    let (glyphs, links) =
+                        guard(|| (glyphs(pg), dests.links(pg))).unwrap_or_default();
+                    deliver(
+                        routes,
+                        docs,
+                        Done::Decorated {
+                            doc,
+                            page,
+                            glyphs,
+                            links,
+                        },
+                    );
                 }
-                Job::Png { doc: d, width } => {
-                    if d != doc {
-                        continue;
-                    }
-                    let (Some(pg), Some(size)) = (pages.first(), sizes.first()) else {
-                        continue;
-                    };
-                    let Some(img) =
-                        guard(|| draw(pg, &cache, &settings, width / size.x.max(1.0), false))
-                    else {
-                        continue;
-                    };
-                    let mut png = Vec::new();
-                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                    if image::write_buffer_with_format(
-                        &mut std::io::Cursor::new(&mut png),
-                        &rgba,
-                        img.size[0] as u32,
-                        img.size[1] as u32,
-                        image::ExtendedColorType::Rgba8,
-                        image::ImageFormat::Png,
-                    )
-                    .is_ok()
-                    {
-                        send(Done::Png { doc, png });
-                    }
+            }
+            Work::Png { width } => {
+                let (Some(pg), Some(size)) = (pages.first(), sizes.first()) else {
+                    break;
+                };
+                let Some(img) =
+                    guard(|| draw(pg, &cache, &settings, width / size.x.max(1.0), false))
+                else {
+                    break;
+                };
+                let mut png = Vec::new();
+                let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if image::write_buffer_with_format(
+                    &mut std::io::Cursor::new(&mut png),
+                    &rgba,
+                    img.size[0] as u32,
+                    img.size[1] as u32,
+                    image::ExtendedColorType::Rgba8,
+                    image::ImageFormat::Png,
+                )
+                .is_ok()
+                {
+                    deliver(routes, docs, Done::Png { doc, png });
                 }
             }
         }
+        next = queue.take_for(doc).and_then(|job| Work::of(job, doc));
+    }
+}
+
+/// What the tests can see of the pool's work, keyed by the (unique) document id.
+#[cfg(test)]
+mod probe {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    /// How many times each document was parsed (`PDF-18`: once, not once per worker).
+    static PARSES: LazyLock<Mutex<HashMap<u64, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(super) fn parsed(doc: u64) {
+        *PARSES.lock().unwrap().entry(doc).or_default() += 1;
+    }
+
+    pub(super) fn parses(doc: u64) -> usize {
+        PARSES.lock().unwrap().get(&doc).copied().unwrap_or(0)
+    }
+
+    /// The worker threads that rendered each document (the work is not pinned to one).
+    static RENDERERS: LazyLock<Mutex<HashMap<u64, HashSet<std::thread::ThreadId>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// A pause per render, so a test can see several workers take the work.
+    pub(super) static RENDER_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn rendering(doc: u64) {
+        RENDERERS
+            .lock()
+            .unwrap()
+            .entry(doc)
+            .or_default()
+            .insert(std::thread::current().id());
+        let ms = RENDER_PAUSE_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+
+    pub(super) fn renderers(doc: u64) -> usize {
+        RENDERERS.lock().unwrap().get(&doc).map_or(0, HashSet::len)
     }
 }
 
@@ -1288,20 +1537,23 @@ mod tests {
     fn superseded_pdf_routes_are_retired_per_viewer() {
         let one = Engine::new(egui::Context::default());
         let two = Engine::new(egui::Context::default());
+        let mut mine = Vec::new();
         for _ in 0..50 {
             let doc = one.next_doc();
+            mine.push(doc);
             one.send(Job::Load {
                 doc,
                 bytes: Arc::new(vec![0]),
             });
         }
         let other = two.next_doc();
+        mine.push(other);
         two.send(Job::Load {
             doc: other,
             bytes: Arc::new(vec![0]),
         });
-        // The pool retires a viewer's superseded routes as its workers finish the loads;
-        // they run in the background, so wait for the invariant instead of racing them.
+        // The pool retires a viewer's superseded routes (and their documents) as its workers
+        // finish the loads; they run in the background, so wait for the invariant.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let (one_routes, two_routes) = {
@@ -1317,12 +1569,16 @@ mod tests {
                         .count(),
                 )
             };
-            if one_routes <= 1 && two_routes <= 1 {
+            let kept_docs = {
+                let kept = one.pool.docs.lock();
+                mine.iter().filter(|id| kept.contains_key(id)).count()
+            };
+            if one_routes <= 1 && two_routes <= 1 && kept_docs <= 2 {
                 break;
             }
             assert!(
                 std::time::Instant::now() < until,
-                "superseded routes were not retired: {one_routes} for one, {two_routes} for two"
+                "superseded routes were not retired: {one_routes} for one, {two_routes} for two, {kept_docs} documents kept"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -1543,5 +1799,106 @@ mod tests {
         assert_eq!(fit(0.0, 100.0, 1.0), None);
         assert_eq!(fit(100.0, -5.0, 1.0), None);
         assert_eq!(fit(f32::NAN, 100.0, 1.0), None);
+    }
+
+    #[test]
+    fn the_parsed_document_is_shareable_across_workers() {
+        // What `PDF-18` rests on: one parsed `Pdf` in the pool, used by every worker.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Pdf>();
+    }
+
+    /// One parse per document, however many workers render its pages (`PDF-18`).
+    #[test]
+    fn a_document_is_parsed_once_for_all_its_renders() {
+        let e = Engine::new(egui::Context::default());
+        let bytes = Arc::new(include_bytes!("../../tests/pdf/type3-bitmap-fonts.pdf").to_vec());
+        let doc = e.next_doc();
+        e.send(Job::Load { doc, bytes });
+        wait_for(
+            &e,
+            "load",
+            &|d| matches!(d, Done::Loaded { doc: id, result: Ok(_) } if *id == doc),
+        );
+        let pages = 4;
+        for _ in 0..pages {
+            e.send(Job::Render {
+                doc,
+                page: 0,
+                scale: 0.5,
+                dark: false,
+                epoch: None,
+                thumb: false,
+            });
+        }
+        for _ in 0..pages {
+            wait_for(
+                &e,
+                "a render",
+                &|d| matches!(d, Done::Rendered { doc: id, .. } if *id == doc),
+            );
+        }
+        // A broadcast load would have every worker parse it; give a straggler time to show up.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            probe::parses(doc),
+            1,
+            "the document was parsed once, not once per worker"
+        );
+    }
+
+    /// A render that overtakes its load waits for the parse instead of being lost.
+    #[test]
+    fn a_render_sent_right_after_a_load_is_not_lost() {
+        let e = Engine::new(egui::Context::default());
+        let bytes = Arc::new(include_bytes!("../../tests/pdf/type3-bitmap-fonts.pdf").to_vec());
+        let doc = e.next_doc();
+        e.send(Job::Load { doc, bytes });
+        e.send(render(doc));
+        wait_for(
+            &e,
+            "the render",
+            &|d| matches!(d, Done::Rendered { doc: id, .. } if *id == doc),
+        );
+    }
+
+    /// Renders of one document are not pinned to a single worker (`PDF-18`).
+    #[test]
+    fn one_documents_renders_spread_over_the_workers() {
+        if workers() < 2 {
+            return;
+        }
+        let e = Engine::new(egui::Context::default());
+        let bytes = Arc::new(include_bytes!("../../tests/pdf/type3-bitmap-fonts.pdf").to_vec());
+        let doc = e.next_doc();
+        e.send(Job::Load { doc, bytes });
+        wait_for(
+            &e,
+            "load",
+            &|d| matches!(d, Done::Loaded { doc: id, result: Ok(_) } if *id == doc),
+        );
+        // A pause per render, so the other workers get a chance at the queue.
+        probe::RENDER_PAUSE_MS.store(5, Ordering::Relaxed);
+        let jobs = 40;
+        for _ in 0..jobs {
+            e.send(Job::Render {
+                doc,
+                page: 0,
+                scale: 0.5,
+                dark: false,
+                epoch: None,
+                thumb: false,
+            });
+        }
+        for _ in 0..jobs {
+            wait_for(
+                &e,
+                "a render",
+                &|d| matches!(d, Done::Rendered { doc: id, .. } if *id == doc),
+            );
+        }
+        probe::RENDER_PAUSE_MS.store(0, Ordering::Relaxed);
+        let n = probe::renderers(doc);
+        assert!(n >= 2, "one worker rendered everything ({n})");
     }
 }

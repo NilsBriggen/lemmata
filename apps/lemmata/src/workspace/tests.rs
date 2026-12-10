@@ -80,7 +80,7 @@ fn close_gone_removes_deleted_loading_tabs_and_retains_unrelated_loading_tabs() 
 
     // Deleting `loading.tex` must evict it from `tabs`, `pinned`, and `active`, while
     // retaining `keep.tex` (which is also still loading).
-    let changed = ws.close_gone(&backend, &["loading.tex".into()], true);
+    let changed = ws.close_gone(&backend, &["loading.tex"], true);
     assert!(changed);
     assert_eq!(ws.tabs.list, vec!["keep.tex".to_owned()]);
     assert_eq!(ws.tabs.pinned, vec!["keep.tex".to_owned()]);

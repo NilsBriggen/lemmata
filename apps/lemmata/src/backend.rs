@@ -1,6 +1,7 @@
 //! The app's side of lemmata-shell: the shell's calls run off the UI thread, and their results
 //! and the shell's events come back as messages, each one waking the UI.
 
+use crate::paths::FileKey;
 use eframe::egui;
 use lemmata_shell::{Dirs, Event, Shell, TexStatus};
 use std::path::PathBuf;
@@ -67,7 +68,7 @@ pub enum Msg {
     /// A file of the open project, read to show it.
     FileRead(String, Result<String, String>),
     /// A file read again because another program changed it.
-    DiskText(String, Result<String, String>),
+    DiskText(FileKey, Result<String, String>),
     FileWritten {
         /// `Backend::project` when the write started.
         project: u64,

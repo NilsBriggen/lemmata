@@ -63,6 +63,8 @@ pub struct App {
     task_rx: std::sync::mpsc::Receiver<AppTask>,
     /// The window was asked to close while another leave flow was still running: close once it ends.
     close_when_left: bool,
+    /// The legacy lists still being copied before the store is first read (`SH-18`).
+    migrating: Option<crate::migrate::Running>,
 }
 
 /// Results of app-level background filesystem work dispatched via `Backend::spawn` (`BUG-158`).
@@ -140,9 +142,12 @@ fn now_ms() -> f64 {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let dirs = Dirs::system();
-        crate::migrate::run(&dirs);
+        // The one-time copy of the Tauri lists runs on a worker, so the first frame is not
+        // held up by the search and the SQLite read: the window shows a brief state instead
+        // and the store is read when the copy is done (`SH-18`).
+        let migrating = crate::migrate::start(&dirs);
         #[allow(unused_mut)]
-        let mut app = Self::with_dirs(cc, dirs);
+        let mut app = Self::with_dirs_migration(cc, dirs, migrating);
         #[cfg(target_os = "linux")]
         {
             app.pinches = crate::wayland::listen(cc, &cc.egui_ctx);
@@ -150,7 +155,17 @@ impl App {
         app
     }
 
+    /// [`App::new`] with a store that needs nothing copied (tests).
+    #[cfg(test)]
     pub fn with_dirs(cc: &eframe::CreationContext<'_>, dirs: Dirs) -> Self {
+        Self::with_dirs_migration(cc, dirs, None)
+    }
+
+    fn with_dirs_migration(
+        cc: &eframe::CreationContext<'_>,
+        dirs: Dirs,
+        migrating: Option<crate::migrate::Running>,
+    ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let settings = Settings::load(&dirs);
         let damaged = settings.damaged;
@@ -184,9 +199,16 @@ impl App {
         let tex_dir = settings.tex_dir.clone();
         backend.spawn(move |shell| Msg::Tex(shell.tex_status(tex_dir)));
         let (task_tx, task_rx) = std::sync::mpsc::channel();
+        // Read the store only after the legacy copy: an early read would miss it and the
+        // first save would overwrite the migrated lists (`SH-18`).
+        let (recents, groups) = if migrating.is_some() {
+            (Recents::default(), Groups::default())
+        } else {
+            (Recents::load(&dirs), Groups::load(&dirs))
+        };
         let mut app = Self {
-            recents: Recents::load(&dirs),
-            groups: Groups::load(&dirs),
+            recents,
+            groups,
             dirs,
             settings,
             settings_dirty: None,
@@ -228,9 +250,12 @@ impl App {
             task_tx,
             task_rx,
             close_when_left: false,
+            migrating,
         };
-        app.started = true;
-        app.start();
+        if app.migrating.is_none() {
+            app.started = true;
+            app.start();
+        }
         app
     }
 
@@ -856,8 +881,6 @@ impl App {
                 self.recents.forget(&path);
                 self.recents.save(&self.dirs);
                 // A project put in the same folder later must be asked about again.
-                self.settings
-                    .set_trust(&crate::store::trust_key(&path), None);
                 self.settings.set_trust(&path, None);
                 self.persist_settings();
             }
@@ -1631,8 +1654,6 @@ impl App {
                 self.recents.save(&self.dirs);
                 self.groups.forget(&path);
                 self.groups.save(&self.dirs);
-                self.settings
-                    .set_trust(&crate::store::trust_key(&path), None);
                 self.settings.set_trust(&path, None);
                 self.persist_settings();
             }
@@ -1851,6 +1872,23 @@ impl App {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         let ui = &mut ui;
 
+        // The legacy lists are still being copied: the store is read only once that is done
+        // (`SH-18`), so nothing here may act on an empty recents/groups list yet.
+        if self.migrating.is_some() {
+            ui.centered_and_justified(|ui| {
+                ui.label(egui::RichText::new("Updating settings…").color(p.ink));
+            });
+            ui.ctx().request_repaint_after(theme::ANIMATION_FRAME);
+            if self.migrating.as_ref().is_some_and(|m| m.finished()) {
+                self.migrating = None;
+                self.recents = Recents::load(&self.dirs);
+                self.groups = Groups::load(&self.dirs);
+                self.started = true;
+                self.start();
+            }
+            return;
+        }
+
         // A first launch waits for TeX detection before the welcome or the TeX setup replaces the
         // window: an empty library with live buttons would show meanwhile. If detection failed or
         // panicked (`!self.checking`), fall through so the error and library are visible (`BUG-069`).
@@ -2011,3 +2049,52 @@ mod scenarios;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use egui_kittest::Harness;
+
+    /// The store is read only after the copied lists are on disk: the first frame shows the
+    /// waiting state and neither list is lost to an early save (`SH-18`).
+    #[test]
+    fn the_store_is_read_after_the_legacy_copy_so_nothing_is_lost() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let d = crate::app::tests::dirs(tmp.path());
+        std::fs::create_dir_all(&d.config).unwrap();
+        // What the worker copies out of the Tauri app's localStorage.
+        std::fs::write(
+            d.config.join("recent.json"),
+            r#"[{"path":"/home/ada/thesis","lastOpened":7.0}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.config.join("groups.json"),
+            r#"{"groups":[{"id":"g1","name":"Course"}],"members":{"/home/ada/notes":"g1"}}"#,
+        )
+        .unwrap();
+        let (running, done) = crate::migrate::Running::pending();
+        let mut h = Harness::builder()
+            .with_size(crate::testing::WINDOW)
+            .build_eframe(move |cc| App::with_dirs_migration(cc, d, Some(running)));
+        h.step();
+        // While the copy runs, nothing is read (an empty list here would be saved over it).
+        assert!(h.state().migrating.is_some());
+        assert!(h.state().recents.0.is_empty());
+        assert!(h.state().groups.groups.is_empty());
+        done.send(()).unwrap();
+        h.step();
+        // Then the migrated lists are loaded, and a save keeps them.
+        assert!(h.state().migrating.is_none());
+        assert_eq!(h.state().recents.0[0].path, "/home/ada/thesis");
+        assert_eq!(h.state().groups.groups[0].name, "Course");
+        h.state().recents.save(&h.state().dirs);
+        h.state().groups.save(&h.state().dirs);
+        let reloaded = Recents::load(&h.state().dirs);
+        assert_eq!(reloaded.0[0].path, "/home/ada/thesis");
+        assert_eq!(
+            Groups::load(&h.state().dirs).members["/home/ada/notes"],
+            "g1"
+        );
+    }
+}

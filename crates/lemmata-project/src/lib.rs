@@ -1312,7 +1312,72 @@ pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
 /// Like [`tree`], but when `trusted` is `true`, resolves target size and modification time for
 /// symlinks pointing outside `root` (still never descending into symlinked directories).
 pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
-    utf8_tree(tree_all_with_trust(root, outdir, trusted))
+    cached_tree(
+        (root.to_path_buf(), outdir.to_owned(), trusted, false),
+        || utf8_tree(walk_all(root, outdir, trusted)),
+    )
+}
+
+/// A walk cached per root while a watcher keeps it honest (`F6`).
+#[derive(Default)]
+struct TreeCache {
+    /// Roots whose changes a watcher reports: only their walks may be cached.
+    watched: std::collections::HashSet<PathBuf>,
+    entries: std::collections::HashMap<TreeKey, std::sync::Arc<Vec<Entry>>>,
+}
+
+/// Root, outdir, trusted, and whether the exact (non-UTF-8) tree was asked for.
+type TreeKey = (PathBuf, String, bool, bool);
+
+static TREE_CACHE: std::sync::LazyLock<std::sync::Mutex<TreeCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn tree_cache() -> std::sync::MutexGuard<'static, TreeCache> {
+    TREE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks whether a watcher reports `root`'s changes. While one does, the tree walks of `root`
+/// are cached until [`invalidate_tree`]; when none does (a watcher that could not start),
+/// every call walks again rather than serve a stale tree.
+pub fn set_tree_watched(root: &Path, watched: bool) {
+    let mut cache = tree_cache();
+    if watched {
+        cache.watched.insert(root.to_path_buf());
+    } else {
+        cache.watched.remove(root);
+        cache.entries.retain(|key, _| key.0 != root);
+    }
+}
+
+/// Drops the cached walks of `root`. Every change to its files calls this: watcher events and
+/// the shell's own mutations (create, rename, move, trash, restore, write).
+pub fn invalidate_tree(root: &Path) {
+    tree_cache().entries.retain(|key, _| key.0 != root);
+}
+
+/// `walk`'s result, cached while `root` is watched.
+fn cached_tree(key: TreeKey, walk: impl FnOnce() -> Vec<Entry>) -> Vec<Entry> {
+    // Never hold the cache lock while walking (a walk can be slow, and the lock is global).
+    let (watched, cached) = {
+        let cache = tree_cache();
+        (
+            cache.watched.contains(&key.0),
+            cache.entries.get(&key).map(|e| e.as_ref().clone()),
+        )
+    };
+    if !watched {
+        return walk();
+    }
+    if let Some(entries) = cached {
+        return entries;
+    }
+    let entries = std::sync::Arc::new(walk());
+    let stored = {
+        let mut cache = tree_cache();
+        // Two workers may have walked the same tree at once: keep the first.
+        cache.entries.entry(key).or_insert(entries).clone()
+    };
+    stored.as_ref().clone()
 }
 
 /// Drops entries whose path has no exact UTF-8 form (and so their children, which
@@ -1337,6 +1402,13 @@ pub fn tree_all(root: &Path, outdir: &str) -> Vec<Entry> {
 
 /// Like [`tree_all`], with the same `trusted` handling as [`tree_with_trust`].
 pub fn tree_all_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
+    cached_tree(
+        (root.to_path_buf(), outdir.to_owned(), trusted, true),
+        || walk_all(root, outdir, trusted),
+    )
+}
+
+fn walk_all(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
     let root_canon = canonical(root).ok();
     fn walk(
         dir: &Path,
@@ -2607,6 +2679,31 @@ mod tests {
                 .unwrap()
                 .contains("targets")
         );
+    }
+
+    #[test]
+    fn a_watched_tree_is_cached_until_invalidated() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("a.tex"), "a").unwrap();
+        let names = |t: &[Entry]| t.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        set_tree_watched(root, true);
+        assert_eq!(names(&tree(root, "build")), ["a.tex"]);
+        // What a watcher would report is not seen until it invalidates.
+        std::fs::write(root.join("b.tex"), "b").unwrap();
+        assert_eq!(names(&tree(root, "build")), ["a.tex"], "cached");
+        invalidate_tree(root);
+        assert_eq!(names(&tree(root, "build")), ["a.tex", "b.tex"]);
+        // Without a watcher every call walks again.
+        set_tree_watched(root, false);
+        std::fs::write(root.join("c.tex"), "c").unwrap();
+        assert_eq!(names(&tree(root, "build")), ["a.tex", "b.tex", "c.tex"]);
+        // The exact and the UTF-8 tree do not share an entry.
+        set_tree_watched(root, true);
+        assert_eq!(names(&tree_all(root, "build")), ["a.tex", "b.tex", "c.tex"]);
+        invalidate_tree(root);
+        assert_eq!(names(&tree(root, "build")), ["a.tex", "b.tex", "c.tex"]);
+        set_tree_watched(root, false);
     }
 
     #[test]

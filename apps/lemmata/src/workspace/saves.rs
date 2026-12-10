@@ -24,14 +24,14 @@ pub struct Saves {
 
 impl Workspace {
     /// Checks off-thread whether a conflicted file was deleted on disk (`BUG-163`).
-    pub(crate) fn check_deleted_conflict(&self, backend: &Backend, path: String) {
-        let full = self.info.root.join(&path);
+    pub(crate) fn check_deleted_conflict(&self, backend: &Backend, path: crate::paths::FileKey) {
+        let full = self.info.root.join(path.rel().as_path());
         Self::job(
             backend,
             move |_| full.exists(),
             move |ws, _, exists| {
                 if !exists && ws.saves.buffers.conflicts.iter().any(|c| c == &path) {
-                    ws.deleted_conflicts.insert(path.into());
+                    ws.deleted_conflicts.insert(path);
                 }
             },
         );
@@ -41,7 +41,7 @@ impl Workspace {
     pub(super) fn on_disk_text(
         &mut self,
         backend: &Backend,
-        path: String,
+        path: crate::paths::FileKey,
         result: Result<String, String>,
     ) {
         match result {
@@ -81,7 +81,7 @@ impl Workspace {
                 // "Load the version on disk" that can't be read: the editor still has the user's
                 // text, so it is theirs again to keep or (if deleted) discard.
                 if self.saves.reloading.remove(&path) {
-                    self.saves.buffers.dirty.insert(path.clone().into());
+                    self.saves.buffers.dirty.insert(path.clone());
                     self.saves.buffers.conflict(&path);
                     self.conflict_deferred.remove(&path);
                     self.check_deleted_conflict(backend, path.clone());

@@ -7,6 +7,7 @@ use super::{Tone, Workspace, panels};
 use crate::backend::{Backend, Msg};
 use crate::icons;
 use crate::panels::hunks::{self, Hunk};
+use crate::paths::FileKey;
 use crate::store::{Dirs, Settings};
 use crate::theme::{self, Palette};
 use crate::widgets::{Button, Kind, Size};
@@ -43,7 +44,7 @@ pub struct PendingApproval {
 
 /// Hunks for one file, keyed by the document version and baseline they were computed from.
 pub struct HunkCache {
-    path: String,
+    path: FileKey,
     doc_version: u64,
     base: String,
     hunks: Arc<Vec<Hunk>>,
@@ -87,15 +88,15 @@ pub struct AiState {
     pub cancel_tx: Option<watch::Sender<bool>>,
     pub approvals: Vec<PendingApproval>,
     /// Unreviewed AI edits: relative file path -> pre-edit baseline text for live hunk review.
-    pub pending_edits: BTreeMap<String, String>,
+    pub pending_edits: BTreeMap<FileKey, String>,
     /// Last computed hunks for one file, reused until its document or baseline changes (SH-03).
     pub hunk_cache: std::cell::RefCell<Option<HunkCache>>,
     /// Where `hunk_gen` is: bumped whenever `hunk_cache` is rebuilt (SH-03).
     hunk_gen: std::cell::Cell<u64>,
     /// The hunk generation last written into each file's editor `ai_diff_lines` (SH-03).
-    hunk_lines_applied: std::cell::RefCell<BTreeMap<String, u64>>,
+    hunk_lines_applied: std::cell::RefCell<BTreeMap<FileKey, u64>>,
     /// Pre-turn baseline captured before the first edit in the current turn (`None` = newly created).
-    pub turn_checkpoint: BTreeMap<String, Option<String>>,
+    pub turn_checkpoint: BTreeMap<FileKey, Option<String>>,
     pub changed_tray_open: bool,
     pub expanded_tools: HashSet<String>,
     pub attach_menu_open: bool,
@@ -120,7 +121,7 @@ pub struct AiState {
 
 impl AiState {
     pub fn new(dirs: &Dirs, project_root: &str) -> Self {
-        let trust_key = crate::store::trust_key(project_root);
+        let trust_key = crate::store::trust_key(std::path::Path::new(project_root));
         let sessions = SessionStore::for_project(&dirs.data, &trust_key);
         // Reading and parsing every thread file is deferred to a worker (AI-25): start with
         // one empty thread so the panel is usable immediately.
@@ -1210,7 +1211,12 @@ impl Workspace {
                 m.checkpoint = Some(Checkpoint {
                     id: new_id("cp"),
                     label: format!("{} file(s) changed", cp.len()),
-                    files: cp,
+                    // The history file is JSON: keys are the exact text of a UTF-8 path, which
+                    // every AI edit already is (tool arguments are strings).
+                    files: cp
+                        .into_iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), v))
+                        .collect(),
                 });
             }
             self.ai.current_thread_mut().updated_unix_secs = now_unix();
@@ -1224,23 +1230,33 @@ impl Workspace {
             return;
         }
         if let Some(path) = self.tabs.active.clone()
-            && let Some(ed) = self.tabs.editors.get(&path)
+            && self.tabs.editors.contains_key(&path)
         {
-            let sel = ed.doc.selection.main();
-            if sel.from() != sel.to() {
-                let start_line = ed.doc.rope.char_to_line(sel.from()) + 1;
-                let end_line = ed.doc.rope.char_to_line(sel.to()) + 1;
-                let text = ed.doc.slice(sel.from(), sel.to());
-                self.ai.attachments.push(Attachment::Selection {
-                    path: path.to_string(),
-                    start_line,
-                    end_line,
-                    text,
-                });
-            } else {
-                self.ai.attachments.push(Attachment::File {
-                    path: path.to_string(),
-                });
+            // The AI tools take paths as JSON strings: a non-UTF-8 name can't cross that
+            // boundary exactly, so refuse instead of handing over a look-alike name (§7.8).
+            let Some(path_text) = path.rel().to_str().map(str::to_owned) else {
+                self.notice(lemmata_env::fs::NON_UTF8_PATH, Tone::Error);
+                self.open_side(panels::SidePanel::Ai, backend, settings);
+                self.ai.focus_composer = true;
+                return;
+            };
+            if let Some(ed) = self.tabs.editors.get(&path) {
+                let sel = ed.doc.selection.main();
+                if sel.from() != sel.to() {
+                    let start_line = ed.doc.rope.char_to_line(sel.from()) + 1;
+                    let end_line = ed.doc.rope.char_to_line(sel.to()) + 1;
+                    let text = ed.doc.slice(sel.from(), sel.to());
+                    self.ai.attachments.push(Attachment::Selection {
+                        path: path_text,
+                        start_line,
+                        end_line,
+                        text,
+                    });
+                } else {
+                    self.ai
+                        .attachments
+                        .push(Attachment::File { path: path_text });
+                }
             }
         }
         self.open_side(panels::SidePanel::Ai, backend, settings);
@@ -1341,11 +1357,11 @@ impl Workspace {
 
         self.ai
             .turn_checkpoint
-            .entry(path.to_owned())
+            .entry(FileKey::from(path))
             .or_insert_with(|| Some(current.clone()));
         self.ai
             .pending_edits
-            .entry(path.to_owned())
+            .entry(FileKey::from(path))
             .or_insert_with(|| current.clone());
 
         if !self.tabs.editors.contains_key(path) {
@@ -1392,9 +1408,12 @@ impl Workspace {
         }
         self.ai
             .turn_checkpoint
-            .entry(path.to_owned())
+            .entry(FileKey::from(path))
             .or_insert(None);
-        self.ai.pending_edits.entry(path.to_owned()).or_default();
+        self.ai
+            .pending_edits
+            .entry(FileKey::from(path))
+            .or_default();
         if let Some(parent) = full.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1511,7 +1530,7 @@ impl Workspace {
         let generation = self.ai.hunk_gen.get() + 1;
         self.ai.hunk_gen.set(generation);
         *self.ai.hunk_cache.borrow_mut() = Some(HunkCache {
-            path: path.to_owned(),
+            path: FileKey::from(path),
             doc_version: version,
             base: base.clone(),
             hunks: hunks.clone(),
@@ -1543,7 +1562,7 @@ impl Workspace {
             self.ai
                 .hunk_lines_applied
                 .borrow_mut()
-                .insert(path.to_owned(), generation);
+                .insert(FileKey::from(path), generation);
         }
         hunks
     }
@@ -1565,7 +1584,7 @@ impl Workspace {
             if next_base == current {
                 self.ai.pending_edits.remove(path);
             } else {
-                self.ai.pending_edits.insert(path.to_owned(), next_base);
+                self.ai.pending_edits.insert(FileKey::from(path), next_base);
             }
         }
     }
@@ -2211,13 +2230,15 @@ impl Workspace {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(path).size(11.5).color(p.ink),
+                                                RichText::new(path.as_str())
+                                                    .size(11.5)
+                                                    .color(p.ink),
                                             )
                                             .frame(false),
                                         )
                                         .clicked()
                                     {
-                                        jump_file = Some(path.clone());
+                                        jump_file = Some(path.as_str().to_owned());
                                     }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -2522,7 +2543,7 @@ impl Workspace {
             }
         }
         if open_first_changed && let Some(first) = self.ai.pending_edits.keys().next().cloned() {
-            self.goto(backend, &first, 1);
+            self.goto(backend, first.as_str(), 1);
         }
         if let Some(st) = starter_prompt {
             self.ai.composer = st.into();

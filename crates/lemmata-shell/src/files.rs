@@ -312,6 +312,8 @@ impl Shell {
         targets: Vec<ReplaceTarget>,
     ) -> CmdResult<usize> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let re = build_regex(&options)?;
         replace_across(
             &p,
@@ -445,6 +447,8 @@ impl Shell {
     ) -> CmdResult<Vec<String>> {
         use lemmata_project::symbols::{Role, rename_in_text, scan, valid_name};
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         if !valid_name(&new) {
             return Err(
                 "A name can't be empty or contain spaces, commas, braces or backslashes.".into(),
@@ -495,6 +499,8 @@ impl Shell {
     /// [`Shell::create_path`] for an exact OS path.
     pub fn create_path_os(&self, path: &Path, dir: bool) -> CmdResult<()> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let full = p.root.join(safe_project_rel_os(&p.root, path)?);
         lemmata_env::fs::may_write(&p.root, p.trusted, &full).map_err(err)?;
         if full.exists() {
@@ -583,6 +589,8 @@ impl Shell {
     /// [`Shell::copy_path`] for exact OS paths.
     pub fn copy_path_os(&self, from: &Path, to: &Path) -> CmdResult<()> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let (src, dest) = (
             p.root.join(safe_project_rel_os(&p.root, from)?),
             p.root.join(safe_project_rel_os(&p.root, to)?),
@@ -656,6 +664,8 @@ impl Shell {
     /// [`Shell::trash_path`] for an exact OS path.
     pub fn trash_path_os(&self, path: &Path) -> CmdResult<()> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let full = p.root.join(safe_project_rel_os(&p.root, path)?);
         check_trash_target(&p.root, p.trusted, &full)?;
         trash::delete(&full).map_err(|e| {
@@ -1123,6 +1133,8 @@ impl Shell {
         update_references: bool,
     ) -> CmdResult<usize> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         rename_one(self, &p, from, to, update_references)
     }
 }
@@ -1180,6 +1192,8 @@ impl Shell {
         update_references: bool,
     ) -> CmdResult<Vec<Moved>> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let plan = plan_moves(&p.root, &paths, &folder)?;
         let mut done = Vec::new();
         for m in plan {
@@ -1207,6 +1221,8 @@ impl Shell {
         update_references: bool,
     ) -> CmdResult<Vec<(PathBuf, PathBuf)>> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let plan = plan_moves_os(&p.root, paths, folder)?;
         let mut done = Vec::new();
         for (from, to) in plan {
@@ -1345,6 +1361,8 @@ impl Shell {
     /// [`Shell::trash_paths`] for exact OS paths; the manifest keeps them losslessly.
     pub fn trash_paths_os(&self, paths: &[PathBuf]) -> CmdResult<TrashBatch> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let batch = trash_into_with_os(&p.root, p.trusted, paths)?;
         let mut latin1 = self.latin1.lock_safe();
         for rel in batch.exact_paths() {
@@ -1456,12 +1474,18 @@ impl Shell {
     /// Puts a trashed batch back where it came from. Nothing is restored if any
     /// of the original paths is taken again.
     pub fn restore_trash(&self, id: String) -> CmdResult<Vec<String>> {
-        restore_from(&project(self)?.root, &id)
+        let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        restore_from(&p.root, &id)
     }
 
     /// [`Shell::restore_trash`] with exact paths.
     pub fn restore_trash_paths(&self, id: String) -> CmdResult<Vec<PathBuf>> {
-        restore_from_exact(&project(self)?.root, &id)
+        let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        restore_from_exact(&p.root, &id)
     }
 }
 
@@ -1531,7 +1555,10 @@ pub fn batches_in(root: &Path) -> Vec<TrashBatch> {
 impl Shell {
     /// Deletes trash batches older than `days`. Called when a project opens.
     pub fn purge_trash(&self, days: u64) -> CmdResult<usize> {
-        Ok(purge_in(&project(self)?.root, days, now_ms()))
+        let p = project(self)?;
+        // Restoring or emptying the trash changes what a project lists (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        Ok(purge_in(&p.root, days, now_ms()))
     }
 }
 
@@ -1677,9 +1704,9 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
     /// Project-relative paths that exist and differ from what the app wrote.
-    pub changed: Vec<String>,
+    pub changed: Vec<PathBuf>,
     /// Paths that no longer exist (a deleted folder is reported once, as itself).
-    pub removed: Vec<String>,
+    pub removed: Vec<PathBuf>,
     /// The repository's index, HEAD or branches changed (a commit or checkout in a terminal).
     pub git: bool,
     /// Shared review comments (`.lemmata/comments/`) changed, e.g. after a pull.
@@ -1690,42 +1717,40 @@ pub struct Changes {
 /// folders (`.git`), `node_modules` and the build folder are ignored, and so
 /// are files whose content is exactly what the app last wrote.
 pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf]) -> Changes {
-    let outdir = outdir.trim_start_matches("./").trim_end_matches('/');
+    use std::path::Component;
+    let outdir = Path::new(outdir.trim_start_matches("./").trim_end_matches('/'));
     let mut out = Changes::default();
     for abs in paths {
         let Ok(rel) = abs.strip_prefix(root) else {
             continue;
         };
-        // Only names that are exactly text: a lossy one would be fed back as a
-        // path and could reload or overwrite a different file (F10).
-        let Some(rel) = rel.to_str() else {
+        if rel.as_os_str().is_empty() {
             continue;
-        };
-        let p = if cfg!(windows) {
-            rel.replace('\\', "/")
-        } else {
-            rel.to_string()
-        };
+        }
         // Inside hidden folders, only what changes git status or the shared comments counts.
-        if matches!(p.as_str(), ".git/index" | ".git/HEAD" | ".git/MERGE_HEAD")
-            || (p.starts_with(".git/refs/") && !p.ends_with(".lock"))
+        if [".git/index", ".git/HEAD", ".git/MERGE_HEAD"]
+            .iter()
+            .any(|p| rel == Path::new(p))
+            || (rel.starts_with(".git/refs") && rel.extension().is_none_or(|e| e != "lock"))
         {
             out.git = true;
             continue;
         }
-        if p.starts_with(".lemmata/comments/") {
+        if rel.starts_with(".lemmata/comments") {
             out.comments = true;
             continue;
         }
-        if p.is_empty()
-            || p.split('/')
-                .any(|seg| seg.starts_with('.') || seg == "node_modules")
-            || (!outdir.is_empty() && (p == outdir || p.starts_with(&format!("{outdir}/"))))
-        {
+        let hidden = rel.components().any(|c| match c {
+            Component::Normal(n) => {
+                n.as_encoded_bytes().first() == Some(&b'.') || n == "node_modules"
+            }
+            _ => true,
+        });
+        if hidden || (!outdir.as_os_str().is_empty() && rel.starts_with(outdir)) {
             continue;
         }
         if !abs.exists() {
-            out.removed.push(p);
+            out.removed.push(rel.to_path_buf());
             continue;
         }
         if abs.is_file()
@@ -1734,7 +1759,7 @@ pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf])
         {
             continue;
         }
-        out.changed.push(p);
+        out.changed.push(rel.to_path_buf());
     }
     out.changed.sort();
     out.changed.dedup();
@@ -1743,7 +1768,7 @@ pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf])
     // Files inside a removed folder add nothing to "the folder is gone".
     let folders = out.removed.clone();
     out.removed
-        .retain(|p| !folders.iter().any(|f| p.starts_with(&format!("{f}/"))));
+        .retain(|p| !folders.iter().any(|f| f != p && p.starts_with(f)));
     out
 }
 
@@ -1829,6 +1854,9 @@ pub fn watch(
         std::time::Duration::from_millis(400),
         move |res: DebounceEventResult| {
             let Ok(events) = res else { return };
+            // Any change may alter the tree: drop its cached walk before the debounce filter
+            // decides what to report (`F6`).
+            lemmata_project::invalidate_tree(&root);
             let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
             let mut changes = classify(&root, &outdir, &written, &paths);
             drop_unchanged(&root, &mut seen, &mut changes);
@@ -2197,7 +2225,7 @@ mod tests {
         // Someone else edits it.
         std::fs::write(&f, "theirs").unwrap();
         let c = classify(&root, ".lemmata/build", &w, &[f]);
-        assert_eq!(c.changed, ["main.tex"]);
+        assert_eq!(c.changed, [PathBuf::from("main.tex")]);
         assert!(c.removed.is_empty());
     }
 
@@ -2210,18 +2238,24 @@ mod tests {
         let mut seen = std::collections::HashMap::new();
         let mut run = |changed: &[&str], removed: &[&str]| {
             let mut c = Changes {
-                changed: changed.iter().map(|s| s.to_string()).collect(),
-                removed: removed.iter().map(|s| s.to_string()).collect(),
+                changed: changed.iter().map(PathBuf::from).collect(),
+                removed: removed.iter().map(PathBuf::from).collect(),
                 ..Changes::default()
             };
             drop_unchanged(&root, &mut seen, &mut c);
             c.changed
         };
         // The first sight of each is reported, opening them again is not.
-        assert_eq!(run(&["ch", "main.tex"], &[]), ["ch", "main.tex"]);
+        assert_eq!(
+            run(&["ch", "main.tex"], &[]),
+            ["ch", "main.tex"].map(PathBuf::from)
+        );
         assert!(run(&["ch", "main.tex"], &[]).is_empty());
         std::fs::write(root.join("main.tex"), "b").unwrap();
-        assert_eq!(run(&["ch", "main.tex"], &[]), ["main.tex"]);
+        assert_eq!(
+            run(&["ch", "main.tex"], &[]),
+            ["main.tex"].map(PathBuf::from)
+        );
         // Another same-length write within the same timestamp tick, as on CI's disks.
         let when = std::fs::metadata(root.join("main.tex"))
             .unwrap()
@@ -2234,11 +2268,11 @@ mod tests {
             .unwrap()
             .set_modified(when)
             .unwrap();
-        assert_eq!(run(&["main.tex"], &[]), ["main.tex"]);
+        assert_eq!(run(&["main.tex"], &[]), ["main.tex"].map(PathBuf::from));
         assert!(run(&["main.tex"], &[]).is_empty());
         // A folder deleted and made again counts as new.
         assert!(run(&[], &["ch"]).is_empty());
-        assert_eq!(run(&["ch"], &[]), ["ch"]);
+        assert_eq!(run(&["ch"], &[]), ["ch"].map(PathBuf::from));
     }
 
     #[test]
@@ -2247,7 +2281,7 @@ mod tests {
         let root = d.path().canonicalize().unwrap();
         let gone = [root.join("chapters"), root.join("chapters/a.tex")];
         let c = classify(&root, ".lemmata/build", &written(), &gone);
-        assert_eq!(c.removed, ["chapters"]);
+        assert_eq!(c.removed, [PathBuf::from("chapters")]);
         assert!(c.changed.is_empty());
     }
 
@@ -2276,11 +2310,11 @@ mod tests {
         .collect();
         let c = classify(&root, "build", &written(), &all);
         // "build2" is not the build folder, even though its name starts with it.
-        assert_eq!(c.changed, ["build2/x.tex"]);
+        assert_eq!(c.changed, [PathBuf::from("build2/x.tex")]);
         // An empty output folder name must not hide everything.
         assert_eq!(
             classify(&root, "", &written(), &all[3..]).changed,
-            ["build2/x.tex"]
+            [PathBuf::from("build2/x.tex")]
         );
     }
 
@@ -2332,7 +2366,7 @@ mod tests {
         .collect();
         let c = classify(&root, "./out/", &written(), &all);
         assert!(c.changed.is_empty());
-        assert_eq!(c.removed, ["src/main.tex"]);
+        assert_eq!(c.removed, [PathBuf::from("src/main.tex")]);
     }
 
     fn mk_project(root: &Path) -> lemmata_project::Project {
@@ -2537,14 +2571,20 @@ mod tests {
     /// The watcher must not publish a lossy path the app would then reload or save.
     #[cfg(unix)]
     #[test]
-    fn the_watcher_skips_non_utf8_names() {
+    fn the_watcher_lists_non_utf8_names_exactly() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let d = crate::test_support::tempdir().unwrap();
         let f = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
         std::fs::write(&f, "x").unwrap();
         let written: Written = Default::default();
-        assert_eq!(classify(d.path(), "", &written, &[f]), Changes::default());
+        // Shown escaped for a label, but kept as the exact bytes for the app to address.
+        let c = classify(d.path(), "", &written, &[f]);
+        assert_eq!(
+            c.changed,
+            [PathBuf::from(OsStr::from_bytes(b"bad\xff.tex"))]
+        );
+        assert!(c.removed.is_empty());
     }
 
     #[test]

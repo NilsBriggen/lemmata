@@ -47,20 +47,70 @@ pub(super) fn severity_color(s: Severity, p: &Palette) -> Color32 {
     }
 }
 
-/// A wavy line from x0 to x1 around y, like `text-decoration-style: wavy`.
-pub(super) fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
-    // The point list is owned by `Shape::line`, so it can't be reused; allocating it once at
-    // its exact size avoids the growth reallocations (`E-25`).
-    let steps = (((x1 - x0) / 2.0).floor() as usize).saturating_add(1);
-    let mut pts = Vec::with_capacity(steps);
-    let mut x = x0;
-    let mut up = true;
-    while x <= x1 {
-        pts.push(pos2(x, if up { y - 1.2 } else { y + 1.2 }));
-        x += 2.0;
-        up = !up;
+/// Amplitude of a wavy underline, and its half-thickness.
+const WAVE: f32 = 1.2;
+
+/// Appends the quad of one 1 px-thick segment to the batched mesh.
+fn wavy_segment(mesh: &mut egui::epaint::Mesh, a: Pos2, b: Pos2, color: Color32) {
+    let d = b - a;
+    let len = d.length();
+    if len <= f32::EPSILON {
+        return;
     }
-    painter.add(egui::Shape::line(pts, Stroke::new(1.0, color)));
+    // Square caps: neighbouring segments of the zigzag overlap at the bends.
+    let along = d / len * 0.5;
+    let across = vec2(-d.y, d.x) / len * 0.5;
+    let (a, b) = (a - along, b + along);
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(a + across, color);
+    mesh.colored_vertex(a - across, color);
+    mesh.colored_vertex(b - across, color);
+    mesh.colored_vertex(b + across, color);
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
+}
+
+/// A wavy line from x0 to x1 around y, like `text-decoration-style: wavy`.
+///
+/// Every squiggle of a pass is appended to ONE mesh shape per painter layer (`E-25`), so the
+/// only allocation left is that mesh's own growth, not a point vector per underline.
+pub(super) fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let ctx = painter.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let id = egui::Id::unique(("editor-wavy-mesh", painter.layer_id()));
+    let idx = match ctx.data(|d| d.get_temp::<(u64, egui::layers::ShapeIdx)>(id)) {
+        Some((p, idx)) if p == pass => idx,
+        _ => {
+            let idx = painter.add(egui::Shape::Mesh(Arc::new(egui::epaint::Mesh::default())));
+            ctx.data_mut(|d| d.insert_temp(id, (pass, idx)));
+            idx
+        }
+    };
+    ctx.graphics_mut(|g| {
+        let Some(list) = g.get_mut(painter.layer_id()) else {
+            return;
+        };
+        list.mutate_shape(idx, |cs| {
+            let egui::Shape::Mesh(shared) = &mut cs.shape else {
+                return;
+            };
+            let Some(mesh) = Arc::get_mut(shared) else {
+                return;
+            };
+            let mut x = x0;
+            let mut up = true;
+            let mut prev = pos2(x, if up { y - WAVE } else { y + WAVE });
+            x += 2.0;
+            up = !up;
+            while x <= x1 {
+                let next = pos2(x, if up { y - WAVE } else { y + WAVE });
+                wavy_segment(mesh, prev, next, color);
+                prev = next;
+                x += 2.0;
+                up = !up;
+            }
+        });
+    });
 }
 
 /// CodeMirror's lint markers: a red circle, a yellow triangle, a blue square.
@@ -117,4 +167,47 @@ pub(super) fn problem_tooltip_text(ui: &Ui, p: &Palette, at: Pos2, text: &str) {
                     );
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every squiggle of a pass goes into one mesh shape (no point vector per underline), and
+    /// the next pass starts a fresh one (`E-25`).
+    #[test]
+    fn wavy_underlines_share_one_mesh_per_pass() {
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::background();
+        let shapes = |ctx: &egui::Context| -> Vec<egui::Shape> {
+            ctx.graphics(|g| {
+                g.get(layer)
+                    .map(|l| l.all_entries().map(|c| c.shape.clone()).collect())
+                    .unwrap_or_default()
+            })
+        };
+        ctx.begin_pass(egui::RawInput::default());
+        let painter = egui::Painter::new(ctx.clone(), layer, Rect::EVERYTHING);
+        wavy(&painter, 0.0, 10.0, 5.0, Color32::RED);
+        wavy(&painter, 20.0, 34.0, 5.0, Color32::BLUE);
+        let drawn = shapes(&ctx);
+        assert_eq!(drawn.len(), 1, "one shape for both squiggles");
+        let egui::Shape::Mesh(mesh) = &drawn[0] else {
+            panic!("the squiggles are a mesh, not a path: {drawn:?}");
+        };
+        // 11 px is 5 segments, 34 px is 7: 4 vertices and 6 indices each.
+        assert_eq!(mesh.vertices.len(), 4 * 12);
+        assert_eq!(mesh.indices.len(), 6 * 12);
+        assert!(mesh.is_valid());
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        // A later pass paints into a new shape.
+        ctx.begin_pass(egui::RawInput::default());
+        let painter = egui::Painter::new(ctx.clone(), layer, Rect::EVERYTHING);
+        wavy(&painter, 0.0, 10.0, 5.0, Color32::RED);
+        assert_eq!(shapes(&ctx).len(), 1);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+    }
 }

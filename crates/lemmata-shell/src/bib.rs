@@ -66,6 +66,8 @@ impl Shell {
     /// same edit to the buffer instead. `None` when nothing was missing.
     pub fn bib_setup(&self, bib_file: String, needs_url: bool) -> CmdResult<Option<SetupDone>> {
         let p = project(self)?;
+        // The main file may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let main = p.main_abs();
         let text = lemmata_env::fs::read_text(&main).map_err(crate::err)?;
         let Some(s) = lemmata_bib::manual::setup(&text, &bib_file, prefers_biblatex(&p), needs_url)
@@ -205,6 +207,8 @@ fn write_and_record(
     bytes: &[u8],
 ) -> CmdResult<()> {
     writable(p, path)?;
+    // The files may change: no cached tree may outlive this (`F6`).
+    lemmata_project::invalidate_tree(&p.root);
     let committed = lemmata_env::fs::write_atomic(path, bytes).map_err(crate::err)?;
     record_written(state, path, &committed, bytes);
     Ok(())
@@ -374,6 +378,8 @@ impl Shell {
             return Ok(0);
         }
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let mut by_file: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
         for (file, key, line) in &targets {
             let norm = normalize_bib_rel(file)?;
@@ -421,6 +427,8 @@ impl Shell {
         mut before_tex_commit: impl FnMut(&str, &Path) -> CmdResult<()>,
     ) -> CmdResult<MergeResult> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let kept_rel = normalize_bib_rel(&kept_file)?;
         if discarded.is_empty() {
             return Ok(MergeResult {
@@ -600,6 +608,8 @@ impl Shell {
         new_key: String,
     ) -> CmdResult<Vec<String>> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let taken = lemmata_bib::entries(&p.root, p.trusted, &lemmata_bib::bib_files(&p))
             .into_iter()
             .any(|e| e.key.eq_ignore_ascii_case(&new_key));

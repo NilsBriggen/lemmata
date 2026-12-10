@@ -74,8 +74,8 @@ pub enum Event {
     EngineChanged(lemmata_project::Engine),
     /// Files changed or removed by another program.
     FilesChanged {
-        changed: Vec<String>,
-        removed: Vec<String>,
+        changed: Vec<PathBuf>,
+        removed: Vec<PathBuf>,
         /// Git's index, HEAD or branches changed.
         git: bool,
         /// Shared review comments changed.
@@ -535,14 +535,23 @@ impl Shell {
         self.latin1.lock_safe().clear();
         self.bib_cache.lock_safe().clear();
         // Without a watcher the app still works; it just won't notice outside edits.
-        *self.watcher.lock_safe() = files::watch(
+        let watcher = files::watch(
             watcher_sink,
             project.root.clone(),
             project.config.outdir.clone(),
             self.written.clone(),
         )
         .ok();
-        *self.project.lock_safe() = Some(project);
+        // A cached tree is only safe while the watcher reports its changes (`F6`).
+        lemmata_project::set_tree_watched(&project.root, watcher.is_some());
+        *self.watcher.lock_safe() = watcher;
+        {
+            let mut slot = self.project.lock_safe();
+            if let Some(old) = slot.take() {
+                lemmata_project::set_tree_watched(&old.root, false);
+            }
+            *slot = Some(project);
+        }
         Ok(analysis)
     }
 }
@@ -662,6 +671,8 @@ impl Shell {
             *p = candidate;
             (p.clone(), old_outdir)
         };
+        // lemmata.toml (or the main file) changed: the cached tree is stale (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         // The watcher's build-folder filter is fixed when it starts: after an outdir change it
         // would report artifacts in the new folder as outside edits (full rescan, buffer reloads).
         if p.config.outdir != old_outdir {
@@ -669,13 +680,15 @@ impl Shell {
             let generation = self.current_project();
             let watcher_sink: Sink =
                 Arc::new(move |event| sink(Event::Project(generation, Box::new(event))));
-            *self.watcher.lock_safe() = files::watch(
+            let watcher = files::watch(
                 watcher_sink,
                 p.root.clone(),
                 p.config.outdir.clone(),
                 self.written.clone(),
             )
             .ok();
+            lemmata_project::set_tree_watched(&p.root, watcher.is_some());
+            *self.watcher.lock_safe() = watcher;
         }
         Ok(project_info(&p))
     }
@@ -806,6 +819,8 @@ impl Shell {
     ) -> CmdResult<()> {
         let rel = files::safe_project_rel_os(root, path)?;
         let abs = root.join(&rel);
+        // A save may create a file: no cached tree may outlive it (`F6`).
+        lemmata_project::invalidate_tree(root);
         let shown = lemmata_env::fs::display_escaped(path);
         // Check trust/symlink boundaries BEFORE creating any parent directories so an untrusted
         // project cannot create folders outside itself through a symlinked directory.
@@ -1549,7 +1564,10 @@ impl Shell {
         if is_open() {
             cancel_running(self);
             *self.watcher.lock_safe() = None;
-            *self.project.lock_safe() = None;
+            if let Some(p) = self.project.lock_safe().take() {
+                // No watcher any more: drop the cached tree with the project (`F6`).
+                lemmata_project::set_tree_watched(&p.root, false);
+            }
             lemmata_synctex::forget_all();
             // texlab works in the folder. The app stops it on closing only once it has started,
             // so one still starting when the project closed runs on; dropping it kills it, and a
@@ -2342,6 +2360,73 @@ mod tests {
             .write_text(&root, "refs.bib".into(), "@misc{x}".into(), None)
             .unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "@misc{x}");
+    }
+
+    /// Every shell mutation drops the cached tree walk (`F6`): with the cache marked watched
+    /// (and the real watcher dropped, so no asynchronous event can mask a missing call), the
+    /// tree seen right after each mutation must already show its effect.
+    #[test]
+    fn every_shell_mutation_invalidates_the_cached_tree() {
+        let d = crate::test_support::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(root.join("a.tex"), "a").unwrap();
+        let data = crate::test_support::tempdir().unwrap();
+        let dirs = crate::Dirs {
+            resources: data.path().into(),
+            data: data.path().into(),
+            cache: data.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        *shell.watcher.lock().unwrap() = None;
+        lemmata_project::set_tree_watched(&root, true);
+        let tree = || lemmata_project::tree(&root, "build");
+        let names = || tree().iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let has = |name: &str| names().iter().any(|n| n == name);
+        assert!(has("a.tex") && has("main.tex"));
+        let first = names();
+        assert_eq!(names(), first, "a watched walk is cached");
+
+        shell.create_path("b.tex".into(), false).unwrap();
+        assert!(has("b.tex"), "create: {:?}", names());
+        shell
+            .write_text(&root, "c.tex".into(), "c".into(), None)
+            .unwrap();
+        assert!(has("c.tex"), "write: {:?}", names());
+        shell
+            .rename_path("b.tex".into(), "d.tex".into(), false)
+            .unwrap();
+        assert!(has("d.tex") && !has("b.tex"), "rename: {:?}", names());
+        shell.copy_path("d.tex".into(), "e.tex".into()).unwrap();
+        assert!(has("e.tex"), "copy: {:?}", names());
+        let batch = shell.trash_paths(vec!["e.tex".into()]).unwrap();
+        assert!(!has("e.tex"), "trash: {:?}", names());
+        shell.restore_trash(batch.id).unwrap();
+        assert!(has("e.tex"), "restore: {:?}", names());
+        shell.create_path("sub".into(), true).unwrap();
+        shell
+            .move_paths(vec!["d.tex".into()], "sub".into(), false)
+            .unwrap();
+        let sub = tree().into_iter().find(|e| e.name == "sub").unwrap();
+        assert!(
+            sub.children.iter().any(|e| e.name == "d.tex"),
+            "move: {:?}",
+            sub.children
+        );
+        // The bibliography writes go through their own helpers.
+        shell
+            .bib_add_manual(
+                "@misc{f6,\n  title = {x},\n}\n".into(),
+                "f6".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert!(has("refs.bib"), "bib write: {:?}", names());
+        lemmata_project::set_tree_watched(&root, false);
     }
 
     #[test]

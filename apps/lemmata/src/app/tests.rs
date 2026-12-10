@@ -126,7 +126,7 @@ fn a_slow_tex_probe_does_not_delay_reopening_the_project() {
         tex_dir: Some(tex.to_string_lossy().into_owned()),
         ..Settings::default()
     };
-    settings.set_trust(&canonical_str(&project), Some(true));
+    settings.set_trust(canonical_str(&project), Some(true));
     settings.save(&d).unwrap();
     let mut h = app(tmp.path());
     assert!(h.state().started, "startup must not wait for TeX detection");
@@ -242,7 +242,7 @@ pub(crate) fn in_library(tmp: &std::path::Path) -> Option<Harness<'static, App>>
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
         ..Settings::default()
     };
-    settings.set_trust(&canonical_str(&project), Some(true));
+    settings.set_trust(canonical_str(&project), Some(true));
     settings.save(&d).unwrap();
     let mut h = app(tmp);
     wait_for(&mut h, "the project or onboarding", |h| {
@@ -457,7 +457,7 @@ pub(crate) fn canonical_str(p: &std::path::Path) -> String {
 pub(crate) fn trust(h: &mut Harness<'static, App>, path: &std::path::Path) {
     h.state_mut()
         .settings
-        .set_trust(&canonical_str(path), Some(true));
+        .set_trust(canonical_str(path), Some(true));
 }
 
 pub(crate) fn in_article(
@@ -496,7 +496,7 @@ pub(crate) fn in_article_edited(
         ..settings
     };
     // The fixture is ours: the trust question has its own test.
-    settings.set_trust(&project.to_string_lossy(), Some(true));
+    settings.set_trust(project.as_path(), Some(true));
     settings.save(&d).unwrap();
     let mut h = app(tmp);
     let opened = |h: &Harness<App>| h.query_all_by_label("main.tex").next().is_some();
@@ -4300,7 +4300,7 @@ fn a_returning_user_lands_in_the_last_project() {
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
         ..Settings::default()
     };
-    settings.set_trust(&canonical_str(&project), Some(true));
+    settings.set_trust(canonical_str(&project), Some(true));
     settings.save(&d).unwrap();
     let mut h = app(tmp.path());
     wait_for(&mut h, "the project or onboarding", |h| {
@@ -5486,7 +5486,7 @@ fn bug068_cancelling_trust_dialog_does_not_leak_open_file_after_to_next_project(
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
         ..Settings::default()
     };
-    settings.set_trust(&canonical_str(&proj_trusted), Some(true));
+    settings.set_trust(canonical_str(&proj_trusted), Some(true));
     settings.save(&d).unwrap();
     let mut h = app(tmp.path());
     h.run_steps(2);
@@ -5607,7 +5607,7 @@ fn bug158_on_exit_releases_app_dirs_cache_and_create_main_runs_off_ui_thread() {
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
         ..Settings::default()
     };
-    settings.set_trust(&canonical_str(&empty_proj), Some(true));
+    settings.set_trust(canonical_str(&empty_proj), Some(true));
     settings.save(&d).unwrap();
     let mut h = app(tmp.path());
     h.run_steps(2);
@@ -5648,7 +5648,7 @@ fn ov11_switch_project_saves_dirty_project_before_opening_recent() {
     let b_str = project_b.to_string_lossy().into_owned();
     {
         let a = h.state_mut();
-        a.settings.set_trust(&canonical_str(&project_b), Some(true));
+        a.settings.set_trust(canonical_str(&project_b), Some(true));
         a.settings.autosave_ms = 60_000.0;
         a.recents.remember(&b_str, now_ms() - 10_000.0);
     }

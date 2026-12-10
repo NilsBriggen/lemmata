@@ -76,6 +76,8 @@ impl Shell {
     /// [`Shell::import_figure`] for an exact source path; returns the exact project-relative path.
     pub fn import_figure_path(&self, path: &Path) -> CmdResult<lemmata_project::RelPath> {
         let p = project(self)?;
+        // The figure may be copied into the project: no cached tree may outlive it (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let src = path.to_path_buf();
         let ext = src
             .extension()
@@ -115,6 +117,8 @@ impl Shell {
     pub fn save_pasted_image_path(&self, bytes: &[u8]) -> CmdResult<lemmata_project::RelPath> {
         use std::io::Write;
         let p = project(self)?;
+        // The image is saved into the project: no cached tree may outlive it (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         if !bytes.starts_with(b"\x89PNG") {
             return Err("Only PNG screenshots can be pasted.".into());
         }

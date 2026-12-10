@@ -341,9 +341,23 @@ impl Settings {
         // Before 3.2 only projects allowed shell escape counted as trusted; they still are.
         if let Some(Value::Array(old)) = saved.get("shellEscapeProjects") {
             for root in old.iter().filter_map(Value::as_str) {
-                let key = trust_key(root);
-                settings.set_trust(&key, Some(true));
+                settings.set_trust(root, Some(true));
             }
+        }
+        // Trust keys written before the shared codec used `\0hex:`; re-encode them so the
+        // exact-path lookups below see them (a JSON key is text either way).
+        for list in [
+            &mut settings.trusted_projects,
+            &mut settings.restricted_projects,
+        ] {
+            for k in list.iter_mut() {
+                *k = migrate_key(k);
+            }
+            list.dedup();
+        }
+        let links = std::mem::take(&mut settings.zotero_links);
+        for (k, v) in links {
+            settings.zotero_links.insert(migrate_key(&k), v);
         }
         crate::shortcuts::choose(&settings.keybindings);
         settings
@@ -364,15 +378,15 @@ impl Settings {
     }
 
     /// Whether the user trusts the project in `root`: None when they haven't been asked.
-    pub fn trust_of(&self, root: &str) -> Option<bool> {
-        let key = trust_key(root);
-        if self.trusted_projects.iter().any(|r| r == root || r == &key) {
+    pub fn trust_of(&self, root: impl AsRef<Path>) -> Option<bool> {
+        let key = trust_key(root.as_ref());
+        let listed = |list: &[String]| {
+            list.iter()
+                .any(|r| r == &key || trust_key(Path::new(r)) == key)
+        };
+        if listed(&self.trusted_projects) {
             Some(true)
-        } else if self
-            .restricted_projects
-            .iter()
-            .any(|r| r == root || r == &key)
-        {
+        } else if listed(&self.restricted_projects) {
             Some(false)
         } else {
             None
@@ -380,12 +394,11 @@ impl Settings {
     }
 
     /// Records the answer for `root`; None forgets it (the project was trashed or forgotten).
-    pub fn set_trust(&mut self, root: &str, trusted: Option<bool>) {
-        let key = trust_key(root);
-        self.trusted_projects
-            .retain(|r| r != root && r != &key && trust_key(r) != key);
-        self.restricted_projects
-            .retain(|r| r != root && r != &key && trust_key(r) != key);
+    pub fn set_trust(&mut self, root: impl AsRef<Path>, trusted: Option<bool>) {
+        let key = trust_key(root.as_ref());
+        let stale = |r: &String| r == &key || trust_key(Path::new(r)) == key;
+        self.trusted_projects.retain(|r| !stale(r));
+        self.restricted_projects.retain(|r| !stale(r));
         match trusted {
             Some(true) => self.trusted_projects.push(key),
             Some(false) => self.restricted_projects.push(key),
@@ -405,41 +418,36 @@ impl Settings {
     /// Returns the machine-local Zotero collection linked to `root`, matching through
     /// canonicalized project paths (`trust_key`) so symlinked folders stay linked (`OV-1`).
     #[allow(dead_code)]
-    pub fn zotero_link(&self, root: &str) -> Option<&ZoteroLink> {
+    pub fn zotero_link(&self, root: impl AsRef<Path>) -> Option<&ZoteroLink> {
+        let root = root.as_ref();
         let key = trust_key(root);
-        self.zotero_links
-            .get(&key)
-            .or_else(|| self.zotero_links.get(root))
-            .or_else(|| {
-                self.zotero_links
-                    .iter()
-                    .find(|(k, _)| trust_key(k) == key)
-                    .map(|(_, v)| v)
-            })
+        self.zotero_links.get(&key).or_else(|| {
+            self.zotero_links
+                .iter()
+                .find(|(k, _)| trust_key(Path::new(k)) == key)
+                .map(|(_, v)| v)
+        })
     }
 
     /// Associates a machine-local Zotero collection link with `root` under its canonical
     /// `trust_key`, removing any older non-canonical alias for the same folder (`OV-1`).
     #[allow(dead_code)]
-    pub fn set_zotero_link(&mut self, root: &str, link: ZoteroLink) {
-        let key = trust_key(root);
+    pub fn set_zotero_link(&mut self, root: impl AsRef<Path>, link: ZoteroLink) {
+        let key = trust_key(root.as_ref());
         self.zotero_links
-            .retain(|k, _| k != root && k != &key && trust_key(k) != key);
+            .retain(|k, _| k != &key && trust_key(Path::new(k)) != key);
         self.zotero_links.insert(key, link);
     }
 
     /// Removes any machine-local Zotero collection link associated with `root` (`OV-1`).
     #[allow(dead_code)]
-    pub fn remove_zotero_link(&mut self, root: &str) -> Option<ZoteroLink> {
-        let key = trust_key(root);
+    pub fn remove_zotero_link(&mut self, root: impl AsRef<Path>) -> Option<ZoteroLink> {
+        let key = trust_key(root.as_ref());
         let mut removed = self.zotero_links.remove(&key);
-        if removed.is_none() {
-            removed = self.zotero_links.remove(root);
-        }
         let aliases: Vec<String> = self
             .zotero_links
             .keys()
-            .filter(|k| trust_key(k) == key)
+            .filter(|k| trust_key(Path::new(k)) == key)
             .cloned()
             .collect();
         for alias in aliases {
@@ -453,28 +461,43 @@ impl Settings {
 }
 
 /// The key a project's trust answer is stored under: its canonical folder, found through the
-/// parent when the folder itself is already gone (trashed).
-pub fn trust_key(path: &str) -> String {
-    let p = Path::new(path);
+/// parent when the folder itself is already gone (trashed), encoded for JSON exactly.
+pub fn trust_key(path: &Path) -> String {
     let canonical = |p: &Path| lemmata_project::canonical(p).ok();
-    match canonical(p).or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?))) {
-        Some(c) if c.to_str().is_some() => c.to_string_lossy().into_owned(),
-        // A JSON key is text, but the path isn't: encode its exact bytes so two
-        // projects can never share a lossy key and one be trusted in place of
-        // the other (F10). NUL is illegal in a path, so no real path collides.
-        Some(c) => lossless_key(&c),
-        None => path.to_owned(),
+    match canonical(path).or_else(|| Some(canonical(path.parent()?)?.join(path.file_name()?))) {
+        // A JSON key is text: the shared codec keeps a UTF-8 path as itself and encodes the
+        // exact bytes of anything else, so two projects can never share a lossy key and one
+        // be trusted in place of the other (F10).
+        Some(c) => lemmata_project::encode_path_key(&c),
+        None => lemmata_project::encode_path_key(path),
     }
 }
 
-/// A text key for a path that isn't UTF-8: NUL plus the exact encoded bytes in hex.
-fn lossless_key(p: &Path) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("\u{0}hex:");
-    for b in p.as_os_str().as_encoded_bytes() {
-        let _ = write!(out, "{b:02x}");
+/// A trust key written before the shared codec: NUL, `hex:` and the encoded bytes in hex.
+fn decode_legacy_key(key: &str) -> Option<PathBuf> {
+    let hex = key.strip_prefix("\u{0}hex:")?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
     }
-    out
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// Re-encodes an old `\0hex:` trust key with the shared codec; anything else is unchanged.
+fn migrate_key(key: &str) -> String {
+    decode_legacy_key(key).map_or_else(|| key.to_owned(), |p| lemmata_project::encode_path_key(&p))
 }
 
 /// Settings saved by hand or by older versions may hold anything.
@@ -914,10 +937,10 @@ mod tests {
         std::fs::create_dir_all(real.join("proj")).unwrap();
         std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
         let via_link = tmp.path().join("link/proj").to_string_lossy().into_owned();
-        let key = trust_key(&via_link);
+        let key = trust_key(Path::new(&via_link));
         assert!(key.ends_with("real/proj"), "{key}");
         std::fs::remove_dir_all(real.join("proj")).unwrap();
-        assert_eq!(trust_key(&via_link), key);
+        assert_eq!(trust_key(Path::new(&via_link)), key);
     }
 
     /// Two folders whose names differ only in invalid bytes have the same lossy
@@ -933,8 +956,8 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             std::os::unix::fs::symlink(&dir, tmp.path().join(link)).unwrap();
         }
-        let one = trust_key(tmp.path().join("one").to_str().unwrap());
-        let two = trust_key(tmp.path().join("two").to_str().unwrap());
+        let one = trust_key(&tmp.path().join("one"));
+        let two = trust_key(&tmp.path().join("two"));
         assert!(
             one.starts_with('\u{0}') && two.starts_with('\u{0}'),
             "{one} {two}"
@@ -954,6 +977,35 @@ mod tests {
         assert!(s.trusted_projects.is_empty());
         s.set_trust("/p", None);
         assert_eq!(s.trust_of("/p"), None);
+    }
+
+    /// A trust key written by an older version (`\0hex:` + bytes) is re-encoded with the shared
+    /// codec when settings load, so the exact-path lookup still finds the project.
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hex_trust_keys_still_match_after_load() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        // Under the canonical temp root, so the key is the path itself, not a resolved alias.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let p = root.join(OsStr::from_bytes(b"proj\xff"));
+        let hex: String = p
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let saved = json!({ "trustedProjects": [format!("\u{0}hex:{hex}")] });
+        let mut s = Settings::from_saved(saved.as_object().unwrap());
+        assert_eq!(
+            s.trusted_projects,
+            vec![lemmata_project::encode_path_key(&p)]
+        );
+        assert_eq!(s.trust_of(&p), Some(true));
+        // Re-saving keeps the one migrated key, not the legacy alias.
+        s.set_trust(&p, Some(true));
+        assert_eq!(s.trusted_projects.len(), 1);
     }
 
     #[cfg(unix)]
@@ -1223,7 +1275,10 @@ mod tests {
         s.set_zotero_link(&proj_str, link.clone());
         assert_eq!(s.zotero_link(&proj_str), Some(&link));
         // Stored under canonical trust_key.
-        assert!(s.zotero_links.contains_key(&trust_key(&proj_str)));
+        assert!(
+            s.zotero_links
+                .contains_key(&trust_key(Path::new(&proj_str)))
+        );
 
         s.save(&dirs).unwrap();
         let reloaded = Settings::load(&dirs);

@@ -1326,9 +1326,9 @@ impl Workspace {
                     self.saves.buffers.resolve(&path, false);
                     // Read again; the editor takes the disk's text as one undo step.
                     self.saves.buffers.dirty.remove(&path);
-                    let pth = path.as_str().to_owned();
+                    let pth = path.clone();
                     self.spawn(backend, move |shell| {
-                        Msg::DiskText(pth.clone(), shell.read_text(pth))
+                        Msg::DiskText(pth.clone(), shell.read_text_path(pth.rel().as_path()))
                     });
                 }
                 _ => {}

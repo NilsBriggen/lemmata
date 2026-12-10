@@ -498,7 +498,9 @@ impl Workspace {
                             ws.drop_tab(b, &path);
                         }
                     }
-                    ReloadDisk::Text(text) => ws.on_disk_text(b, path, text),
+                    ReloadDisk::Text(text) => {
+                        ws.on_disk_text(b, crate::paths::FileKey::from(path.as_str()), text)
+                    }
                     ReloadDisk::Viewer => {
                         if ws.tabs.viewers.contains_key(&path) {
                             ws.read_viewer(b, &path);

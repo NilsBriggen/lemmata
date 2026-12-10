@@ -15,7 +15,108 @@ const GROUPS: &str = "lemmata.groups";
 
 /// Copies the Tauri app's lists when this app has none of its own yet.
 pub fn run(dirs: &Dirs) {
+    let _lock = MigrationLock::acquire(&dirs.config);
     run_with(dirs, read);
+}
+
+/// Copies the Tauri app's lists on a worker thread, for a first start that must show its
+/// window before the (one-time, depth-6) search and SQLite copy finish (`SH-18`).
+///
+/// `None` when both lists already exist: there is nothing to copy and the store can be read
+/// at once. Otherwise the caller must not read (or save) recents/groups until
+/// [`Running::finished`] says the copy is done: a list saved before it would overwrite the
+/// migrated one.
+pub fn start(dirs: &Dirs) -> Option<Running> {
+    let needed =
+        || !dirs.config.join("recent.json").exists() || !dirs.config.join("groups.json").exists();
+    if !needed() {
+        return None;
+    }
+    // A copy of the three paths: the worker outlives the caller's borrow.
+    let dirs = Dirs {
+        config: dirs.config.clone(),
+        data: dirs.data.clone(),
+        cache: dirs.cache.clone(),
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("legacy-migration".into())
+        .spawn(move || {
+            run(&dirs);
+            let _ = done.send(());
+        })
+        .ok()?;
+    Some(Running { finished })
+}
+
+/// A migration copying the legacy lists on a worker (`SH-18`).
+pub struct Running {
+    finished: std::sync::mpsc::Receiver<()>,
+}
+
+impl Running {
+    /// True once the worker has finished (or could not run at all).
+    pub fn finished(&self) -> bool {
+        match self.finished.try_recv() {
+            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    /// A copy the test finishes by hand, to see the waiting state.
+    #[cfg(test)]
+    pub(crate) fn pending() -> (Self, std::sync::mpsc::Sender<()>) {
+        let (done, finished) = std::sync::mpsc::channel();
+        (Self { finished }, done)
+    }
+}
+
+/// Serializes the one-time copy between app instances: the second one waits for the first
+/// and then finds the lists already written (write-once).
+struct MigrationLock(std::path::PathBuf);
+
+impl MigrationLock {
+    /// How long to wait for another instance's copy before giving up (it writes the lists).
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    /// A lock older than this is from an instance that died mid-copy.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn acquire(config: &std::path::Path) -> Option<Self> {
+        let path = config.join("migration.lock");
+        let _ = std::fs::create_dir_all(config);
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Some(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Self::STALE);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if start.elapsed() > Self::WAIT {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn run_with(
@@ -436,6 +537,62 @@ mod tests {
         run_with(&d, |_| Err("read failed".into()));
         assert!(!d.config.join("recent.json").exists());
         assert!(!d.config.join("groups.json").exists());
+    }
+
+    #[test]
+    fn the_worker_copy_is_reported_when_it_finishes() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let d = dirs(tmp.path());
+        let running = start(&d).expect("a store that has no lists yet is copied");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !running.finished() {
+            assert!(std::time::Instant::now() < until, "the copy never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(d.config.join("recent.json").is_file());
+        assert!(d.config.join("groups.json").is_file());
+        // With both lists there is nothing left to copy.
+        assert!(start(&d).is_none());
+    }
+
+    #[test]
+    fn a_second_migration_waits_for_the_lock_then_finds_the_lists() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let d = dirs(tmp.path());
+        std::fs::create_dir_all(&d.config).unwrap();
+        let lock = MigrationLock::acquire(&d.config).unwrap();
+        let path = d.config.join("recent.json");
+        let waiter = {
+            let config = d.config.clone();
+            std::thread::spawn(move || {
+                let _ = MigrationLock::acquire(&config);
+                config.join("recent.json")
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // While the other instance holds the lock, it writes nothing itself.
+        assert!(!path.exists());
+        drop(lock);
+        // Once it can, the (second) waiter finds the list the first one wrote.
+        std::fs::write(&path, "[]").unwrap();
+        let _ = waiter.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    }
+
+    #[test]
+    fn a_stale_lock_is_reclaimed() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let d = dirs(tmp.path());
+        std::fs::create_dir_all(&d.config).unwrap();
+        let path = d.config.join("migration.lock");
+        let f = std::fs::File::create(&path).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        f.set_modified(old).unwrap();
+        drop(f);
+        let lock = MigrationLock::acquire(&d.config).expect("a dead instance's lock");
+        assert!(path.exists());
+        drop(lock);
+        assert!(!path.exists());
     }
 
     #[test]
