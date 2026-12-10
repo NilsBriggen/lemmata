@@ -1180,6 +1180,27 @@ fn join_rel(folder: &str, name: &str) -> String {
     }
 }
 
+/// [`join_rel`] for exact paths: always `/`, never the platform separator. The shell's
+/// exact-path API takes the `RelPath` form, and on Windows `Path::join` would write `\`,
+/// which `inside_rel_os` refuses (a move into a folder would fail there).
+fn join_rel_os(folder: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut out = std::ffi::OsString::new();
+    for part in folder
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .chain(std::iter::once(name))
+    {
+        if !out.is_empty() {
+            out.push("/");
+        }
+        out.push(part);
+    }
+    PathBuf::from(out)
+}
+
 impl Shell {
     /// Moves files and folders into `folder` ("" is the project root). Every move is checked
     /// before the first one happens; if one still fails on disk, the ones before it are returned.
@@ -1276,11 +1297,7 @@ pub fn plan_moves_os(
     for from in top_level_os(paths) {
         safe_project_rel_os(root, &from)?;
         let name = from.file_name().unwrap_or_default();
-        let to = if folder.as_os_str().is_empty() {
-            PathBuf::from(name)
-        } else {
-            folder.join(name)
-        };
+        let to = join_rel_os(folder, name);
         if to == from {
             continue;
         }
@@ -1904,6 +1921,18 @@ mod tests {
         assert_eq!(super::strip_ext("noext"), "noext");
     }
 
+    /// `Path::join` writes `\` on Windows, and `inside_rel_os` refuses it: the exact-path
+    /// move target must keep `/` on every OS or moving into a folder fails there.
+    #[test]
+    fn a_move_target_is_built_with_forward_slashes() {
+        let name = std::ffi::OsStr::new("a.tex");
+        let to = super::join_rel_os(Path::new("chapters/sub"), name);
+        assert_eq!(to, Path::new("chapters/sub/a.tex"));
+        assert!(!to.to_string_lossy().contains('\\'), "{to:?}");
+        assert!(lemmata_env::fs::inside_rel_os(&to).is_some());
+        assert_eq!(super::join_rel_os(Path::new(""), name), Path::new("a.tex"));
+    }
+
     #[test]
     fn content_hash_matches_the_frontend() {
         // The same vectors are checked in src/lib/contentHash.test.ts.
@@ -2052,7 +2081,8 @@ mod tests {
         assert!(!d.path().join(TRASH_DIR).join(&batch.id).exists());
     }
 
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_non_utf8_file_is_trashed_and_restored_exactly() {
         use std::ffi::OsStr;
@@ -2499,7 +2529,8 @@ mod tests {
 
     /// M1: a non-UTF-8 name can't be written in the source, so a move that asks for reference
     /// updating must still be reported as done and return the exact paths: the file moved.
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn moving_a_non_utf8_name_reports_the_move() {
         use std::ffi::OsStr;
@@ -2536,7 +2567,8 @@ mod tests {
 
     /// F10: a file whose name isn't UTF-8 can only reach the UI in lossy form. Every
     /// operation on that form must refuse instead of touching another file.
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_non_utf8_name_is_never_acted_on_through_its_lossy_form() {
         use std::ffi::OsStr;
@@ -2624,7 +2656,8 @@ mod tests {
     }
 
     /// The watcher must not publish a lossy path the app would then reload or save.
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_watcher_lists_non_utf8_names_exactly() {
         use std::ffi::OsStr;

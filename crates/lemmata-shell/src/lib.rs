@@ -1998,7 +1998,8 @@ mod tests {
 
     /// A non-UTF-8 file is listed, opened, edited+saved, renamed and trashed/restored
     /// exactly; the JSON and lemmata.toml boundaries refuse it instead of writing U+FFFD.
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_non_utf8_file_is_opened_saved_renamed_and_trashed_exactly() {
         use std::ffi::OsStr;

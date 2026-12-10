@@ -945,7 +945,8 @@ mod tests {
 
     /// Two folders whose names differ only in invalid bytes have the same lossy
     /// text: their trust keys must still differ, or one gets trusted as the other.
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_projects_get_distinct_trust_keys() {
         use std::ffi::OsStr;

@@ -1798,7 +1798,8 @@ fn the_tree_creates_renames_deletes_and_undoes() {
     });
 }
 
-#[cfg(unix)]
+// APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_utf8_tree_row_opens_renames_and_deletes_by_exact_key() {
     use std::os::unix::ffi::OsStrExt;

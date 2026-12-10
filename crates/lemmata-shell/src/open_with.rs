@@ -332,7 +332,8 @@ mod tests {
         }))
     }
 
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_non_utf8_path_is_not_opened_through_a_lossy_name() {
         use std::ffi::OsStr;

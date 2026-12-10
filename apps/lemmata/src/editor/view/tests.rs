@@ -634,6 +634,10 @@ fn typing_and_resizing_in_a_20000_line_file_stay_fast() {
     } else {
         16.0
     };
+    // The non-converging jump does its bounded catch-up, which is ~129 ms in a debug build
+    // here and was 237 ms on a loaded CI runner: 3x the local p95 leaves room for the runner
+    // without hiding an O(N) stall (a whole 20k-line rescan is seconds).
+    let nonconv_limit = if cfg!(debug_assertions) { 400.0 } else { 16.0 };
     let fold_limit = if cfg!(debug_assertions) {
         SCANNING_MS
     } else {
@@ -646,7 +650,7 @@ fn typing_and_resizing_in_a_20000_line_file_stay_fast() {
         ms(conv_jump)
     );
     assert!(
-        ms(nonconv_jump) < jump_limit,
+        ms(nonconv_jump) < nonconv_limit,
         "non-converging jump too slow: {:.1} ms",
         ms(nonconv_jump)
     );

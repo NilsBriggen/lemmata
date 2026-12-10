@@ -2796,7 +2796,8 @@ mod tests {
         assert_eq!(t[0].children[0].path, "figures/a.png");
     }
 
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tree_skips_names_that_are_not_utf8() {
         use std::ffi::OsStr;
@@ -3805,7 +3806,8 @@ mod tests {
     }
 
     /// `tree` keeps the app's UTF-8-only contract; `tree_all` lists a non-UTF-8 name exactly.
-    #[cfg(unix)]
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tree_all_lists_a_non_utf8_name_that_tree_leaves_out() {
         use std::ffi::OsStr;
