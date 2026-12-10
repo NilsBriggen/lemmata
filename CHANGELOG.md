@@ -2,6 +2,28 @@
 
 All notable changes to Lemmata.
 
+## 4.6.0-beta.4 (2026-12-10)
+
+A full code review, fixed: steadier, faster typing in long documents, and safer with files.
+
+### Fixed
+- Certain non-English characters near the top of a document (a spell-check magic comment, comments in the preamble) no longer crash the app.
+- Presenter notes and ink, settings and open-tab sessions are never overwritten when their file can't be read; a failed save says so.
+- An untrusted project can no longer read or write files outside its folder through a symbolic link, and the AI assistant's file writes stay inside the project.
+- A planted file in the build folder can no longer hang Lemmata when opening a project.
+- On Linux, files whose names aren't valid UTF-8 are listed, opened, saved, renamed and deleted by their exact name, never confused with a look-alike.
+- Searching the PDF after clearing the search finds every match again.
+- AI assistant: a cancelled session no longer keeps a CPU core busy, prompts are no longer visible in the system's process list, and shell commands time out.
+
+### Faster
+- Typing in long documents: lines aren't laid out again on every keystroke, and environments, completion and Find no longer rescan the whole document.
+- The window stays responsive when files change outside Lemmata, when revealing a file in the file manager, and while a presentation saves its notes.
+- PDFs share one memory budget, each PDF is parsed once, and searching and presenting are smoother.
+- Builds skip redundant rescans of the project and the bibliography.
+
+### Changed
+- Settings from an older version are copied over in the background on first start.
+
 ## 4.6.0-beta.3 (2026-12-02)
 
 Clearer reviewing and Git, and settings that say what they do.

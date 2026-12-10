@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/lemmata"]
 
 [workspace.package]
-version = "4.6.0-beta.3"
+version = "4.6.0-beta.4"
 edition = "2024"
 # The MSRV: the toolchain CI uses (dtolnay/rust-toolchain@1.99.1), pinned again in rust-toolchain.toml.
 rust-version = "1.99.1"
