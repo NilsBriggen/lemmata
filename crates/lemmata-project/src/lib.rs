@@ -1261,8 +1261,11 @@ pub fn loaded_packages(project: &Project) -> Vec<String> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
+    /// The file name for display: the exact name when it is UTF-8, U+FFFD for invalid bytes.
+    /// Address the file with [`Entry::name_exact`].
     pub name: String,
-    /// Relative to the project root, with forward slashes.
+    /// Relative to the project root, with forward slashes. For a non-UTF-8 name this is the
+    /// lossy projection for display; address the file with [`Entry::path_exact`].
     pub path: String,
     pub is_dir: bool,
     /// Bytes; 0 for folders.
@@ -1270,23 +1273,29 @@ pub struct Entry {
     /// Last change, seconds since the Unix epoch; 0 when unknown.
     pub modified: u64,
     pub children: Vec<Entry>,
+    /// The exact project-relative path. Skipped by serde: the JSON/MCP boundary is UTF-8-only
+    /// and refuses non-UTF-8 names through [`RelPath`]'s serialization.
+    #[serde(skip)]
+    pub path_os: Option<RelPath>,
+    /// The exact file name (`tree_all` fills it; `tree` only lists UTF-8 names).
+    #[serde(skip)]
+    pub name_os: Option<std::ffi::OsString>,
 }
 
 impl Entry {
-    /// The exact project-relative path. `path` is the `/`-separated text `tree` built from
-    /// the real components, so parsing it back never loses bytes; `None` only for an entry
-    /// built by hand with an empty or absolute `path`.
+    /// The exact project-relative path, never re-parsed from the lossy `path`.
     ///
-    /// The tree still leaves non-UTF-8 names out (see `tree`), because the app addresses
-    /// files by the `String` fields. Once the app reads exact paths, this is the field to
-    /// extend to them.
+    /// `tree`/`tree_all` always fill this. A hand-built entry without it falls back to
+    /// parsing `path`, which is exact only when `path` itself is.
     pub fn path_exact(&self) -> Option<RelPath> {
-        RelPath::parse(&self.path)
+        self.path_os.clone().or_else(|| RelPath::parse(&self.path))
     }
 
-    /// The exact file name (the tree only lists UTF-8 names for now).
+    /// The exact file name.
     pub fn name_exact(&self) -> &std::ffi::OsStr {
-        std::ffi::OsStr::new(&self.name)
+        self.name_os
+            .as_deref()
+            .unwrap_or_else(|| std::ffi::OsStr::new(&self.name))
     }
 }
 
@@ -1294,7 +1303,8 @@ impl Entry {
 pub const MAX_TREE_DEPTH: usize = 32;
 
 /// The project's files for the sidebar, folders first, hidden files and the
-/// build folder left out.
+/// build folder left out. Only UTF-8 names: the app addresses files by the
+/// `String` fields. [`tree_all`] lists the others too, exactly.
 pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
     tree_with_trust(root, outdir, false)
 }
@@ -1302,6 +1312,31 @@ pub fn tree(root: &Path, outdir: &str) -> Vec<Entry> {
 /// Like [`tree`], but when `trusted` is `true`, resolves target size and modification time for
 /// symlinks pointing outside `root` (still never descending into symlinked directories).
 pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
+    utf8_tree(tree_all_with_trust(root, outdir, trusted))
+}
+
+/// Drops entries whose path has no exact UTF-8 form (and so their children, which
+/// contain that name too).
+fn utf8_tree(entries: Vec<Entry>) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .filter(|e| e.path_exact().is_some_and(|p| p.to_str().is_some()))
+        .map(|mut e| {
+            e.children = utf8_tree(e.children);
+            e
+        })
+        .collect()
+}
+
+/// Every project file, including names that are not UTF-8: their `name`/`path`
+/// are the lossy display forms, their `path_os`/`name_os` the exact ones.
+/// Callers that address files must use [`Entry::path_exact`].
+pub fn tree_all(root: &Path, outdir: &str) -> Vec<Entry> {
+    tree_all_with_trust(root, outdir, false)
+}
+
+/// Like [`tree_all`], with the same `trusted` handling as [`tree_with_trust`].
+pub fn tree_all_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
     let root_canon = canonical(root).ok();
     fn walk(
         dir: &Path,
@@ -1321,12 +1356,12 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
             .filter_map(|e| e.ok())
             .filter(|e| {
                 let name = e.file_name();
-                // A name that isn't UTF-8 has no exact String form, and the UI hands paths
-                // back as Strings: showing it lossily could open or overwrite another file
-                // (F10). It is left out of the tree instead.
-                name.to_str()
-                    .is_some_and(|name| !name.starts_with('.') && name != "node_modules")
-                    && !is_outdir(root, &e.path(), outdir)
+                // Hidden folders and node_modules are skipped by exact name, so a name
+                // that isn't UTF-8 is not mistaken for either. `tree` still drops it
+                // (see `utf8_tree`); `tree_all` keeps it.
+                let hidden_or_dep = name.as_encoded_bytes().first() == Some(&b'.')
+                    || name == std::ffi::OsStr::new("node_modules");
+                !hidden_or_dep && !is_outdir(root, &e.path(), outdir)
             })
             .filter_map(|e| {
                 let path = e.path();
@@ -1356,12 +1391,16 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
                     e.metadata().ok()
                 };
                 let is_dir = real_dir || (is_symlink && meta.as_ref().is_some_and(|m| m.is_dir()));
-                // The filter above proved every component is UTF-8, so the old String
-                // projection is exact; the walk itself goes through the exact RelPath.
+                // The walk goes through the exact RelPath; the String fields are its
+                // display projection (exact whenever the name is UTF-8).
                 let path_exact = RelPath::parse(path.strip_prefix(root).unwrap_or(&path))?;
-                let rel = path_exact.to_str()?.to_string();
+                let name = e.file_name();
+                let rel = path_exact
+                    .to_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path_exact.display().into_owned());
                 Some(Entry {
-                    name: e.file_name().to_str()?.to_string(),
+                    name: name.to_string_lossy().into_owned(),
                     path: rel,
                     is_dir,
                     size: meta
@@ -1378,10 +1417,23 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
                     } else {
                         Vec::new()
                     },
+                    path_os: Some(path_exact),
+                    name_os: Some(name),
                 })
             })
             .collect();
-        entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+        // Two names that differ only in invalid bytes share a display name: the byte
+        // tiebreak keeps the order total and stable.
+        entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir,
+                e.name.to_lowercase(),
+                e.path_os
+                    .as_ref()
+                    .map(|p| p.as_path().as_os_str().as_encoded_bytes().to_vec())
+                    .unwrap_or_default(),
+            )
+        });
         entries
     }
     walk(root, root, root_canon.as_deref(), outdir, trusted, 0)
@@ -3502,5 +3554,34 @@ mod tests {
         let trusted = tree_with_trust(d.path(), ".lemmata/build", true);
         assert_eq!(find(&trusted, "ext_link.bib").size, 250);
         assert_eq!(find(&trusted, "broken.tex").size, 0);
+    }
+
+    /// `tree` keeps the app's UTF-8-only contract; `tree_all` lists a non-UTF-8 name exactly.
+    #[cfg(unix)]
+    #[test]
+    fn tree_all_lists_a_non_utf8_name_that_tree_leaves_out() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let name = OsStr::from_bytes(b"bad\xff.tex");
+        std::fs::write(d.path().join(name), "x").unwrap();
+        std::fs::write(d.path().join("good.tex"), "y").unwrap();
+
+        let plain = tree(d.path(), ".lemmata/build");
+        assert!(plain.iter().any(|e| e.path == "good.tex"));
+        assert_eq!(plain.len(), 1, "{plain:?}");
+
+        let all = tree_all(d.path(), ".lemmata/build");
+        let bad = all.iter().find(|e| e.name_exact() == name).unwrap();
+        assert_eq!(
+            bad.path_exact().unwrap().as_path().as_os_str().as_bytes(),
+            b"bad\xff.tex"
+        );
+        assert_eq!(
+            bad.path, "bad\u{fffd}.tex",
+            "the String field is display-only"
+        );
+        // JSON can't carry the exact path: the boundary refuses instead of writing U+FFFD.
+        assert!(serde_json::to_string(&bad.path_exact().unwrap()).is_err());
     }
 }

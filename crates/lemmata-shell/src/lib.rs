@@ -317,6 +317,13 @@ pub struct ProjectInfo {
     pub main_candidates: Vec<String>,
     pub config: Config,
     pub tree: Vec<Entry>,
+    /// `main` as an exact path, skipped in JSON: `main` stays the UTF-8 boundary and
+    /// `None` means it isn't UTF-8 (the JSON/MCP consumer sees the lossy text).
+    #[serde(skip)]
+    pub main_path: Option<lemmata_project::RelPath>,
+    /// `main_candidates` as exact paths, same JSON rule.
+    #[serde(skip)]
+    pub main_candidate_paths: Vec<lemmata_project::RelPath>,
 }
 
 #[derive(Serialize)]
@@ -353,6 +360,12 @@ fn project_info_with_tree(p: &Project, tree: Vec<Entry>) -> ProjectInfo {
             .unwrap_or_default(),
         main: rel_string(&p.main),
         main_candidates: p.main_candidates.iter().map(|c| rel_string(c)).collect(),
+        main_path: lemmata_project::RelPath::parse(&p.main),
+        main_candidate_paths: p
+            .main_candidates
+            .iter()
+            .filter_map(lemmata_project::RelPath::parse)
+            .collect(),
         config: p.config.clone(),
         tree,
     }
@@ -1961,6 +1974,74 @@ mod tests {
         // A trusted project may read through the link.
         shell.set_trusted(true);
         assert_eq!(shell.read_text("notes.tex".into()).unwrap(), "SECRET\n");
+    }
+
+    /// A non-UTF-8 file is listed, opened, edited+saved, renamed and trashed/restored
+    /// exactly; the JSON and lemmata.toml boundaries refuse it instead of writing U+FFFD.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_file_is_opened_saved_renamed_and_trashed_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+        let d = crate::test_support::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let name = OsStr::from_bytes(b"bad\xff.tex");
+        std::fs::write(root.join(name), "one").unwrap();
+        let data = crate::test_support::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell.open_project_path(1, &root, false).unwrap();
+
+        let rel = PathBuf::from(name);
+        // Listed exactly (the String tree still leaves it out: the app isn't migrated yet).
+        let all = lemmata_project::tree_all(&root, ".lemmata/build");
+        assert!(
+            all.iter()
+                .any(|e| e.path_exact().is_some_and(|p| p.as_path() == rel.as_path())),
+            "{all:?}"
+        );
+
+        // Open.
+        assert_eq!(shell.read_text_path(&rel).unwrap(), "one");
+        // Edit + save, with the conflict check the editor uses.
+        let expected = crate::files::content_hash(b"one");
+        shell
+            .write_text_path(&root, &rel, "two".into(), Some(expected))
+            .unwrap();
+        assert_eq!(std::fs::read(root.join(&rel)).unwrap(), b"two");
+        // A stale hash is refused, not written.
+        assert!(
+            shell
+                .write_text_path(&root, &rel, "three".into(), Some(expected))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(root.join(&rel)).unwrap(), b"two");
+
+        // Rename to another non-UTF-8 name, exactly.
+        let renamed = PathBuf::from(OsStr::from_bytes(b"renamed\xfe.tex"));
+        shell.rename_path_os(&rel, &renamed, false).unwrap();
+        assert!(!root.join(&rel).exists());
+        assert_eq!(shell.read_text_path(&renamed).unwrap(), "two");
+
+        // Trash and restore.
+        let batch = shell
+            .trash_paths_os(std::slice::from_ref(&renamed))
+            .unwrap();
+        assert!(!root.join(&renamed).exists());
+        assert_eq!(
+            shell.restore_trash_paths(batch.id.clone()).unwrap(),
+            vec![renamed.clone()]
+        );
+        assert_eq!(std::fs::read(root.join(&renamed)).unwrap(), b"two");
+
+        // lemmata.toml is UTF-8: a non-UTF-8 main is refused, not stored as U+FFFD.
+        let mut config = lemmata_project::Config::default();
+        assert!(config.set_main(Some(&renamed)).is_err());
+        assert!(config.main.is_none());
+        // JSON can't carry it either.
+        let exact = lemmata_project::RelPath::parse(&renamed).unwrap();
+        assert!(serde_json::to_string(&exact).is_err());
     }
 
     /// A latin1 thesis: its chapters are still used, and a rename keeps them latin1.

@@ -95,8 +95,11 @@ pub(crate) fn text_files_exact(
             }
         }
     }
-    let tree =
-        lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted);
+    let tree = lemmata_project::tree_all_with_trust(
+        &project.root,
+        &project.config.outdir,
+        project.trusted,
+    );
     let mut out = Vec::new();
     walk(&tree, &mut out);
     out

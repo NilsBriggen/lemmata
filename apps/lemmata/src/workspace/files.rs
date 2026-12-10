@@ -1967,6 +1967,8 @@ mod tests {
             size: 0,
             modified: 0,
             children,
+            path_os: None,
+            name_os: None,
         };
         let tree = vec![
             entry("main.tex", false, vec![]),

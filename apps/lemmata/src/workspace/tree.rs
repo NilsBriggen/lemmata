@@ -41,6 +41,8 @@ impl Rows {
                     size: e.size,
                     modified: e.modified,
                     children: Vec::new(),
+                    path_os: e.path_os.clone(),
+                    name_os: e.name_os.clone(),
                 };
                 (bare, depth, count)
             })
@@ -251,6 +253,8 @@ mod tests {
             size,
             modified,
             children: vec![],
+            path_os: None,
+            name_os: None,
         }
     }
     fn d(path: &str, children: Vec<Entry>) -> Entry {
@@ -261,6 +265,8 @@ mod tests {
             size: 0,
             modified: 0,
             children,
+            path_os: None,
+            name_os: None,
         }
     }
 
