@@ -87,11 +87,12 @@ impl FileKey {
         {
             return None;
         }
-        let path = match &folder {
-            Some(f) => f.rel.as_path().join(name),
-            None => name.to_path_buf(),
+        let rel = match &folder {
+            // `join_rel`, not `Path::join`: a `\` from Windows is not a project separator.
+            Some(f) => f.rel.join_rel(name)?,
+            None => RelPath::parse(name)?,
         };
-        RelPath::parse(path).map(Self::from_rel)
+        Some(Self::from_rel(rel))
     }
 
     /// Whether this is `other` or inside it (by path component, never by text prefix).
@@ -105,7 +106,9 @@ impl FileKey {
             return to.clone();
         }
         match self.rel.as_path().strip_prefix(from.rel.as_path()) {
-            Ok(rest) if !rest.as_os_str().is_empty() => RelPath::parse(to.rel.as_path().join(rest))
+            Ok(rest) if !rest.as_os_str().is_empty() => to
+                .rel
+                .join_rel(rest)
                 .map(Self::from_rel)
                 .unwrap_or_else(|| self.clone()),
             _ => self.clone(),
@@ -291,6 +294,17 @@ mod tests {
         assert_eq!(back, key);
         // So does the text-key conversion the save path uses (`&FileKey` -> `&str` -> key).
         assert_eq!(FileKey::from(key.as_str()), key);
+    }
+
+    #[test]
+    fn folder_and_remap_keys_keep_forward_slashes() {
+        let folder = FileKey::from("ch/sub");
+        let k = FileKey::in_folder(Some(folder.clone()), OsStr::new("a.tex")).unwrap();
+        assert_eq!(k.as_str(), "ch/sub/a.tex");
+        assert!(!k.as_str().contains('\\'));
+        let moved = k.remap(&folder, &FileKey::from("chapters/deep"));
+        assert_eq!(moved.as_str(), "chapters/deep/a.tex");
+        assert!(!moved.as_str().contains('\\'));
     }
 
     #[test]

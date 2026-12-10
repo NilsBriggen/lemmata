@@ -48,8 +48,33 @@ impl RelPath {
     }
 
     /// This path under `root`.
+    ///
+    /// Each component is pushed separately, so the OS separator is used: `root.join("a/b")`
+    /// is fine for a normal Windows root, but a verbatim `\\?\C:\…` root only accepts `\`.
     pub fn join(&self, root: &Path) -> PathBuf {
-        root.join(&self.0)
+        let mut out = root.to_path_buf();
+        for c in self.0.components() {
+            out.push(c.as_os_str());
+        }
+        out
+    }
+
+    /// `self` with the project-relative path `rest` appended, always with `/` separators.
+    ///
+    /// `Path::join` writes the platform separator, so on Windows a project-relative path
+    /// built that way becomes `a\b` and no longer matches the `/` text used by the tree,
+    /// lemmata.toml, JSON keys or reference updates. `rest` may be empty (then this is
+    /// returned unchanged). `None` when `rest` isn't a plain relative path.
+    pub fn join_rel(&self, rest: impl AsRef<Path>) -> Option<Self> {
+        let rest = rest.as_ref();
+        if rest.as_os_str().is_empty() {
+            return Some(self.clone());
+        }
+        let rest = Self::parse(rest)?;
+        let mut out = self.0.as_os_str().to_os_string();
+        out.push("/");
+        out.push(rest.0.as_os_str());
+        Some(Self(PathBuf::from(out)))
     }
 
     /// The exact text, only when every component is valid UTF-8.
@@ -79,10 +104,19 @@ impl RelPath {
         if cfg!(windows)
             && let (Some(a), Some(b)) = (self.0.to_str(), other.to_str())
         {
-            return a.to_lowercase() == b.to_lowercase();
+            return same_path_text(a, b);
         }
         false
     }
+}
+
+/// Case-insensitive comparison of two path texts as a Windows filesystem sees them:
+/// `\` and `/` both separate, and case is ignored.
+///
+/// Separate from [`RelPath::eq_path`] so the separator handling is tested on every
+/// platform, not only where `cfg!(windows)` holds.
+fn same_path_text(a: &str, b: &str) -> bool {
+    a.replace('\\', "/").to_lowercase() == b.replace('\\', "/").to_lowercase()
 }
 
 impl std::ops::Deref for RelPath {
@@ -136,6 +170,17 @@ impl<'de> Deserialize<'de> for RelPath {
             serde::de::Error::custom(format!("{text:?} isn't a path inside the project"))
         })
     }
+}
+
+/// `path` as project-relative text, always with `/` separators.
+///
+/// A path written on Windows carries `\`; a project-relative path never does
+/// (`lemmata_env::fs::inside_rel_os` refuses one as a smuggled separator), so it is
+/// normalized on every platform, not just where `\` is the OS separator. `None` for a
+/// non-UTF-8 path: a TOML value or a JSON key can't hold it exactly, and the lossy form
+/// could name a different file.
+pub fn rel_text(path: &Path) -> Option<String> {
+    path.to_str().map(|s| s.replace('\\', "/"))
 }
 
 /// `path` for a label: [`RelPath::display_escaped`] when it is inside the project, the plain
@@ -195,5 +240,63 @@ mod tests {
         assert_eq!(json, "\"ch/a.tex\"");
         assert_eq!(serde_json::from_str::<RelPath>(&json).unwrap(), rel);
         assert!(serde_json::from_str::<RelPath>("\"../x\"").is_err());
+    }
+
+    #[test]
+    fn join_puts_the_relative_path_under_the_root() {
+        let rel = RelPath::parse("ch/a.tex").unwrap();
+        assert_eq!(rel.join(Path::new("root")), Path::new("root/ch/a.tex"));
+    }
+
+    #[test]
+    fn join_rel_appends_with_a_forward_slash() {
+        let base = RelPath::parse("ch/sub").unwrap();
+        let joined = base.join_rel("intro.tex").unwrap();
+        assert_eq!(joined.to_str(), Some("ch/sub/intro.tex"));
+        assert!(!joined.as_path().to_string_lossy().contains('\\'));
+        // An empty rest is the base itself.
+        assert_eq!(base.join_rel("").unwrap(), base);
+        // Escapes are refused like in `parse`.
+        assert!(base.join_rel("../x").is_none());
+        // A nested rest keeps every component.
+        assert_eq!(
+            base.join_rel("a/b.tex").unwrap().to_str(),
+            Some("ch/sub/a/b.tex")
+        );
+    }
+
+    /// The text form of a project-relative path is `/` on every platform: a path built
+    /// with `Path::join` carries `\` on Windows, and this catches that even on Linux CI.
+    #[test]
+    fn rel_text_normalizes_windows_separators_everywhere() {
+        assert_eq!(
+            rel_text(Path::new("text\\main.tex")).as_deref(),
+            Some("text/main.tex")
+        );
+        assert_eq!(
+            rel_text(Path::new("text/main.tex")).as_deref(),
+            Some("text/main.tex")
+        );
+        assert_eq!(rel_text(Path::new("main.tex")).as_deref(), Some("main.tex"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rel_text_refuses_a_non_utf8_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(
+            rel_text(Path::new(OsStr::from_bytes(b"ch/bad\xff.tex"))),
+            None
+        );
+    }
+
+    /// The Windows case-folding path also has to treat `\` as a separator, and this runs on
+    /// Linux CI too because the comparison is textual.
+    #[test]
+    fn same_path_text_ignores_case_and_backslash_separators() {
+        assert!(same_path_text("Ch\\Intro.TEX", "ch/intro.tex"));
+        assert!(same_path_text("a/b/c.tex", "A\\B\\C.tex"));
+        assert!(!same_path_text("a/b.tex", "a/c.tex"));
     }
 }

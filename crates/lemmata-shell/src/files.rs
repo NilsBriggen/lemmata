@@ -984,9 +984,14 @@ fn rename_one(
     // References are text in the source: a non-UTF-8 name can't be written there, so there is
     // nothing to update. Guessing with its lossy form could rewrite the wrong reference, and
     // reporting an error here would tell the caller the move failed after it happened.
-    if update_references && let (Some(from_text), Some(to_text)) = (from.to_str(), to.to_str()) {
-        let re = reference_regex(from_text);
-        let names = reference_names(from_text);
+    if update_references
+        && let (Some(from_text), Some(to_text)) = (
+            lemmata_project::rel_text(from),
+            lemmata_project::rel_text(to),
+        )
+    {
+        let re = reference_regex(&from_text);
+        let names = reference_names(&from_text);
         for rel in text_files_exact(p) {
             let path = rel.join(&p.root);
             if !lemmata_env::fs::may_read(&p.root, p.trusted, &path) {
@@ -995,7 +1000,7 @@ fn rename_one(
             let Ok(text) = lemmata_env::fs::read_text(&path) else {
                 continue;
             };
-            let new = rewrite_references_with(&text, from_text, to_text, &re, &names);
+            let new = rewrite_references_with(&text, &from_text, &to_text, &re, &names);
             if new != text && write_all_atomic(p, &[(path, new)], Some(&state.written)).is_ok() {
                 updated += 1;
             }
@@ -1006,14 +1011,14 @@ fn rename_one(
 
 /// `path` after `from` was renamed to `to`, if it was `from` or inside it.
 /// Compared by path components, never through a lossy string, so a rename of a
-/// different file can't repoint a non-UTF-8 main file (F10).
+/// different file can't repoint a non-UTF-8 main file (F10). The result keeps `/`
+/// separators: it is project-relative text, not an OS path (`W11`).
 fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    let path = normalized(path);
-    let from = normalized(from);
-    if path == from {
-        return Some(to.to_path_buf());
-    }
-    path.strip_prefix(&from).ok().map(|rest| to.join(rest))
+    let path = lemmata_project::RelPath::parse(normalized(path))?;
+    let from = lemmata_project::RelPath::parse(normalized(from))?;
+    let to = lemmata_project::RelPath::parse(normalized(to))?;
+    let rest = path.as_path().strip_prefix(from.as_path()).ok()?;
+    to.join_rel(rest).map(|p| p.to_path_buf())
 }
 
 /// `p` without `.` components, so `./a.tex` and `a.tex` compare equal.
@@ -1035,17 +1040,17 @@ fn repoint_config(proj: &mut lemmata_project::Project, from: &Path, to: &Path) -
     if let Some(new) = path_after_rename(&proj.main, from, to) {
         // lemmata.toml is TOML (UTF-8 only): a non-UTF-8 main keeps its old
         // configured value instead of a lossy one that would name another file.
-        if let Some(text) = new.to_str() {
-            proj.config.main = Some(text.to_string());
+        if let Some(text) = lemmata_project::rel_text(&new) {
+            proj.config.main = Some(text);
         }
         proj.main = new;
         changed = true;
     }
     for t in &mut proj.config.targets {
         if let Some(new) = path_after_rename(Path::new(&t.main), from, to)
-            && let Some(new) = new.to_str()
+            && let Some(new) = lemmata_project::rel_text(&new)
         {
-            t.main = new.to_string();
+            t.main = new;
             changed = true;
         }
     }

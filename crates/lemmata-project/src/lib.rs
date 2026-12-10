@@ -14,7 +14,7 @@ pub mod symbols;
 pub mod templates;
 
 pub use paths::{decode_path_key, encode_path_key, path_from, path_key_is_plain, path_os};
-pub use relpath::RelPath;
+pub use relpath::{RelPath, rel_text};
 
 pub const CONFIG_FILE: &str = "lemmata.toml";
 
