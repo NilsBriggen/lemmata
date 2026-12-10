@@ -47,8 +47,7 @@ pub async fn run_acp_turn(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| Error::Harness(format!("Could not start ACP harness `{bin}`: {e}")))?;
     // Kills the isolated process group (or job object) on any early `?` return.
     let mut tree = harness::attach_tree_guard(&child);

@@ -95,8 +95,7 @@ pub async fn run_claude_turn(
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| Error::Harness(format!("Could not start `{bin}`: {e}")))?;
     let mut tree = harness::attach_tree_guard(&child);
     let stderr_task = child.stderr.take().map(harness::drain_stderr);
@@ -339,7 +338,15 @@ mod tests {
     fn script(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-claude.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // Write, flush and close before chmod: a child forked by another test thread
+        // while the write handle is open inherits it, and exec of the script then
+        // fails with ETXTBSY until that child execs or exits.
+        let mut file = std::fs::File::create(&path).unwrap();
+        use std::io::Write;
+        file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
