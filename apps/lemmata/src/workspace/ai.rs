@@ -342,7 +342,7 @@ impl ToolBridge for WorkspaceToolBridge {
                                 .tabs
                                 .editors
                                 .iter()
-                                .map(|(p, e)| (p.clone(), e.doc.text()))
+                                .map(|(p, e)| (p.as_str().to_owned(), e.doc.text()))
                                 .collect();
                             (ws.info.root.clone(), paths, live)
                         })
@@ -1232,13 +1232,15 @@ impl Workspace {
                 let end_line = ed.doc.rope.char_to_line(sel.to()) + 1;
                 let text = ed.doc.slice(sel.from(), sel.to());
                 self.ai.attachments.push(Attachment::Selection {
-                    path,
+                    path: path.to_string(),
                     start_line,
                     end_line,
                     text,
                 });
             } else {
-                self.ai.attachments.push(Attachment::File { path });
+                self.ai.attachments.push(Attachment::File {
+                    path: path.to_string(),
+                });
             }
         }
         self.open_side(panels::SidePanel::Ai, backend, settings);
@@ -1348,7 +1350,7 @@ impl Workspace {
 
         if !self.tabs.editors.contains_key(path) {
             self.tabs.editors.insert(
-                path.to_owned(),
+                path.into(),
                 crate::editor::view::Editor::new(&current, true),
             );
             self.saves.buffers.loaded(path, &current);
@@ -1357,7 +1359,7 @@ impl Workspace {
             ed.doc.replace_all(&updated);
         }
         if !self.tabs.list.iter().any(|t| t == path) {
-            self.tabs.list.push(path.to_owned());
+            self.tabs.list.push(path.into());
         }
         self.saves.buffers.edit(
             path,
@@ -1398,15 +1400,14 @@ impl Workspace {
         }
         lemmata_env::fs::write_atomic(&full, content.as_bytes())
             .map_err(|e| format!("Could not write `{path}`: {e}"))?;
-        self.tabs.editors.insert(
-            path.to_owned(),
-            crate::editor::view::Editor::new(content, true),
-        );
+        self.tabs
+            .editors
+            .insert(path.into(), crate::editor::view::Editor::new(content, true));
         self.saves.buffers.loaded(path, content);
         if !self.tabs.list.iter().any(|t| t == path) {
-            self.tabs.list.push(path.to_owned());
+            self.tabs.list.push(path.into());
         }
-        self.tabs.active = Some(path.to_owned());
+        self.tabs.active = Some(path.into());
         self.spawn(backend, |s| Msg::Info(s.project_info_cmd()));
         Ok(format!("Created `{path}`."))
     }
@@ -1702,9 +1703,9 @@ impl Workspace {
         let auto_context = lemmata_ai::types::AutoContext {
             project_name: self.info.name.clone(),
             main_file: Some(self.info.main.clone()),
-            active_file: self.tabs.active.clone(),
+            active_file: self.tabs.active.as_ref().map(|f| f.to_string()),
             cursor_line: active_cursor,
-            open_tabs: self.tabs.list.clone(),
+            open_tabs: self.tabs.list.iter().map(|f| f.to_string()).collect(),
             outline_summary: self
                 .analysis
                 .headings

@@ -109,7 +109,7 @@ impl Workspace {
             .editors
             .iter()
             .filter(|(k, _)| tree::is_tex(k))
-            .map(|(k, e)| (k.clone(), e.doc.text()))
+            .map(|(k, e)| (k.as_str().to_owned(), e.doc.text()))
             .collect();
         Self::job(
             backend,

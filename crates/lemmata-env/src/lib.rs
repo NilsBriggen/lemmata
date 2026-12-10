@@ -223,7 +223,9 @@ pub fn git_guard(git: &std::path::Path, dir: &std::path::Path) -> Option<Vec<Str
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        c.output().ok()
+        // A git that was just replaced (an update, or a test's fake one) can be held open for
+        // writing by a child forked from another thread: exec then fails with ETXTBSY.
+        crate::proc::retry_executable_busy(|| c.output()).ok()
     };
     let config_regexp = |extra: &[&str], pattern: &str| {
         let mut args = vec!["-z"];
@@ -330,6 +332,22 @@ mod tests {
 
     fn vars(list: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         list.iter().map(|(k, v)| (k.into(), v.into())).collect()
+    }
+
+    /// Writes an executable script: create, write, sync, close, then chmod.
+    ///
+    /// Chmodding while the write fd is still open races with other test threads that fork:
+    /// the forked child inherits the fd, and exec of the script fails with `ETXTBSY`
+    /// ("Text file busy") until that child execs or exits.
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, body: &str) {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -688,34 +706,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_guard_rejects_newline_injected_filter_and_config_failure_from_git() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
 
         // Fake git emitting a newline-injected filter name in `-z --show-scope` format.
         let fake_nl = dir.path().join("fake-git-nl.sh");
-        std::fs::write(
+        write_executable(
             &fake_nl,
             "#!/bin/sh\nprintf 'local\\0filter.a.x\\nlocal\\tfilter.b.y.clean\\0'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_nl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert!(git_guard(&fake_nl, dir.path()).is_none());
 
         // Fake git failing with exit code 2.
         let fake_fail = dir.path().join("fake-git-fail.sh");
-        std::fs::write(&fake_fail, "#!/bin/sh\nexit 2\n").unwrap();
-        std::fs::set_permissions(&fake_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&fake_fail, "#!/bin/sh\nexit 2\n");
         assert!(git_guard(&fake_fail, dir.path()).is_none());
 
         // Fake git failing `--show-scope` with exit 128 must NOT fall back to `--local --includes`.
         let fake_128 = dir.path().join("fake-git-128.sh");
-        std::fs::write(
+        write_executable(
             &fake_128,
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"--show-scope\" ] && exit 128; done\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_128, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert!(git_guard(&fake_128, dir.path()).is_none());
     }
 
@@ -803,18 +815,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_guard_legacy_git_fallback_covers_worktree_and_plain_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let base = tempfile::tempdir().unwrap();
         let legacy_git = base.path().join("legacy-git.sh");
         // Emulates git 2.20-2.25: rejects `--show-scope` with exit 129, delegates everything else
         // to the real `git` binary.
-        std::fs::write(
+        write_executable(
             &legacy_git,
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"--show-scope\" ] && exit 129; done\nexec git \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&legacy_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         // Plain existing dir -> default guards; nonexistent dir -> None.
         let plain = base.path().join("plain");

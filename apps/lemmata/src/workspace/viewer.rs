@@ -638,7 +638,7 @@ impl Workspace {
     /// by [`Self::refresh_image_uses_async`].
     pub(crate) fn image_uses(&self, path: &str) -> Vec<viewer::ImageUse> {
         let mut uses = Vec::new();
-        let mut open_tex: Vec<&String> = self
+        let mut open_tex: Vec<&FileKey> = self
             .tabs
             .editors
             .keys()
@@ -673,7 +673,7 @@ impl Workspace {
             .editors
             .iter()
             .filter(|(k, _)| k.to_ascii_lowercase().ends_with(".tex"))
-            .map(|(k, ed)| (k.clone(), ed.doc.text()))
+            .map(|(k, ed)| (k.as_str().to_owned(), ed.doc.text()))
             .collect();
         let mut tex_files: Vec<String> = project_files
             .iter()
@@ -725,7 +725,7 @@ impl Workspace {
     }
 
     pub(super) fn refresh_open_image_viewers_uses(&self, backend: &Backend) {
-        let image_tabs: Vec<String> = self
+        let image_tabs: Vec<FileKey> = self
             .tabs
             .viewers
             .iter()
@@ -733,13 +733,13 @@ impl Workspace {
             .map(|(k, _)| k.clone())
             .collect();
         for path in image_tabs {
-            self.refresh_image_uses_async(backend, &path);
+            self.refresh_image_uses_async(backend, path.as_str());
         }
     }
 
     /// Last active `.tex` editor tab (falling back to open `info.main` or the latest open `.tex`
     /// tab) for `"Insert in editor"` from an image viewer (`OV-7`).
-    fn target_tex_editor(&self) -> Option<String> {
+    fn target_tex_editor(&self) -> Option<FileKey> {
         if let Some(p) = &self.tabs.last_tex_editor
             && self.tabs.editors.contains_key(p)
             && p.to_ascii_lowercase().ends_with(".tex")
@@ -749,7 +749,7 @@ impl Workspace {
         if self.tabs.editors.contains_key(&self.info.main)
             && self.info.main.to_ascii_lowercase().ends_with(".tex")
         {
-            return Some(self.info.main.clone());
+            return Some(self.info.main.as_str().into());
         }
         self.tabs
             .list

@@ -2,6 +2,7 @@
 //! autosave deadlines, conflicts with other programs and failed saves. The editors hold the text;
 //! this keeps the rules that keep edits safe, so they can be tested without a UI.
 
+use crate::paths::FileKey;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,12 @@ pub enum OutsideChange {
 #[derive(Default)]
 pub struct Buffers {
     /// What the disk holds, as far as the app knows: last read or written.
-    pub last_saved: HashMap<String, String>,
-    pub dirty: HashSet<String>,
+    pub last_saved: HashMap<FileKey, String>,
+    pub dirty: HashSet<FileKey>,
     /// Changed by another program while they had unsaved edits here: the user decides.
-    pub conflicts: Vec<String>,
-    pub failed: Vec<String>,
-    deadlines: HashMap<String, Instant>,
+    pub conflicts: Vec<FileKey>,
+    pub failed: Vec<FileKey>,
+    deadlines: HashMap<FileKey, Instant>,
     /// Current autosave delay (ms; 0 = manual save only), kept in sync with app `Settings` so
     /// async `Workspace::job` callbacks that mutate a buffer without `&Settings` still schedule
     /// autosaves accurately (BUG-024 / BUG-075).
@@ -42,8 +43,8 @@ pub struct Buffers {
 
 impl Buffers {
     /// Paths with edits not on disk yet, sorted.
-    pub fn unsaved(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.dirty.iter().cloned().collect();
+    pub fn unsaved(&self) -> Vec<FileKey> {
+        let mut v: Vec<FileKey> = self.dirty.iter().cloned().collect();
         v.sort();
         v
     }
@@ -72,8 +73,8 @@ impl Buffers {
     }
 
     /// Files whose autosave delay has passed; their deadlines are cleared.
-    pub fn due(&mut self, now: Instant) -> Vec<String> {
-        let mut due: Vec<String> = self
+    pub fn due(&mut self, now: Instant) -> Vec<FileKey> {
+        let mut due: Vec<FileKey> = self
             .deadlines
             .iter()
             .filter(|(_, t)| **t <= now)
@@ -210,7 +211,7 @@ impl Buffers {
         let mut renamed_saved = Vec::new();
         for (p, t) in self.last_saved.drain() {
             if inside(&p) {
-                renamed_saved.push((moved(&p), t));
+                renamed_saved.push((FileKey::from(moved(&p)), t));
             } else if !overwrites(&p) {
                 next_saved.insert(p, t);
             }
@@ -222,7 +223,7 @@ impl Buffers {
         let mut renamed_deadlines = Vec::new();
         for (p, t) in self.deadlines.drain() {
             if inside(&p) {
-                renamed_deadlines.push((moved(&p), t));
+                renamed_deadlines.push((FileKey::from(moved(&p)), t));
             } else if !overwrites(&p) {
                 next_deadlines.insert(p, t);
             }
@@ -233,14 +234,14 @@ impl Buffers {
             .dirty
             .iter()
             .filter(|p| inside(p) || !overwrites(p))
-            .map(|p| moved(p))
+            .map(|p| FileKey::from(moved(p)))
             .collect();
-        let dedup_moved = |list: &[String]| {
+        let dedup_moved = |list: &[FileKey]| {
             let mut seen = HashSet::with_capacity(list.len());
             let mut out = Vec::with_capacity(list.len());
             for p in list {
                 if inside(p) || !overwrites(p) {
-                    let m = moved(p);
+                    let m = FileKey::from(moved(p));
                     if seen.insert(m.clone()) {
                         out.push(m);
                     }

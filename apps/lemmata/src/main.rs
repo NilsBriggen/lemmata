@@ -11,6 +11,7 @@ mod lsp;
 mod macos;
 mod migrate;
 mod panels;
+mod paths;
 mod pdf;
 mod screens;
 mod scroll;

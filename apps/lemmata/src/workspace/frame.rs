@@ -903,7 +903,7 @@ impl Workspace {
                     ed.comments_key = key;
                 }
                 let conflict_operation = self.git_operation();
-                let prev_loc = self.current_nav_loc().filter(|l| l.file == path);
+                let prev_loc = self.current_nav_loc().filter(|l| l.file == path.as_str());
                 let ed = self.tabs.editors.get_mut(&path).unwrap();
                 ed.conflict_operation = conflict_operation;
                 if self.build.problem_focus.as_deref() == Some(path.as_str()) {
@@ -952,9 +952,9 @@ impl Workspace {
                         .edit(&path, now, Self::autosave_ms(settings));
                 }
                 if let Some(line) = out.cursor_line {
-                    self.cursor = (path.clone(), line);
-                } else if self.cursor.0 != path {
-                    self.cursor = (path.clone(), cur_line_after);
+                    self.cursor = (path.as_str().to_owned(), line);
+                } else if self.cursor.0 != path.as_str() {
+                    self.cursor = (path.as_str().to_owned(), cur_line_after);
                     self.cursor_col = cur_col_after;
                 }
                 if let Some(col) = out.cursor_col {
@@ -987,10 +987,9 @@ impl Workspace {
                     self.paste_image(backend, &path, &img);
                 }
                 if let Some((from, table, text)) = pasted_table {
-                    self.push_notice(
-                        Notice::new("Pasted as a table.", Tone::Info)
-                            .action(NoticeAction::PasteAsText(path.clone(), from, table, text)),
-                    );
+                    self.push_notice(Notice::new("Pasted as a table.", Tone::Info).action(
+                        NoticeAction::PasteAsText(path.as_str().to_owned(), from, table, text),
+                    ));
                 }
                 if wrap_environment {
                     self.open_palette(palette::Kind::Environments, settings);
@@ -1092,18 +1091,15 @@ impl Workspace {
                     msgs.extend(self.lsp.complete(&path, n, u, head, from));
                 }
                 if let Some((line, col)) = lsp_asks.1
-                    && self
-                        .analysis
-                        .lookups
-                        .hover
-                        .as_ref()
-                        .is_none_or(|h| h.0 != path || h.1 != doc_ver || h.2 != line || h.3 != col)
+                    && self.analysis.lookups.hover.as_ref().is_none_or(|h| {
+                        h.0 != path.as_str() || h.1 != doc_ver || h.2 != line || h.3 != col
+                    })
                 {
                     let u = at(line, col);
                     let hover_msgs = self.lsp.hover(&path, doc_ver, line, u, col);
                     if !hover_msgs.is_empty() {
                         self.analysis.lookups.hover =
-                            Some((path.clone(), doc_ver, line, col, String::new()));
+                            Some((path.as_str().to_owned(), doc_ver, line, col, String::new()));
                         msgs.extend(hover_msgs);
                     }
                 }
@@ -1113,12 +1109,12 @@ impl Workspace {
                         .lookups
                         .code_actions
                         .as_ref()
-                        .is_none_or(|ca| ca.0 != path || ca.1 != doc_ver || ca.2 != line)
+                        .is_none_or(|ca| ca.0 != path.as_str() || ca.1 != doc_ver || ca.2 != line)
                 {
                     let (u0, u1) = (at(line, c0), at(line, c1));
                     if let Some(msg) = self.lsp.code_actions(&path, doc_ver, line, u0, u1) {
                         self.analysis.lookups.code_actions =
-                            Some((path.clone(), doc_ver, line, Vec::new()));
+                            Some((path.as_str().to_owned(), doc_ver, line, Vec::new()));
                         msgs.push(msg);
                     }
                 }
@@ -1132,7 +1128,8 @@ impl Workspace {
                         self.lsp.definition(&path, line, at(line, col))
                     };
                     if let Some(msg) = asked {
-                        self.panels.pending_goto = Some((path.clone(), line, col, references));
+                        self.panels.pending_goto =
+                            Some((path.as_str().to_owned(), line, col, references));
                         msgs.push(msg);
                     } else {
                         let handled = if references {
@@ -1329,7 +1326,7 @@ impl Workspace {
                     self.saves.buffers.resolve(&path, false);
                     // Read again; the editor takes the disk's text as one undo step.
                     self.saves.buffers.dirty.remove(&path);
-                    let pth = path.clone();
+                    let pth = path.as_str().to_owned();
                     self.spawn(backend, move |shell| {
                         Msg::DiskText(pth.clone(), shell.read_text(pth))
                     });

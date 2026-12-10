@@ -43,7 +43,7 @@ impl Workspace {
             .tabs
             .editors
             .iter_mut()
-            .map(|(p, e)| (p.clone(), e.doc.take_lsp_edits()))
+            .map(|(p, e)| (p.as_str().to_owned(), e.doc.take_lsp_edits()))
             .collect();
         #[allow(clippy::type_complexity)]
         let texts: Vec<(String, u64, Box<dyn Fn() -> String + '_>)> = self
@@ -52,7 +52,7 @@ impl Workspace {
             .iter()
             .map(|(p, e)| {
                 (
-                    p.clone(),
+                    p.as_str().to_owned(),
                     e.doc.version,
                     Box::new(move || e.doc.text()) as Box<dyn Fn() -> String>,
                 )

@@ -106,7 +106,12 @@ impl Workspace {
         // Where you left off, or the main file.
         let (tabs, active) = match saved {
             Some(s) if !s.tabs.is_empty() => {
-                ws.collapsed = s.collapsed.unwrap_or_default().into_iter().collect();
+                ws.collapsed = s
+                    .collapsed
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|k| k.to_string())
+                    .collect();
                 ws.tabs.pinned = s.pinned.unwrap_or_default();
                 ws.tabs.pending_folds = s.folds.clone().unwrap_or_default().into_iter().collect();
                 ws.session_pdf = s.pdf;
@@ -114,12 +119,15 @@ impl Workspace {
                     ws.tabs.pending_line.insert(a.clone(), s.line);
                 }
                 // Files deleted since aren't reopened.
-                let exists = |p: &String| tree::find(&ws.info.tree, p).is_some();
-                let tabs: Vec<String> = s.tabs.into_iter().filter(exists).collect();
+                let exists = |p: &crate::paths::FileKey| tree::find(&ws.info.tree, p).is_some();
+                let tabs: Vec<_> = s.tabs.into_iter().filter(exists).collect();
                 let active = s.active.filter(exists).or_else(|| tabs.last().cloned());
                 (tabs, active)
             }
-            _ => (vec![ws.info.main.clone()], Some(ws.info.main.clone())),
+            _ => {
+                let main = crate::paths::FileKey::from(ws.info.main.as_str());
+                (vec![main.clone()], Some(main))
+            }
         };
         for t in &tabs {
             ws.load(backend, t);
@@ -250,18 +258,18 @@ impl Workspace {
     ) {
         self.tabs
             .pending_diff_banners
-            .insert(pdf_rel.to_owned(), banner.clone());
+            .insert(pdf_rel.into(), banner.clone());
         if let Some(v) = self.tabs.viewers.get_mut(pdf_rel) {
             v.set_diff_banner(Some(banner));
         } else {
             self.tabs
                 .viewers
-                .insert(pdf_rel.to_owned(), viewer::Viewer::Loading);
+                .insert(pdf_rel.into(), viewer::Viewer::Loading);
         }
         if !self.tabs.list.iter().any(|t| t == pdf_rel) {
-            self.tabs.list.push(pdf_rel.to_owned());
+            self.tabs.list.push(pdf_rel.into());
         }
-        self.tabs.active = Some(pdf_rel.to_owned());
+        self.tabs.active = Some(pdf_rel.into());
         self.read_viewer(backend, pdf_rel);
     }
 
@@ -648,7 +656,7 @@ impl Workspace {
                 if path == self.info.main {
                     self.analysis.detected = crate::writing::spell::detect_language(&text);
                 }
-                self.tabs.editors.insert(path.clone(), ed);
+                self.tabs.editors.insert(path.clone().into(), ed);
                 self.finish_restore();
             }
             Msg::Viewed(path, result) => {
@@ -670,7 +678,7 @@ impl Workspace {
                                 );
                                 view.load(bytes);
                                 self.tabs.viewers.insert(
-                                    path,
+                                    path.into(),
                                     viewer::Viewer::Pdf {
                                         view: Box::new(view),
                                         banner: pending_banner,
@@ -685,7 +693,7 @@ impl Workspace {
                             );
                             let uses = self.image_uses(&path);
                             self.tabs.viewers.insert(
-                                path.clone(),
+                                path.clone().into(),
                                 viewer::Viewer::Image {
                                     size,
                                     size_bytes,
@@ -700,7 +708,9 @@ impl Workspace {
                         }
                         Err(e) => {
                             self.tabs.pending_diff_banners.remove(&path);
-                            self.tabs.viewers.insert(path, viewer::Viewer::Error(e));
+                            self.tabs
+                                .viewers
+                                .insert(path.into(), viewer::Viewer::Error(e));
                         }
                     }
                 }
@@ -965,7 +975,7 @@ impl Workspace {
                 .iter()
                 .any(|r| p == r || p.starts_with(&format!("{r}/")))
         };
-        let kept: Vec<String> = self
+        let kept: Vec<crate::paths::FileKey> = self
             .tabs
             .editors
             .keys()
@@ -975,7 +985,7 @@ impl Workspace {
         for p in &kept {
             self.saves.buffers.conflict(p);
             self.deleted_conflicts.insert(p.clone());
-            self.conflict_deferred.remove(p);
+            self.conflict_deferred.remove(p.as_str());
         }
         let gone = |p: &str| in_removed(p) && !kept.iter().any(|k| k == p);
         let mut restoring_removed = false;
@@ -987,7 +997,7 @@ impl Workspace {
             }
             restoring_removed = tabs.len() != before;
         }
-        let closing: Vec<String> = self
+        let closing: Vec<crate::paths::FileKey> = self
             .tabs
             .editors
             .keys()

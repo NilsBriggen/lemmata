@@ -10,13 +10,13 @@ pub struct Saves {
     /// Writes under way, so a file is never written twice at once.
     pub(super) in_flight: HashSet<String>,
     /// Tabs that close once their save succeeds.
-    pub(super) closing_after_save: HashSet<String>,
+    pub(super) closing_after_save: HashSet<FileKey>,
     /// Saves that don't start a build (Recompile, exports and settings changes build themselves).
-    pub(super) no_build: HashSet<String>,
+    pub(super) no_build: HashSet<FileKey>,
     /// Saves the autosave timer started; their build waits a little longer.
-    pub(super) auto_writes: HashSet<String>,
+    pub(super) auto_writes: HashSet<FileKey>,
     /// Files whose disk version the user chose over theirs, until it's read.
-    pub(super) reloading: HashSet<String>,
+    pub(super) reloading: HashSet<FileKey>,
     /// Run once every write in flight has finished (changes on disk that must not lose edits).
     pub after_writes: Vec<AfterWrites>,
     pub save_error: Option<(String, String)>,
@@ -31,7 +31,7 @@ impl Workspace {
             move |_| full.exists(),
             move |ws, _, exists| {
                 if !exists && ws.saves.buffers.conflicts.iter().any(|c| c == &path) {
-                    ws.deleted_conflicts.insert(path);
+                    ws.deleted_conflicts.insert(path.into());
                 }
             },
         );
@@ -81,7 +81,7 @@ impl Workspace {
                 // "Load the version on disk" that can't be read: the editor still has the user's
                 // text, so it is theirs again to keep or (if deleted) discard.
                 if self.saves.reloading.remove(&path) {
-                    self.saves.buffers.dirty.insert(path.clone());
+                    self.saves.buffers.dirty.insert(path.clone().into());
                     self.saves.buffers.conflict(&path);
                     self.conflict_deferred.remove(&path);
                     self.check_deleted_conflict(backend, path.clone());
@@ -116,9 +116,10 @@ impl Workspace {
         let text = ed.doc.text();
         self.saves.in_flight.insert(path.into());
         let p = path.to_owned();
+        let key = FileKey::from(path);
         let (root, project) = (self.info.root.clone(), self.project);
         backend.spawn_project_write(project, p.clone(), move |shell| {
-            let result = shell.write_text(&root, p.clone(), text.clone(), expected);
+            let result = shell.write_text_path(&root, key.rel().as_path(), text.clone(), expected);
             Msg::FileWritten {
                 project,
                 path: p,
@@ -144,7 +145,7 @@ impl Workspace {
             self.saves.closing_after_save.remove(&path);
             return;
         }
-        self.saves.no_build.insert(path.clone());
+        self.saves.no_build.insert(path.clone().into());
         self.write(backend, &path, settings);
     }
 
@@ -178,7 +179,12 @@ impl Workspace {
             tabs: self.tabs.list.clone(),
             active: self.tabs.active.clone(),
             line,
-            collapsed: Some(self.collapsed.iter().cloned().collect()),
+            collapsed: Some(
+                self.collapsed
+                    .iter()
+                    .map(|k| FileKey::from(k.as_str()))
+                    .collect(),
+            ),
             pinned: Some(self.tabs.pinned.clone()),
             folds: Some(
                 self.tabs

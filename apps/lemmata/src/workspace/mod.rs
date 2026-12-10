@@ -43,6 +43,7 @@ use crate::backend::{Backend, Msg};
 use crate::editor::commands::Indent;
 use crate::editor::view::{self, Editor};
 use crate::icons;
+pub(crate) use crate::paths::FileKey;
 use crate::store::{Dirs, Settings};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, Kind};
@@ -221,7 +222,7 @@ const NAV_HISTORY_CAP: usize = 100;
 /// One saved editor location in the bounded navigation history (`WF-2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavLoc {
-    pub file: String,
+    pub file: FileKey,
     /// 1-based line number.
     pub line: usize,
     /// 0-based char column on `line`.
@@ -241,7 +242,7 @@ pub struct NavHistory {
 
 impl NavHistory {
     pub fn record(&mut self, loc: NavLoc) {
-        if self.navigating || loc.file.is_empty() {
+        if self.navigating || loc.file.as_str().is_empty() {
             return;
         }
         if let Some(last) = self.back.back_mut()
@@ -389,9 +390,9 @@ pub struct Workspace {
     /// Deferred "Save as template…" action (opened only once all dirty files are saved).
     pub(crate) pending_save_template: bool,
     /// Conflicted files that were deleted on disk (offer Save vs Close instead of Reload).
-    pub deleted_conflicts: HashSet<String>,
+    pub deleted_conflicts: HashSet<FileKey>,
     /// Conflicts temporarily dismissed via Escape/X; resurfaced on Save/Close/Retry.
-    pub conflict_deferred: HashSet<String>,
+    pub conflict_deferred: HashSet<FileKey>,
     /// The line the cursor is on, for the status bar and the outline.
     pub cursor: (String, usize),
     /// The 1-based char column on the cursor's line, for the status bar.

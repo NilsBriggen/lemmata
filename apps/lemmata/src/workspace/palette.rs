@@ -987,7 +987,7 @@ impl Workspace {
         let ed = self.tabs.editors.get(path)?;
         let cur_line = ed.doc.line_of(ed.doc.selection.main().head) + 1;
         let total = ed.doc.line_count().max(1);
-        Some((path.clone(), cur_line, total))
+        Some((path.to_string(), cur_line, total))
     }
 
     /// Builds items for a palette mode strictly from in-memory state (zero UI-thread disk I/O).
@@ -1324,8 +1324,8 @@ impl Workspace {
                         at = &at[..i];
                         self.collapsed.remove(at);
                     }
-                    self.sel.selected = vec![a.clone()];
-                    self.tree_cursor = Some(a);
+                    self.sel.selected = vec![a.to_string()];
+                    self.tree_cursor = Some(a.to_string());
                     self.panels.side_panel = SidePanel::Files;
                     self.focus_mode = false;
                     settings.sidebar_open = true;

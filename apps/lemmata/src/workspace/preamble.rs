@@ -79,7 +79,7 @@ impl Workspace {
                         || self.analysis.live_preamble_paths.contains(p.as_str())
                         || self.analysis.disk_preamble_files.contains_key(p.as_str()))
             })
-            .cloned()
+            .map(|p| p.as_str().to_owned())
             .collect();
         non_main.sort();
         for path in non_main {

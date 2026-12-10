@@ -86,7 +86,7 @@ impl Workspace {
             .filter(|(p, _)| {
                 p.to_ascii_lowercase().ends_with(".bib") && self.saves.buffers.is_dirty(p)
             })
-            .map(|(p, ed)| (p.clone(), ed.doc.text()))
+            .map(|(p, ed)| (p.as_str().to_owned(), ed.doc.text()))
             .collect();
         for (p, text) in dirty_bibs {
             self.analysis.lookups.sync_dirty_bib(&p, &text);
@@ -167,7 +167,7 @@ impl Workspace {
             .editors
             .iter()
             .filter(|(k, _)| tree::is_tex(k) && self.saves.buffers.is_dirty(k))
-            .map(|(k, e)| (k.clone(), e.doc.text()))
+            .map(|(k, e)| (k.as_str().to_owned(), e.doc.text()))
             .collect();
         let main_for_job = main_rel.clone();
         Self::job(
@@ -455,7 +455,7 @@ impl Workspace {
             .editors
             .iter()
             .filter(|(p, _)| self.saves.buffers.is_dirty(p))
-            .map(|(p, ed)| (p.clone(), ed.doc.text()))
+            .map(|(p, ed)| (p.as_str().to_owned(), ed.doc.text()))
             .collect();
         let name_for_cb = name.clone();
         Self::job(

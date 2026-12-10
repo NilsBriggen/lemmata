@@ -505,7 +505,7 @@ impl Workspace {
                 } else {
                     ed.doc.slice(r.from(), r.to().min(r.from() + 2000))
                 };
-                (!quote.trim().is_empty()).then_some((a, n + 1, quote))
+                (!quote.trim().is_empty()).then_some((a.to_string(), n + 1, quote))
             });
         match target {
             Some(t) => {
@@ -1357,7 +1357,7 @@ impl Workspace {
                     .editors
                     .keys()
                     .chain(ws.tabs.viewers.keys())
-                    .cloned()
+                    .map(|p| p.as_str().to_owned())
                     .collect();
                 for path in open {
                     ws.reload(b, &path);
@@ -3170,7 +3170,9 @@ mod tests {
         }
 
         assert!(
-            !ws.tabs.list.contains(&"gone.tex".to_owned()),
+            !ws.tabs
+                .list
+                .contains(&crate::paths::FileKey::from("gone.tex")),
             "deleted tab must be closed cleanly"
         );
         assert!(

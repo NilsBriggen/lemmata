@@ -7,6 +7,7 @@ use crate::backend::Backend;
 use crate::editor::commands::{self as cmd, Indent};
 use crate::editor::view;
 use crate::icons::{self, Icon};
+use crate::paths::FileKey;
 use crate::shortcuts::{display, keys_of};
 use crate::store::Settings;
 use crate::theme::{self, Palette};
@@ -1759,7 +1760,7 @@ impl OutlineMeta {
 
 /// Computes tab display labels in O(T), disambiguating duplicate basenames with their parent
 /// folder name (`BUG-162`).
-pub(crate) fn tab_display_names(tabs: &[String]) -> Vec<String> {
+pub(crate) fn tab_display_names(tabs: &[FileKey]) -> Vec<String> {
     let mut counts: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::with_capacity(tabs.len());
     for t in tabs {
@@ -2111,8 +2112,8 @@ fn outline_rows(
 /// label colours stay the same (SH-12).
 #[derive(Clone)]
 struct TabStrip {
-    tabs: Vec<String>,
-    active: Option<String>,
+    tabs: Vec<FileKey>,
+    active: Option<FileKey>,
     ink: egui::Color32,
     muted: egui::Color32,
     names: Vec<String>,
@@ -2222,7 +2223,7 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     };
     let full: f32 = widths.iter().sum();
     let scroll_id = ui.make_persistent_id("tab-scroll");
-    let (mut off, seen): (f32, Option<String>) =
+    let (mut off, seen): (f32, Option<FileKey>) =
         ui.data(|d| d.get_temp(scroll_id)).unwrap_or((0.0, None));
     if seen != ws.tabs.active
         && let Some(i) = tabs.iter().position(|t| Some(t) == ws.tabs.active.as_ref())
@@ -2381,7 +2382,10 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         }
         if r.secondary_clicked() {
             let at = r.interact_pointer_pos().unwrap_or(tr.left_bottom());
-            ws.menu = Some(Menu::Tab(t.clone(), Rect::from_min_size(at, Vec2::ZERO)));
+            ws.menu = Some(Menu::Tab(
+                t.as_str().to_owned(),
+                Rect::from_min_size(at, Vec2::ZERO),
+            ));
         }
         if r.drag_started() {
             ui.data_mut(|d| d.insert_temp(drag_id, t.clone()));
@@ -3010,7 +3014,7 @@ pub fn status_bar(
                 .on_hover_text("Words in the selection");
         }
         if let Some(a) = ws.tabs.active.clone() {
-            let failed = ws.saves.buffers.failed.contains(&a);
+            let failed = ws.saves.buffers.failed.iter().any(|f| f == a.as_str());
             if failed {
                 // Failed save is an active exception (Tier 1): always visible.
                 c.label(
@@ -3791,7 +3795,7 @@ pub fn menus(
         }
         Menu::Tree(entry, at) => ws.tree_menu(ctx, p, backend, settings, entry, at),
         Menu::Tab(path, anchor) => {
-            let pinned = ws.tabs.pinned.contains(&path);
+            let pinned = ws.tabs.pinned.iter().any(|p| p.as_str() == path.as_str());
             let has_unpinned_others = ws
                 .tabs
                 .list
@@ -3824,7 +3828,7 @@ pub fn menus(
                 MenuResult::Clicked(k) => {
                     ws.menu = None;
                     // Closing "the others" or "all" leaves pinned tabs alone.
-                    let unpinned = |ws: &Workspace, list: Vec<String>| {
+                    let unpinned = |ws: &Workspace, list: Vec<FileKey>| {
                         list.into_iter()
                             .filter(|t| !ws.tabs.pinned.contains(t))
                             .collect::<Vec<_>>()
@@ -3834,7 +3838,7 @@ pub fn menus(
                             ws.toggle_pin(&path);
                             vec![]
                         }
-                        2 => unpinned(ws, vec![path.clone()]),
+                        2 => unpinned(ws, vec![FileKey::from(&path)]),
                         3 => unpinned(
                             ws,
                             ws.tabs
@@ -3853,7 +3857,7 @@ pub fn menus(
                         _ => vec![],
                     };
                     for t in victims {
-                        ws.close_tab(backend, &t, settings);
+                        ws.close_tab(backend, t.as_str(), settings);
                     }
                 }
             }
@@ -4126,7 +4130,7 @@ fn heading(e: &mut view::Editor, name: &str, indent: Indent) {
 }
 
 /// Tabs to the right of `path`, or empty if `path` is missing or last (BUG-021).
-fn tabs_to_the_right<'a>(tabs: &'a [String], path: &str) -> &'a [String] {
+fn tabs_to_the_right<'a>(tabs: &'a [FileKey], path: &str) -> &'a [FileKey] {
     tabs.iter()
         .position(|t| t == path)
         .and_then(|i| i.checked_add(1))
@@ -4136,11 +4140,15 @@ fn tabs_to_the_right<'a>(tabs: &'a [String], path: &str) -> &'a [String] {
 
 #[cfg(test)]
 mod tests {
-    use super::tabs_to_the_right;
+    use super::{FileKey, tabs_to_the_right};
 
     #[test]
     fn tabs_to_the_right_handles_empty_missing_and_boundary_tabs() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let s = |xs: &[&str]| {
+            xs.iter()
+                .map(|x| crate::paths::FileKey::from(*x))
+                .collect::<Vec<_>>()
+        };
         assert!(tabs_to_the_right(&[], "main.tex").is_empty());
         assert!(tabs_to_the_right(&s(&["a.tex", "b.tex"]), "gone.tex").is_empty());
         assert!(tabs_to_the_right(&s(&["a.tex", "b.tex"]), "b.tex").is_empty());
@@ -4252,7 +4260,7 @@ mod tests {
     #[test]
     fn tab_display_names_disambiguates_duplicates_in_linear_time() {
         // BUG-162: O(T) HashMap basename count matches exact disambiguation semantics.
-        let tabs: Vec<String> = [
+        let tabs: Vec<FileKey> = [
             "main.tex",
             "chapters/intro.tex",
             "appendix/intro.tex",
@@ -4260,7 +4268,7 @@ mod tests {
             "sub/main.tex",
         ]
         .into_iter()
-        .map(String::from)
+        .map(FileKey::from)
         .collect();
         assert_eq!(
             super::tab_display_names(&tabs),
@@ -4273,8 +4281,8 @@ mod tests {
             ]
         );
 
-        let many: Vec<String> = (0..1_000)
-            .map(|i| format!("dir{}/section_{}.tex", i, i % 500))
+        let many: Vec<FileKey> = (0..1_000)
+            .map(|i| FileKey::from(format!("dir{}/section_{}.tex", i, i % 500)))
             .collect();
         let names = super::tab_display_names(&many);
         assert_eq!(names.len(), 1_000);

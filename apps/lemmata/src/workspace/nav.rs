@@ -2,6 +2,7 @@
 //! (`OV-11`, `WF-2`, `WF-3`).
 
 use super::NavHistory;
+use crate::paths::FileKey;
 
 /// Everything the palette and the editor's back/forward history remember between frames.
 #[derive(Default)]
@@ -13,7 +14,7 @@ pub struct Nav {
     /// Pending project path chosen in the palette to emit `Action::SwitchProject` (`OV-11`).
     pub(crate) pending_switch_project: Option<String>,
     /// Most-recently-used project files for palette MRU boost (cap 20, `WF-3`).
-    pub(crate) recent_files: std::collections::VecDeque<String>,
+    pub(crate) recent_files: std::collections::VecDeque<FileKey>,
     /// Most-recently-used command palette IDs for palette MRU boost (cap 15, `WF-3`).
     pub(crate) recent_commands: std::collections::VecDeque<String>,
 }
@@ -31,8 +32,9 @@ impl Nav {
         if path.is_empty() {
             return;
         }
-        self.recent_files.retain(|p| p != path);
-        self.recent_files.push_front(path.to_owned());
+        let path = FileKey::from(path);
+        self.recent_files.retain(|p| *p != path);
+        self.recent_files.push_front(path);
         while self.recent_files.len() > 20 {
             self.recent_files.pop_back();
         }

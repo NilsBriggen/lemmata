@@ -5,6 +5,7 @@
 use super::{Menu, Notice, NoticeAction, Tone, Workspace};
 use crate::backend::Backend;
 use crate::icons;
+use crate::paths::FileKey;
 use crate::store::Settings;
 use crate::theme::Palette;
 use crate::widgets::{self, Button, Kind, MenuItem, MenuResult, Size};
@@ -360,20 +361,26 @@ impl Workspace {
                 .collect();
             self.save_comments(backend, threads);
         }
-        for map_keys in [self.tabs.editors.keys().cloned().collect::<Vec<_>>()] {
-            for k in map_keys {
-                let n = moved(&k);
-                if n != k
-                    && let Some(mut ed) = self.tabs.editors.remove(&k)
-                {
-                    ed.path = n.clone();
-                    self.tabs.editors.insert(n, ed);
-                }
+        let moved_key = |k: &FileKey| {
+            let n = moved(k.as_str());
+            if n == k.as_str() {
+                k.clone()
+            } else {
+                FileKey::from(n)
+            }
+        };
+        for k in self.tabs.editors.keys().cloned().collect::<Vec<_>>() {
+            let n = moved_key(&k);
+            if n != k
+                && let Some(mut ed) = self.tabs.editors.remove(&k)
+            {
+                ed.path = n.as_str().to_owned();
+                self.tabs.editors.insert(n, ed);
             }
         }
         self.saves.buffers.rename(from, to);
         for k in self.tabs.viewers.keys().cloned().collect::<Vec<_>>() {
-            let n = moved(&k);
+            let n = moved_key(&k);
             if n != k
                 && let Some(v) = self.tabs.viewers.remove(&k)
             {
@@ -384,64 +391,88 @@ impl Workspace {
             &mut self.tabs.list,
             &mut self.tabs.pinned,
             &mut self.tabs.closed,
-            &mut self.sel.selected,
         ] {
             for p in list.iter_mut() {
-                *p = moved(p);
+                *p = moved_key(p);
             }
         }
-        for p in [
-            &mut self.tabs.active,
-            &mut self.tree_cursor,
-            &mut self.sel.anchor,
-        ]
-        .into_iter()
-        .flatten()
+        for p in self.sel.selected.iter_mut() {
+            *p = moved(p);
+        }
+        if let Some(p) = &mut self.tabs.active {
+            *p = moved_key(p);
+        }
+        for p in [&mut self.tree_cursor, &mut self.sel.anchor]
+            .into_iter()
+            .flatten()
         {
             *p = moved(p);
         }
         if let Some((tabs, active)) = &mut self.tabs.restoring {
             for p in tabs.iter_mut() {
-                *p = moved(p);
+                *p = moved_key(p);
             }
             if let Some(a) = active {
-                *a = moved(a);
+                *a = moved_key(a);
             }
         }
         self.collapsed = self.collapsed.drain().map(|k| moved(&k)).collect();
         self.tree_rows = None;
         self.cursor.0 = moved(&self.cursor.0);
-        self.saves.reloading = self.saves.reloading.drain().map(|k| moved(&k)).collect();
-        self.saves.no_build = self.saves.no_build.drain().map(|k| moved(&k)).collect();
-        self.saves.auto_writes = self.saves.auto_writes.drain().map(|k| moved(&k)).collect();
+        self.saves.reloading = self
+            .saves
+            .reloading
+            .drain()
+            .map(|k| FileKey::from(moved(&k)))
+            .collect();
+        self.saves.no_build = self
+            .saves
+            .no_build
+            .drain()
+            .map(|k| FileKey::from(moved(&k)))
+            .collect();
+        self.saves.auto_writes = self
+            .saves
+            .auto_writes
+            .drain()
+            .map(|k| FileKey::from(moved(&k)))
+            .collect();
         self.panels.history.remap(from, to);
         self.build.remap(from, to);
         self.tabs.pending_line = self
             .tabs
             .pending_line
             .drain()
-            .map(|(k, v)| (moved(&k), v))
+            .map(|(k, v)| (moved_key(&k), v))
             .collect();
         self.tabs.pending_col = self
             .tabs
             .pending_col
             .drain()
-            .map(|(k, v)| (moved(&k), v))
+            .map(|(k, v)| (moved_key(&k), v))
             .collect();
         self.tabs.pending_folds = self
             .tabs
             .pending_folds
             .drain()
-            .map(|(k, v)| (moved(&k), v))
+            .map(|(k, v)| (moved_key(&k), v))
             .collect();
         self.saves.closing_after_save = self
             .saves
             .closing_after_save
             .drain()
-            .map(|k| moved(&k))
+            .map(|k| FileKey::from(moved(&k)))
             .collect();
-        self.deleted_conflicts = self.deleted_conflicts.drain().map(|k| moved(&k)).collect();
-        self.conflict_deferred = self.conflict_deferred.drain().map(|k| moved(&k)).collect();
+        self.deleted_conflicts = self
+            .deleted_conflicts
+            .drain()
+            .map(|k| FileKey::from(moved(&k)))
+            .collect();
+        self.conflict_deferred = self
+            .conflict_deferred
+            .drain()
+            .map(|k| FileKey::from(moved(&k)))
+            .collect();
         if let Some((p, _)) = &mut self.saves.save_error {
             *p = moved(p);
         }
@@ -658,7 +689,7 @@ impl Workspace {
 
     /// Closing an editor whose file is in conflict or whose last save failed drops its edits.
     fn warn_unsaved_lost(&mut self, paths: &[String]) {
-        let lost: Vec<String> = self
+        let lost: Vec<FileKey> = self
             .saves
             .buffers
             .conflicts
@@ -667,7 +698,7 @@ impl Workspace {
             .filter(|f| {
                 paths
                     .iter()
-                    .any(|p| *f == p || f.starts_with(&format!("{p}/")))
+                    .any(|p| f.as_str() == p.as_str() || f.starts_with(&format!("{p}/")))
             })
             .cloned()
             .collect();

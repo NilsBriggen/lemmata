@@ -598,7 +598,7 @@ impl Workspace {
             .editors
             .iter()
             .filter(|(p, _)| self.saves.buffers.is_dirty(p) && tree::is_text_file(p))
-            .map(|(p, e)| (p.clone(), e.doc.text()))
+            .map(|(p, e)| (p.as_str().to_owned(), e.doc.text()))
             .collect()
     }
 
@@ -681,7 +681,7 @@ impl Workspace {
         self.tabs
             .editors
             .iter()
-            .map(|(p, e)| (p.clone(), e.doc.version))
+            .map(|(p, e)| (p.as_str().to_owned(), e.doc.version))
             .collect()
     }
 

@@ -2,43 +2,44 @@
 //! restore that rebuilds them.
 
 use super::*;
+use crate::paths::FileKey;
 
 /// Every open tab with the editor or viewer showing it.
 #[derive(Default)]
 pub struct Tabs {
     /// Open tabs in display order.
-    pub(crate) list: Vec<String>,
-    pub(crate) active: Option<String>,
-    pub(crate) pinned: Vec<String>,
+    pub(crate) list: Vec<FileKey>,
+    pub(crate) active: Option<FileKey>,
+    pub(crate) pinned: Vec<FileKey>,
     /// Recently closed tabs, newest first.
-    pub(crate) closed: Vec<String>,
-    pub(crate) editors: HashMap<String, Editor>,
+    pub(crate) closed: Vec<FileKey>,
+    pub(crate) editors: HashMap<FileKey, Editor>,
     /// Images and PDFs open in tabs.
-    pub(crate) viewers: HashMap<String, viewer::Viewer>,
+    pub(crate) viewers: HashMap<FileKey, viewer::Viewer>,
     /// Pending `latexdiff` banners to attach when `Msg::Viewed` loads/reloads a diff PDF (`OV-3`).
-    pub(super) pending_diff_banners: HashMap<String, viewer::DiffBanner>,
+    pub(super) pending_diff_banners: HashMap<FileKey, viewer::DiffBanner>,
     /// Most recently focused `.tex` editor tab, targeted by `"Insert in editor"` from `Viewer::Image` (`OV-7`).
-    pub(super) last_tex_editor: Option<String>,
+    pub(super) last_tex_editor: Option<FileKey>,
     /// Files to open when the session is restored, in order, and which is active.
-    pub(super) restoring: Option<(Vec<String>, Option<String>)>,
+    pub(super) restoring: Option<(Vec<FileKey>, Option<FileKey>)>,
     /// Lines and optional 0-based char columns the session or LSP wants the cursor on, applied when the file opens.
-    pub(super) pending_line: HashMap<String, usize>,
-    pub(super) pending_col: HashMap<String, usize>,
+    pub(super) pending_line: HashMap<FileKey, usize>,
+    pub(super) pending_col: HashMap<FileKey, usize>,
     /// Folds the session remembers for files not open yet (first lines, 1-based).
-    pub(super) pending_folds: HashMap<String, Vec<usize>>,
+    pub(super) pending_folds: HashMap<FileKey, Vec<usize>>,
 }
 
 impl Workspace {
     /// Pinned tabs always come first, in the order they were pinned.
     pub(crate) fn pin_first(&mut self) {
-        let pinned: Vec<String> = self
+        let pinned: Vec<FileKey> = self
             .tabs
             .pinned
             .iter()
             .filter(|p| self.tabs.list.contains(p))
             .cloned()
             .collect();
-        let rest: Vec<String> = self
+        let rest: Vec<FileKey> = self
             .tabs
             .list
             .iter()

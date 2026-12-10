@@ -20,19 +20,20 @@ pub(crate) fn check(h: &Harness<App>) -> Vec<String> {
     // A file the app believes saved is what is on disk.
     if !ws.writing() {
         for p in &ws.tabs.list {
-            let (Some(ed), Some(saved)) =
-                (ws.tabs.editors.get(p), ws.saves.buffers.last_saved.get(p))
-            else {
+            let (Some(ed), Some(saved)) = (
+                ws.tabs.editors.get(p),
+                ws.saves.buffers.last_saved.get(p.as_str()),
+            ) else {
                 continue;
             };
             let text = ed.doc.text();
-            if ws.saves.buffers.dirty.contains(p)
-                || ws.saves.buffers.conflicts.contains(p)
+            if ws.saves.buffers.dirty.contains(p.as_str())
+                || ws.saves.buffers.conflicts.iter().any(|c| c == p.as_str())
                 || text != *saved
             {
                 continue;
             }
-            match std::fs::read_to_string(ws.info.root.join(p)) {
+            match std::fs::read_to_string(ws.info.root.join(p.rel().as_path())) {
                 Ok(disk) if disk != text => {
                     out.push(format!("{p} is marked saved but differs from the disk"))
                 }

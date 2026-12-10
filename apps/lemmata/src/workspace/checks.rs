@@ -28,7 +28,12 @@ impl Workspace {
             .active
             .as_ref()
             .filter(|a| tree::is_tex(a))
-            .and_then(|a| self.tabs.editors.get(a).map(|e| (a.clone(), e.doc.version)))?;
+            .and_then(|a| {
+                self.tabs
+                    .editors
+                    .get(a)
+                    .map(|e| (a.as_str().to_owned(), e.doc.version))
+            })?;
         if let Some((cached, lang)) = &self.spelling.spell_magic
             && *cached == key
         {

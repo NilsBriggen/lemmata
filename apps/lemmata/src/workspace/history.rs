@@ -488,7 +488,7 @@ impl Workspace {
                         if ws.tabs.editors.contains_key(&path) && ws.saves.buffers.is_dirty(&path) {
                             ws.saves.reloading.remove(&path);
                             ws.saves.buffers.conflict(&path);
-                            ws.deleted_conflicts.insert(path.clone());
+                            ws.deleted_conflicts.insert(path.clone().into());
                             ws.conflict_deferred.remove(&path);
                         } else if ws.tabs.editors.contains_key(&path)
                             || ws.tabs.viewers.contains_key(&path)
@@ -1757,7 +1757,7 @@ impl Workspace {
             .tabs
             .editors
             .iter()
-            .map(|(p, e)| (p.clone(), e.doc.text()))
+            .map(|(p, e)| (p.as_str().to_owned(), e.doc.text()))
             .collect();
         let root = self.info.root.clone();
         self.after_saving(backend, settings, move |_, b| {
@@ -2083,7 +2083,7 @@ impl Workspace {
                         .editors
                         .keys()
                         .chain(ws.tabs.viewers.keys())
-                        .cloned()
+                        .map(|p| p.as_str().to_owned())
                         .collect();
                     for p in open {
                         ws.reload(b, &p);

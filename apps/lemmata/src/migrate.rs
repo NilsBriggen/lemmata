@@ -119,7 +119,9 @@ fn find(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 #[cfg(unix)]
 fn modified(db: &Path) -> std::time::SystemTime {
     let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
     m(db).max(m(&wal)).unwrap_or(std::time::UNIX_EPOCH)
 }
 

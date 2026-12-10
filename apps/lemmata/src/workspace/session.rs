@@ -2,6 +2,7 @@
 //! the PDF position. Stored like tauri-plugin-store did, in `sessions.json` keyed by project root,
 //! so sessions from the Tauri app carry over.
 
+use crate::paths::FileKey;
 use crate::store::Dirs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,18 +10,18 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
-    pub tabs: Vec<String>,
-    pub active: Option<String>,
+    pub tabs: Vec<FileKey>,
+    pub active: Option<FileKey>,
     pub line: usize,
     /// Folders collapsed in the file tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collapsed: Option<Vec<String>>,
+    pub collapsed: Option<Vec<FileKey>>,
     /// Tabs that stay put at the left and can't be closed by accident.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<Vec<String>>,
+    pub pinned: Option<Vec<FileKey>>,
     /// Folded sections per file, as the line numbers of their first lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folds: Option<BTreeMap<String, Vec<usize>>>,
+    pub folds: Option<BTreeMap<FileKey, Vec<usize>>>,
     /// `{ fit: "width" | "page" | number, scroll }`; kept as it was written.
     #[serde(default)]
     pub pdf: Value,
@@ -137,7 +138,7 @@ mod tests {
         let s = load(&dirs, "/p").unwrap();
         assert_eq!(
             (s.tabs.as_slice(), s.active.as_deref(), s.line),
-            (["main.tex".to_owned()].as_slice(), Some("main.tex"), 7)
+            ([FileKey::from("main.tex")].as_slice(), Some("main.tex"), 7)
         );
         let mut s2 = s.clone();
         s2.pinned = Some(vec!["main.tex".into()]);
@@ -145,6 +146,37 @@ mod tests {
         assert_eq!(load(&dirs, "/q"), Some(s2));
         assert_eq!(load(&dirs, "/p"), Some(s), "other projects' sessions stay");
         assert_eq!(load(&dirs, "/none"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_tab_round_trips_exactly() {
+        use lemmata_project::RelPath;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = crate::testing::tempdir().unwrap();
+        let dirs = Dirs {
+            config: dir.path().into(),
+            data: dir.path().into(),
+            cache: dir.path().into(),
+        };
+        let bad =
+            RelPath::parse(std::path::Path::new(OsStr::from_bytes(b"ch/bad\xff.tex"))).unwrap();
+        let s = Session {
+            tabs: vec![bad.clone().into()],
+            active: Some(bad.into()),
+            line: 2,
+            ..Default::default()
+        };
+        save(&dirs, "/p", &s);
+        let back = load(&dirs, "/p").unwrap();
+        assert_eq!(back.tabs, s.tabs);
+        assert_eq!(back.active, s.active);
+        assert_eq!(
+            back.tabs[0].rel().as_path().as_os_str().as_bytes(),
+            b"ch/bad\xff.tex",
+            "the exact bytes survive the text-only sessions file"
+        );
     }
 
     #[test]

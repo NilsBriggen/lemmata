@@ -1,6 +1,7 @@
 //! The app: which screen shows, and what the screens' actions do. This is what App.svelte did.
 
 use crate::backend::{Backend, Msg, Pick, PrefsMsg, UpdateMsg};
+use crate::paths::FileKey;
 use crate::screens::{dialogs, library, onboarding, prefs, report, update, welcome, whats_new};
 use crate::store::{Dirs, Groups, Recents, Settings};
 use crate::theme::{self, Palette};
@@ -101,7 +102,7 @@ enum Quit {
     /// Saving first; the window closes once everything is on disk.
     Saving,
     /// Asking: these files aren't saved (and why, when saving failed).
-    Asking(Vec<String>, Option<String>),
+    Asking(Vec<FileKey>, Option<String>),
     /// Closing now.
     Closing,
 }

@@ -1331,7 +1331,7 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
     }
     assert_eq!(ws.nav.recent_files.len(), 20);
     assert_eq!(
-        ws.nav.recent_files.front().map(String::as_str),
+        ws.nav.recent_files.front().map(|f| f.as_str()),
         Some("f24.tex")
     );
 

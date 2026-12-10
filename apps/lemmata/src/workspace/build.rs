@@ -811,19 +811,24 @@ impl Workspace {
         if problems.is_empty() {
             return;
         }
-        let file = self.tabs.active.clone().unwrap_or_default();
-        let line = self
-            .tabs
-            .editors
-            .get(&file)
+        let active = self.tabs.active.clone();
+        let line = active
+            .as_ref()
+            .and_then(|f| self.tabs.editors.get(f))
             .map_or(1, |ed| ed.cursor_line());
         let position = self
             .build
             .problem
             .as_ref()
-            .filter(|(f, l, _)| *f == file && *l == line)
+            .filter(|(f, l, _)| {
+                active.as_ref().is_some_and(|k| k.as_str() == f.as_str()) && *l == line
+            })
             .cloned()
-            .unwrap_or((file, line, String::new()));
+            .unwrap_or((
+                active.as_ref().map(|f| f.to_string()).unwrap_or_default(),
+                line,
+                String::new(),
+            ));
         let picked = if direction > 0 {
             problems
                 .iter()
@@ -1400,7 +1405,7 @@ impl Workspace {
         // The main file is saved first, so the package goes into what the user sees.
         let main = self.info.main.clone();
         if self.saves.buffers.is_dirty(&main) {
-            self.saves.no_build.insert(main.clone());
+            self.saves.no_build.insert(main.clone().into());
             self.write(backend, &main, settings);
             self.adding_package = Some(pkg);
         } else {
