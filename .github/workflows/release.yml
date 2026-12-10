@@ -116,10 +116,17 @@ jobs:
 
       # Prebuilt where there are binaries (cargo-binstall), built from source otherwise.
       - name: Install the packagers
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
         with:
           tool: ${{ runner.os == 'Linux' && 'cargo-packager@0.11.8,cargo-generate-rpm@0.21.1' || 'cargo-packager@0.11.8' }}
           fallback: cargo-binstall
+      # install-action's binstall fallback needs unzip in the runner's bash, which the Windows
+      # image doesn't always have (actions/partner-runner-images#169); build it from source there.
+      - name: Install the packager (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo install cargo-packager --version 0.11.8 --locked
 
       - name: Cache cargo-packager tool downloads
         uses: actions/cache@v4
