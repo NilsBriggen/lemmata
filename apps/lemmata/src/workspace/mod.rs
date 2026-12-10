@@ -43,7 +43,7 @@ use crate::backend::{Backend, Msg};
 use crate::editor::commands::Indent;
 use crate::editor::view::{self, Editor};
 use crate::icons;
-pub(crate) use crate::paths::FileKey;
+pub(crate) use crate::paths::{FileKey, FolderKey};
 use crate::store::{Dirs, Settings};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, Kind};
@@ -192,7 +192,7 @@ pub enum Menu {
     EditMore(Rect),
     Tab(String, Rect),
     /// The tree's right-click menu: on a row, or on its empty space.
-    Tree(Option<String>, Rect),
+    Tree(Option<FileKey>, Rect),
 }
 
 /// Work that waits for the writes in flight.
@@ -372,11 +372,12 @@ pub struct Workspace {
     pub collapsed: std::collections::HashSet<FileKey>,
     /// The file tree's rows as last drawn, until the tree, its order or the open folders change.
     pub tree_rows: Option<tree::Rows>,
-    pub tree_cursor: Option<String>,
+    pub tree_cursor: Option<FileKey>,
     pub sel: files::TreeSel,
     pub tree_drag: Option<files::TreeDrag>,
-    /// The tree folder files dragged in from the computer are over ("" is the root).
-    pub os_drop: Option<String>,
+    /// The tree folder files dragged in from the computer are over (`None` is the root;
+    /// the outer `None` means no drop).
+    pub os_drop: Option<FolderKey>,
     pub files: files::FileActions,
     pub outline_folded: HashSet<String>,
     pub open_error: Option<String>,

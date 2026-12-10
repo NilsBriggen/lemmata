@@ -208,22 +208,29 @@ impl Workspace {
         }
     }
 
-    fn read(&self, backend: &Backend, path: String) {
+    fn read(&self, backend: &Backend, key: FileKey) {
         self.spawn(backend, move |shell| {
-            Msg::FileRead(path.clone(), shell.read_text(path))
+            // The shell's path API is project-relative (an absolute path is refused).
+            let r = shell.read_text_path(key.rel().as_path());
+            Msg::FileRead(key.as_str().to_owned(), r)
         });
     }
 
     /// Reads a file for its tab: text for the editor, or an image or PDF for a viewer.
     fn load(&mut self, backend: &Backend, path: &str) {
-        if !tree::is_viewer_file(path) {
-            self.read(backend, path.into());
+        self.load_key(backend, &FileKey::from(path));
+    }
+
+    /// [`Workspace::load`] by exact key: a non-UTF-8 name is read, never lost to its display form.
+    fn load_key(&mut self, backend: &Backend, key: &FileKey) {
+        if !tree::is_viewer_file_path(key.rel().as_path()) {
+            self.read(backend, key.clone());
             return;
         }
         self.tabs
             .viewers
-            .insert(path.into(), viewer::Viewer::Loading);
-        self.read_viewer(backend, path);
+            .insert(key.clone(), viewer::Viewer::Loading);
+        self.read_viewer_key(backend, key);
     }
 
     /// Reads an image or PDF tab's file; the old picture stays until the new one is in.
@@ -240,6 +247,35 @@ impl Workspace {
                 }
             });
             Msg::Viewed(p, r)
+        });
+    }
+
+    /// [`Workspace::read_viewer`] by exact key.
+    fn read_viewer_key(&mut self, backend: &Backend, key: &FileKey) {
+        let key = key.clone();
+        self.spawn(backend, move |shell| {
+            // The shell's path API is project-relative (an absolute path is refused).
+            let r = shell
+                .read_binary_path(key.rel().as_path())
+                .and_then(|bytes| {
+                    let ext = key
+                        .rel()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if ext == "pdf" {
+                        Ok(crate::backend::Viewed::Pdf(bytes))
+                    } else {
+                        let size_bytes = bytes.len();
+                        // The extension is only a hint for the decoder; the exact name isn't
+                        // needed to read the bytes.
+                        viewer::decode_sized(&key.rel().display(), &bytes).map(|(image, size)| {
+                            crate::backend::Viewed::Image(image, size, size_bytes)
+                        })
+                    }
+                });
+            Msg::Viewed(key.as_str().to_owned(), r)
         });
     }
 
@@ -437,39 +473,46 @@ impl Workspace {
 
     /// Shows a file: its tab if it's open, otherwise it's read first.
     pub fn open_file(&mut self, backend: &Backend, path: &str) {
-        self.open_file_inner(backend, path, true);
+        self.open_file_inner(backend, &FileKey::from(path), true);
     }
 
-    fn open_file_inner(&mut self, backend: &Backend, path: &str, record_nav: bool) {
-        let switching = self.tabs.active.as_deref() != Some(path);
-        if path.to_ascii_lowercase().ends_with(".tex") {
-            self.tabs.last_tex_editor = Some(path.into());
+    /// [`Workspace::open_file`] by exact key.
+    pub fn open_file_key(&mut self, backend: &Backend, key: &FileKey) {
+        self.open_file_inner(backend, key, true);
+    }
+
+    fn open_file_inner(&mut self, backend: &Backend, key: &FileKey, record_nav: bool) {
+        let switching = self.tabs.active.as_ref() != Some(key);
+        if tree::is_tex_path(key.rel().as_path()) {
+            self.tabs.last_tex_editor = Some(key.clone());
         }
-        if self.tabs.editors.contains_key(path) || self.tabs.viewers.contains_key(path) {
+        if self.tabs.editors.contains_key(key) || self.tabs.viewers.contains_key(key) {
             if record_nav && switching && self.tabs.restoring.is_none() {
                 self.sync_nav_history_edits();
                 self.record_nav_location();
             }
-            if !self.tabs.list.iter().any(|t| t == path) {
-                self.tabs.list.push(path.into());
+            if !self.tabs.list.iter().any(|t| t == key) {
+                self.tabs.list.push(key.clone());
             }
-            self.tabs.active = Some(path.into());
-            self.nav.record_recent_file(path);
+            self.tabs.active = Some(key.clone());
+            self.nav.record_recent_file(key.as_str());
             return;
         }
-        if !tree::is_text_file(path) && !tree::is_viewer_file(path) {
+        if !tree::is_text_file_path(key.rel().as_path())
+            && !tree::is_viewer_file_path(key.rel().as_path())
+        {
             return;
         }
         if record_nav && switching && self.tabs.restoring.is_none() {
             self.sync_nav_history_edits();
             self.record_nav_location();
         }
-        if !self.tabs.list.iter().any(|t| t == path) {
-            self.tabs.list.push(path.into());
+        if !self.tabs.list.iter().any(|t| t == key) {
+            self.tabs.list.push(key.clone());
         }
-        self.tabs.active = Some(path.into());
-        self.nav.record_recent_file(path);
-        self.load(backend, path);
+        self.tabs.active = Some(key.clone());
+        self.nav.record_recent_file(key.as_str());
+        self.load_key(backend, key);
     }
 
     /// The session's tabs, shown in their order once every text file of it is in (or couldn't be read).
@@ -596,7 +639,7 @@ impl Workspace {
                 }
             }
         }
-        self.open_file_inner(backend, file, false);
+        self.open_file_inner(backend, &FileKey::from(file), false);
         if let Some(ed) = self.tabs.editors.get(file) {
             self.cursor = (file.to_owned(), ed.cursor_line());
             self.cursor_col = ed.cursor_col();
@@ -634,7 +677,8 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|(tabs, _)| tabs.iter().any(|t| t == &path)) => {}
             Msg::FileRead(path, Ok(text)) => {
-                let tex = tree::is_tex(&path);
+                let key = FileKey::from(path.clone());
+                let tex = tree::is_tex_path(key.rel().as_path());
                 let mut ed = Editor::new(&text, tex);
                 ed.path = path.clone();
                 if let Some(lines) = self.tabs.pending_folds.remove(&path) {

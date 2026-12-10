@@ -10,9 +10,15 @@
 use lemmata_project::{RelPath, decode_path_key, encode_path_key};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Borrow;
+use std::ffi::OsStr;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
+use std::path::Path;
+
+/// A folder in the project tree: `None` is the project root, which no `FileKey` names
+/// (a `RelPath` is never empty).
+pub type FolderKey = Option<FileKey>;
 
 /// A project-relative file that keeps its exact bytes.
 ///
@@ -40,6 +46,60 @@ impl FileKey {
     /// The reversible text key: the path itself for UTF-8, a sentinel encoding otherwise.
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// The key of a tree entry, from its exact path.
+    pub fn from_entry(e: &lemmata_project::Entry) -> Option<Self> {
+        e.path_exact().map(Self::from_rel)
+    }
+
+    /// The file name, exactly.
+    pub fn name(&self) -> &OsStr {
+        self.rel.as_path().file_name().unwrap_or_default()
+    }
+
+    /// The folder holding this entry; `None` for a top-level one (the project root).
+    pub fn parent(&self) -> FolderKey {
+        self.rel
+            .as_path()
+            .parent()
+            .and_then(RelPath::parse)
+            .map(Self::from_rel)
+    }
+
+    /// `name` inside `folder` (`None` is the project root), or `None` when `name` is not a
+    /// single plain component (`""`, `a/b`, `..`).
+    pub fn in_folder(folder: FolderKey, name: &OsStr) -> Option<Self> {
+        let name = Path::new(name);
+        let mut components = name.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return None;
+        }
+        let path = match &folder {
+            Some(f) => f.rel.as_path().join(name),
+            None => name.to_path_buf(),
+        };
+        RelPath::parse(path).map(Self::from_rel)
+    }
+
+    /// Whether this is `other` or inside it (by path component, never by text prefix).
+    pub fn starts_with(&self, other: &Self) -> bool {
+        self.rel.as_path().starts_with(other.rel.as_path())
+    }
+
+    /// This path after `from` was renamed or moved to `to`.
+    pub fn remap(&self, from: &Self, to: &Self) -> Self {
+        if self == from {
+            return to.clone();
+        }
+        match self.rel.as_path().strip_prefix(from.rel.as_path()) {
+            Ok(rest) if !rest.as_os_str().is_empty() => RelPath::parse(to.rel.as_path().join(rest))
+                .map(Self::from_rel)
+                .unwrap_or_else(|| self.clone()),
+            _ => self.clone(),
+        }
     }
 }
 
@@ -98,6 +158,12 @@ impl Deref for FileKey {
 impl AsRef<str> for FileKey {
     fn as_ref(&self) -> &str {
         &self.text
+    }
+}
+
+impl AsRef<Path> for FileKey {
+    fn as_ref(&self) -> &Path {
+        self.rel.as_path()
     }
 }
 

@@ -130,6 +130,12 @@ pub fn base_name(path: &str) -> &str {
 
 /// Files the editor opens as text. Everything that opens anywhere uses this.
 pub fn is_text_file(path: &str) -> bool {
+    is_text_file_path(std::path::Path::new(path))
+}
+
+/// [`is_text_file`] on the exact path: the extension decides, so an invalid byte in the
+/// stem still opens (`bad\xff.tex`), and a name that isn't valid UTF-8 is never guessed.
+pub fn is_text_file_path(path: &std::path::Path) -> bool {
     const EXT: &[&str] = &[
         "tex", "bib", "sty", "cls", "bst", "bbx", "cbx", "tikz", "txt", "md", "markdown", "toml",
         "csv", "tsv", "json", "yml", "yaml", "xml", "ini", "cfg", "conf", "py", "r", "m", "jl",
@@ -146,8 +152,18 @@ pub fn is_text_file(path: &str) -> bool {
         ".gitattributes",
         ".editorconfig",
     ];
-    let name = base_name(path);
-    ext_is(name, EXT) || NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+    ext_is_path(path, EXT)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| NAMES.iter().any(|w| n.eq_ignore_ascii_case(w)))
+}
+
+/// Whether the exact name's extension is one of `wanted`.
+fn ext_is_path(path: &std::path::Path, wanted: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| wanted.iter().any(|w| e.eq_ignore_ascii_case(w)))
 }
 
 /// Whether `name`'s extension is one of `wanted`, compared without lowercasing the whole name.
@@ -160,8 +176,13 @@ fn ext_is(name: &str, wanted: &[&str]) -> bool {
 
 /// Images and PDFs open in a read-only viewer tab.
 pub fn is_viewer_file(path: &str) -> bool {
-    ext_is(
-        base_name(path),
+    is_viewer_file_path(std::path::Path::new(path))
+}
+
+/// [`is_viewer_file`] on the exact path.
+pub fn is_viewer_file_path(path: &std::path::Path) -> bool {
+    ext_is_path(
+        path,
         &[
             "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "tif", "tiff", "bmp",
         ],
@@ -169,7 +190,12 @@ pub fn is_viewer_file(path: &str) -> bool {
 }
 
 pub fn is_tex(path: &str) -> bool {
-    ext_is(base_name(path), &["tex", "sty", "cls"])
+    is_tex_path(std::path::Path::new(path))
+}
+
+/// [`is_tex`] on the exact path.
+pub fn is_tex_path(path: &std::path::Path) -> bool {
+    ext_is_path(path, &["tex", "sty", "cls"])
 }
 
 /// Files (not folders) under an entry, for the folder badge.
@@ -204,6 +230,25 @@ pub fn find<'a>(entries: &'a [Entry], path: &str) -> Option<&'a Entry> {
         }
         if e.is_dir && path.starts_with(&format!("{}/", e.path)) {
             return find(&e.children, path);
+        }
+    }
+    None
+}
+
+/// [`find`] by exact key: a non-UTF-8 entry is found by its bytes, never by its lossy path.
+pub fn find_exact<'a>(entries: &'a [Entry], key: &FileKey) -> Option<&'a Entry> {
+    for e in entries {
+        let Some(rel) = e.path_exact() else {
+            continue;
+        };
+        if rel.eq_path(key.rel().as_path()) {
+            return Some(e);
+        }
+        if e.is_dir
+            && key.rel().as_path().starts_with(rel.as_path())
+            && let Some(found) = find_exact(&e.children, key)
+        {
+            return Some(found);
         }
     }
     None

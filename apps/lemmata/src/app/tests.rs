@@ -1719,7 +1719,7 @@ fn the_tree_creates_renames_deletes_and_undoes() {
         let app = h.state_mut();
         let ws = app.project.as_mut().unwrap();
         ws.menu = Some(crate::workspace::Menu::Tree(
-            row.map(str::to_owned),
+            row.map(FileKey::from),
             egui::Rect::from_min_size(egui::pos2(120.0, 300.0), egui::Vec2::ZERO),
         ));
     };
@@ -2390,9 +2390,8 @@ fn files_drag_in_the_tree_and_drop_from_the_computer() {
             .unwrap()
             .tree_drag
             .as_ref()
-            .and_then(|d| d.target.clone())
-            .as_deref(),
-        Some("chapters")
+            .and_then(|d| d.target.clone()),
+        Some(Some(FileKey::from("chapters")))
     );
     press(&mut h, to, false);
     h.run_steps(2);

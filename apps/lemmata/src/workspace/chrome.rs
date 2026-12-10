@@ -7,7 +7,7 @@ use crate::backend::Backend;
 use crate::editor::commands::{self as cmd, Indent};
 use crate::editor::view;
 use crate::icons::{self, Icon};
-use crate::paths::FileKey;
+use crate::paths::{FileKey, FolderKey};
 use crate::shortcuts::{display, keys_of};
 use crate::store::Settings;
 use crate::theme::{self, Palette};
@@ -650,9 +650,9 @@ pub fn files_panel(
         }
     });
     match act_click {
-        Some("Add files") => ws.upload(backend, String::new()),
-        Some("New folder") => ws.new_item(true, String::new()),
-        Some("New file") => ws.new_item(false, String::new()),
+        Some("Add files") => ws.upload(backend, None),
+        Some("New folder") => ws.new_item(true, None),
+        Some("New file") => ws.new_item(false, None),
         _ => {}
     }
     if let Some(r) = sort_rect {
@@ -1329,7 +1329,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         ws.notice(lemmata_env::fs::non_utf8_error(&bad), Tone::Error);
     }
     // What the pointer is over this frame, for the next one's highlight.
-    let mut over_folder: Option<String> = None;
+    let mut over_folder: Option<FolderKey> = None;
     // The git status is asked for every row every frame: indexed once here instead of a linear
     // search per row (and a `format!` per folder for the dot).
     let git_status: std::collections::HashMap<String, String> =
@@ -1351,7 +1351,8 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         .collect();
     for (e, depth, count) in rows.iter() {
         let (rect, r) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
-        if ws.tree_cursor.as_deref() == Some(e.path.as_str()) {
+        let key = FileKey::from_entry(e).unwrap_or_else(|| FileKey::from(e.path.clone()));
+        if ws.tree_cursor.as_ref() == Some(&key) {
             ws.sel.cursor_rect = Some(rect);
         }
         // Rows scrolled out of the panel only keep their place.
@@ -1359,16 +1360,16 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             continue;
         }
         // A folder takes what is dropped on it; a file's row stands for its folder.
-        let folder = if e.is_dir {
-            e.path.clone()
+        let folder: FolderKey = if e.is_dir {
+            Some(key.clone())
         } else {
-            super::files::parent_of(&e.path).to_owned()
+            key.parent()
         };
         if pointer.is_some_and(|pt| rect.contains(pt) && ui.clip_rect().contains(pt)) {
             over_folder = Some(folder.clone());
         }
         if r.drag_started() && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
-            let paths = ws.targets(Some(&e.path));
+            let paths = ws.targets(Some(&key));
             let name = if paths.len() > 1 {
                 format!("{} items", paths.len())
             } else {
@@ -1383,13 +1384,13 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         let dragging = ws
             .tree_drag
             .as_ref()
-            .is_some_and(|d| d.paths.contains(&e.path));
+            .is_some_and(|d| d.paths.contains(&key));
         let drop_here = e.is_dir
             && (ws
                 .tree_drag
                 .as_ref()
-                .is_some_and(|d| d.target.as_deref() == Some(e.path.as_str()))
-                || ws.os_drop.as_deref() == Some(e.path.as_str()));
+                .is_some_and(|d| d.target.as_ref() == Some(&folder))
+                || ws.os_drop.as_ref() == Some(&folder));
         let row_pill = rect.shrink2(vec2(6.0, 0.0));
         if drop_here {
             ui.painter().rect(
@@ -1400,9 +1401,9 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 StrokeKind::Inside,
             );
         }
-        let active = ws.tabs.active.as_deref() == Some(e.path.as_str());
-        let cursor = ws.tree_cursor.as_deref() == Some(e.path.as_str());
-        let selected = ws.sel.is_selected(&e.path);
+        let active = ws.tabs.active.as_ref() == Some(&key);
+        let cursor = ws.tree_cursor.as_ref() == Some(&key);
+        let selected = ws.sel.is_selected(&key);
         r.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::Role::TreeItem,
@@ -1420,7 +1421,8 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         } else if r.hovered() {
             painter.rect_filled(row_pill, CornerRadius::same(6), p.surface_3);
         }
-        let opens = tree::is_text_file(&e.path) || tree::is_viewer_file(&e.path);
+        let opens = tree::is_text_file_path(key.rel().as_path())
+            || tree::is_viewer_file_path(key.rel().as_path());
         let ink = if active {
             p.ink
         } else if !e.is_dir && !opens {
@@ -1430,7 +1432,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         };
         let mut x = rect.left() + 12.0 + *depth as f32 * 14.0;
         if e.is_dir {
-            let open_dir = !ws.collapsed.contains(&e.path);
+            let open_dir = !ws.collapsed.contains(&key);
             icons::paint_rotated(
                 painter,
                 Rect::from_min_size(pos2(x, rect.center().y - 6.0), Vec2::splat(12.0)),
@@ -1505,7 +1507,8 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             );
             x += 14.0 + 6.0;
             let git_entry = git_status.get(e.path.as_str());
-            let is_main = e.path == ws.info.main;
+            let is_main = e.path_exact().and_then(|p| p.to_str().map(str::to_owned))
+                == Some(ws.info.main.clone());
             let right_reserve = 14.0
                 + if is_main { 46.0 } else { 0.0 }
                 + if git_entry.is_some() { 18.0 } else { 0.0 };
@@ -1593,7 +1596,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 ui.label(tip);
             });
             if hovered.clicked() && opens {
-                open = Some(e.path.clone());
+                open = Some(key.clone());
             }
         }
         if dragging {
@@ -1601,20 +1604,23 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 .rect_filled(row_pill, CornerRadius::same(6), p.app.gamma_multiply(0.55));
         }
         if r.clicked() {
-            click = Some((e.path.clone(), ui.input(|i| i.modifiers)));
+            click = Some((key.clone(), ui.input(|i| i.modifiers)));
         }
         if r.secondary_clicked()
             && let Some(at) = r.interact_pointer_pos()
         {
             ws.menu = Some(Menu::Tree(
-                Some(e.path.clone()),
+                Some(key.clone()),
                 Rect::from_min_size(at, Vec2::ZERO),
             ));
         }
     }
     tree_drops(ui, p, ws, backend, settings, over_folder, os_hover, dropped);
     if let Some((path, mods)) = click {
-        let paths: Vec<String> = rows.iter().map(|(e, ..)| e.path.clone()).collect();
+        let paths: Vec<FileKey> = rows
+            .iter()
+            .filter_map(|(e, ..)| FileKey::from_entry(e))
+            .collect();
         ws.tree_click(&path, &paths, mods);
         ui.ctx().memory_mut(|m| {
             if let Some(f) = m.focused() {
@@ -1633,7 +1639,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         ws.collapsed.insert(t);
     }
     if let Some(path) = open {
-        ws.open_file(backend, &path);
+        ws.open_file_key(backend, &path);
     }
 }
 
@@ -1647,19 +1653,19 @@ fn tree_drops(
     ws: &mut Workspace,
     backend: &Backend,
     settings: &Settings,
-    over: Option<String>,
+    over: Option<FolderKey>,
     os_hover: bool,
     dropped: Vec<String>,
 ) {
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let rest = ui.available_rect_before_wrap();
     let in_tree = pointer.is_some_and(|pt| ui.clip_rect().contains(pt));
-    let folder = over
-        .or_else(|| (in_tree && pointer.is_some_and(|pt| pt.y >= rest.top())).then(String::new));
+    let folder: Option<FolderKey> =
+        over.or_else(|| (in_tree && pointer.is_some_and(|pt| pt.y >= rest.top())).then_some(None));
     if let Some(d) = &mut ws.tree_drag {
         d.target = folder
             .clone()
-            .filter(|f| super::files::can_move(&d.paths, f));
+            .filter(|f| super::files::can_move(&d.paths, f.clone()));
         if ui.input(|i| !i.pointer.any_down()) {
             let d = ws.tree_drag.take().expect("dragging");
             if let Some(f) = d.target {
@@ -1688,8 +1694,8 @@ fn tree_drops(
     if ws
         .tree_drag
         .as_ref()
-        .is_some_and(|d| d.target.as_deref() == Some(""))
-        || ws.os_drop.as_deref() == Some("")
+        .is_some_and(|d| d.target.as_ref().is_some_and(|t| t.is_none()))
+        || ws.os_drop.as_ref().is_some_and(|t| t.is_none())
     {
         ui.painter().rect_stroke(
             ui.clip_rect(),

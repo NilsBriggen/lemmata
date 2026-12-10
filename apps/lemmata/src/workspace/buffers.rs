@@ -191,27 +191,20 @@ impl Buffers {
         OutsideChange::Reload
     }
 
-    /// A file or folder moved: unsaved marks, saved baselines and conflicts follow.
-    pub fn rename(&mut self, from: &str, to: &str) {
+    /// A file or folder moved: unsaved marks, saved baselines and conflicts follow, by exact
+    /// key (a non-UTF-8 folder's children too).
+    pub fn rename(&mut self, from: &FileKey, to: &FileKey) {
         if from == to {
             return;
         }
-        let inside = |p: &str| p == from || p.starts_with(&format!("{from}/"));
-        let overwrites = |p: &str| p == to || p.starts_with(&format!("{to}/"));
-        let moved = |p: &str| {
-            if p == from {
-                to.to_owned()
-            } else if inside(p) {
-                format!("{to}{}", &p[from.len()..])
-            } else {
-                p.to_owned()
-            }
-        };
+        let inside = |p: &FileKey| p.starts_with(from);
+        let overwrites = |p: &FileKey| p.starts_with(to);
+        let moved = |p: &FileKey| p.remap(from, to);
         let mut next_saved = HashMap::with_capacity(self.last_saved.len());
         let mut renamed_saved = Vec::new();
         for (p, t) in self.last_saved.drain() {
             if inside(&p) {
-                renamed_saved.push((FileKey::from(moved(&p)), t));
+                renamed_saved.push((moved(&p), t));
             } else if !overwrites(&p) {
                 next_saved.insert(p, t);
             }
@@ -223,7 +216,7 @@ impl Buffers {
         let mut renamed_deadlines = Vec::new();
         for (p, t) in self.deadlines.drain() {
             if inside(&p) {
-                renamed_deadlines.push((FileKey::from(moved(&p)), t));
+                renamed_deadlines.push((moved(&p), t));
             } else if !overwrites(&p) {
                 next_deadlines.insert(p, t);
             }
@@ -234,14 +227,14 @@ impl Buffers {
             .dirty
             .iter()
             .filter(|p| inside(p) || !overwrites(p))
-            .map(|p| FileKey::from(moved(p)))
+            .map(moved)
             .collect();
         let dedup_moved = |list: &[FileKey]| {
             let mut seen = HashSet::with_capacity(list.len());
             let mut out = Vec::with_capacity(list.len());
             for p in list {
                 if inside(p) || !overwrites(p) {
-                    let m = FileKey::from(moved(p));
+                    let m = moved(p);
                     if seen.insert(m.clone()) {
                         out.push(m);
                     }
@@ -394,7 +387,7 @@ mod tests {
         b.loaded("ch/a.tex", "a");
         b.edit("ch/a.tex", t, 600);
         b.conflict("ch/a.tex");
-        b.rename("ch", "chapters");
+        b.rename(&"ch".into(), &"chapters".into());
         assert!(b.is_dirty("chapters/a.tex"));
         assert_eq!(b.conflicts, vec!["chapters/a.tex"]);
         assert!(!b.last_saved.contains_key("ch/a.tex"));
@@ -414,7 +407,7 @@ mod tests {
         let mut b = Buffers::default();
         b.loaded("ch/a.tex", "a");
         b.edit("ch/a.tex", t, 600);
-        b.rename("ch", "chapters");
+        b.rename(&"ch".into(), &"chapters".into());
         assert_eq!(b.due(ms(t, 700)), vec!["chapters/a.tex"]);
     }
 
@@ -432,7 +425,7 @@ mod tests {
         b.loaded("a.tex", "original");
         b.loaded("other.tex", "keep");
         b.edit("a.tex", t, 600);
-        b.rename("a.tex", "b.tex");
+        b.rename(&"a.tex".into(), &"b.tex".into());
         assert!(!b.last_saved.contains_key("a.tex"));
         assert_eq!(
             b.last_saved.get("b.tex").map(String::as_str),
@@ -449,7 +442,7 @@ mod tests {
         b.loaded("ch2/stay.tex", "untouched");
         b.edit("ch/one.tex", t, 600);
         b.edit("ch/sub/two.tex", t, 600);
-        b.rename("ch", "chapters");
+        b.rename(&"ch".into(), &"chapters".into());
         assert!(!b.last_saved.contains_key("ch/one.tex"));
         assert!(!b.last_saved.contains_key("ch/sub/two.tex"));
         assert_eq!(
@@ -475,7 +468,7 @@ mod tests {
         let t = Instant::now();
         let mut b = Buffers::default();
         b.loaded("same.tex", "unchanged");
-        b.rename("same.tex", "same.tex");
+        b.rename(&"same.tex".into(), &"same.tex".into());
         assert_eq!(
             b.last_saved.get("same.tex").map(String::as_str),
             Some("unchanged"),
@@ -486,7 +479,7 @@ mod tests {
         b.loaded("src.tex", "from-src");
         b.loaded("dst.tex", "old-dst");
         b.edit("src.tex", t, 600);
-        b.rename("src.tex", "dst.tex");
+        b.rename(&"src.tex".into(), &"dst.tex".into());
         assert_eq!(
             b.begin_write("dst.tex"),
             Some(Some(content_hash("from-src")))
@@ -501,7 +494,7 @@ mod tests {
         c.conflict("target.tex");
         c.failed.push("fresh.tex".into());
         c.failed.push("target.tex".into());
-        c.rename("fresh.tex", "target.tex");
+        c.rename(&"fresh.tex".into(), &"target.tex".into());
         assert!(!c.last_saved.contains_key("target.tex"));
         assert_eq!(c.conflicts, vec!["target.tex"]);
         assert_eq!(c.failed, vec!["target.tex"]);
@@ -524,7 +517,7 @@ mod tests {
         b.conflict("keep.tex");
         b.failed.push("keep.tex".into());
 
-        b.rename("clean.tex", "target.tex");
+        b.rename(&"clean.tex".into(), &"target.tex".into());
         assert!(!b.is_dirty("target.tex"));
         assert_eq!(b.conflicts, vec!["keep.tex"]);
         assert_eq!(b.failed, vec!["keep.tex"]);
@@ -543,7 +536,7 @@ mod tests {
         f.conflict("dst_dir/stale.tex");
         f.failed.push("dst_dir/stale.tex".into());
 
-        f.rename("src_dir", "dst_dir");
+        f.rename(&"src_dir".into(), &"dst_dir".into());
         assert!(f.is_dirty("dst_dir/a.tex"));
         assert!(!f.is_dirty("dst_dir/stale.tex"));
         assert!(f.conflicts.is_empty());

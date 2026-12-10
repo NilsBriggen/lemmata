@@ -419,7 +419,12 @@ fn a_comment_moves_with_its_file() {
     std::fs::create_dir_all(project.join("parts")).unwrap();
     {
         let (ws, backend, settings) = ws_mut(&mut h);
-        ws.move_paths(backend, settings, vec!["notes.tex".into()], "parts".into());
+        ws.move_paths(
+            backend,
+            settings,
+            vec!["notes.tex".into()],
+            Some(FileKey::from("parts")),
+        );
     }
     wait_for(&mut h, "the comment moved", |_| {
         comment_files_contain(&project, "parts/notes.tex")

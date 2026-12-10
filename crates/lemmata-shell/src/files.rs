@@ -1141,8 +1141,10 @@ impl Shell {
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Moved {
-    pub from: String,
-    pub to: String,
+    /// Project-relative, exact. Serialized as text: the JSON boundary refuses a non-UTF-8 name
+    /// rather than writing a look-alike.
+    pub from: PathBuf,
+    pub to: PathBuf,
 }
 
 /// Drops entries that sit inside another entry of the list (moving a folder
@@ -1253,10 +1255,13 @@ pub fn plan_moves(root: &Path, paths: &[String], folder: &str) -> CmdResult<Vec<
         if folder == from || folder.starts_with(&format!("{from}/")) {
             return Err(format!("{from} can't be moved into itself."));
         }
-        if root.join(&to).exists() || plan.iter().any(|m| m.to == to) {
+        if root.join(&to).exists() || plan.iter().any(|m| m.to == Path::new(&to)) {
             return Err(format!("{to} already exists."));
         }
-        plan.push(Moved { from, to });
+        plan.push(Moved {
+            from: from.into(),
+            to: to.into(),
+        });
     }
     Ok(plan)
 }
@@ -1624,6 +1629,107 @@ impl Shell {
         });
         Ok(unused)
     }
+}
+
+impl Shell {
+    /// [`Shell::unused_files`] exactly: a non-UTF-8 name is listed too (and kept by its exact
+    /// bytes), never dropped or collapsed onto a look-alike.
+    pub fn unused_files_exact(&self) -> CmdResult<Vec<lemmata_project::RelPath>> {
+        let p = project(self)?;
+        let tree = lemmata_project::tree_all_with_trust(&p.root, &p.config.outdir, p.trusted);
+        let sources: Vec<String> = text_files_in_exact(&tree)
+            .iter()
+            .filter_map(|rel| {
+                let abs = rel.join(&p.root);
+                lemmata_env::fs::may_read(&p.root, p.trusted, &abs)
+                    .then(|| lemmata_env::fs::read_text(&abs).ok())
+                    .flatten()
+            })
+            .collect();
+        let main = p.main.strip_prefix(&p.root).unwrap_or(&p.main);
+        let main = main.to_string_lossy().replace('\\', "/");
+        let mut unused = unused_in_exact(&all_files_exact(&tree), &sources, &main);
+        // The main files of the other build targets are not referred to by name, and still used.
+        unused.retain(|f| {
+            !p.config.targets.iter().any(|t| {
+                lemmata_project::RelPath::parse(t.main.replace('\\', "/"))
+                    .is_some_and(|m| m.eq_path(f.as_path()))
+            })
+        });
+        Ok(unused)
+    }
+}
+
+/// Text files of `entries` exactly, including non-UTF-8 names.
+fn text_files_in_exact(entries: &[lemmata_project::Entry]) -> Vec<lemmata_project::RelPath> {
+    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<lemmata_project::RelPath>) {
+        for e in entries {
+            if e.is_dir {
+                walk(&e.children, out);
+            } else if is_text_name(e.name_exact())
+                && let Some(rel) = e.path_exact()
+            {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(entries, &mut out);
+    out
+}
+
+/// Every file of `entries` exactly.
+fn all_files_exact(entries: &[lemmata_project::Entry]) -> Vec<lemmata_project::RelPath> {
+    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<lemmata_project::RelPath>) {
+        for e in entries {
+            if e.is_dir {
+                walk(&e.children, out);
+            } else if let Some(rel) = e.path_exact() {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(entries, &mut out);
+    out
+}
+
+/// [`unused_in`] exactly: `files` keeps its bytes; matching against the source text uses the
+/// displayed name, which can only over-keep (a file whose name looks referenced is never listed).
+pub fn unused_in_exact(
+    files: &[lemmata_project::RelPath],
+    sources: &[String],
+    main: &str,
+) -> Vec<lemmata_project::RelPath> {
+    let base_of = |name: &str| -> String {
+        let name = name.trim().trim_start_matches("./");
+        let stem = strip_ext(name);
+        stem.rsplit('/').next().unwrap_or(&stem).to_string()
+    };
+    static BRACE_GROUP: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\{([^{}]*)\}").unwrap());
+    let mut names = std::collections::HashSet::new();
+    for src in sources {
+        for c in BRACE_GROUP.captures_iter(src) {
+            for part in c[1].split(',') {
+                let part = part.trim();
+                if !part.is_empty() {
+                    names.insert(base_of(part));
+                }
+            }
+        }
+    }
+    files
+        .iter()
+        .filter(|f| f.display() != main)
+        .filter(|f| {
+            f.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| CANDIDATE_EXTS.contains(&x.to_ascii_lowercase().as_str()))
+        })
+        .filter(|f| !names.contains(&base_of(&f.display())))
+        .cloned()
+        .collect()
 }
 
 const CANDIDATE_EXTS: &[&str] = &[

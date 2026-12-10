@@ -1312,7 +1312,7 @@ impl Workspace {
                 settings.pdf_dark = !settings.pdf_dark;
                 return Some(Action::Settings);
             }
-            "new-file" => self.new_item(false, String::new()),
+            "new-file" => self.new_item(false, None),
             "goto-heading" => self.open_palette(Kind::Headings, settings),
             "goto-symbol" => self.open_palette(Kind::Symbols, settings),
             "rename-symbol" => self.open_rename(backend),
@@ -1320,13 +1320,13 @@ impl Workspace {
             "reveal" => {
                 if let Some(a) = self.tabs.active.clone() {
                     // Every folder above it opens, and the sidebar shows.
-                    let mut at = a.as_str();
-                    while let Some(i) = at.rfind('/') {
-                        at = &at[..i];
-                        self.collapsed.remove(at);
+                    let mut at = Some(a.clone());
+                    while let Some(dir) = at {
+                        self.collapsed.remove(&dir);
+                        at = dir.parent();
                     }
-                    self.sel.selected = vec![a.to_string()];
-                    self.tree_cursor = Some(a.to_string());
+                    self.sel.selected = vec![a.clone()];
+                    self.tree_cursor = Some(a);
                     self.panels.side_panel = SidePanel::Files;
                     self.focus_mode = false;
                     settings.sidebar_open = true;
