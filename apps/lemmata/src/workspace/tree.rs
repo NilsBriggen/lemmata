@@ -254,6 +254,12 @@ pub fn find_exact<'a>(entries: &'a [Entry], key: &FileKey) -> Option<&'a Entry> 
     None
 }
 
+/// A row's name for display: the exact bytes as text, invalid ones as `\xNN`, so two
+/// look-alike names still differ (UTF-8 names are shown unchanged).
+pub fn display_name(e: &Entry) -> String {
+    lemmata_env::fs::display_escaped(std::path::Path::new(e.name_exact()))
+}
+
 /// The icon kind of a file, by extension (Tree.svelte `kind`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {

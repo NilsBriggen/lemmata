@@ -61,18 +61,18 @@ pub enum Pending {
     Initialize,
     /// Completion at this file and cursor (chars).
     Complete {
-        path: String,
+        path: FileKey,
         head: usize,
         from: usize,
     },
     Hover {
-        path: String,
+        path: FileKey,
         version: u64,
         line: usize,
         col: usize,
     },
     CodeActions {
-        path: String,
+        path: FileKey,
         version: u64,
         line: usize,
     },
@@ -85,21 +85,21 @@ pub enum Pending {
 pub enum Answer {
     Ready,
     Completion {
-        path: String,
+        path: FileKey,
         head: usize,
         from: usize,
         is_incomplete: bool,
         items: Vec<CompletionItem>,
     },
     Hover {
-        path: String,
+        path: FileKey,
         version: u64,
         line: usize,
         col: usize,
         text: String,
     },
     CodeActions {
-        path: String,
+        path: FileKey,
         version: u64,
         line: usize,
         actions: Vec<CodeAction>,
@@ -110,7 +110,7 @@ pub enum Answer {
         places: Vec<(String, usize, usize)>,
     },
     /// texlab's problems for this file changed (see `Lsp::diagnostics`).
-    Diagnostics(String),
+    Diagnostics(FileKey),
 }
 
 /// How serious texlab finds a problem (LSP's 1 to 3; hints such as "Unused label" are left out).
@@ -154,7 +154,12 @@ pub type SyncDoc<'a> = (
 /// The root is joined as a path and its bytes are percent-encoded exactly (`as_encoded_bytes`),
 /// so a non-UTF-8 project root still yields a URI the LSP can open (F10).
 pub fn to_uri(root: &std::path::Path, rel: &str) -> String {
-    let abs = if rel.is_empty() {
+    to_uri_path(root, std::path::Path::new(rel))
+}
+
+/// [`to_uri`] for an exact relative path: a non-UTF-8 name is percent-encoded from its bytes.
+pub fn to_uri_path(root: &std::path::Path, rel: &std::path::Path) -> String {
+    let abs = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
         root.join(rel)
@@ -463,13 +468,13 @@ impl Lsp {
         out
     }
 
-    fn position(&self, path: &str, line: usize, utf16: usize) -> Value {
-        json!({ "textDocument": { "uri": to_uri(&self.root, path) }, "position": { "line": line, "character": utf16 } })
+    fn position(&self, path: &FileKey, line: usize, utf16: usize) -> Value {
+        json!({ "textDocument": { "uri": to_uri_path(&self.root, path.rel().as_path()) }, "position": { "line": line, "character": utf16 } })
     }
 
     pub fn complete(
         &mut self,
-        path: &str,
+        path: &FileKey,
         line: usize,
         utf16: usize,
         head: usize,
@@ -490,7 +495,7 @@ impl Lsp {
             "textDocument/completion",
             p,
             Pending::Complete {
-                path: path.into(),
+                path: path.clone(),
                 head,
                 from,
             },
@@ -501,7 +506,7 @@ impl Lsp {
 
     pub fn hover(
         &mut self,
-        path: &str,
+        path: &FileKey,
         version: u64,
         line: usize,
         utf16: usize,
@@ -522,7 +527,7 @@ impl Lsp {
             "textDocument/hover",
             p,
             Pending::Hover {
-                path: path.into(),
+                path: path.clone(),
                 version,
                 line,
                 col,
@@ -534,7 +539,7 @@ impl Lsp {
 
     pub fn code_actions(
         &mut self,
-        path: &str,
+        path: &FileKey,
         version: u64,
         line: usize,
         start_utf16: usize,
@@ -542,7 +547,7 @@ impl Lsp {
     ) -> Option<String> {
         (self.state == State::Ready && self.opened.contains_key(path)).then(|| {
             let params = json!({
-                "textDocument": { "uri": to_uri(&self.root, path) },
+                "textDocument": { "uri": to_uri_path(&self.root, path.rel().as_path()) },
                 "range": {
                     "start": { "line": line, "character": start_utf16 },
                     "end": { "line": line, "character": end_utf16 },
@@ -556,7 +561,7 @@ impl Lsp {
                 "textDocument/codeAction",
                 params,
                 Pending::CodeActions {
-                    path: path.into(),
+                    path: path.clone(),
                     version,
                     line,
                 },
@@ -564,14 +569,14 @@ impl Lsp {
         })
     }
 
-    pub fn definition(&mut self, path: &str, line: usize, utf16: usize) -> Option<String> {
+    pub fn definition(&mut self, path: &FileKey, line: usize, utf16: usize) -> Option<String> {
         (self.state == State::Ready && self.opened.contains_key(path)).then(|| {
             let p = self.position(path, line, utf16);
             self.request("textDocument/definition", p, Pending::Definition)
         })
     }
 
-    pub fn references(&mut self, path: &str, line: usize, utf16: usize) -> Option<String> {
+    pub fn references(&mut self, path: &FileKey, line: usize, utf16: usize) -> Option<String> {
         (self.state == State::Ready && self.opened.contains_key(path)).then(|| {
             let mut p = self.position(path, line, utf16);
             p["context"] = json!({ "includeDeclaration": true });
@@ -588,7 +593,7 @@ impl Lsp {
         }
         self.opened
             .keys()
-            .find(|k| to_uri(&self.root, k) == uri)
+            .find(|k| to_uri_path(&self.root, k.rel().as_path()) == uri)
             .cloned()
     }
 
@@ -640,7 +645,7 @@ impl Lsp {
         });
         list.dedup();
         self.diagnostics.insert(path.clone(), list);
-        Some(Answer::Diagnostics(path.as_str().to_owned()))
+        Some(Answer::Diagnostics(path))
     }
 
     /// One message from texlab: an answer to act on, and anything to send back.
@@ -994,7 +999,7 @@ mod tests {
         l.initialize();
         l.on_message(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#);
         l.sync(&[("main.tex".into(), 1, &text, None)]);
-        l.definition("main.tex", 0, 0).unwrap();
+        l.definition(&FileKey::from("main.tex"), 0, 0).unwrap();
         assert!(l.expire(std::time::Duration::from_secs(60)).is_empty());
         assert_eq!(
             l.expire(std::time::Duration::ZERO),
@@ -1097,7 +1102,7 @@ mod tests {
         l.on_message(r#"{"id":1,"result":{}}"#);
         let text = || "\\sec".to_string();
         l.sync(&[("main.tex".into(), 1, &text, None)]);
-        assert_eq!(l.complete("main.tex", 0, 4, 4, 1).len(), 1);
+        assert_eq!(l.complete(&FileKey::from("main.tex"), 0, 4, 4, 1).len(), 1);
         let (a, _) = l.on_message(r#"{"id":2,"result":{"isIncomplete":true,"items":[{"label":"section","detail":"built-in","insertText":"section{${1:title}}","insertTextFormat":2},{"label":"sectionmark"}]}}"#);
         let Some(Answer::Completion {
             items,
@@ -1114,7 +1119,7 @@ mod tests {
         assert_eq!(items[0].detail.as_deref(), Some("built-in"));
         assert!(items[0].is_snippet);
         assert!(!items[1].is_snippet);
-        l.definition("main.tex", 0, 1).unwrap();
+        l.definition(&FileKey::from("main.tex"), 0, 1).unwrap();
         let (a, _) = l.on_message(r#"{"id":3,"result":[{"uri":"file:///p/refs.bib","range":{"start":{"line":4,"character":2},"end":{"line":4,"character":5}}}]}"#);
         assert_eq!(
             a,
@@ -1140,11 +1145,11 @@ mod tests {
         let text = || "\\sec".to_string();
         l.sync(&[("main.tex".into(), 1, &text, None)]);
 
-        let first = l.complete("main.tex", 0, 3, 3, 1);
+        let first = l.complete(&FileKey::from("main.tex"), 0, 3, 3, 1);
         assert_eq!(first.len(), 1);
         assert!(first[0].contains("\"id\":2"));
 
-        let second = l.complete("main.tex", 0, 4, 4, 1);
+        let second = l.complete(&FileKey::from("main.tex"), 0, 4, 4, 1);
         assert_eq!(second.len(), 2);
         assert!(second[0].contains("\"method\":\"$/cancelRequest\""));
         assert!(second[0].contains("\"id\":2"));
@@ -1162,13 +1167,13 @@ mod tests {
                 .0
                 .is_some()
         );
-        let third = l.complete("main.tex", 0, 4, 4, 1);
+        let third = l.complete(&FileKey::from("main.tex"), 0, 4, 4, 1);
         assert_eq!(third.len(), 1);
 
         // Hover cancellation behaves symmetrically.
-        let h1 = l.hover("main.tex", 1, 0, 2, 2);
+        let h1 = l.hover(&FileKey::from("main.tex"), 1, 0, 2, 2);
         assert_eq!(h1.len(), 1);
-        let h2 = l.hover("main.tex", 1, 0, 3, 3);
+        let h2 = l.hover(&FileKey::from("main.tex"), 1, 0, 3, 3);
         assert_eq!(h2.len(), 2);
         assert!(h2[0].contains("\"method\":\"$/cancelRequest\""));
         assert!(h2[1].contains("\"method\":\"textDocument/hover\""));
@@ -1198,7 +1203,7 @@ mod tests {
         let key = FileKey::from_rel(rel);
         let mut l = Lsp::new(&root);
         l.opened.insert(key.clone(), (1, 1));
-        let uri = to_uri(&root, &key);
+        let uri = to_uri_path(&root, key.rel().as_path());
         assert!(uri.contains("%FF"), "{uri}");
         assert_eq!(l.file_for_uri(&uri), Some(key));
     }

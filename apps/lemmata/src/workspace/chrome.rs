@@ -1352,6 +1352,8 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
     for (e, depth, count) in rows.iter() {
         let (rect, r) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
         let key = FileKey::from_entry(e).unwrap_or_else(|| FileKey::from(e.path.clone()));
+        // The exact name as text: a non-UTF-8 name shows its bytes, never a look-alike.
+        let shown = tree::display_name(e);
         if ws.tree_cursor.as_ref() == Some(&key) {
             ws.sel.cursor_rect = Some(rect);
         }
@@ -1373,7 +1375,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             let name = if paths.len() > 1 {
                 format!("{} items", paths.len())
             } else {
-                e.name.clone()
+                shown.clone()
             };
             ws.tree_drag = Some(super::files::TreeDrag {
                 paths,
@@ -1409,7 +1411,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 egui::Role::TreeItem,
                 true,
                 active || cursor || selected,
-                &e.name,
+                &shown,
             )
         });
         let painter = ui.painter();
@@ -1464,7 +1466,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 + count_g.as_ref().map_or(0.0, |g| g.size().x + 18.0);
             let max_name_w = (rect.right() - right_reserve - x).max(20.0);
             let mut job = egui::text::LayoutJob::simple_singleline(
-                e.name.clone(),
+                shown.clone(),
                 FontId::new(
                     12.5,
                     if active {
@@ -1498,7 +1500,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             }
         } else {
             x += 14.0;
-            let (icon, color) = kind_icon(tree::kind(&e.name), p);
+            let (icon, color) = kind_icon(tree::kind(&shown), p);
             icons::paint(
                 painter,
                 Rect::from_min_size(pos2(x, rect.center().y - 7.0), Vec2::splat(14.0)),
@@ -1514,7 +1516,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 + if git_entry.is_some() { 18.0 } else { 0.0 };
             let max_name_w = (rect.right() - right_reserve - x).max(20.0);
             let mut job = egui::text::LayoutJob::simple_singleline(
-                e.name.clone(),
+                shown.clone(),
                 FontId::new(
                     12.5,
                     if active {

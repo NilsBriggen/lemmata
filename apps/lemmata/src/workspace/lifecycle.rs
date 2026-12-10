@@ -212,7 +212,7 @@ impl Workspace {
         self.spawn(backend, move |shell| {
             // The shell's path API is project-relative (an absolute path is refused).
             let r = shell.read_text_path(key.rel().as_path());
-            Msg::FileRead(key.as_str().to_owned(), r)
+            Msg::FileRead(key, r)
         });
     }
 
@@ -670,32 +670,31 @@ impl Workspace {
             // Tab was closed or deleted externally (`close_gone`) while `FileRead` was in flight:
             // ignore both late `Ok` (no zombie editor) and late `Err` (no stale `open_error`, `BUG-083`).
             Msg::FileRead(path, _)
-                if !self.tabs.list.iter().any(|t| t == &path)
+                if !self.tabs.list.iter().any(|t| t == path.as_str())
                     && !self
                         .tabs
                         .restoring
                         .as_ref()
-                        .is_some_and(|(tabs, _)| tabs.iter().any(|t| t == &path)) => {}
+                        .is_some_and(|(tabs, _)| tabs.iter().any(|t| t == path.as_str())) => {}
             Msg::FileRead(path, Ok(text)) => {
-                let key = FileKey::from(path.clone());
-                let tex = tree::is_tex_path(key.rel().as_path());
+                let tex = tree::is_tex_path(path.rel().as_path());
                 let mut ed = Editor::new(&text, tex);
-                ed.path = path.clone();
-                if let Some(lines) = self.tabs.pending_folds.remove(&path) {
+                ed.path = path.as_str().to_owned();
+                if let Some(lines) = self.tabs.pending_folds.remove(path.as_str()) {
                     ed.set_folds(&lines);
                 }
-                if let Some(line) = self.tabs.pending_line.remove(&path) {
-                    let col = self.tabs.pending_col.remove(&path).unwrap_or(0);
+                if let Some(line) = self.tabs.pending_line.remove(path.as_str()) {
+                    let col = self.tabs.pending_col.remove(path.as_str()).unwrap_or(0);
                     ed.goto_line_col(line.max(1), col);
                 } else {
-                    self.tabs.pending_col.remove(&path);
+                    self.tabs.pending_col.remove(path.as_str());
                 }
-                self.saves.buffers.loaded(&path, &text);
-                self.record_disk_tex_snapshot(&path, &text);
+                self.saves.buffers.loaded(path.as_str(), &text);
+                self.record_disk_tex_snapshot(path.as_str(), &text);
                 if path == self.info.main {
                     self.analysis.detected = crate::writing::spell::detect_language(&text);
                 }
-                self.tabs.editors.insert(path.clone().into(), ed);
+                self.tabs.editors.insert(path, ed);
                 self.finish_restore();
             }
             Msg::Viewed(path, result) => {
@@ -755,12 +754,12 @@ impl Workspace {
                 }
             }
             Msg::FileRead(path, Err(e)) => {
-                self.tabs.list.retain(|t| t != &path);
+                self.tabs.list.retain(|t| t != path.as_str());
                 if self.tabs.active.as_deref() == Some(path.as_str()) {
                     self.tabs.active = self.tabs.list.last().cloned();
                 }
                 if let Some((tabs, active)) = &mut self.tabs.restoring {
-                    tabs.retain(|t| t != &path);
+                    tabs.retain(|t| t != path.as_str());
                     if active.as_deref() == Some(path.as_str()) {
                         *active = tabs.last().cloned();
                     }

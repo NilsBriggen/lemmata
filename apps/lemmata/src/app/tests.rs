@@ -1798,6 +1798,72 @@ fn the_tree_creates_renames_deletes_and_undoes() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_tree_row_opens_renames_and_deletes_by_exact_key() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = crate::testing::tempdir().unwrap();
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff.tex");
+    let Some((mut h, project)) = in_article_edited(tmp.path(), Settings::default(), |p| {
+        std::fs::write(p.join(bad), "% a file whose name isn't UTF-8\n").unwrap();
+    }) else {
+        return;
+    };
+    // Its row is labelled with the escaped exact name, not the U+FFFD look-alike.
+    let shown = "bad\\xff.tex";
+    wait_for(&mut h, "the non-UTF-8 row", |h| {
+        h.query_by_label(shown).is_some()
+    });
+    // Opening from the row (click selects it, Enter opens) reads the exact file into a tab
+    // keyed by the exact key.
+    h.get_by_label(shown).click();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    wait_for(&mut h, "the editor", |h| {
+        h.query_by_label(&format!("Text of {shown}")).is_some()
+    });
+    let key = FileKey::from_rel(lemmata_project::RelPath::parse(bad).unwrap());
+    assert!(
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .tabs
+            .editors
+            .contains_key(&key)
+    );
+    let menu_on = |h: &mut Harness<App>, row: FileKey| {
+        let ws = h.state_mut().project.as_mut().unwrap();
+        ws.menu = Some(crate::workspace::Menu::Tree(
+            Some(row),
+            egui::Rect::from_min_size(egui::pos2(120.0, 300.0), egui::Vec2::ZERO),
+        ));
+    };
+    // Rename it through the tree menu: the dialog acts on the exact key.
+    menu_on(&mut h, key.clone());
+    h.run_steps(2);
+    h.get_by_label("Rename…").click();
+    wait_for(&mut h, "the rename dialog", |h| {
+        h.query_by_label("New name").is_some()
+    });
+    h.run_steps(1);
+    h.get_by_label("New name").type_text("renamed");
+    h.run_steps(1);
+    h.get_by_label("Rename").click();
+    wait_for(&mut h, "the renamed file", |_| {
+        project.join("renamed.tex").exists()
+    });
+    assert!(!project.join(bad).exists());
+    // And delete it: the trash path also gets the exact key.
+    menu_on(&mut h, FileKey::from("renamed.tex"));
+    h.run_steps(2);
+    h.get_by_label("Delete").click();
+    wait_for(&mut h, "the deletion", |_| {
+        !project.join("renamed.tex").exists()
+    });
+}
+
 #[test]
 fn project_settings_toolbar_opens_at_wide_and_narrow_widths() {
     let tmp = crate::testing::tempdir().unwrap();
@@ -3094,6 +3160,10 @@ fn manual_compile_export_offers_a_freshness_choice() {
     };
     wait_for(&mut h, "the initial build", |h| {
         h.query_by_label_contains("Compiled in").is_some()
+            && h.state().project.as_ref().is_some_and(|ws| {
+                // A later build queued while the project opened would otherwise cover the edit.
+                !ws.build.building && ws.build.deadline.is_none()
+            })
     });
     h.state_mut().settings.auto_compile = false;
     h.get_by_label("Text of main.tex").click();
@@ -3112,6 +3182,16 @@ fn manual_compile_export_offers_a_freshness_choice() {
         .unwrap()
         .export(backend, &settings, crate::backend::Save::Pdf);
     h.run_steps(3);
+    // The check runs off the UI thread: wait for its answer instead of a fixed number of frames.
+    wait_for(&mut h, "the freshness check", |h| {
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .build
+            .export_check
+            .is_none()
+    });
     let ws = h.state().project.as_ref().unwrap();
     assert!(
         ws.notices.iter().any(|n| n.text.contains("out of date")),

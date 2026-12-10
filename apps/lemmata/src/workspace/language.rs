@@ -87,7 +87,7 @@ impl Workspace {
                     .and_then(|ed| ed.server_prefix_for(from, head));
                 if let Some(prefix) = prefix {
                     self.analysis.lookups.server = Some(crate::editor::complete::ServerCache {
-                        path,
+                        path: path.as_str().to_owned(),
                         from,
                         prefix,
                         is_incomplete,
@@ -103,7 +103,8 @@ impl Workspace {
                 col,
                 text,
             } => {
-                self.analysis.lookups.hover = Some((path, version, line, col, text));
+                self.analysis.lookups.hover =
+                    Some((path.as_str().to_owned(), version, line, col, text));
             }
             Answer::CodeActions {
                 path,
@@ -111,7 +112,8 @@ impl Workspace {
                 line,
                 actions,
             } => {
-                self.analysis.lookups.code_actions = Some((path, version, line, actions));
+                self.analysis.lookups.code_actions =
+                    Some((path.as_str().to_owned(), version, line, actions));
             }
             // Editors take the new list with the build's (`problems_of`).
             Answer::Diagnostics(_) => {

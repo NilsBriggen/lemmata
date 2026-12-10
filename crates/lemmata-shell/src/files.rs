@@ -1599,39 +1599,6 @@ pub fn purge_in(root: &Path, days: u64, now: u128) -> usize {
 }
 
 impl Shell {
-    /// Files nothing in the project refers to by name: images, `.tex` parts,
-    /// bibliographies and packages left behind. The main file never counts.
-    pub fn unused_files(&self) -> CmdResult<Vec<String>> {
-        let p = project(self)?;
-        // One walk for both the sources and the file list.
-        let tree = lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted);
-        let sources: Vec<String> = text_files_in(&tree)
-            .iter()
-            .filter_map(|rel| {
-                let abs = p.root.join(rel);
-                lemmata_env::fs::may_read(&p.root, p.trusted, &abs)
-                    .then(|| lemmata_env::fs::read_text(&abs).ok())
-                    .flatten()
-            })
-            .collect();
-        let main = p
-            .main
-            .to_str()
-            .map(|m| m.replace('\\', "/"))
-            .unwrap_or_default();
-        let mut unused = unused_in(&all_files_in(&tree), &sources, &main);
-        // The main files of the other build targets are not referred to by name, and still used.
-        unused.retain(|f| {
-            !p.config
-                .targets
-                .iter()
-                .any(|t| t.main.replace('\\', "/") == *f)
-        });
-        Ok(unused)
-    }
-}
-
-impl Shell {
     /// [`Shell::unused_files`] exactly: a non-UTF-8 name is listed too (and kept by its exact
     /// bytes), never dropped or collapsed onto a look-alike.
     pub fn unused_files_exact(&self) -> CmdResult<Vec<lemmata_project::RelPath>> {
@@ -1735,58 +1702,6 @@ pub fn unused_in_exact(
 const CANDIDATE_EXTS: &[&str] = &[
     "tex", "bib", "sty", "cls", "png", "jpg", "jpeg", "pdf", "eps", "svg", "tikz",
 ];
-
-/// Every file of a tree the caller already walked.
-fn all_files_in(entries: &[lemmata_project::Entry]) -> Vec<String> {
-    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
-        for e in entries {
-            if e.is_dir {
-                walk(&e.children, out);
-            } else {
-                out.push(e.path.clone());
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(entries, &mut out);
-    out
-}
-
-/// A file counts as used when a `{...}` argument in some source names it,
-/// by path or by bare name (which also covers `\graphicspath`), with or
-/// without the extension.
-pub fn unused_in(files: &[String], sources: &[String], main: &str) -> Vec<String> {
-    let base_of = |name: &str| -> String {
-        let name = name.trim().trim_start_matches("./");
-        let stem = strip_ext(name);
-        stem.rsplit('/').next().unwrap_or(&stem).to_string()
-    };
-    static BRACE_GROUP: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"\{([^{}]*)\}").unwrap());
-    let mut names = std::collections::HashSet::new();
-    for src in sources {
-        for c in BRACE_GROUP.captures_iter(src) {
-            for part in c[1].split(',') {
-                let part = part.trim();
-                if !part.is_empty() {
-                    names.insert(base_of(part));
-                }
-            }
-        }
-    }
-    files
-        .iter()
-        .filter(|f| *f != main)
-        .filter(|f| {
-            Path::new(f)
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| CANDIDATE_EXTS.contains(&x.to_ascii_lowercase().as_str()))
-        })
-        .filter(|f| !names.contains(&base_of(f)))
-        .cloned()
-        .collect()
-}
 
 /// Hashes of the files the app itself last wrote, so the watcher can tell
 /// its own saves from edits made elsewhere.
@@ -2198,7 +2113,7 @@ mod tests {
 
     #[test]
     fn unused_files_ignores_referenced_ones() {
-        let files: Vec<String> = [
+        let files: Vec<lemmata_project::RelPath> = [
             "main.tex",
             "chapters/a.tex",
             "chapters/b.tex",
@@ -2208,14 +2123,15 @@ mod tests {
             "notes.txt",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| lemmata_project::RelPath::parse(s).unwrap())
         .collect();
         let sources =
             vec!["\\input{chapters/a}\\includegraphics{x}\\addbibresource{refs.bib}".to_string()];
-        assert_eq!(
-            unused_in(&files, &sources, "main.tex"),
-            ["chapters/b.tex", "figs/old.png"]
-        );
+        let unused: Vec<String> = unused_in_exact(&files, &sources, "main.tex")
+            .iter()
+            .map(|p| p.as_path().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(unused, ["chapters/b.tex", "figs/old.png"]);
     }
 
     #[test]

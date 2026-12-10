@@ -373,7 +373,19 @@ impl Project {
         root: impl AsRef<Path>,
         trusted: bool,
     ) -> Result<(Project, Vec<Entry>)> {
-        let root = root.as_ref();
+        Self::open_with_tree_kind(root.as_ref(), trusted, false)
+    }
+
+    /// [`open_with_tree_trusted`](Self::open_with_tree_trusted), listing non-UTF-8 names too
+    /// ([`tree_all`]): entries keep their exact path in [`Entry::path_exact`].
+    pub fn open_with_tree_all_trusted(
+        root: impl AsRef<Path>,
+        trusted: bool,
+    ) -> Result<(Project, Vec<Entry>)> {
+        Self::open_with_tree_kind(root.as_ref(), trusted, true)
+    }
+
+    fn open_with_tree_kind(root: &Path, trusted: bool, all: bool) -> Result<(Project, Vec<Entry>)> {
         if !root.is_dir() {
             return Err(Error::NotADirectory(root.to_path_buf()));
         }
@@ -390,7 +402,11 @@ impl Project {
         if !valid_outdir(&config.figures_dir) {
             config.figures_dir = "figures".into();
         }
-        let entries = tree_with_trust(&root, &config.outdir, trusted);
+        let entries = if all {
+            tree_all_with_trust(&root, &config.outdir, trusted)
+        } else {
+            tree_with_trust(&root, &config.outdir, trusted)
+        };
         let main_candidates = find_main_candidates(&root, &entries);
         let main = match &config.main {
             Some(m) => {

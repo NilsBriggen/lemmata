@@ -346,7 +346,7 @@ pub(crate) fn rel_string(p: &Path) -> String {
 fn project_info(p: &Project) -> ProjectInfo {
     project_info_with_tree(
         p,
-        lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted),
+        lemmata_project::tree_all_with_trust(&p.root, &p.config.outdir, p.trusted),
     )
 }
 
@@ -484,7 +484,7 @@ impl Shell {
     pub fn analyze_project(&self) -> CmdResult<ProjectAnalysis> {
         let _ = self.sync_magic_engine();
         let p = project(self)?;
-        let tree = lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted);
+        let tree = lemmata_project::tree_all_with_trust(&p.root, &p.config.outdir, p.trusted);
         Ok(analysis_of_cached(self, &p, tree))
     }
 
@@ -521,7 +521,7 @@ impl Shell {
             return Err("A newer project open superseded this one.".into());
         }
         lemmata_synctex::forget_all();
-        let (project, tree) = Project::open_with_tree_trusted(path, trusted).map_err(err)?;
+        let (project, tree) = Project::open_with_tree_all_trusted(path, trusted).map_err(err)?;
         let analysis = analysis_of(&project, tree);
         if self.current_project() != generation {
             return Err("A newer project open superseded this one.".into());
@@ -1059,7 +1059,8 @@ impl Shell {
             .lock_safe()
             .clone()
             .ok_or("No project is open.")?;
-        Ok(lemmata_tex::up_to_date(&project))
+        let r = lemmata_tex::up_to_date(&project);
+        Ok(r)
     }
 }
 
@@ -2083,9 +2084,10 @@ mod tests {
             .unwrap();
         assert!(
             !shell
-                .unused_files()
+                .unused_files_exact()
                 .unwrap()
-                .contains(&"ch.tex".to_string())
+                .iter()
+                .any(|p| p.eq_path(std::path::Path::new("ch.tex")))
         );
         shell
             .rename_symbol(
@@ -2526,9 +2528,11 @@ mod tests {
                 .is_empty(),
             "find_references leaked external symlink"
         );
-        let unused = shell.unused_files().unwrap();
+        let unused = shell.unused_files_exact().unwrap();
         assert!(
-            unused.contains(&"target.tex".to_string()),
+            unused
+                .iter()
+                .any(|p| p.eq_path(std::path::Path::new("target.tex"))),
             "unused_files should ignore references from external symlink"
         );
         assert!(

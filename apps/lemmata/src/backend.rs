@@ -66,7 +66,7 @@ pub enum Msg {
     Imported(Result<Vec<PathBuf>, String>),
     TemplateSaved(String, bool, Result<String, String>),
     /// A file of the open project, read to show it.
-    FileRead(String, Result<String, String>),
+    FileRead(FileKey, Result<String, String>),
     /// A file read again because another program changed it.
     DiskText(FileKey, Result<String, String>),
     FileWritten {

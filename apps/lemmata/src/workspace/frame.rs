@@ -921,7 +921,10 @@ impl Workspace {
                     ed,
                     &style,
                     egui::Id::unique(("editor", &path)),
-                    &format!("Text of {}", tree::base_name(&path)),
+                    &format!(
+                        "Text of {}",
+                        lemmata_env::fs::display_escaped(std::path::Path::new(path.name()))
+                    ),
                     &self.analysis.lookups,
                     &mut self.spelling.checks,
                 );
