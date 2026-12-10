@@ -123,6 +123,19 @@ pub struct AiState {
 }
 
 impl AiState {
+    /// Background work the AI panel still has in flight, named for a test's settle timeout.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.streaming || self.stream_rx.is_some() {
+            pending.push("an AI turn streaming");
+        }
+        if self.mcp_starting {
+            pending.push("the AI tool server starting");
+        }
+        pending
+    }
+
     pub fn new(dirs: &Dirs, project_root: &std::path::Path) -> Self {
         let trust_key = crate::store::trust_key(project_root);
         let sessions = SessionStore::for_project(&dirs.data, &trust_key);

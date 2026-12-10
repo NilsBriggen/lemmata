@@ -54,6 +54,28 @@ impl Layout {
 }
 
 impl PdfView {
+    /// Background work the PDF view still has in flight, named for a test's settle timeout.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.sent != self.shown {
+            pending.push("the PDF document loading");
+        }
+        if !self.asked.is_empty() {
+            pending.push("PDF page renders");
+        }
+        if !self.decorating.is_empty() {
+            pending.push("PDF text layers");
+        }
+        if self.copy_waiting {
+            pending.push("a copy waiting for text layers");
+        }
+        if self.searching || self.pending_search_jump {
+            pending.push("a PDF search");
+        }
+        pending
+    }
+
     pub fn new(ctx: &egui::Context, id: egui::Id) -> Self {
         Self::with_budget(ctx, id, TexBudget::shared())
     }

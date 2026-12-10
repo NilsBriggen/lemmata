@@ -30,6 +30,25 @@ mod window;
 #[allow(unused_imports)]
 use window::*;
 impl Presentation {
+    /// Background work the presenter still has in flight, named for a test's settle timeout.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.store_dirty || self.store_save_failed {
+            pending.push("the presenter settings write");
+        }
+        if self.store_writer.in_flight() {
+            pending.push("the presenter settings writer");
+        }
+        if self.reload_prev_pdf_pages.is_some() {
+            pending.push("the presenter PDF reload");
+        }
+        if !self.pending_actions.is_empty() {
+            pending.push("presenter actions");
+        }
+        pending
+    }
+
     #[cfg(test)]
     pub fn new(ctx: &egui::Context, bytes: Arc<Vec<u8>>, start: usize) -> Self {
         Self::new_with_console(ctx, bytes, start, false)

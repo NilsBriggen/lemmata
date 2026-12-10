@@ -482,6 +482,37 @@ fn slice_excerpt(text: &str, from: usize, to: usize) -> Vec<String> {
 }
 
 impl BuildState {
+    /// Work a build still has in flight, named for a test's settle timeout message.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.building {
+            pending.push("a build running");
+        }
+        if self.deadline.is_some() {
+            pending.push("a scheduled build");
+        }
+        if self.pdf_loading {
+            pending.push("the built PDF loading");
+        }
+        if self.after_config {
+            pending.push("a build waiting for the project settings");
+        }
+        if self.export_check.is_some() {
+            pending.push("an export freshness check");
+        }
+        if self.export.is_some() {
+            pending.push("an export");
+        }
+        if self.arxiv.is_some() {
+            pending.push("an arXiv export");
+        }
+        if !self.sources_missing.borrow().is_empty() {
+            pending.push("source excerpts waiting to be read");
+        }
+        pending
+    }
+
     /// Lines `from..=to` (1-based, inclusive) of `file` from the per-`diag_gen` cache (`BUG-163`).
     /// Never performs synchronous disk I/O on the UI thread; on cache miss, queues `file` to be
     /// read by [`Self::flush_missing_sources`] via `Workspace::job` and returns empty until ready.

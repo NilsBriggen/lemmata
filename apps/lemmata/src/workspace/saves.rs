@@ -22,6 +22,27 @@ pub struct Saves {
     pub save_error: Option<(String, String)>,
 }
 
+impl Saves {
+    /// Work the write lifecycle still has in flight, named for a test's settle timeout message.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if !self.in_flight.is_empty() {
+            pending.push("a file write");
+        }
+        if !self.closing_after_save.is_empty() {
+            pending.push("a tab closing after its save");
+        }
+        if !self.reloading.is_empty() {
+            pending.push("a reload from disk");
+        }
+        if !self.after_writes.is_empty() {
+            pending.push("an action waiting on the writes");
+        }
+        pending
+    }
+}
+
 impl Workspace {
     /// Checks off-thread whether a conflicted file was deleted on disk (`BUG-163`).
     pub(crate) fn check_deleted_conflict(&self, backend: &Backend, path: crate::paths::FileKey) {

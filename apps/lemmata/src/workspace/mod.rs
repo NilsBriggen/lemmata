@@ -453,6 +453,33 @@ pub struct Workspace {
 /// Live preamble macro sync debounce after a `.tex`/`.sty` edit (`WR-1`).
 const PREAMBLE_SYNC_DEBOUNCE: Duration = Duration::from_millis(400);
 
+impl Workspace {
+    /// Everything the workspace still has in flight, named for a test's settle timeout.
+    ///
+    /// The snapshot tests step the harness until this is empty (and no frame asks for an
+    /// immediate repaint), so a screen is never compared while a background job's result is
+    /// still on its way in. Only asynchronous work belongs here: animations and one-shot
+    /// next-frame state are part of the deterministic frame the snapshot shows.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        pending.extend(self.saves.pending_work());
+        pending.extend(self.build.pending_work());
+        pending.extend(self.pane.pending_work());
+        pending.extend(self.ai.pending_work());
+        if let Some(presentation) = &self.presenting.presentation {
+            pending.extend(presentation.pending_work());
+        }
+        if self.presenting.pending_present_notes {
+            pending.push("the presenter notes loading");
+        }
+        if self.config_writing || self.config_waiting || !self.config_queued.is_empty() {
+            pending.push("a project settings write");
+        }
+        pending
+    }
+}
+
 impl Drop for Workspace {
     fn drop(&mut self) {
         // Clear project-scoped image thumbnails on project close/switch (`WR-6`).

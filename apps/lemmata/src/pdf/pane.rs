@@ -131,6 +131,16 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// Background work the PDF pane still has in flight, named for a test's settle timeout.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = self.view.pending_work();
+        if self.query_at.is_some() {
+            pending.push("the PDF search debounce");
+        }
+        pending
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         Self {
             view: PdfView::new(ctx, egui::Id::unique("pdf-view")),

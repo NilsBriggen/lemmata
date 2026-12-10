@@ -22,10 +22,83 @@ pub(crate) fn app<'a>(root: &std::path::Path) -> Harness<'a, App> {
         })
 }
 
+/// How long [`settle`] may take before it fails: opening a project builds its PDF, and on a
+/// loaded CI runner a build can take minutes.
+const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Consecutive frames with no pending work and no immediate repaint request that count as
+/// settled. A repaint request makes egui repaint twice, so the run after one is already long.
+const QUIET_FRAMES: usize = 2;
+
+/// Steps until the app is quiescent: no background job or message pending, no build, analysis,
+/// PDF load or text layer in flight, and [`QUIET_FRAMES`] frames in a row that neither reported
+/// pending work nor asked for an immediate repaint.
+///
+/// A background thread that sends a message requests a repaint, so its result is drained and
+/// its effects drawn before the run of quiet frames can complete: a snapshot is never taken
+/// while a result is still on its way in.
+pub(crate) fn settle(h: &mut Harness<App>) {
+    let start = std::time::Instant::now();
+    let mut quiet = 0;
+    loop {
+        h.step();
+        let repainting = h
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.repaint_delay == std::time::Duration::ZERO);
+        if h.state().is_settled() && !repainting {
+            quiet += 1;
+            if quiet >= QUIET_FRAMES {
+                return;
+            }
+        } else {
+            quiet = 0;
+        }
+        assert!(
+            start.elapsed() < SETTLE_TIMEOUT,
+            "the screen did not settle within {SETTLE_TIMEOUT:?}: still pending {:?}; repaint causes {:?}",
+            h.state().pending_work(),
+            h.ctx.repaint_causes()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Everything the app still has in flight, named for [`settle`]'s timeout message.
+impl App {
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.migrating.is_some() {
+            pending.push("the legacy settings migration");
+        }
+        if self.checking {
+            pending.push("the TeX check");
+        }
+        let project = self
+            .project
+            .as_ref()
+            .map_or_else(|| self.backend.project(), |ws| ws.project);
+        if self.backend.pending_project_jobs(project) > 0 {
+            pending.push("a background job");
+        }
+        if let Some(ws) = &self.project {
+            pending.extend(ws.pending_work());
+        }
+        pending
+    }
+
+    /// Nothing is in flight: see [`Self::pending_work`].
+    pub(crate) fn is_settled(&self) -> bool {
+        self.pending_work().is_empty()
+    }
+}
+
 /// Steps until `found` holds; the backend answers from other threads.
 /// Compares the screen with its reference once it has settled: no build running or due,
 /// and the PDF (if the build made one) drawn.
 pub(crate) fn snap(h: &mut Harness<App>, name: &str) {
+    settle(h);
     wait_for(h, "a settled screen", |h| {
         let frame = h.ctx.cumulative_frame_nr();
         h.state().project.as_ref().is_none_or(|ws| {
@@ -45,7 +118,7 @@ pub(crate) fn snap(h: &mut Harness<App>, name: &str) {
     if !h.ctx.input(|i| i.pointer.any_down()) {
         h.event(egui::Event::PointerGone);
     }
-    h.run_steps(2);
+    settle(h);
     h.try_snapshot_options(name, &loose()).unwrap();
 }
 
