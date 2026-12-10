@@ -3707,6 +3707,43 @@ mod tests {
         assert!(a.macro_text.contains("\\R"), "{}", a.macro_text);
     }
 
+    /// R-3: the padding loop has two more branches than a `%` comment at the start of a line:
+    /// a line inside an open verbatim environment (masked to nothing at all) and a comment
+    /// after multibyte code. Both must still pad one space per UTF-8 byte, or the walk slices
+    /// `text` mid-char.
+    #[test]
+    fn mask_lines_pads_open_verbatim_and_inline_multibyte_comments() {
+        let text = concat!(
+            "% é\n",
+            "é % 中\n",
+            "\\begin{verbatim}\n",
+            "éé 中文\n",
+            "\\end{verbatim}\n",
+            "\\input{macros}\n",
+        );
+        let masked = mask_lines(text);
+        assert_eq!(masked.len(), text.len());
+        for (raw, m) in text.split_inclusive('\n').zip(masked.split_inclusive('\n')) {
+            assert_eq!(raw.len(), m.len(), "masked {raw:?} as {m:?}");
+        }
+
+        // The same lines in a real project: the walk finds the file after them.
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            &format!(
+                "{text}\\documentclass{{article}}\n\\usepackage{{amsmath}}\n\\begin{{document}}\n\\end{{document}}\n"
+            ),
+        );
+        write(d.path(), "macros.tex", "\\newcommand{\\R}{\\mathbb{R}}\n");
+        let p = Project::open(d.path()).unwrap();
+        let pkgs = loaded_packages(&p);
+        assert!(pkgs.iter().any(|x| x == "amsmath"), "{pkgs:?}");
+        let a = analyze(&p, &tree(&p.root, &p.config.outdir));
+        assert!(a.macro_text.contains("\\R"), "{}", a.macro_text);
+    }
+
     #[test]
     fn tree_enforces_depth_cap_of_32() {
         // BUG-145: deeply nested directories stop at MAX_TREE_DEPTH (32) rather than overflowing.

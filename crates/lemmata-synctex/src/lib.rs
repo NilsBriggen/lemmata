@@ -240,11 +240,18 @@ impl CacheState {
     /// Drops the least recently used entries beyond the count and byte budgets.
     fn trim(&mut self) {
         self.entries.truncate(CACHE_ENTRIES);
+        // The most recently used entry is always kept, even when it alone exceeds the budget:
+        // evicting it would re-parse the file that was just used on the next lookup (PDF2-5).
         let mut total = 0usize;
-        self.entries.retain(|e| {
+        let mut keep = self.entries.len();
+        for (i, e) in self.entries.iter().enumerate() {
             total = total.saturating_add(e.bytes);
-            total <= CACHE_BYTES
-        });
+            if i > 0 && total > CACHE_BYTES {
+                keep = i;
+                break;
+            }
+        }
+        self.entries.truncate(keep);
     }
 }
 
@@ -596,7 +603,20 @@ fn normalize(p: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::io::BufReader;
+    use std::sync::MutexGuard;
     use std::time::{Duration, Instant};
+
+    /// Serializes tests that touch the process-global `CACHE`: it is shared state with a
+    /// `CACHE_ENTRIES`-sized LRU, so a parallel test inserting entries (or calling
+    /// `forget`/`forget_all`) would evict the entry another test is asserting on.
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Acquires [`CACHE_TEST_LOCK`]; a panicking test must not poison the tests after it.
+    fn lock_cache() -> MutexGuard<'static, ()> {
+        CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn bp(pt: f64) -> i64 {
         (pt * 65781.76).round() as i64
@@ -716,6 +736,21 @@ mod tests {
         state.entries.insert(0, entry(1));
         state.trim();
         assert_eq!(state.entries.len(), 1, "the byte budget evicts the oldest");
+
+        // PDF2-5: the most recently used entry is kept even when it alone exceeds the budget;
+        // evicting it would re-parse the file just used on the next lookup.
+        let mut state = CacheState::new();
+        state.entries.insert(0, entry(CACHE_BYTES + 1));
+        state.trim();
+        assert_eq!(
+            state.entries.len(),
+            1,
+            "an oversized MRU entry must not evict itself"
+        );
+        state.entries.insert(0, entry(CACHE_BYTES + 2));
+        state.trim();
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].bytes, CACHE_BYTES + 2);
     }
 
     #[test]
@@ -792,6 +827,7 @@ mod tests {
 
     #[test]
     fn a_pdf_without_position_data_says_so() {
+        let _cache = lock_cache();
         let d = crate::test_support::tempdir().unwrap();
         let pdf = d.path().join("main.pdf");
         std::fs::write(&pdf, "%PDF").unwrap();
@@ -1122,6 +1158,7 @@ mod tests {
 
     #[test]
     fn forward_with_hint_supports_multibox_fallback_line_and_beamer_preferred_page() {
+        let _cache = lock_cache();
         // BD-10:
         // 1. Wrapped paragraph line returns ALL boxes on the page.
         // 2. Enclosing math/tabular `fallback_line` (\end{align}) beats closer unrelated lines.
@@ -1293,6 +1330,7 @@ mod tests {
 
     #[test]
     fn backward_preferring_escapes_beamer_sty_via_parent_walk_or_24pt_leaf() {
+        let _cache = lock_cache();
         // BD-11 Part A: escaping `.sty` macro wrappers via (1) parent box walk, (2) nearest
         // project-file leaf within 24pt, and (3) falling back to `.sty` beyond 24pt.
         let dir = crate::test_support::tempdir().unwrap();
@@ -1389,6 +1427,7 @@ mod tests {
 
     #[test]
     fn descend_2d_tie_breaking_works_horizontally_and_public_forget_evicts_global_cache() {
+        let _cache = lock_cache();
         // Verify `along_h = true` 2D tie-breaking inside an HBox (stacked math/sub-boxes at
         // identical `h` with different `v`), plus public `forget(&pdf)` and `forget_all()`.
         let dir = crate::test_support::tempdir().unwrap();
@@ -1636,6 +1675,7 @@ c & d
 
     #[test]
     fn agrees_with_the_synctex_command() {
+        let _cache = lock_cache();
         if !tex_available() {
             eprintln!("skipped: pdflatex or synctex not installed");
             return;
@@ -1724,6 +1764,7 @@ c & d
     /// A tiny hand written file: no TeX needed.
     #[test]
     fn answers_from_a_synctex_file() {
+        let _cache = lock_cache();
         let dir = std::env::temp_dir().join(format!("lemmata-synctex-hand-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let text = format!(
@@ -1755,6 +1796,7 @@ c & d
     /// Numbers for the doc comment above `load`: parse once, then look up.
     #[test]
     fn timing_on_a_longer_document() {
+        let _cache = lock_cache();
         if !tex_available() {
             eprintln!("skipped: pdflatex or synctex not installed");
             return;
@@ -1827,6 +1869,7 @@ c & d
 
     #[test]
     fn unreadable_synctex_file_falls_back_to_the_command() {
+        let _cache = lock_cache();
         let dir = std::env::temp_dir().join(format!("lemmata-synctex-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("main.pdf");
@@ -1895,6 +1938,7 @@ c & d
 
     #[test]
     fn rejected_gzip_bomb_never_falls_back_to_external_synctex_cli() {
+        let _cache = lock_cache();
         let dir = crate::test_support::tempdir().unwrap();
         let pdf = dir.path().join("bomb.pdf");
         std::fs::write(&pdf, "%PDF").unwrap();
@@ -1993,6 +2037,7 @@ c & d
     #[cfg(unix)]
     #[test]
     fn non_regular_synctex_files_are_refused_without_blocking() {
+        let _cache = lock_cache();
         // BUG-005: FIFOs and /dev/zero symlinks must never hang, loop forever, or spawn CLI.
         let dir = crate::test_support::tempdir().unwrap();
         let pdf_fifo = dir.path().join("fifo.pdf");

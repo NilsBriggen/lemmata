@@ -981,14 +981,10 @@ fn rename_one(
         }
     }
     let mut updated = 0;
-    if update_references {
-        // References are text in the source: a non-UTF-8 name can't be written there, and
-        // guessing with its lossy form could rewrite the wrong reference.
-        let (Some(from_text), Some(to_text)) = (from.to_str(), to.to_str()) else {
-            return Err(lemmata_env::fs::non_utf8_error(
-                if from.to_str().is_none() { from } else { to },
-            ));
-        };
+    // References are text in the source: a non-UTF-8 name can't be written there, so there is
+    // nothing to update. Guessing with its lossy form could rewrite the wrong reference, and
+    // reporting an error here would tell the caller the move failed after it happened.
+    if update_references && let (Some(from_text), Some(to_text)) = (from.to_str(), to.to_str()) {
         let re = reference_regex(from_text);
         let names = reference_names(from_text);
         for rel in text_files_exact(p) {
@@ -2499,6 +2495,43 @@ mod tests {
             std::fs::read_to_string(r.join("sub/chap.tex")).unwrap(),
             "\\input{intro}"
         );
+    }
+
+    /// M1: a non-UTF-8 name can't be written in the source, so a move that asks for reference
+    /// updating must still be reported as done and return the exact paths: the file moved.
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_non_utf8_name_reports_the_move() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let r = d.path().join("p");
+        std::fs::create_dir_all(&r).unwrap();
+        let r = lemmata_project::canonical(&r).unwrap();
+        touch(&r, "main.tex", "\\documentclass{article}");
+        let name = OsStr::from_bytes(b"bad\xff.tex");
+        std::fs::write(r.join(name), "original").unwrap();
+        std::fs::create_dir(r.join("ch")).unwrap();
+        let dirs = crate::Dirs {
+            resources: d.path().into(),
+            data: d.path().into(),
+            cache: d.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, r.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let moved = shell
+            .move_paths_os(&[PathBuf::from(name)], Path::new("ch"), true)
+            .unwrap();
+        assert_eq!(
+            moved,
+            [(PathBuf::from(name), Path::new("ch").join(name))],
+            "the exact paths, so the app follows the move"
+        );
+        assert!(!r.join(name).exists());
+        assert_eq!(std::fs::read(r.join("ch").join(name)).unwrap(), b"original");
     }
 
     /// F10: a file whose name isn't UTF-8 can only reach the UI in lossy form. Every

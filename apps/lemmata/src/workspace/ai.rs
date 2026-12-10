@@ -3000,4 +3000,98 @@ mod tests {
             "an edit must rebuild the hunk list and the shading"
         );
     }
+
+    /// A workspace over a one-file project, with the tempdir outliving every other value.
+    fn ai_workspace() -> (crate::testing::TempDir, Dirs, Backend, Workspace) {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        (tmp, dirs, backend, ws)
+    }
+
+    /// F-02: keeping the last hunk ends the review, so its green shading must be cleared, not
+    /// left behind by the cached generation.
+    #[test]
+    fn keeping_the_last_ai_hunk_clears_the_diff_shading() {
+        let (_tmp, _dirs, _backend, mut ws) = ai_workspace();
+        ws.tabs.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("a\nb\n", false),
+        );
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+        let hunks = ws.ai_hunks_for("main.tex");
+        assert_eq!(hunks.len(), 1);
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(!ws.tabs.editors["main.tex"].ai_diff_lines.is_empty());
+
+        ws.ai_keep_hunk("main.tex", &hunks[0].key);
+        assert!(!ws.ai.pending_edits.contains_key("main.tex"));
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            ws.tabs.editors["main.tex"].ai_diff_lines.is_empty(),
+            "the kept hunk's shading must not survive the end of the review"
+        );
+    }
+
+    /// F-02, the other way: rejecting the last hunk restores the baseline and clears the shading.
+    #[test]
+    fn rejecting_the_last_ai_hunk_clears_the_diff_shading() {
+        let (_tmp, _dirs, backend, mut ws) = ai_workspace();
+        ws.tabs.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("a\nb\n", false),
+        );
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+        let hunks = ws.ai_hunks_for("main.tex");
+        assert_eq!(hunks.len(), 1);
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(!ws.tabs.editors["main.tex"].ai_diff_lines.is_empty());
+
+        ws.ai_reject_hunk("main.tex", &hunks[0].key, &backend);
+        assert!(!ws.ai.pending_edits.contains_key("main.tex"));
+        assert_eq!(ws.tabs.editors["main.tex"].doc.text(), "a\n");
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            ws.tabs.editors["main.tex"].ai_diff_lines.is_empty(),
+            "the rejected hunk's shading must not survive the end of the review"
+        );
+    }
+
+    /// F-05: `Doc::version` restarts at 0 for a new editor, so a cache keyed by path, version
+    /// and baseline alone would hand the old editor's hunks to the new one.
+    #[test]
+    fn the_hunk_cache_does_not_leak_between_editors_of_the_same_path() {
+        let (_tmp, _dirs, _backend, mut ws) = ai_workspace();
+        let first = crate::editor::view::Editor::new("a\nb\n", false);
+        let first_id = first.id;
+        ws.tabs.editors.insert("main.tex".into(), first);
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+        let before = ws.ai_hunks_for("main.tex");
+        assert!(before.iter().any(|h| h.new_text.contains('b')));
+
+        // Same path, same document version and baseline: only the editor id differs.
+        let second = crate::editor::view::Editor::new("a\nc\n", false);
+        assert_ne!(second.id, first_id);
+        assert_eq!(second.doc.version, 0);
+        ws.tabs.editors.insert("main.tex".into(), second);
+        let after = ws.ai_hunks_for("main.tex");
+        assert!(
+            after.iter().any(|h| h.new_text.contains('c')),
+            "the old editor's hunks leaked: {after:?}"
+        );
+        assert!(!after.iter().any(|h| h.new_text.contains('b')));
+    }
 }
