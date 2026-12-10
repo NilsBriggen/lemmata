@@ -32,6 +32,10 @@ pub fn host(cmd: &mut Command) -> &mut Command {
 
 /// The changes [`host`] makes for this process, computed once: a build starts many tools, and
 /// walking the whole environment for each of them is wasted work.
+///
+/// The result is cached for the process lifetime, so an environment change after the first call
+/// (a test setting `APPDIR`/`XDG_*`, a future caller mutating the env) is ignored: set the
+/// environment before anything spawns a tool.
 pub fn host_changes() -> &'static [(OsString, Option<OsString>)] {
     static CHANGES: std::sync::OnceLock<Vec<(OsString, Option<OsString>)>> =
         std::sync::OnceLock::new();

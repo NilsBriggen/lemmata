@@ -403,11 +403,7 @@ impl Problems {
                 .max(std::time::Duration::from_millis(50));
             tb.ctx().request_repaint_after(left);
         }
-        let raw_ok: Option<String> = self
-            .log_lines
-            .as_ref()
-            .map(|(_, lines, _)| lines.join("\n"));
-        if Button::new(if copied_recently {
+        let clicked = Button::new(if copied_recently {
             "Copied"
         } else {
             "Copy log"
@@ -418,13 +414,19 @@ impl Problems {
             icons::COPY
         })
         .size(Size::Sm)
-        .enabled(raw_ok.is_some())
+        .enabled(self.log_lines.is_some())
         .show(&mut tb, p)
-        .clicked()
-            && let Some(t) = raw_ok
-        {
-            tb.ctx().copy_text(t.clone());
-            self.log_copied = Some(Instant::now());
+        .clicked();
+        if clicked {
+            // Join only on click: a multi-MB log must not be copied every frame.
+            let text = self
+                .log_lines
+                .as_ref()
+                .map(|(_, lines, _)| lines.join("\n"));
+            if let Some(t) = text {
+                tb.ctx().copy_text(t);
+                self.log_copied = Some(Instant::now());
+            }
         }
         let hit_count = self.log_hits.len();
         if Button::icon(icons::CHEVRON_DOWN, "Next log match")

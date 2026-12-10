@@ -164,6 +164,14 @@ fn tokens_in_query_strings_and_scp_remotes_are_hidden() {
 }
 
 #[test]
+fn multibyte_whitespace_before_scp_userinfo_is_hidden_without_panicking() {
+    // U+00A0 is two bytes: skipping whitespace with `rfind(...) + 1` split it and panicked.
+    let t = tidy("fatal: could not read from 'Jean\u{a0}jean:tok3n@host.example:thesis.git'");
+    assert!(!t.contains("tok3n"), "{t}");
+    assert!(t.contains("jean:***@host.example:thesis.git"), "{t}");
+}
+
+#[test]
 fn plain_folder_is_not_a_repo() {
     isolate();
     let d = tempfile::tempdir().unwrap();

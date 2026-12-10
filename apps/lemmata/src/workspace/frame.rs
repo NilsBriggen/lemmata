@@ -419,8 +419,10 @@ impl Workspace {
         self.show_git_overlays(&ctx, p, backend);
         self.arxiv_preflight_dialog(&ctx, p, backend, settings);
         self.sheets(&ctx, p, settings, &mut action);
+        let mut pres_notice = None;
         if let Some(show) = &mut self.presenting.presentation {
             let keep = show.show(&ctx, p);
+            pres_notice = show.take_notice();
             let pres_actions = show.take_actions();
             let mut export_req = None;
             for pa in pres_actions {
@@ -468,6 +470,9 @@ impl Workspace {
                 };
                 backend.save(self.project, what, name);
             }
+        }
+        if let Some(msg) = pres_notice {
+            self.notice(msg, Tone::Info);
         }
         self.post_present_export_dialog(&ctx, p, backend);
         if let Some(a) = self.palette_ui(&ctx, p, backend, settings) {

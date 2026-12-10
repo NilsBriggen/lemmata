@@ -135,6 +135,7 @@ impl Presentation {
             store_writer: StoreWriter::new(),
             dirty_for_export: false,
             status_toast: None,
+            pending_notice: None,
             pending_actions: Vec::new(),
             reload_prev_pdf_pages: None,
             initial_loaded: false,
@@ -287,6 +288,11 @@ impl Presentation {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    /// The message meant for the workspace notice, taken once.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.pending_notice.take()
+    }
+
     pub fn mark_exported(&mut self) {
         self.dirty_for_export = false;
     }
@@ -363,9 +369,14 @@ impl HighlighterCache {
     }
 
     /// Evicts least-recently-used masks until both the byte and count caps hold.
+    ///
+    /// The newest entry is always kept, even when it alone exceeds the byte cap: it was just
+    /// rasterized for the stroke being painted, and evicting it would make that stroke invisible
+    /// while it is re-rasterized on every frame.
     pub(super) fn trim(&mut self) {
-        while self.committed_bytes > MAX_HIGHLIGHTER_BYTES
-            || self.committed.len() > MAX_HIGHLIGHTER_CACHE
+        while (self.committed_bytes > MAX_HIGHLIGHTER_BYTES
+            || self.committed.len() > MAX_HIGHLIGHTER_CACHE)
+            && self.committed.len() > 1
         {
             let Some(&oldest) = self
                 .committed
@@ -653,6 +664,10 @@ pub struct Presentation {
     pub dirty_for_export: bool,
     /// Transient in-presenter status banner (e.g. "Saved annotated PDF" or slide-count drift).
     pub(crate) status_toast: Option<(String, Instant)>,
+    /// A message for the workspace notice, drained by `Workspace::presentation_ui` each frame:
+    /// the presenter toast is only painted by the presenter console, so a warning that matters
+    /// without it (a slide-count change after a rebuild) has to reach the main window too.
+    pending_notice: Option<String>,
     /// Pending actions for Workspace to handle on this frame.
     pending_actions: Vec<PresentAction>,
     /// Previous PDF page count saved when `reload_pdf` awaits async `Done::Loaded`.

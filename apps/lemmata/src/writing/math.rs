@@ -115,7 +115,9 @@ fn text_command_len(s: &[char]) -> Option<usize> {
     for name in TEXT_COMMANDS {
         if rest.len() >= name.len() && rest[..name.len()].iter().copied().eq(name.chars()) {
             let after = rest.get(name.len()).copied();
-            if after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')) {
+            // `\b` is Unicode-aware: a letter (any script) or `_` after the name means this is
+            // a longer command name.
+            if after.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) {
                 best = Some(best.map_or(name.len(), |b: usize| b.max(name.len())));
             }
         }
@@ -2517,5 +2519,18 @@ c &= d \notag \shortintertext{and} \allowdisplaybreaks[1] \qedhere \\label{keep}
             substitute_params(r"#1+#2", &["x".to_owned(), "y".to_owned()]),
             "x+y"
         );
+    }
+
+    #[test]
+    fn text_command_len_needs_a_word_boundary_in_any_script() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        assert_eq!(text_command_len(&chars(r"\text{x}")), Some(5));
+        assert_eq!(text_command_len(&chars(r"\text")), Some(5));
+        // A letter of any script or `_` continues the command name (regex `\b`).
+        assert_eq!(text_command_len(&chars(r"\texté")), None);
+        assert_eq!(text_command_len(&chars(r"\texte")), None);
+        assert_eq!(text_command_len(&chars(r"\text_")), None);
+        // The longest matching command still wins.
+        assert_eq!(text_command_len(&chars(r"\textrm{x}")), Some(7));
     }
 }

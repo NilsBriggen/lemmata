@@ -145,8 +145,6 @@ impl PdfView {
     }
 }
 
-/// Lowercases `text` character-by-character while duplicating the originating glyph index for
-/// case-expanding Unicode letters (e.g. `İ` → `i\u{307}`, `ẞ` → `ß`), so `chars.len() == map.len()`.
 /// The page index PageDown/PageUp lands on in Fit::Page: first page of the next/previous row,
 /// so a two-page spread doesn't stop on its right half.
 pub(super) fn row_step_target(rects: &[Rect], cur: usize, down: bool) -> usize {

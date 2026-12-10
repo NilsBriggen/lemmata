@@ -188,6 +188,11 @@ impl Presentation {
         if let Some(stroke) = self.active_stroke.take()
             && !stroke.points.is_empty()
         {
+            // Simplify first: `promote_active` hashes the geometry it is given, and the
+            // committed annotation is hashed from its simplified points. With the raw points
+            // a long stroke's promoted mask could never be reused.
+            let mut stroke = stroke;
+            stroke.points = simplify_stroke_points(&stroke.points);
             self.hl_cache.promote_active(&stroke, self.frame);
             self.commit_stroke_on_slide(self.page, stroke);
         } else {
@@ -491,7 +496,7 @@ pub(super) fn paint_stroke(
                 );
                 hl_cache.trim();
             }
-            // trim() may have evicted the mask just inserted if it alone exceeds the budget.
+            // `trim` keeps at least the newest mask, so this is the one just inserted.
             let Some(entry) = hl_cache.committed.get_mut(&key) else {
                 return;
             };

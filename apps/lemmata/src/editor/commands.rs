@@ -337,7 +337,8 @@ pub fn select_next_occurrence(d: &mut Doc) -> bool {
             if at >= last {
                 primary = Some(at);
             } else if at < last.min(end + 1) {
-                wrap = Some(at);
+                // Keep the first match from the top, not the last one before `last`.
+                wrap = wrap.or(Some(at));
             }
             if primary.is_some() {
                 break;
@@ -2263,9 +2264,13 @@ mod tests {
     fn next_occurrence_wraps_past_selected_ones() {
         // From the last foo: the first, then the middle one.
         let mut d = doc("foo bar foo foo", 13);
-        for _ in 0..3 {
-            assert!(select_next_occurrence(&mut d));
-        }
+        assert!(select_next_occurrence(&mut d));
+        assert_eq!(d.selection.main(), Range::new(12, 15));
+        // The wrap picks the first occurrence from the top, not the last before the primary.
+        assert!(select_next_occurrence(&mut d));
+        assert_eq!(d.selection.main(), Range::new(0, 3));
+        assert!(select_next_occurrence(&mut d));
+        assert_eq!(d.selection.main(), Range::new(8, 11));
         assert_eq!(d.selection.ranges.len(), 3);
         assert!(!select_next_occurrence(&mut d));
     }

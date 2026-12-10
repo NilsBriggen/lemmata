@@ -45,6 +45,9 @@ pub struct PendingApproval {
 /// Hunks for one file, keyed by the document version and baseline they were computed from.
 pub struct HunkCache {
     path: FileKey,
+    /// The editor instance the hunks were computed for: `Doc::version` is only unique within
+    /// one `Doc`, so a re-opened file at the same version must not reuse them (F-05).
+    editor_id: u64,
     doc_version: u64,
     base: String,
     hunks: Arc<Vec<Hunk>>,
@@ -1438,6 +1441,10 @@ impl Workspace {
         text: &str,
         backend: &Backend,
     ) -> Result<String, String> {
+        // `path` is model-controlled: never build a `FileKey` from it unguarded.
+        if lemmata_env::fs::inside_rel(path).is_none() {
+            return Err(format!("Path `{path}` escapes project root."));
+        }
         let thread = crate::panels::review::Thread {
             id: new_id("c"),
             file: crate::paths::FileKey::from(path),
@@ -1519,6 +1526,7 @@ impl Workspace {
         // The diff is O(document): reuse it while neither the text nor the baseline moved.
         if let Some(c) = self.ai.hunk_cache.borrow().as_ref()
             && c.path == path
+            && c.editor_id == ed.id
             && c.doc_version == version
             && c.base == *base
         {
@@ -1531,6 +1539,7 @@ impl Workspace {
         self.ai.hunk_gen.set(generation);
         *self.ai.hunk_cache.borrow_mut() = Some(HunkCache {
             path: FileKey::from(path),
+            editor_id: ed.id,
             doc_version: version,
             base: base.clone(),
             hunks: hunks.clone(),
@@ -1538,6 +1547,20 @@ impl Workspace {
             generation,
         });
         hunks
+    }
+
+    /// Forgets a finished hunk review: the editor's AI shading and the cached generation.
+    /// Left behind after the last hunk was kept/reverted (or all of them, or a checkpoint
+    /// restore), they would keep the green diff lines forever (F-02).
+    fn ai_forget_hunks(&mut self, path: &str) {
+        if let Some(ed) = self.tabs.editors.get_mut(path) {
+            ed.ai_diff_lines.clear();
+        }
+        self.ai.hunk_lines_applied.borrow_mut().remove(path);
+        let mut cache = self.ai.hunk_cache.borrow_mut();
+        if cache.as_ref().is_some_and(|c| c.path == path) {
+            *cache = None;
+        }
     }
 
     /// The active file's hunks, writing their lines into its editor shading only when the cached
@@ -1583,6 +1606,7 @@ impl Workspace {
             next_base.push_str(&base[h.old_to..]);
             if next_base == current {
                 self.ai.pending_edits.remove(path);
+                self.ai_forget_hunks(path);
             } else {
                 self.ai.pending_edits.insert(FileKey::from(path), next_base);
             }
@@ -1604,6 +1628,7 @@ impl Workspace {
             ed.doc.replace_all(&restored);
             if restored == base {
                 self.ai.pending_edits.remove(path);
+                self.ai_forget_hunks(path);
             }
             self.saves.buffers.edit(
                 path,
@@ -1615,6 +1640,9 @@ impl Workspace {
     }
 
     pub fn ai_keep_all(&mut self) {
+        for path in self.ai.pending_edits.keys().cloned().collect::<Vec<_>>() {
+            self.ai_forget_hunks(path.as_str());
+        }
         self.ai.pending_edits.clear();
     }
 
@@ -1630,6 +1658,7 @@ impl Workspace {
                 );
                 let _ = self.ai_write_buffer_to_disk(&path, backend);
             }
+            self.ai_forget_hunks(path.as_str());
         }
     }
 
@@ -1657,6 +1686,7 @@ impl Workspace {
                     self.ai.pending_edits.remove(path);
                 }
             }
+            self.ai_forget_hunks(path.as_str());
         }
         self.notice("Restored files from AI checkpoint.", Tone::Info);
     }

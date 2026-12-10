@@ -1342,6 +1342,8 @@ impl Shell {
             return Err(format!("{} is not a folder.", dir.display()));
         }
         let main = dir.join("main.tex");
+        // The folder gains a file: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(dir);
         std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1409,6 +1411,8 @@ impl Shell {
             files::safe_project_rel_os(&p.root, folder)?
         };
         let dest_dir = p.root.join(&rel);
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         // Check symlink/trust boundaries before creating destination directories or copying.
         for src in paths {
             let name = src.file_name().ok_or("Not a file.")?;

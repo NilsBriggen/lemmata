@@ -38,9 +38,13 @@ impl Presentation {
                         self.preserve_position_after_reload(old_item);
                         let new_pages = self.sizes.len();
                         if prev_pages > 0 && new_pages != prev_pages {
-                            self.set_status(format!(
+                            let msg = format!(
                                 "Slide count changed ({prev_pages} → {new_pages} pages) — check annotations & speaker notes."
-                            ));
+                            );
+                            // The toast is only painted by the presenter console; the
+                            // workspace notice is visible in every presentation mode.
+                            self.set_status(msg.clone());
+                            self.pending_notice = Some(msg);
                         }
                     } else if self.initial_loaded {
                         self.preserve_position_after_reload(old_item);

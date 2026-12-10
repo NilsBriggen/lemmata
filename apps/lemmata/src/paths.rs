@@ -38,6 +38,16 @@ impl FileKey {
         Self { rel, text }
     }
 
+    /// The key a text key names, or `None` when it isn't a project-relative path.
+    ///
+    /// The text key is decoded first (the NUL sentinel of a non-UTF-8 name), exactly like
+    /// [`FileKey`]'s `Deserialize`, so a key read back from a map or a session file names the
+    /// same file. Code taking paths from outside the app (AI tool arguments, legacy files)
+    /// must use this instead of the panicking `From<&str>`.
+    pub fn parse(text: &str) -> Option<Self> {
+        RelPath::parse(decode_path_key(text)).map(Self::from_rel)
+    }
+
     /// The exact project-relative path.
     pub fn rel(&self) -> &RelPath {
         &self.rel
@@ -103,12 +113,15 @@ impl FileKey {
     }
 }
 
-/// A UTF-8 string is a project-relative path in every current caller (tree entries, session
-/// entries, shell results); an absolute or empty one would be a bug, and is rejected loudly
-/// instead of being silently stored under a different key.
+/// A text key from inside the app (a tab, a session entry, a shell result): a UTF-8 path is
+/// its own key, and the NUL sentinel of a non-UTF-8 name is decoded back to its exact path.
+///
+/// This still panics on a string that isn't project-relative: every remaining caller has an
+/// exact key already. Code taking a path from outside the app (AI tool arguments, legacy
+/// comment files, OS input) uses [`FileKey::parse`] and reports a bad path instead.
 impl From<&str> for FileKey {
     fn from(text: &str) -> Self {
-        Self::from_rel(RelPath::parse(text).expect("a tab key is a project-relative path"))
+        Self::parse(text).expect("a tab key is a project-relative path")
     }
 }
 
@@ -228,10 +241,8 @@ impl Serialize for FileKey {
 impl<'de> Deserialize<'de> for FileKey {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
-        let path = decode_path_key(&text);
-        let rel = RelPath::parse(&path)
-            .ok_or_else(|| serde::de::Error::custom(format!("{text:?} isn't a project path")))?;
-        Ok(Self::from_rel(rel))
+        Self::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("{text:?} isn't a project path")))
     }
 }
 
@@ -278,6 +289,23 @@ mod tests {
         let json = serde_json::to_string(&key).unwrap();
         let back: FileKey = serde_json::from_str(&json).unwrap();
         assert_eq!(back, key);
+        // So does the text-key conversion the save path uses (`&FileKey` -> `&str` -> key).
+        assert_eq!(FileKey::from(key.as_str()), key);
+    }
+
+    #[test]
+    fn parse_decodes_a_text_key_and_rejects_a_path_outside_the_project() {
+        let key = FileKey::from("ch/intro.tex");
+        assert_eq!(FileKey::parse(key.as_str()), Some(key));
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../outside.tex",
+            "./main.tex",
+            "ch/../../x.tex",
+        ] {
+            assert_eq!(FileKey::parse(bad), None, "{bad:?} must not be a key");
+        }
     }
 
     #[test]

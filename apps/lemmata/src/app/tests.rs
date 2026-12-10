@@ -1833,6 +1833,17 @@ fn a_non_utf8_tree_row_opens_renames_and_deletes_by_exact_key() {
             .editors
             .contains_key(&key)
     );
+    // It can be SAVED too: the text key round-trips through the NUL sentinel back to the exact
+    // path (a key rebuilt from the raw text would name a file with a NUL and always fail).
+    h.get_by_label(&format!("Text of {shown}")).click();
+    h.run_steps(2);
+    h.get_by_label(&format!("Text of {shown}"))
+        .type_text(" edited");
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    wait_for(&mut h, "the save", |_| {
+        std::fs::read_to_string(project.join(bad)).is_ok_and(|t| t.contains("edited"))
+    });
     let menu_on = |h: &mut Harness<App>, row: FileKey| {
         let ws = h.state_mut().project.as_mut().unwrap();
         ws.menu = Some(crate::workspace::Menu::Tree(

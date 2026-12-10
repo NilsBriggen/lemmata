@@ -2150,7 +2150,7 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     let mut close = None;
     let mut pin = None;
     let drag_id = egui::Id::unique("tab-drag");
-    let dragging: Option<String> = ui.data(|d| d.get_temp(drag_id));
+    let dragging: Option<FileKey> = ui.data(|d| d.get_temp(drag_id));
     let mut drop_at = None;
     let tabs = ws.tabs.list.clone();
     let mut tab_rects = Vec::new();
@@ -2413,7 +2413,7 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
             drop_at = Some((dragged.clone(), over));
         }
         if !ui.input(|i| i.pointer.any_down()) {
-            ui.data_mut(|d| d.remove::<String>(drag_id));
+            ui.data_mut(|d| d.remove::<FileKey>(drag_id));
             if let Some((path, mut to)) = drop_at
                 && let Some(from) = ws.tabs.list.iter().position(|t| *t == path)
             {

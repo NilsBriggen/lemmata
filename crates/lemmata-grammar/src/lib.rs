@@ -231,7 +231,15 @@ fn chunks(text: &str) -> Vec<(usize, &str)> {
             .map(|i| i + 2)
             .or_else(|| window.rfind('\n').map(|i| i + 1))
             .or_else(|| window.rfind(['.', '!', '?']).map(|i| i + 1))
-            .or_else(|| window.rfind(char::is_whitespace).map(|i| i + 1))
+            // `rfind` returns the first byte of the whitespace char: step over the whole char,
+            // or the cut lands inside a multi-byte space (U+00A0, U+2003, ...).
+            .or_else(|| {
+                window
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| c.is_whitespace())
+                    .map(|(i, c)| i + c.len_utf8())
+            })
             // No break in the second half: keep the full window rather than a tiny piece.
             .filter(|c| *c > MAX_CHECK_CHARS / 2)
             .unwrap_or(window.len());
@@ -411,6 +419,23 @@ mod tests {
             rebuilt.push_str(piece);
         }
         assert_eq!(rebuilt, text, "every byte is checked exactly once");
+    }
+
+    #[test]
+    fn chunks_cuts_after_a_multibyte_space() {
+        // U+00A0 is two bytes: cutting at `rfind(char::is_whitespace) + 1` landed inside it.
+        let text = "wort\u{a0}".repeat(MAX_CHECK_CHARS / 2);
+        assert!(text.len() > MAX_CHECK_CHARS);
+        let mut rebuilt = String::new();
+        let mut u16 = 0;
+        for (start_u16, piece) in chunks(&text) {
+            assert!(!piece.is_empty());
+            assert!(piece.len() <= MAX_CHECK_CHARS);
+            assert_eq!(start_u16, u16);
+            u16 += piece.encode_utf16().count();
+            rebuilt.push_str(piece);
+        }
+        assert_eq!(rebuilt, text);
     }
 
     #[tokio::test]

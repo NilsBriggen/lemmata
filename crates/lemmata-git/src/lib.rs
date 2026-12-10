@@ -473,7 +473,11 @@ fn mask_scp_auth(line: &str) -> String {
     let mut rest = line;
     while let Some(at) = rest.find('@') {
         // Userinfo never contains whitespace, and a '/' before the ':' means it is a path.
-        let start = rest[..at].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        let start = rest[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
         match rest[start..at].rfind(':') {
             Some(colon) if !rest[start..at].contains('/') => {
                 out.push_str(&rest[..start + colon + 1]);

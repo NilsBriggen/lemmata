@@ -78,6 +78,9 @@ fn parse_one_thread(t: &Value) -> Option<(Thread, bool)> {
     ) else {
         return None;
     };
+    // A legacy entry's `file` can be empty, absolute or `..` (an older AI comment tool wrote
+    // it): skip it like any other damaged thread instead of panicking on project open.
+    let file = crate::paths::FileKey::parse(file)?;
     let mut skipped = false;
     let replies = match t.get("replies") {
         None => Vec::new(),
@@ -106,7 +109,7 @@ fn parse_one_thread(t: &Value) -> Option<(Thread, bool)> {
     Some((
         Thread {
             id: id.to_owned(),
-            file: crate::paths::FileKey::from(file),
+            file,
             body: body.to_owned(),
             line: t
                 .get("line")
@@ -1157,6 +1160,25 @@ mod tests {
         );
         assert!(new_id(1.7e12).contains('-'));
         assert!(valid_thread_id(&new_id(1.7e12)));
+    }
+
+    #[test]
+    fn a_legacy_thread_with_an_unusable_file_is_skipped_instead_of_panicking() {
+        for file in ["", "/etc/passwd", "../outside.tex", "a/../../b.tex"] {
+            let json = format!(r#"{{"threads":[{{"id":"a","file":{file:?},"body":"b"}}]}}"#);
+            assert_eq!(
+                parse(&json),
+                Some((vec![], true)),
+                "{file:?} must be a damaged thread, not a crash"
+            );
+        }
+        // A plain thread next to it still loads.
+        let json = r#"{"threads":[{"id":"a","file":null,"body":"b"},
+                                  {"id":"b","file":"main.tex","body":"ok"}]}"#;
+        assert_eq!(
+            parse(json),
+            Some((vec![thread("b", "main.tex", 1, "ok", 0.0)], true))
+        );
     }
 
     #[test]

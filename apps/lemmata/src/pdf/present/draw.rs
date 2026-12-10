@@ -282,6 +282,9 @@ impl Presentation {
                     if let Some(stroke) = self.active_stroke.take()
                         && !stroke.points.is_empty()
                     {
+                        // Same order as `finish_active_stroke`: hash what will be committed.
+                        let mut stroke = stroke;
+                        stroke.points = simplify_stroke_points(&stroke.points);
                         self.hl_cache.promote_active(&stroke, self.frame);
                         self.commit_stroke_on_slide(slide_num, stroke);
                     } else {

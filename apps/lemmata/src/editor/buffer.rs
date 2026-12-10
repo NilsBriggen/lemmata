@@ -486,8 +486,12 @@ impl Doc {
             .iter()
             .map(|r| {
                 // Keep the range's direction: a forward range's head follows the inserted text,
-                // a backward range's head stays before it (`E-19`).
-                if r.head >= r.anchor {
+                // a backward range's head stays before it (`E-19`). A collapsed range is one
+                // cursor, not a range over the inserted text.
+                if r.head == r.anchor {
+                    let p = changes.map(r.anchor, -1);
+                    Range::new(p, p)
+                } else if r.head > r.anchor {
                     Range::new(changes.map(r.anchor, -1), changes.map(r.head, 1))
                 } else {
                     Range::new(changes.map(r.anchor, 1), changes.map(r.head, -1))
@@ -1116,6 +1120,12 @@ mod tests {
         let mut d = doc("abc", &[(1, 0)]);
         d.apply_merged(ChangeSet::new(vec![Change::insert(1, "XY")]));
         assert_eq!(d.selection.main(), Range::new(3, 0));
+
+        // A collapsed range stays one cursor at an insertion point; it must not grow into a
+        // selection over the inserted text.
+        let mut d = doc("abc", &[(1, 1)]);
+        d.apply_merged(ChangeSet::new(vec![Change::insert(1, "XY")]));
+        assert_eq!(d.selection.main(), Range::cursor(1));
     }
 
     #[test]

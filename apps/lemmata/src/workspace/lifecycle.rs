@@ -114,7 +114,8 @@ impl Workspace {
                     ws.tabs.pending_line.insert(a.clone(), s.line);
                 }
                 // Files deleted since aren't reopened.
-                let exists = |p: &crate::paths::FileKey| tree::find(&ws.info.tree, p).is_some();
+                let exists =
+                    |p: &crate::paths::FileKey| tree::find_exact(&ws.info.tree, p).is_some();
                 let tabs: Vec<_> = s.tabs.into_iter().filter(exists).collect();
                 let active = s.active.filter(exists).or_else(|| tabs.last().cloned());
                 (tabs, active)
@@ -473,7 +474,14 @@ impl Workspace {
 
     /// Shows a file: its tab if it's open, otherwise it's read first.
     pub fn open_file(&mut self, backend: &Backend, path: &str) {
-        self.open_file_inner(backend, &FileKey::from(path), true);
+        let Some(key) = FileKey::parse(path) else {
+            self.notice(
+                format!("Can't open `{path}`: not a project-relative path."),
+                Tone::Error,
+            );
+            return;
+        };
+        self.open_file_inner(backend, &key, true);
     }
 
     /// [`Workspace::open_file`] by exact key.
@@ -542,13 +550,20 @@ impl Workspace {
     /// A file the OS asked to open with the project: it joins the session's tabs being restored
     /// and is the one shown.
     pub fn open_requested(&mut self, backend: &Backend, path: &str) {
+        let Some(key) = FileKey::parse(path) else {
+            self.notice(
+                format!("Can't open `{path}`: not a project-relative path."),
+                Tone::Error,
+            );
+            return;
+        };
         if let Some((tabs, active)) = &mut self.tabs.restoring {
-            if !tabs.iter().any(|t| t == path) {
-                tabs.push(path.into());
+            if !tabs.contains(&key) {
+                tabs.push(key.clone());
             }
-            *active = Some(path.into());
+            *active = Some(key.clone());
         }
-        self.open_file(backend, path);
+        self.open_file_inner(backend, &key, true);
     }
 
     /// Current cursor position in the active open editor, for [`NavHistory`] (`WF-2`).
@@ -624,6 +639,15 @@ impl Workspace {
 
     /// Goes to a line and 0-based char column of a file, opening it first when needed.
     pub fn goto_col(&mut self, backend: &Backend, file: &str, line: usize, col: usize) {
+        // A path from outside the app (an AI tool argument, a stale link) may not be a key:
+        // report it instead of panicking in `FileKey::from`.
+        if FileKey::parse(file).is_none() {
+            self.notice(
+                format!("Can't open `{file}`: not a project-relative path."),
+                Tone::Error,
+            );
+            return;
+        }
         self.sync_nav_history_edits();
         if self.tabs.restoring.is_none() {
             self.record_nav_location();

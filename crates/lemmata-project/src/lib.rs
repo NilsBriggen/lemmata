@@ -986,7 +986,15 @@ fn mask_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for raw in text.split_inclusive('\n') {
         let body = raw.trim_end_matches(['\r', '\n']);
-        out.push_str(&scanner.mask_line(body));
+        let masked = scanner.mask_line(body);
+        out.push_str(&masked);
+        // `mask_line` stops at a comment (and returns nothing while a verbatim environment stays
+        // open), so the rest of the line is not in `masked`. Mask it too, one space per UTF-8
+        // byte of each char: the result has `text`'s exact length and char boundaries, so every
+        // offset into it is an offset into `text`.
+        for c in body[masked.len()..].chars() {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        }
         out.push_str(&raw[body.len()..]);
     }
     out
@@ -3660,6 +3668,43 @@ mod tests {
             !pkgs.iter().any(|x| x == "secretpkg"),
             "untrusted symlink must not be followed: {pkgs:?}"
         );
+    }
+
+    /// A multi-byte comment must not shift the offsets the preamble walk slices `text` at:
+    /// `mask_lines` used to shorten commented lines, so later slices landed mid-char and
+    /// panicked (`panic = "abort"` in release). Covers every public entry point that walks.
+    #[test]
+    fn multibyte_comments_keep_preamble_walk_offsets() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "main.tex",
+            concat!(
+                "% é\n",
+                "\\documentclass{article}\n",
+                "% Ünïcödé 中文 comment\n",
+                "\\usepackage{amsmath}\n",
+                "%\u{a0}\n",
+                "\\addbibresource{refs.bib}\n",
+                "\\input{macros}\n",
+                "\\begin{document}\n",
+                "\\end{document}\n",
+            ),
+        );
+        write(
+            d.path(),
+            "macros.tex",
+            "% é comment\n\\newcommand{\\R}{\\mathbb{R}}\n",
+        );
+        let p = Project::open(d.path()).unwrap();
+
+        let pkgs = loaded_packages(&p);
+        assert!(pkgs.iter().any(|x| x == "amsmath"), "{pkgs:?}");
+
+        assert_eq!(detect_bib_style(&p), BibStyle::Biblatex);
+
+        let a = analyze(&p, &tree(&p.root, &p.config.outdir));
+        assert!(a.macro_text.contains("\\R"), "{}", a.macro_text);
     }
 
     #[test]

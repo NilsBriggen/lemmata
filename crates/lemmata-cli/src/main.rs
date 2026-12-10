@@ -1330,8 +1330,10 @@ impl IsolatedDir {
         Self(None)
     }
 
-    fn path(&self) -> PathBuf {
-        self.0.clone().unwrap_or_else(std::env::temp_dir)
+    /// The isolated directory, or `None` when none could be created: callers must then fail
+    /// rather than fall back to the shared temp root, where a planted config could be read.
+    fn path(&self) -> Option<PathBuf> {
+        self.0.clone()
     }
 }
 
@@ -1375,7 +1377,9 @@ fn format_cmd(
     // user trusts it, else an empty folder, never wherever `lemmata` happened to be run.
     let isolated = (!project.trusted).then(IsolatedDir::new);
     let cwd = match &isolated {
-        Some(iso) => iso.path(),
+        Some(iso) => iso
+            .path()
+            .ok_or_else(|| anyhow::anyhow!("Could not create an isolated formatter directory."))?,
         None => project.root.clone(),
     };
     let det = lemmata_tex::detect(&[]);

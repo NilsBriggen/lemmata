@@ -180,10 +180,17 @@ type SpellLineCacheEntry = (
 );
 type GrammarWindowKey = (u64, usize, usize);
 
+/// Source of [`Editor::id`]: editors are created on the UI thread, but a relaxed counter keeps
+/// the identity unique even from tests running in parallel.
+static NEXT_EDITOR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One open file: its text, history and how it is shown.
 pub struct Editor {
     /// The file, relative to the project; matches texlab's answers to this editor.
     pub path: String,
+    /// Unique per editor instance (never reused): `Doc::version` restarts at 0 for every new
+    /// editor, so caches keyed by path and version must also key on this.
+    pub id: u64,
     pub doc: Doc,
     /// TeX files get highlighting, environment indentation and the formatting keys.
     pub tex: bool,
@@ -341,6 +348,7 @@ impl Editor {
         let line_count = doc.line_count();
         Self {
             path: String::new(),
+            id: NEXT_EDITOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             doc,
             tex,
             hl: Highlighter::default(),
