@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 
 pub mod export;
 pub mod extras;
+pub mod paths;
 pub mod prose;
+pub mod relpath;
 pub mod symbols;
 pub mod templates;
+
+pub use paths::{decode_path_key, encode_path_key, path_from, path_key_is_plain, path_os};
+pub use relpath::RelPath;
 
 pub const CONFIG_FILE: &str = "lemmata.toml";
 
@@ -33,6 +38,8 @@ pub enum Error {
     ConfigWrite(#[from] toml::ser::Error),
     #[error("lemmata.toml is invalid: {0}")]
     ConfigEdit(#[from] toml_edit::TomlError),
+    #[error("{}", lemmata_env::fs::non_utf8_error(.0))]
+    NonUtf8Path(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -180,6 +187,49 @@ impl Config {
                     && !n.contains(['{', '}', ',', '%', '#', '~', '^', '&', '$', ' '])
             })
             .collect()
+    }
+
+    /// `main` as a path, relative to the project root.
+    pub fn main_path(&self) -> Option<PathBuf> {
+        self.main.as_deref().map(PathBuf::from)
+    }
+
+    /// `outdir` as a path, relative to the project root.
+    pub fn outdir_path(&self) -> PathBuf {
+        PathBuf::from(&self.outdir)
+    }
+
+    /// `figures_dir` as a path, relative to the project root.
+    pub fn figures_dir_path(&self) -> PathBuf {
+        PathBuf::from(&self.figures_dir)
+    }
+
+    /// The text TOML can hold for `path`. lemmata.toml is UTF-8, so a non-UTF-8 name has no
+    /// representation: it is refused rather than saved as U+FFFD, which would point at a
+    /// different file the next time the project opens.
+    fn toml_path(path: &Path) -> Result<String> {
+        match path.to_str() {
+            Some(text) => Ok(text.to_owned()),
+            None => Err(Error::NonUtf8Path(path.to_path_buf())),
+        }
+    }
+
+    /// Sets `main` from an exact path (or clears it), refusing a name TOML can't store.
+    pub fn set_main(&mut self, main: Option<&Path>) -> Result<()> {
+        self.main = main.map(Self::toml_path).transpose()?;
+        Ok(())
+    }
+
+    /// Sets `outdir` from an exact path, refusing a name TOML can't store.
+    pub fn set_outdir(&mut self, outdir: &Path) -> Result<()> {
+        self.outdir = Self::toml_path(outdir)?;
+        Ok(())
+    }
+
+    /// Sets `figures_dir` from an exact path, refusing a name TOML can't store.
+    pub fn set_figures_dir(&mut self, figures_dir: &Path) -> Result<()> {
+        self.figures_dir = Self::toml_path(figures_dir)?;
+        Ok(())
     }
 }
 
@@ -1222,6 +1272,24 @@ pub struct Entry {
     pub children: Vec<Entry>,
 }
 
+impl Entry {
+    /// The exact project-relative path. `path` is the `/`-separated text `tree` built from
+    /// the real components, so parsing it back never loses bytes; `None` only for an entry
+    /// built by hand with an empty or absolute `path`.
+    ///
+    /// The tree still leaves non-UTF-8 names out (see `tree`), because the app addresses
+    /// files by the `String` fields. Once the app reads exact paths, this is the field to
+    /// extend to them.
+    pub fn path_exact(&self) -> Option<RelPath> {
+        RelPath::parse(&self.path)
+    }
+
+    /// The exact file name (the tree only lists UTF-8 names for now).
+    pub fn name_exact(&self) -> &std::ffi::OsStr {
+        std::ffi::OsStr::new(&self.name)
+    }
+}
+
 /// Maximum directory nesting depth walked by [`tree`] (`BUG-145`).
 pub const MAX_TREE_DEPTH: usize = 32;
 
@@ -1288,15 +1356,10 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
                     e.metadata().ok()
                 };
                 let is_dir = real_dir || (is_symlink && meta.as_ref().is_some_and(|m| m.is_dir()));
-                // Exact, never lossy: the filter above proved every component is UTF-8.
-                let rel = path.strip_prefix(root).unwrap_or(&path).to_str()?;
-                // Only Windows separates with `\`; elsewhere it is part of a name, and
-                // `a\..\..\x` must not become a path that climbs out of the project.
-                let rel = if cfg!(windows) {
-                    rel.replace('\\', "/")
-                } else {
-                    rel.to_string()
-                };
+                // The filter above proved every component is UTF-8, so the old String
+                // projection is exact; the walk itself goes through the exact RelPath.
+                let path_exact = RelPath::parse(path.strip_prefix(root).unwrap_or(&path))?;
+                let rel = path_exact.to_str()?.to_string();
                 Some(Entry {
                     name: e.file_name().to_str()?.to_string(),
                     path: rel,
@@ -2525,6 +2588,43 @@ mod tests {
             ["main.tex"],
             "a lossy name could address another file"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_path_setters_refuse_names_toml_cannot_store() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let mut c = Config::default();
+        c.set_main(Some(Path::new("ch/ok.tex"))).unwrap();
+        assert_eq!(c.main_path(), Some(PathBuf::from("ch/ok.tex")));
+        c.set_outdir(Path::new("build")).unwrap();
+        assert_eq!(c.outdir_path(), PathBuf::from("build"));
+        c.set_figures_dir(Path::new("fig")).unwrap();
+        assert_eq!(c.figures_dir_path(), PathBuf::from("fig"));
+        let bad = Path::new(OsStr::from_bytes(b"ch/bad\xff.tex"));
+        assert!(matches!(c.set_main(Some(bad)), Err(Error::NonUtf8Path(_))));
+        assert_eq!(
+            c.main,
+            Some("ch/ok.tex".to_string()),
+            "a refused value must not be written lossily"
+        );
+    }
+
+    #[test]
+    fn tree_entries_keep_their_exact_path() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "main.tex", "\\\\documentclass{article}");
+        write(d.path(), "figures/a.png", "");
+        let t = tree(d.path(), ".lemmata/build");
+        let fig = t.iter().find(|e| e.name == "figures").unwrap();
+        assert_eq!(fig.name_exact(), std::ffi::OsStr::new("figures"));
+        assert_eq!(fig.path_exact().unwrap().as_path(), Path::new("figures"));
+        assert_eq!(
+            fig.children[0].path_exact().unwrap().as_path(),
+            Path::new("figures/a.png")
+        );
+        assert_eq!(fig.children[0].path, "figures/a.png");
     }
 
     #[test]

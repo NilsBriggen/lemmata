@@ -147,14 +147,27 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<u64
 /// letter). Names from snapshots, archives and documents go through this before they are joined
 /// onto a project folder.
 pub fn inside_rel(rel: &str) -> Option<PathBuf> {
-    let p = Path::new(rel);
-    let plain = !rel.is_empty()
-        && !rel.contains('\\')
-        && !(cfg!(windows) && rel.contains(':'))
-        && !rel.chars().any(char::is_control)
-        && !p.is_absolute()
-        && p.components().all(|c| matches!(c, Component::Normal(_)));
-    plain.then(|| p.to_path_buf())
+    // The text-level check keeps the old answer for every `str` (it also rejects the
+    // non-ASCII control characters, which have no single byte in their encoded form).
+    if rel.chars().any(char::is_control) {
+        return None;
+    }
+    inside_rel_os(Path::new(rel))
+}
+
+/// [`inside_rel`] for a path that may not be UTF-8 (an `OsStr` name from a snapshot or an
+/// archive): relative, made only of plain names, no `\` separator (a legal name byte on Unix,
+/// but a path written on Windows could smuggle one) and, on Windows, no `:` drive letter.
+/// Control bytes are checked in the platform encoding, so a non-UTF-8 name is still rejected.
+pub fn inside_rel_os(rel: &Path) -> Option<PathBuf> {
+    let bytes = rel.as_os_str().as_encoded_bytes();
+    let plain = !bytes.is_empty()
+        && !bytes.contains(&b'\\')
+        && !(cfg!(windows) && bytes.contains(&b':'))
+        && !bytes.iter().any(|b| *b < 0x20 || *b == 0x7f)
+        && !rel.is_absolute()
+        && rel.components().all(|c| matches!(c, Component::Normal(_)));
+    plain.then(|| rel.to_path_buf())
 }
 
 /// The user-facing reason a path can't be used as a `String`: the UI and every
@@ -790,6 +803,28 @@ mod tests {
         // A colon is a drive letter only on Windows; elsewhere it is a name like any other.
         assert_eq!(inside_rel("C:x").is_none(), cfg!(windows));
         assert_eq!(inside_rel("Fig: a.pdf").is_none(), cfg!(windows));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inside_rel_os_keeps_non_utf8_names_but_rejects_escapes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let ok = Path::new(OsStr::from_bytes(b"ch/caf\xe9/\xff.tex"));
+        assert_eq!(inside_rel_os(ok), Some(ok.to_path_buf()));
+        for bad in [
+            &b""[..],
+            b"/etc/passwd",
+            b"../x",
+            b"a/../../x",
+            b"./a",
+            b"a\\..\\b",
+            b"a\nb",
+            b"a\x7fb",
+        ] {
+            let p = Path::new(OsStr::from_bytes(bad));
+            assert!(inside_rel_os(p).is_none(), "{bad:?}");
+        }
     }
 
     #[cfg(unix)]

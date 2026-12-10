@@ -46,15 +46,13 @@ fn slug(stem: &str) -> String {
     if s.is_empty() { "figure".into() } else { s }
 }
 
-fn rel(p: &lemmata_project::Project, abs: &Path) -> CmdResult<String> {
+fn rel_exact(p: &lemmata_project::Project, abs: &Path) -> CmdResult<lemmata_project::RelPath> {
     let rel = abs.strip_prefix(&p.root).unwrap_or(abs);
-    let Some(text) = rel.to_str() else {
-        return Err(lemmata_env::fs::non_utf8_error(rel));
-    };
-    Ok(if cfg!(windows) {
-        text.replace('\\', "/")
-    } else {
-        text.to_string()
+    lemmata_project::RelPath::parse(rel).ok_or_else(|| {
+        format!(
+            "{} isn't a path inside the project.",
+            lemmata_env::fs::display_escaped(rel)
+        )
     })
 }
 
@@ -68,8 +66,17 @@ impl Shell {
     /// Copies an image into the figures folder, unless it's already inside the
     /// project. Returns its project-relative path.
     pub fn import_figure(&self, path: String) -> CmdResult<String> {
+        let rel = self.import_figure_path(Path::new(&path))?;
+        match rel.to_str() {
+            Some(text) => Ok(text.to_owned()),
+            None => Err(lemmata_env::fs::non_utf8_error(rel.as_path())),
+        }
+    }
+
+    /// [`Shell::import_figure`] for an exact source path; returns the exact project-relative path.
+    pub fn import_figure_path(&self, path: &Path) -> CmdResult<lemmata_project::RelPath> {
         let p = project(self)?;
-        let src = PathBuf::from(&path);
+        let src = path.to_path_buf();
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
@@ -78,13 +85,13 @@ impl Shell {
         if !IMAGE_EXTS.contains(&ext.as_str()) {
             return Err(format!(
                 "{} isn't an image LaTeX can include (PNG, JPEG, PDF, EPS, SVG, TIFF or BMP).",
-                src.display()
+                lemmata_env::fs::display_escaped(&src)
             ));
         }
         if let Ok(canon) = lemmata_project::canonical(&src)
             && canon.starts_with(&p.root)
         {
-            return rel(&p, &canon);
+            return rel_exact(&p, &canon);
         }
         let dir = p.root.join(&p.config.figures_dir);
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("figure");
@@ -92,11 +99,20 @@ impl Shell {
         writable(&p, &dest)?;
         std::fs::create_dir_all(&dir).map_err(err)?;
         lemmata_env::fs::copy(&src, &dest).map_err(|e| format!("Could not copy the image: {e}"))?;
-        rel(&p, &dest)
+        rel_exact(&p, &dest)
     }
 
     /// Saves a pasted image (PNG bytes).
     pub fn save_pasted_image(&self, bytes: &[u8]) -> CmdResult<String> {
+        let rel = self.save_pasted_image_path(bytes)?;
+        match rel.to_str() {
+            Some(text) => Ok(text.to_owned()),
+            None => Err(lemmata_env::fs::non_utf8_error(rel.as_path())),
+        }
+    }
+
+    /// [`Shell::save_pasted_image`] returning the exact project-relative path.
+    pub fn save_pasted_image_path(&self, bytes: &[u8]) -> CmdResult<lemmata_project::RelPath> {
         use std::io::Write;
         let p = project(self)?;
         if !bytes.starts_with(b"\x89PNG") {
@@ -131,7 +147,7 @@ impl Shell {
                         let _ = std::fs::remove_file(&dest);
                         return Err(err(e));
                     }
-                    return rel(&p, &dest);
+                    return rel_exact(&p, &dest);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     n += 1;

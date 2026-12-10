@@ -217,15 +217,16 @@ fn target_from_path(path: &Path) -> Option<OpenTarget> {
 /// The first of `args` that is a `lemmata://` link or names a project folder or a
 /// .tex/.bib/.sty/.cls file. `args` excludes the program name; relative paths are
 /// taken from `cwd`. Flags (`--`, `-psn_0_123`, ...) and anything that isn't there are skipped.
-pub(crate) fn request_from_args(args: &[String], cwd: &Path) -> Option<Request> {
+pub(crate) fn request_from_args(args: &[std::ffi::OsString], cwd: &Path) -> Option<Request> {
     args.iter()
-        .filter(|a| !a.starts_with('-') && !a.is_empty())
+        .filter(|a| !a.is_empty() && a.as_encoded_bytes().first() != Some(&b'-'))
         .find_map(|a| {
-            if a.starts_with(&format!("{SCHEME}:")) {
-                from_link(a)
-            } else {
-                target_from_path(&normalize(&cwd.join(a))).map(Request::Open)
+            if let Some(text) = a.to_str()
+                && text.starts_with(&format!("{SCHEME}:"))
+            {
+                return from_link(text);
             }
+            target_from_path(&normalize(&cwd.join(a))).map(Request::Open)
         })
 }
 
@@ -240,12 +241,8 @@ pub(crate) struct OpenRequest {
 impl OpenRequest {
     /// Remembers the target from this launch's command line.
     pub(crate) fn from_command_line() -> Self {
-        // Exact arguments only: opening the lossy form of a non-UTF-8 path could open a
-        // different file. Such an argument is skipped (F10).
-        let args: Vec<String> = std::env::args_os()
-            .skip(1)
-            .filter_map(|a| a.into_string().ok())
-            .collect();
+        // Kept as OS strings: a non-UTF-8 project path can still be opened exactly (F10).
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         let cwd = std::env::current_dir().unwrap_or_default();
         OpenRequest {
             pending: Mutex::new(request_from_args(&args, &cwd)),
@@ -272,7 +269,13 @@ impl Shell {
 
     /// Call from the single-instance callback (`args` still has the program name first).
     pub fn on_second_launch(&self, args: &[String], cwd: &str) {
-        if let Some(t) = request_from_args(args.get(1..).unwrap_or_default(), Path::new(cwd)) {
+        let args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        self.on_second_launch_os(&args, Path::new(cwd));
+    }
+
+    /// [`Shell::on_second_launch`] for exact arguments and working directory.
+    pub fn on_second_launch_os(&self, args: &[std::ffi::OsString], cwd: &Path) {
+        if let Some(t) = request_from_args(args.get(1..).unwrap_or_default(), cwd) {
             self.deliver(t);
         }
     }
@@ -318,8 +321,8 @@ mod tests {
     }
     use std::fs;
 
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+    fn args(a: &[&str]) -> Vec<std::ffi::OsString> {
+        a.iter().map(std::ffi::OsString::from).collect()
     }
 
     fn at(root: &Path, file: Option<&str>) -> Option<Request> {
@@ -387,10 +390,11 @@ mod tests {
         fs::create_dir_all(p.join("thesis/chapters")).unwrap();
         fs::write(p.join("thesis/lemmata.toml"), "").unwrap();
         fs::write(p.join("thesis/chapters/one.tex"), "x").unwrap();
-        let f = p
+        let f: std::ffi::OsString = p
             .join("thesis/chapters/one.tex")
             .to_string_lossy()
-            .into_owned();
+            .into_owned()
+            .into();
         assert_eq!(
             request_from_args(&[f], Path::new("/nonexistent")),
             at(&p.join("thesis"), Some("chapters/one.tex"))

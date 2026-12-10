@@ -2924,6 +2924,7 @@ dependencies = [
 name = "lemmata-project"
 version = "4.6.0-beta.3"
 dependencies = [
+ "base64 0.23.1",
  "lemmata-env",
  "regex",
  "serde",

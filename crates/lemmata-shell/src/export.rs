@@ -7,16 +7,26 @@ use std::path::{Path, PathBuf};
 
 impl Shell {
     pub fn export_pdf(&self, dest: String) -> CmdResult<()> {
+        self.export_pdf_path(Path::new(&dest))
+    }
+
+    /// [`Shell::export_pdf`] for an exact destination.
+    pub fn export_pdf_path(&self, dest: &Path) -> CmdResult<()> {
         let p = project(self)?;
         let pdf =
             lemmata_tex::usable_pdf(&p).ok_or("Build the project first; there's no PDF yet.")?;
-        export::atomic_copy(&pdf, Path::new(&dest))
+        export::atomic_copy(&pdf, dest)
     }
 
     /// Zips the whole project (not hidden files or the build folder), for a
     /// backup or to share it. With `with_pdf`, the latest PDF is added too.
     pub fn export_zip(&self, dest: String, with_pdf: bool) -> CmdResult<usize> {
-        export::zip_project(&project(self)?, Path::new(&dest), with_pdf)
+        self.export_zip_path(Path::new(&dest), with_pdf)
+    }
+
+    /// [`Shell::export_zip`] for an exact destination.
+    pub fn export_zip_path(&self, dest: &Path, with_pdf: bool) -> CmdResult<usize> {
+        export::zip_project(&project(self)?, dest, with_pdf)
     }
 
     /// Zips the files the last build used, plus the .bbl (arXiv doesn't run
@@ -28,12 +38,17 @@ impl Shell {
         strip: bool,
         flatten: Option<bool>,
     ) -> CmdResult<usize> {
-        export::zip_arxiv(
-            &project(self)?,
-            Path::new(&dest),
-            strip,
-            flatten.unwrap_or(false),
-        )
+        self.export_arxiv_path(Path::new(&dest), strip, flatten)
+    }
+
+    /// [`Shell::export_arxiv`] for an exact destination.
+    pub fn export_arxiv_path(
+        &self,
+        dest: &Path,
+        strip: bool,
+        flatten: Option<bool>,
+    ) -> CmdResult<usize> {
+        export::zip_arxiv(&project(self)?, dest, strip, flatten.unwrap_or(false))
     }
 
     /// Runs local arXiv submission readiness checks on the open project (`OV-6`).

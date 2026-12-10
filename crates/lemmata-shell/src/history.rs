@@ -3,7 +3,7 @@
 use crate::{CmdResult, LockSafe, Shell, err, rel_string};
 use lemmata_history::{DiffMode, Error, History, Snapshot};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -187,15 +187,32 @@ impl Shell {
     }
 
     pub fn history_file(&self, id: String, path: String) -> CmdResult<Option<String>> {
-        crate::files::safe_project_rel(&crate::project(self)?.root, &path)?;
-        let id = snapshot_id(&id)?;
-        with(self, |h| h.file_at(id, &path))
+        self.history_file_path(&id, Path::new(&path))
+    }
+
+    /// [`Shell::history_file`] for an exact project-relative path. The history store keeps paths
+    /// as text, so a non-UTF-8 name is refused rather than looked up lossily.
+    pub fn history_file_path(&self, id: &str, path: &Path) -> CmdResult<Option<String>> {
+        crate::files::safe_project_rel_os(&crate::project(self)?.root, path)?;
+        let exact = path
+            .to_str()
+            .ok_or_else(|| lemmata_env::fs::non_utf8_error(path))?;
+        let id = snapshot_id(id)?;
+        with(self, |h| h.file_at(id, exact))
     }
 
     pub fn history_restore(&self, id: String, path: String) -> CmdResult<()> {
-        crate::files::safe_project_rel(&crate::project(self)?.root, &path)?;
-        let id = snapshot_id(&id)?;
-        with(self, |h| h.restore_file(id, &path))
+        self.history_restore_path(&id, Path::new(&path))
+    }
+
+    /// [`Shell::history_restore`] for an exact project-relative path.
+    pub fn history_restore_path(&self, id: &str, path: &Path) -> CmdResult<()> {
+        crate::files::safe_project_rel_os(&crate::project(self)?.root, path)?;
+        let exact = path
+            .to_str()
+            .ok_or_else(|| lemmata_env::fs::non_utf8_error(path))?;
+        let id = snapshot_id(id)?;
+        with(self, |h| h.restore_file(id, exact))
     }
 
     pub fn history_restore_all(&self, id: String) -> CmdResult<usize> {
