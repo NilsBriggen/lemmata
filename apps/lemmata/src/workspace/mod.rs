@@ -358,7 +358,9 @@ impl NavHistory {
 
 pub struct Workspace {
     pub info: ProjectInfo,
-    pub root: String,
+    /// The exact project root (same as `info.root`): every shell call and session key gets it as
+    /// a path, never a lossy string. UI shows it with `display()`/`display_escaped()`.
+    pub root: std::path::PathBuf,
     /// The open-file set: tabs, editors, viewers and session restore.
     pub tabs: tabs::Tabs,
     /// Write lifecycle: buffers, in-flight saves, deferred closes and reloads.
@@ -367,7 +369,7 @@ pub struct Workspace {
     timers: timers::Timers,
     /// Derived project analysis: headings, outline, word count, lookups and caches.
     pub analysis: analysis::Analysis,
-    pub collapsed: HashSet<String>,
+    pub collapsed: std::collections::HashSet<FileKey>,
     /// The file tree's rows as last drawn, until the tree, its order or the open folders change.
     pub tree_rows: Option<tree::Rows>,
     pub tree_cursor: Option<String>,

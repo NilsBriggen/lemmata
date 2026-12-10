@@ -35,7 +35,9 @@ pub struct Reply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
-    pub file: String,
+    /// The commented file, exact (`FileKey` serializes to its text key: the path itself for
+    /// UTF-8, the NUL sentinel otherwise, so the project JSON stays a UTF-8 boundary).
+    pub file: crate::paths::FileKey,
     /// 1-based line where the quote started when last seen.
     pub line: usize,
     /// The commented text; empty means the whole line.
@@ -104,7 +106,7 @@ fn parse_one_thread(t: &Value) -> Option<(Thread, bool)> {
     Some((
         Thread {
             id: id.to_owned(),
-            file: file.to_owned(),
+            file: crate::paths::FileKey::from(file),
             body: body.to_owned(),
             line: t
                 .get("line")

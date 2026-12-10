@@ -179,12 +179,7 @@ impl Workspace {
             tabs: self.tabs.list.clone(),
             active: self.tabs.active.clone(),
             line,
-            collapsed: Some(
-                self.collapsed
-                    .iter()
-                    .map(|k| FileKey::from(k.as_str()))
-                    .collect(),
-            ),
+            collapsed: Some(self.collapsed.iter().cloned().collect()),
             pinned: Some(self.tabs.pinned.clone()),
             folds: Some(
                 self.tabs

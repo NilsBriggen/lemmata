@@ -944,9 +944,7 @@ mod tests {
             },
             std::sync::Arc::new(|_| {}),
         );
-        shell
-            .save_thumbnail(&proj.to_string_lossy(), b"ab")
-            .unwrap();
+        shell.save_thumbnail_path(&proj, b"ab").unwrap();
         let saved_id = shell
             .save_as_template(
                 proj.to_string_lossy().into_owned(),

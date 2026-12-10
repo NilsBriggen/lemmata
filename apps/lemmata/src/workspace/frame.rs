@@ -47,7 +47,11 @@ impl Workspace {
             action = Some(Action::Settings);
         }
         if std::mem::take(&mut self.pending_save_template) {
-            action = Some(Action::SaveTemplate(self.root.clone()));
+            // The template dialog and `save_as_template` are still text-keyed (a UTF-8
+            // boundary, F10 audit): show the root lossily here rather than pretend it's exact.
+            action = Some(Action::SaveTemplate(
+                self.root.to_string_lossy().into_owned(),
+            ));
         }
         if let Some(path) = self.nav.pending_switch_project.take() {
             action = Some(Action::SwitchProject(path));

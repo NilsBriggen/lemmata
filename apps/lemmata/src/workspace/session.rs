@@ -7,6 +7,7 @@ use crate::store::Dirs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -93,19 +94,22 @@ impl Drop for Lock {
     }
 }
 
-pub fn load(dirs: &Dirs, root: &str) -> Option<Session> {
-    serde_json::from_value(read_all(dirs)?.get(root)?.clone()).ok()
+/// The key is the root's reversible text form (the path itself when UTF-8), so
+/// sessions.json written by an older version still match.
+pub fn load(dirs: &Dirs, root: &Path) -> Option<Session> {
+    let key = lemmata_project::encode_path_key(root);
+    serde_json::from_value(read_all(dirs)?.get(&key)?.clone()).ok()
 }
 
 /// Not remembering a session is harmless, so failures are ignored; a file that can't be read is
 /// left alone rather than replaced with only this project.
-pub fn save(dirs: &Dirs, root: &str, session: &Session) {
+pub fn save(dirs: &Dirs, root: &Path, session: &Session) {
     let _lock = Lock::take(dirs);
     let Some(mut all) = read_all(dirs) else {
         return;
     };
     all.insert(
-        root.into(),
+        lemmata_project::encode_path_key(root),
         serde_json::to_value(session).unwrap_or(Value::Null),
     );
     let p = path(dirs);
@@ -135,17 +139,21 @@ mod tests {
             r#"{"/p": {"tabs": ["main.tex"], "active": "main.tex", "line": 7, "pdf": {"fit": "width", "scroll": 0}}}"#,
         )
         .unwrap();
-        let s = load(&dirs, "/p").unwrap();
+        let s = load(&dirs, std::path::Path::new("/p")).unwrap();
         assert_eq!(
             (s.tabs.as_slice(), s.active.as_deref(), s.line),
             ([FileKey::from("main.tex")].as_slice(), Some("main.tex"), 7)
         );
         let mut s2 = s.clone();
         s2.pinned = Some(vec!["main.tex".into()]);
-        save(&dirs, "/q", &s2);
-        assert_eq!(load(&dirs, "/q"), Some(s2));
-        assert_eq!(load(&dirs, "/p"), Some(s), "other projects' sessions stay");
-        assert_eq!(load(&dirs, "/none"), None);
+        save(&dirs, std::path::Path::new("/q"), &s2);
+        assert_eq!(load(&dirs, std::path::Path::new("/q")), Some(s2));
+        assert_eq!(
+            load(&dirs, std::path::Path::new("/p")),
+            Some(s),
+            "other projects' sessions stay"
+        );
+        assert_eq!(load(&dirs, std::path::Path::new("/none")), None);
     }
 
     #[cfg(unix)]
@@ -168,8 +176,8 @@ mod tests {
             line: 2,
             ..Default::default()
         };
-        save(&dirs, "/p", &s);
-        let back = load(&dirs, "/p").unwrap();
+        save(&dirs, std::path::Path::new("/p"), &s);
+        let back = load(&dirs, std::path::Path::new("/p")).unwrap();
         assert_eq!(back.tabs, s.tabs);
         assert_eq!(back.active, s.active);
         assert_eq!(
@@ -188,7 +196,7 @@ mod tests {
             cache: dir.path().into(),
         };
         std::fs::write(dir.path().join("sessions.json"), r#"{"/a": {},}"#).unwrap();
-        save(&dirs, "/b", &Session::default());
+        save(&dirs, std::path::Path::new("/b"), &Session::default());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("sessions.json.bak")).unwrap(),
             r#"{"/a": {},}"#
@@ -215,7 +223,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             return;
         }
-        save(&dirs, "/b", &Session::default());
+        save(&dirs, std::path::Path::new("/b"), &Session::default());
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),

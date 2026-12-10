@@ -5,6 +5,8 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+use crate::paths::FileKey;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Off,
@@ -129,34 +131,45 @@ pub struct Lsp {
     /// In-flight hover request id, cancelled via `$/cancelRequest` if superseded (`ED-4`).
     active_hover: Option<i64>,
     /// Open documents and the editor version texlab last saw.
-    opened: HashMap<String, (i64, u64)>,
-    root: String,
+    opened: HashMap<FileKey, (i64, u64)>,
+    root: std::path::PathBuf,
     /// texlab takes changed ranges rather than the whole text (its `textDocumentSync`).
     incremental: bool,
     /// Problems texlab sees as the text is typed, without a build: unclosed braces, undefined
     /// references and citations, duplicate labels.
-    pub diagnostics: HashMap<String, Vec<Diagnostic>>,
+    pub diagnostics: HashMap<FileKey, Vec<Diagnostic>>,
 }
 
 /// An open document for `Lsp::sync`: path, editor version, its text on demand, and the changes
 /// since the last sync (`None`: only the whole text will do).
 pub type SyncDoc<'a> = (
-    String,
+    FileKey,
     u64,
     &'a dyn Fn() -> String,
     Option<Vec<crate::editor::buffer::LspEdit>>,
 );
 
 /// Project-relative path ↔ file:// URI.
-pub fn to_uri(root: &str, rel: &str) -> String {
-    let abs = format!("{}/{rel}", root.trim_end_matches(['/', '\\'])).replace('\\', "/");
-    let with_slash = if abs.starts_with('/') {
-        abs
+///
+/// The root is joined as a path and its bytes are percent-encoded exactly (`as_encoded_bytes`),
+/// so a non-UTF-8 project root still yields a URI the LSP can open (F10).
+pub fn to_uri(root: &std::path::Path, rel: &str) -> String {
+    let abs = if rel.is_empty() {
+        root.to_path_buf()
     } else {
-        format!("/{abs}")
+        root.join(rel)
     };
+    let mut with_slash: Vec<u8> = abs.as_os_str().as_encoded_bytes().to_vec();
+    for b in &mut with_slash {
+        if *b == b'\\' {
+            *b = b'/';
+        }
+    }
+    if with_slash.first() != Some(&b'/') {
+        with_slash.insert(0, b'/');
+    }
     let mut out = String::from("file://");
-    for b in with_slash.bytes() {
+    for b in with_slash {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
                 out.push(b as char)
@@ -167,7 +180,7 @@ pub fn to_uri(root: &str, rel: &str) -> String {
     out
 }
 
-pub fn from_uri(root: &str, uri: &str) -> Option<String> {
+pub fn from_uri(root: &std::path::Path, uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let mut bytes = Vec::new();
     let raw = rest.as_bytes();
@@ -189,6 +202,7 @@ pub fn from_uri(root: &str, uri: &str) -> Option<String> {
     if path.len() > 3 && path.as_bytes()[0] == b'/' && path.as_bytes()[2] == b':' {
         path.remove(0);
     }
+    let root = root.to_string_lossy();
     let base = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
     let norm = path.replace('\\', "/");
     // Only match case-insensitively on Windows/macOS or Windows drive paths, comparing
@@ -305,7 +319,7 @@ pub fn wants(path: &str) -> bool {
 }
 
 impl Lsp {
-    pub fn new(root: &str) -> Self {
+    pub fn new(root: &std::path::Path) -> Self {
         Self {
             state: State::Off,
             generation: None,
@@ -431,8 +445,8 @@ impl Lsp {
                 Some(_) => {}
             }
         }
-        let open: Vec<&String> = docs.iter().map(|d| &d.0).collect();
-        let closed: Vec<String> = self
+        let open: Vec<&FileKey> = docs.iter().map(|d| &d.0).collect();
+        let closed: Vec<FileKey> = self
             .opened
             .keys()
             .filter(|p| !open.contains(p))
@@ -565,8 +579,21 @@ impl Lsp {
         })
     }
 
+    /// The project file a `file://` URI names, exactly when it is open: the open documents are
+    /// matched by the very URI [`to_uri`] builds from their exact path, so a non-UTF-8 name (or
+    /// project root) still resolves. Falls back to the UTF-8 text decode for other files.
+    fn file_for_uri(&self, uri: &str) -> Option<FileKey> {
+        if let Some(rel) = from_uri(&self.root, uri) {
+            return Some(FileKey::from(rel));
+        }
+        self.opened
+            .keys()
+            .find(|k| to_uri(&self.root, k) == uri)
+            .cloned()
+    }
+
     fn on_diagnostics(&mut self, params: &Value) -> Option<Answer> {
-        let path = from_uri(&self.root, params["uri"].as_str()?)?;
+        let path = self.file_for_uri(params["uri"].as_str()?)?;
         // Only open files: a closed one's problems would never be cleared.
         let (version, _) = self.opened.get(&path)?;
         // Computed for the text before the latest edit: the lines would be off until the next run.
@@ -613,7 +640,7 @@ impl Lsp {
         });
         list.dedup();
         self.diagnostics.insert(path.clone(), list);
-        Some(Answer::Diagnostics(path))
+        Some(Answer::Diagnostics(path.as_str().to_owned()))
     }
 
     /// One message from texlab: an answer to act on, and anything to send back.
@@ -885,17 +912,31 @@ mod tests {
     #[test]
     fn maps_paths_and_uris() {
         assert_eq!(
-            to_uri("/home/a/p", "ch 1/x#.tex"),
+            to_uri(std::path::Path::new("/home/a/p"), "ch 1/x#.tex"),
             "file:///home/a/p/ch%201/x%23.tex"
         );
         assert_eq!(
-            from_uri("/home/a/p", "file:///home/a/p/ch%201/x%23.tex").as_deref(),
+            from_uri(
+                std::path::Path::new("/home/a/p"),
+                "file:///home/a/p/ch%201/x%23.tex"
+            )
+            .as_deref(),
             Some("ch 1/x#.tex")
         );
-        assert_eq!(from_uri("/home/a/p", "file:///elsewhere/x.tex"), None);
-        assert_eq!(to_uri("C:\\Users\\p", "a.tex"), "file:///C:/Users/p/a.tex");
         assert_eq!(
-            from_uri("C:\\Users\\p", "file:///c:/Users/p/a.tex").as_deref(),
+            from_uri(std::path::Path::new("/home/a/p"), "file:///elsewhere/x.tex"),
+            None
+        );
+        assert_eq!(
+            to_uri(std::path::Path::new("C:\\Users\\p"), "a.tex"),
+            "file:///C:/Users/p/a.tex"
+        );
+        assert_eq!(
+            from_uri(
+                std::path::Path::new("C:\\Users\\p"),
+                "file:///c:/Users/p/a.tex"
+            )
+            .as_deref(),
             Some("a.tex")
         );
         assert_eq!(utf16_col("a😀b", 2), 3);
@@ -903,7 +944,7 @@ mod tests {
 
     #[test]
     fn opens_changes_and_closes_documents_once_ready() {
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         let init = l.initialize();
         assert!(init.contains("\"initialize\""));
         let text = || "x".to_string();
@@ -928,7 +969,7 @@ mod tests {
     #[test]
     fn a_restarted_texlab_gets_the_open_files_again_and_late_problems_are_ignored() {
         let text = || "x".to_string();
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         l.initialize();
         l.on_message(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#);
         assert!(l.sync(&[("main.tex".into(), 1, &text, None)])[0].contains("didOpen"));
@@ -949,7 +990,7 @@ mod tests {
     #[test]
     fn requests_texlab_never_answers_are_given_up_on() {
         let text = || "x".to_string();
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         l.initialize();
         l.on_message(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#);
         l.sync(&[("main.tex".into(), 1, &text, None)]);
@@ -973,7 +1014,7 @@ mod tests {
         };
         let text = || "xy".to_string();
         for (sync, ranges) in [("2", true), (r#"{"change":2}"#, true), ("1", false)] {
-            let mut l = Lsp::new("/p");
+            let mut l = Lsp::new(std::path::Path::new("/p"));
             l.initialize();
             l.on_message(&format!(
                 r#"{{"id":1,"result":{{"capabilities":{{"textDocumentSync":{sync}}}}}}}"#
@@ -990,7 +1031,7 @@ mod tests {
 
     #[test]
     fn keeps_texlab_s_problems_for_open_files() {
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         l.initialize();
         l.on_message(r#"{"id":1,"result":{}}"#);
         let text = || "x".to_string();
@@ -1019,7 +1060,7 @@ mod tests {
 
     #[test]
     fn diagnostics_are_sorted_and_deduplicated() {
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         l.initialize();
         l.on_message(r#"{"id":1,"result":{}}"#);
         let text = || "x".to_string();
@@ -1050,7 +1091,7 @@ mod tests {
 
     #[test]
     fn reads_completions_and_locations() {
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         let init = l.initialize();
         assert!(init.contains("\"snippetSupport\":true"));
         l.on_message(r#"{"id":1,"result":{}}"#);
@@ -1093,7 +1134,7 @@ mod tests {
     fn superseded_complete_and_hover_emit_cancel_request() {
         // ED-4: replacing an in-flight completion or hover emits `$/cancelRequest` for the old id
         // and drops late responses to the cancelled id.
-        let mut l = Lsp::new("/p");
+        let mut l = Lsp::new(std::path::Path::new("/p"));
         l.initialize();
         l.on_message(r#"{"id":1,"result":{}}"#);
         let text = || "\\sec".to_string();
@@ -1144,18 +1185,39 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_root_and_document_still_map_to_their_exact_uri() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::PathBuf::from(OsStr::from_bytes(b"/tmp/p\xff"));
+        let rel = lemmata_project::RelPath::parse(std::path::Path::new(OsStr::from_bytes(
+            b"ch/bad\xff.tex",
+        )))
+        .unwrap();
+        let key = FileKey::from_rel(rel);
+        let mut l = Lsp::new(&root);
+        l.opened.insert(key.clone(), (1, 1));
+        let uri = to_uri(&root, &key);
+        assert!(uri.contains("%FF"), "{uri}");
+        assert_eq!(l.file_for_uri(&uri), Some(key));
+    }
+
     #[test]
     fn from_uri_handles_case_expanding_unicode_without_panicking() {
         // P0-5: 'İ' and 'ẞ' expand in byte length when lowercased; must never panic.
         assert_eq!(
             from_uri(
-                "/tmp/İ_ẞ_project",
+                std::path::Path::new("/tmp/İ_ẞ_project"),
                 "file:///tmp/%C4%B0_%E1%BA%9E_project/main.tex"
             ),
             Some("main.tex".into())
         );
         assert_eq!(
-            from_uri("/tmp/İ_ẞ_project", "file:///tmp/other/main.tex"),
+            from_uri(
+                std::path::Path::new("/tmp/İ_ẞ_project"),
+                "file:///tmp/other/main.tex"
+            ),
             None
         );
     }

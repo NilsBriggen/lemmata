@@ -1004,6 +1004,12 @@ fn a_deleted_file_comes_back_from_recently_deleted_after_reopening() {
             .as_ref()
             .is_some_and(|w| w.project != before && !w.tabs.list.is_empty())
     });
+    // The trashed file is gone from the file tree: only the Recently deleted list names it.
+    // (A stale tree walk cached before the trash would still show the row here.)
+    wait_for(&mut h, "the tree without gone.tex", |h| {
+        h.query_by_role_and_label(egui::accesskit::Role::TreeItem, "gone.tex")
+            .is_none()
+    });
     cmd(&mut h, "deleted");
     wait_for(&mut h, "the list", |h| {
         h.query_by_label_contains("gone.tex").is_some()

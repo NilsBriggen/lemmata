@@ -32,16 +32,6 @@ impl Shell {
     /// Zips the files the last build used, plus the .bbl (arXiv doesn't run
     /// biber), ready to upload to arXiv. With `flatten`, the main file has its
     /// inputs inlined, and the files inlined are left out of the zip.
-    pub fn export_arxiv(
-        &self,
-        dest: String,
-        strip: bool,
-        flatten: Option<bool>,
-    ) -> CmdResult<usize> {
-        self.export_arxiv_path(Path::new(&dest), strip, flatten)
-    }
-
-    /// [`Shell::export_arxiv`] for an exact destination.
     pub fn export_arxiv_path(
         &self,
         dest: &Path,

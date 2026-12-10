@@ -7,6 +7,7 @@ use crate::backend::Backend;
 use crate::icons;
 use crate::panels::conflicts;
 use crate::panels::review;
+use crate::paths::FileKey;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, ChipTone, Kind, Size};
 use eframe::egui::{
@@ -125,7 +126,7 @@ pub struct Comments {
     pub threads: Vec<review::Thread>,
     pub active: Option<String>,
     /// A new comment being written: file, line, quote.
-    pub draft: Option<(String, usize, String)>,
+    pub draft: Option<(crate::paths::FileKey, usize, String)>,
     pub ui: review::Review,
     /// Bumped when threads or the active one change, so editors mark them again.
     pub generation: u64,
@@ -505,7 +506,7 @@ impl Workspace {
                 } else {
                     ed.doc.slice(r.from(), r.to().min(r.from() + 2000))
                 };
-                (!quote.trim().is_empty()).then_some((a.to_string(), n + 1, quote))
+                (!quote.trim().is_empty()).then_some((a, n + 1, quote))
             });
         match target {
             Some(t) => {
@@ -540,7 +541,7 @@ impl Workspace {
             trimmed.chars().take(2000).collect()
         };
         self.goto(backend, &file, line);
-        self.panels.comments.draft = Some((file, line, draft_quote));
+        self.panels.comments.draft = Some((FileKey::from(&file), line, draft_quote));
         self.panels.comments.ui.clear_draft();
         self.panels.comments.want_sidebar = true;
         self.panels.side_panel = SidePanel::Comments;

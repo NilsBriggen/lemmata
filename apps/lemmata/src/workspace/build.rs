@@ -3,6 +3,7 @@
 
 use super::{Notice, NoticeAction, Tone, Workspace};
 use crate::backend::{Backend, Msg, Save};
+use crate::paths::FileKey;
 use crate::pdf::pane::{self, Action as PaneAction};
 use crate::store::Settings;
 use lemmata_log::{Diagnostic, Kind, Severity};
@@ -714,7 +715,7 @@ impl Workspace {
                 seen.insert((f.to_owned(), line, rank, b.message.clone()));
             }
         }
-        let mut lsp_paths: Vec<&String> = self.lsp.diagnostics.keys().collect();
+        let mut lsp_paths: Vec<&FileKey> = self.lsp.diagnostics.keys().collect();
         lsp_paths.sort();
         for path in lsp_paths {
             let Some(list) = self.lsp.diagnostics.get(path) else {
@@ -760,11 +761,11 @@ impl Workspace {
                     } else {
                         d.message.clone()
                     };
-                    if seen.insert((path.clone(), line, rank, msg.clone())) {
+                    if seen.insert((path.as_str().to_owned(), line, rank, msg.clone())) {
                         out.push(Diagnostic {
                             severity: sev,
                             kind: Kind::Other,
-                            file: Some(path.clone()),
+                            file: Some(path.as_str().to_owned()),
                             line: Some(line),
                             message: msg,
                             hint: Some("Live check (texlab)".into()),
@@ -1052,7 +1053,7 @@ impl Workspace {
         if let Some(png) = self.pane.view.png.take() {
             let root = self.root.clone();
             self.spawn(backend, move |shell| {
-                Msg::Done(shell.save_thumbnail(&root, &png))
+                Msg::Done(shell.save_thumbnail_path(&root, &png))
             });
         }
     }

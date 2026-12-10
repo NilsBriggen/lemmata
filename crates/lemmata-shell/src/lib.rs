@@ -543,13 +543,16 @@ impl Shell {
         )
         .ok();
         // A cached tree is only safe while the watcher reports its changes (`F6`).
-        lemmata_project::set_tree_watched(&project.root, watcher.is_some());
+        let watching = watcher.is_some();
         *self.watcher.lock_safe() = watcher;
         {
             let mut slot = self.project.lock_safe();
+            // Unwatch the old root first: reopening the same project would otherwise drop the
+            // cache the new watcher just enabled (and leave it unwatched until the next open).
             if let Some(old) = slot.take() {
                 lemmata_project::set_tree_watched(&old.root, false);
             }
+            lemmata_project::set_tree_watched(&project.root, watching);
             *slot = Some(project);
         }
         Ok(analysis)
@@ -605,12 +608,8 @@ impl Shell {
         open_external(&pdf).map_err(|e| format!("Could not open the PDF: {e}"))
     }
 
-    /// Opens a file inside the project (e.g. the PDF of tracked changes) with the system's default program.
-    pub fn open_project_file(&self, path: String) -> CmdResult<()> {
-        self.open_project_file_path(Path::new(&path))
-    }
-
-    /// [`Shell::open_project_file`] for an exact OS path.
+    /// Opens a file inside the project (e.g. the PDF of tracked changes) with the system's default
+    /// program, for an exact OS path.
     pub fn open_project_file_path(&self, path: &Path) -> CmdResult<()> {
         let root = project(self)?.root;
         files::refuse_lossy(&root, path)?;
@@ -1516,12 +1515,7 @@ fn existing_thumbnail_bytes(state: &Shell, root: &Path) -> Option<Vec<u8>> {
 }
 
 impl Shell {
-    /// Stores page 1 of a project's PDF, rendered by the frontend, for the library.
-    pub fn save_thumbnail(&self, root: &str, png: &[u8]) -> CmdResult<()> {
-        self.save_thumbnail_path(Path::new(root), png)
-    }
-
-    /// [`Shell::save_thumbnail`] for an exact project root.
+    /// [`Shell::save_thumbnail_path`] for an exact project root.
     pub fn save_thumbnail_path(&self, root: &Path, png: &[u8]) -> CmdResult<()> {
         // Atomic: a crash mid-write must not leave a truncated PNG shown as a broken preview.
         lemmata_env::fs::write_atomic(&thumbnail_path(self, root)?, png)
@@ -1529,6 +1523,9 @@ impl Shell {
             .map_err(err)
     }
 
+    /// Kept for the library screen, whose project list (`recent.json`) is still text-keyed:
+    /// the root arrives as the UTF-8 string it was stored as. Prefer
+    /// [`Shell::save_thumbnail_path`] / [`Shell::load_thumbnail_path`] with a real path.
     pub fn load_thumbnail(&self, root: String) -> CmdResult<Vec<u8>> {
         self.load_thumbnail_path(Path::new(&root))
     }
@@ -2194,9 +2191,7 @@ mod tests {
         };
         let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
         let canonical = lemmata_project::canonical(&project).unwrap();
-        shell
-            .save_thumbnail(&canonical.to_string_lossy(), b"png")
-            .unwrap();
+        shell.save_thumbnail_path(&canonical, b"png").unwrap();
         // As the library may have it: not canonical (here `.` and `..` in it).
         let other = project.join(".").join("..").join("paper");
         assert_eq!(

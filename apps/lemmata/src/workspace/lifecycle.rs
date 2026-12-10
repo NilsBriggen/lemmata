@@ -41,12 +41,11 @@ impl Workspace {
         // Drop thumbnails belonging to any previously open project (`WR-6`).
         crate::writing::images::invalidate_all();
         let info = analysis.info.clone();
-        let root = info.root.to_string_lossy().into_owned();
-        let root_for_lsp = root.clone();
+        let root = info.root.clone();
         let saved = session::load(dirs, &root);
         let mut ws = Self {
             info,
-            root,
+            root: root.clone(),
             tabs: tabs::Tabs::default(),
             saves: saves::Saves::default(),
             timers: timers::Timers::default(),
@@ -99,20 +98,15 @@ impl Workspace {
             trusted,
             project,
             spelling: spelling::Spelling::default(),
-            lsp: crate::lsp::Lsp::new(&root_for_lsp),
+            lsp: crate::lsp::Lsp::new(&root),
             nav: nav::Nav::default(),
             lsp_tx: None,
-            ai: ai::AiState::new(dirs, &root_for_lsp),
+            ai: ai::AiState::new(dirs, &root),
         };
         // Where you left off, or the main file.
         let (tabs, active) = match saved {
             Some(s) if !s.tabs.is_empty() => {
-                ws.collapsed = s
-                    .collapsed
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|k| k.to_string())
-                    .collect();
+                ws.collapsed = s.collapsed.unwrap_or_default().into_iter().collect();
                 ws.tabs.pinned = s.pinned.unwrap_or_default();
                 ws.tabs.pending_folds = s.folds.clone().unwrap_or_default().into_iter().collect();
                 ws.session_pdf = s.pdf;

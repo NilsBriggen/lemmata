@@ -108,10 +108,12 @@ fn range(rows: &[String], a: &str, b: &str) -> Vec<String> {
     }
 }
 
-/// Collects every directory path in `entries` (recursively) into `out`.
-pub fn all_dir_paths(entries: &[Entry], out: &mut std::collections::HashSet<String>) {
+/// Collects every directory path in `entries` (recursively) into `out`, by exact key.
+pub fn all_dir_paths(entries: &[Entry], out: &mut std::collections::HashSet<FileKey>) {
     for e in entries.iter().filter(|e| e.is_dir) {
-        out.insert(e.path.clone());
+        if let Some(rel) = e.path_exact() {
+            out.insert(FileKey::from_rel(rel));
+        }
         all_dir_paths(&e.children, out);
     }
 }
@@ -336,31 +338,6 @@ impl Workspace {
     /// A file or folder was renamed or moved: its tabs, editors and marks follow (onRenamed).
     fn renamed(&mut self, backend: &Backend, from: &str, to: &str) {
         let moved = |p: &str| remap(p, from, to);
-        // A comment being written is for the file under its new name.
-        if let Some(d) = &mut self.panels.comments.draft {
-            d.0 = moved(&d.0);
-        }
-        // Review comments name their file: they move with it.
-        if self
-            .panels
-            .comments
-            .threads
-            .iter()
-            .any(|t| moved(&t.file) != t.file)
-        {
-            let threads = self
-                .panels
-                .comments
-                .threads
-                .iter()
-                .cloned()
-                .map(|mut t| {
-                    t.file = moved(&t.file);
-                    t
-                })
-                .collect();
-            self.save_comments(backend, threads);
-        }
         let moved_key = |k: &FileKey| {
             let n = moved(k.as_str());
             if n == k.as_str() {
@@ -369,6 +346,31 @@ impl Workspace {
                 FileKey::from(n)
             }
         };
+        // A comment being written is for the file under its new name.
+        if let Some(d) = &mut self.panels.comments.draft {
+            d.0 = moved_key(&d.0);
+        }
+        // Review comments name their file: they move with it.
+        if self
+            .panels
+            .comments
+            .threads
+            .iter()
+            .any(|t| moved_key(&t.file) != t.file)
+        {
+            let threads = self
+                .panels
+                .comments
+                .threads
+                .iter()
+                .cloned()
+                .map(|mut t| {
+                    t.file = moved_key(&t.file);
+                    t
+                })
+                .collect();
+            self.save_comments(backend, threads);
+        }
         for k in self.tabs.editors.keys().cloned().collect::<Vec<_>>() {
             let n = moved_key(&k);
             if n != k
@@ -416,7 +418,7 @@ impl Workspace {
                 *a = moved_key(a);
             }
         }
-        self.collapsed = self.collapsed.drain().map(|k| moved(&k)).collect();
+        self.collapsed = self.collapsed.drain().map(|k| moved_key(&k)).collect();
         self.tree_rows = None;
         self.cursor.0 = moved(&self.cursor.0);
         self.saves.reloading = self
@@ -1090,7 +1092,13 @@ impl Workspace {
         let cur_entry = cur
             .as_deref()
             .and_then(|c| crate::workspace::tree::find(&self.info.tree, c))
-            .map(|e| (e.is_dir, e.path.clone()));
+            .map(|e| {
+                (
+                    e.is_dir,
+                    e.path.clone(),
+                    e.path_exact().map(FileKey::from_rel),
+                )
+            });
         let folder_of_cursor = self.folder_of(cur.as_deref());
         use crate::shortcuts::consume;
         if consume(ctx, "tree-rename") {
@@ -1172,18 +1180,21 @@ impl Workspace {
                 i.consume_key(Modifiers::SHIFT, Key::F10),
             )
         });
-        if let Some((is_dir, path)) = &cur_entry {
+        if let Some((is_dir, path, exact)) = &cur_entry {
+            let key = exact
+                .clone()
+                .unwrap_or_else(|| FileKey::from(path.as_str()));
             if right
                 && *is_dir
-                && !self.collapsed.remove(path)
+                && !self.collapsed.remove(&key)
                 && let Some(a) = at
             {
                 let next = rows[(a + 1).min(n - 1)].clone();
                 self.tree_select(&next);
             }
             if left {
-                if *is_dir && !self.collapsed.contains(path) {
-                    self.collapsed.insert(path.clone());
+                if *is_dir && !self.collapsed.contains(&key) {
+                    self.collapsed.insert(key.clone());
                 } else if !parent_of(path).is_empty() {
                     let p = parent_of(path).to_owned();
                     self.tree_select(&p);
@@ -1191,8 +1202,8 @@ impl Workspace {
             }
             if enter {
                 if *is_dir {
-                    if !self.collapsed.remove(path) {
-                        self.collapsed.insert(path.clone());
+                    if !self.collapsed.remove(&key) {
+                        self.collapsed.insert(key.clone());
                     }
                 } else if crate::workspace::tree::is_text_file(path)
                     || crate::workspace::tree::is_viewer_file(path)
@@ -2019,10 +2030,11 @@ mod tests {
         ];
         let mut out = std::collections::HashSet::new();
         all_dir_paths(&tree, &mut out);
-        let expected: std::collections::HashSet<String> = ["chapters", "chapters/figs", "appendix"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let expected: std::collections::HashSet<FileKey> =
+            ["chapters", "chapters/figs", "appendix"]
+                .into_iter()
+                .map(FileKey::from)
+                .collect();
         assert_eq!(out, expected);
     }
 

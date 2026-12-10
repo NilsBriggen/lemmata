@@ -4,6 +4,8 @@ use crate::screens::library::natural_cmp;
 use lemmata_project::Entry;
 use std::collections::HashSet;
 
+use crate::paths::FileKey;
+
 fn ext(name: &str) -> String {
     match name.rfind('.') {
         Some(i) if i > 0 => name[i + 1..].to_lowercase(),
@@ -18,7 +20,7 @@ fn ext(name: &str) -> String {
 pub struct Rows {
     pub sort: String,
     pub folders_first: bool,
-    pub collapsed: HashSet<String>,
+    pub collapsed: HashSet<FileKey>,
     pub rows: std::rc::Rc<Vec<(Entry, usize, usize)>>,
 }
 
@@ -27,7 +29,7 @@ impl Rows {
         entries: &[Entry],
         sort: &str,
         folders_first: bool,
-        collapsed: &HashSet<String>,
+        collapsed: &HashSet<FileKey>,
     ) -> Self {
         let sorted = sort_entries(entries, sort, folders_first);
         let rows = flatten(&sorted, collapsed)
@@ -55,7 +57,7 @@ impl Rows {
         }
     }
 
-    pub fn fits(&self, sort: &str, folders_first: bool, collapsed: &HashSet<String>) -> bool {
+    pub fn fits(&self, sort: &str, folders_first: bool, collapsed: &HashSet<FileKey>) -> bool {
         self.sort == sort && self.folders_first == folders_first && self.collapsed == *collapsed
     }
 }
@@ -98,16 +100,21 @@ pub fn sort_entries(entries: &[Entry], mode: &str, folders_first: bool) -> Vec<E
 }
 
 /// The rows on screen, top to bottom, with their depth, skipping collapsed folders' insides.
-pub fn flatten<'a>(entries: &'a [Entry], collapsed: &HashSet<String>) -> Vec<(&'a Entry, usize)> {
+pub fn flatten<'a>(entries: &'a [Entry], collapsed: &HashSet<FileKey>) -> Vec<(&'a Entry, usize)> {
     fn walk<'a>(
         list: &'a [Entry],
-        collapsed: &HashSet<String>,
+        collapsed: &HashSet<FileKey>,
         depth: usize,
         out: &mut Vec<(&'a Entry, usize)>,
     ) {
         for e in list {
             out.push((e, depth));
-            if e.is_dir && !collapsed.contains(&e.path) {
+            // By the exact key: a non-UTF-8 folder's lossy `path` is not its key (F10).
+            let folded = e
+                .path_exact()
+                .map(FileKey::from_rel)
+                .is_some_and(|k| collapsed.contains(&k));
+            if e.is_dir && !folded {
                 walk(&e.children, collapsed, depth + 1, out);
             }
         }
@@ -318,7 +325,7 @@ mod tests {
     #[test]
     fn flattens_skipping_collapsed_folders() {
         let tree = vec![d("ch", vec![f("ch/a.tex", 1, 1)]), f("main.tex", 1, 1)];
-        let rows = |c: &HashSet<String>| {
+        let rows = |c: &HashSet<FileKey>| {
             flatten(&tree, c)
                 .into_iter()
                 .map(|(e, depth)| (e.path.clone(), depth))
@@ -333,13 +340,42 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&HashSet::from(["ch".to_owned()])),
+            rows(&HashSet::from([FileKey::from("ch")])),
             vec![("ch".into(), 0), ("main.tex".into(), 0)]
         );
         assert_eq!(count_files(&tree[0]), 1);
         assert_eq!(
             find(&tree, "ch/a.tex").map(|e| e.name.as_str()),
             Some("a.tex")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collapse_is_by_exact_key_not_the_lossy_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let rel =
+            lemmata_project::RelPath::parse(std::path::Path::new(OsStr::from_bytes(b"ch/bad\xff")))
+                .unwrap();
+        let dir = Entry {
+            name: "bad\u{fffd}".into(),
+            path: rel.display().into_owned(),
+            is_dir: true,
+            size: 0,
+            modified: 0,
+            children: vec![f("child.tex", 1, 1)],
+            path_os: Some(rel.clone()),
+            name_os: None,
+        };
+        let tree = vec![dir];
+        let key = FileKey::from_rel(rel);
+        // The exact key folds the folder...
+        assert_eq!(flatten(&tree, &HashSet::from([key])).len(), 1);
+        // ...while the lossy display name (a different key) does not.
+        assert_eq!(
+            flatten(&tree, &HashSet::from([FileKey::from("ch/bad\u{fffd}")])).len(),
+            2
         );
     }
 

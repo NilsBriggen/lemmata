@@ -1323,7 +1323,22 @@ pub fn tree_with_trust(root: &Path, outdir: &str, trusted: bool) -> Vec<Entry> {
 struct TreeCache {
     /// Roots whose changes a watcher reports: only their walks may be cached.
     watched: std::collections::HashSet<PathBuf>,
+    /// Bumped by every invalidation of a root. A walk that started under an older generation
+    /// saw a tree that has changed since, so it must not be cached.
+    generation: std::collections::HashMap<PathBuf, u64>,
     entries: std::collections::HashMap<TreeKey, std::sync::Arc<Vec<Entry>>>,
+}
+
+impl TreeCache {
+    fn generation_of(&self, root: &Path) -> u64 {
+        self.generation.get(root).copied().unwrap_or(0)
+    }
+
+    /// Drops `root`'s walks and makes every walk still running for it uncacheable.
+    fn invalidate(&mut self, root: &Path) {
+        *self.generation.entry(root.to_path_buf()).or_insert(0) += 1;
+        self.entries.retain(|key, _| key.0 != root);
+    }
 }
 
 /// Root, outdir, trusted, and whether the exact (non-UTF-8) tree was asked for.
@@ -1345,23 +1360,24 @@ pub fn set_tree_watched(root: &Path, watched: bool) {
         cache.watched.insert(root.to_path_buf());
     } else {
         cache.watched.remove(root);
-        cache.entries.retain(|key, _| key.0 != root);
+        cache.invalidate(root);
     }
 }
 
 /// Drops the cached walks of `root`. Every change to its files calls this: watcher events and
 /// the shell's own mutations (create, rename, move, trash, restore, write).
 pub fn invalidate_tree(root: &Path) {
-    tree_cache().entries.retain(|key, _| key.0 != root);
+    tree_cache().invalidate(root);
 }
 
 /// `walk`'s result, cached while `root` is watched.
 fn cached_tree(key: TreeKey, walk: impl FnOnce() -> Vec<Entry>) -> Vec<Entry> {
     // Never hold the cache lock while walking (a walk can be slow, and the lock is global).
-    let (watched, cached) = {
+    let (watched, generation, cached) = {
         let cache = tree_cache();
         (
             cache.watched.contains(&key.0),
+            cache.generation_of(&key.0),
             cache.entries.get(&key).map(|e| e.as_ref().clone()),
         )
     };
@@ -1372,12 +1388,18 @@ fn cached_tree(key: TreeKey, walk: impl FnOnce() -> Vec<Entry>) -> Vec<Entry> {
         return entries;
     }
     let entries = std::sync::Arc::new(walk());
-    let stored = {
-        let mut cache = tree_cache();
-        // Two workers may have walked the same tree at once: keep the first.
-        cache.entries.entry(key).or_insert(entries).clone()
-    };
-    stored.as_ref().clone()
+    let mut cache = tree_cache();
+    // The tree changed while we walked (a trash, a rename, a watcher event): what we saw may
+    // predate it, so answer with it but cache nothing, or every later call would read it.
+    if cache.generation_of(&key.0) != generation {
+        return cache
+            .entries
+            .get(&key)
+            .map(|e| e.as_ref().clone())
+            .unwrap_or_else(|| entries.as_ref().clone());
+    }
+    // Two workers may have walked the same tree at once: keep the first.
+    cache.entries.entry(key).or_insert(entries).as_ref().clone()
 }
 
 /// Drops entries whose path has no exact UTF-8 form (and so their children, which
@@ -2703,6 +2725,37 @@ mod tests {
         assert_eq!(names(&tree_all(root, "build")), ["a.tex", "b.tex", "c.tex"]);
         invalidate_tree(root);
         assert_eq!(names(&tree(root, "build")), ["a.tex", "b.tex", "c.tex"]);
+        set_tree_watched(root, false);
+    }
+
+    #[test]
+    fn a_walk_that_started_before_an_invalidation_is_not_cached() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("a.tex"), "a").unwrap();
+        let names = |t: &[Entry]| t.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let key = (root.to_path_buf(), "build".to_owned(), false, false);
+        set_tree_watched(root, true);
+        let stale = walk_all(root, "build", false);
+        assert_eq!(names(&stale), ["a.tex"]);
+        // A walk starts, and while it runs the file goes away and the tree is invalidated
+        // (what the shell does after a trash). It still holds the old listing when it ends.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            cached_tree(key, || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                stale
+            })
+        });
+        started_rx.recv().unwrap();
+        std::fs::remove_file(root.join("a.tex")).unwrap();
+        invalidate_tree(root);
+        release_tx.send(()).unwrap();
+        slow.join().unwrap();
+        // Its result must not be cached: the next call walks and sees the deletion.
+        assert!(names(&tree(root, "build")).is_empty());
         set_tree_watched(root, false);
     }
 

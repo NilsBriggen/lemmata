@@ -1308,7 +1308,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         .unwrap_or_default();
     let w = ui.available_width();
     let mut open = None;
-    let mut toggle = None;
+    let mut toggle: Option<FileKey> = None;
     let mut click = None;
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());
@@ -1492,7 +1492,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 painter.galley(b.center() - g.size() / 2.0, g, p.faint);
             }
             if r.clicked() {
-                toggle = Some(e.path.clone());
+                toggle = e.path_exact().map(FileKey::from_rel);
             }
         } else {
             x += 14.0;

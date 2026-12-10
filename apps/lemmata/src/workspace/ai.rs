@@ -120,8 +120,8 @@ pub struct AiState {
 }
 
 impl AiState {
-    pub fn new(dirs: &Dirs, project_root: &str) -> Self {
-        let trust_key = crate::store::trust_key(std::path::Path::new(project_root));
+    pub fn new(dirs: &Dirs, project_root: &std::path::Path) -> Self {
+        let trust_key = crate::store::trust_key(project_root);
         let sessions = SessionStore::for_project(&dirs.data, &trust_key);
         // Reading and parsing every thread file is deferred to a worker (AI-25): start with
         // one empty thread so the panel is usable immediately.
@@ -1440,7 +1440,7 @@ impl Workspace {
     ) -> Result<String, String> {
         let thread = crate::panels::review::Thread {
             id: new_id("c"),
-            file: path.to_owned(),
+            file: crate::paths::FileKey::from(path),
             line,
             quote: String::new(),
             body: text.to_owned(),

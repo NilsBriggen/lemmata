@@ -1141,7 +1141,8 @@ impl Workspace {
             }
             Kind::Projects => {
                 // OV-11: purely in-memory from `self.nav.projects` — ZERO `fs::exists()` / `stat()`.
-                let cur = norm_project_path(&self.root);
+                let root = self.root.to_string_lossy();
+                let cur = norm_project_path(&root);
                 let mut seen = HashSet::new();
                 self.nav
                     .projects
@@ -1640,7 +1641,7 @@ mod tests {
         let unmounted = "/nonexistent-nfs-mount-for-ov11/other-thesis".to_owned();
         ws.nav.projects = vec![
             crate::store::Recent {
-                path: ws.root.clone(),
+                path: ws.root.to_string_lossy().into_owned(),
                 last_opened: 2.0,
             },
             crate::store::Recent {

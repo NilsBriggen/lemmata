@@ -3,6 +3,7 @@
 
 use super::{Tone, Workspace};
 use crate::backend::{Backend, Msg};
+use crate::paths::FileKey;
 use std::collections::HashMap;
 
 impl Workspace {
@@ -39,20 +40,20 @@ impl Workspace {
                 _ => {}
             }
         }
-        let mut edits: HashMap<String, _> = self
+        let mut edits: HashMap<FileKey, _> = self
             .tabs
             .editors
             .iter_mut()
-            .map(|(p, e)| (p.as_str().to_owned(), e.doc.take_lsp_edits()))
+            .map(|(p, e)| (p.clone(), e.doc.take_lsp_edits()))
             .collect();
         #[allow(clippy::type_complexity)]
-        let texts: Vec<(String, u64, Box<dyn Fn() -> String + '_>)> = self
+        let texts: Vec<(FileKey, u64, Box<dyn Fn() -> String + '_>)> = self
             .tabs
             .editors
             .iter()
             .map(|(p, e)| {
                 (
-                    p.as_str().to_owned(),
+                    p.clone(),
                     e.doc.version,
                     Box::new(move || e.doc.text()) as Box<dyn Fn() -> String>,
                 )
