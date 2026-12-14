@@ -8,8 +8,9 @@
 # Every exception below says why it is there. Remove it when the reason goes away.
 
 [advisories]
-# Vulnerabilities, unsound and unmaintained crates are errors (cargo-deny's defaults).
-# A yanked crate in the lockfile is an error too: `cargo update -p <crate>` almost always fixes it.
+# Vulnerabilities, unsound and yanked crates are errors; unmaintained is enforced on direct
+# workspace dependencies (transitive upstream crates like zbus/ttf-parser/paste cannot be removed here).
+unmaintained = "workspace"
 yanked = "deny"
 ignore = [
     # chrono is unmaintained (no vulnerability). It comes in through `trash` (lemmata-shell), so
