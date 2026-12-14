@@ -2243,6 +2243,11 @@ fn the_palette_quick_open_sheets_and_presenting() {
     wait_for(&mut h, "method.tex", |h| {
         h.query_by_label("Text of method.tex").is_some()
     });
+    // The palette snapshot below shows the problem count, which settles (2 errors) once the live
+    // check of the newly opened file has answered: wait for it so a slow machine is not caught half-way.
+    wait_for(&mut h, "the live check of method.tex", |h| {
+        h.state().project.as_ref().unwrap().build.errors() >= 2
+    });
 
     // The command palette runs a command by name: the shortcuts sheet.
     h.key_press_modifiers(
