@@ -101,6 +101,8 @@ pub(crate) fn side_head(
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     acts.spacing_mut().item_spacing.x = theme::space::PANEL_ACTIONS_GAP;
+    // Every panel gets the same dock button, rightmost, so the header never differs by panel.
+    super::dock::header_button(&mut acts, p);
     right(&mut acts);
     // Where the actions begin (the full width when there are none).
     let cut = acts.min_rect().left();

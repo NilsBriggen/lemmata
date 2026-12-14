@@ -362,6 +362,28 @@ impl Workspace {
                         }
                     }
                 }
+                review::Action::ReplyResolve(id, body) => {
+                    let author = self.panels.comments.author.clone();
+                    if review::reply_and_resolve(
+                        &mut self.panels.comments.threads,
+                        &id,
+                        body,
+                        now,
+                        author,
+                    ) {
+                        self.panels.comments.generation += 1;
+                        if let Some(updated) = self
+                            .panels
+                            .comments
+                            .threads
+                            .iter()
+                            .find(|t| t.id == id)
+                            .cloned()
+                        {
+                            self.enqueue_comment_op(backend, CommentOp::Save(updated));
+                        }
+                    }
+                }
                 review::Action::Resolve(id, resolved) => {
                     if review::set_resolved(&mut self.panels.comments.threads, &id, resolved) {
                         self.panels.comments.generation += 1;
@@ -450,6 +472,7 @@ impl Workspace {
             &self.panels.comments.threads,
             active.as_deref(),
             draft.as_ref().map(|(f, l, q)| (f.as_str(), *l, q.as_str())),
+            self.panels.comments.author.as_deref(),
         );
         self.apply_review_actions(ui.ctx(), backend, actions);
     }

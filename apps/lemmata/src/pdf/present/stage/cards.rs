@@ -134,7 +134,7 @@ pub(super) fn presenter_current_card(
                 }
             }
             if is_ink_tool && head.width() >= 470.0 {
-                sep_v(ui, pal, 14.0);
+                widgets::bar_divider(ui, pal, theme::control::DIVIDER_H);
                 let cur_size = p.active_stroke_size();
                 for size in StrokeSize::ALL.into_iter().rev() {
                     let active = cur_size == size;

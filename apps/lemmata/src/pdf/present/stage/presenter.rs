@@ -49,7 +49,7 @@ pub(super) fn presenter_header(
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         r_ui.set_clip_rect(right_rect);
-        r_ui.spacing_mut().item_spacing.x = 6.0;
+        r_ui.spacing_mut().item_spacing.x = theme::control::GAP_NARROW;
         r_ui.label(
             RichText::new(&clock)
                 .font(FontId::new(14.0, theme::font::mono_500()))
@@ -63,7 +63,7 @@ pub(super) fn presenter_header(
             );
         }
         if head.width() >= 540.0 {
-            sep_v(&mut r_ui, pal, 16.0);
+            widgets::bar_divider(&mut r_ui, pal, theme::control::DIVIDER_H);
             let fs_tip = if p.swapped_viewports {
                 "Toggle audience window fullscreen"
             } else {
@@ -279,7 +279,7 @@ pub(super) fn presenter_header(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         m.set_clip_rect(center_rect);
-        m.spacing_mut().item_spacing.x = 6.0;
+        m.spacing_mut().item_spacing.x = theme::control::GAP_NARROW;
         let pace = p.timer.pace(p.store.target_minutes);
         let timer_color = match pace {
             PaceState::Idle => pal.ink,
@@ -728,7 +728,7 @@ pub(super) fn presenter_footer(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         c.set_clip_rect(cr);
-        c.spacing_mut().item_spacing.x = 6.0;
+        c.spacing_mut().item_spacing.x = theme::control::GAP_NARROW;
         let content_w = if show_blank_btn { 172.0 } else { 134.0 };
         let pad_left = ((cr.width() - content_w) * 0.5).max(0.0);
         if pad_left > 0.0 {
@@ -878,7 +878,7 @@ pub(super) fn presenter_footer(
         }
 
         if left_rect.width() >= 210.0 {
-            sep_v(&mut l, pal, 16.0);
+            widgets::bar_divider(&mut l, pal, theme::control::DIVIDER_H);
             let show_screen_labels = left_rect.width() >= 430.0;
 
             let blackout_on = p.screen == ScreenMode::Blackout;

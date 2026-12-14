@@ -26,6 +26,8 @@ pub enum Kind {
     Symbols,
     GoToLine,
     Projects,
+    /// Quick latexdiff: the commits, snapshots and revisions a diff PDF can be made against.
+    DiffBase,
 }
 
 /// What picking an item does.
@@ -37,6 +39,10 @@ pub enum Cmd {
     GotoCol(String, usize, usize),
     Wrap(&'static str),
     SwitchProject(String),
+    /// A diff PDF against a Git revision (revision, label for the banner).
+    DiffGit(String, String),
+    /// A diff PDF against a snapshot (id, label for the banner).
+    DiffSnapshot(String, String),
     /// A setting of Preferences (an index of `screens::prefs_search::INDEX`): opens its section.
     Pref(usize),
 }
@@ -60,6 +66,10 @@ pub struct Palette {
     /// True only for selection-scoped `Kind::Environments` (`Mod-Shift-e`): prefix characters do
     /// not switch modes while locked.
     locked_env: bool,
+    /// A revision typed in the `DiffBase` picker, offered above the listed ones.
+    typed_item: Option<Item>,
+    /// How many snapshots and commits `items` was built from, to refresh it when more arrive.
+    diff_signature: (usize, usize),
     items: Vec<Item>,
     /// Lazily populated cache of switchable modes (`Files`, `Commands`, `Headings`, `Symbols`, `Projects`).
     cached_modes: HashMap<Kind, Vec<Item>>,
@@ -82,7 +92,7 @@ pub fn prefix_for(kind: Kind) -> &'static str {
         Kind::Symbols => "#",
         Kind::GoToLine => ":",
         Kind::Projects => "~",
-        Kind::Files | Kind::Environments => "",
+        Kind::Files | Kind::Environments | Kind::DiffBase => "",
     }
 }
 
@@ -149,6 +159,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("shortcuts", "Keyboard shortcuts", "shortcuts"),
     ("snapshot", "Save a snapshot", "snapshot"),
     ("history", "History", ""),
+    (
+        "diff-against",
+        "Compare the PDF with a commit or snapshot (latexdiff)…",
+        "",
+    ),
+    (
+        "diff-last-commit",
+        "Compare the PDF with the last commit (latexdiff)",
+        "",
+    ),
     ("comment", "Add a comment", "add-comment"),
     ("comments", "Comments", ""),
     ("share-review", "Share for review", ""),
@@ -368,8 +388,14 @@ fn project_display_name(path: &str) -> String {
 }
 
 impl Palette {
+    /// Types into the search box (tests).
+    #[cfg(test)]
+    pub(super) fn set_query(&mut self, q: &str) {
+        self.query = q.into();
+    }
+
     fn new(kind: Kind, items: Vec<Item>) -> Self {
-        let locked_env = kind == Kind::Environments;
+        let locked_env = matches!(kind, Kind::Environments | Kind::DiffBase);
         let query = prefix_for(kind).to_owned();
         let mut cached_modes = HashMap::new();
         if !locked_env && kind != Kind::GoToLine {
@@ -378,6 +404,8 @@ impl Palette {
         Palette {
             kind,
             locked_env,
+            typed_item: None,
+            diff_signature: (0, 0),
             items,
             cached_modes,
             active_file: None,
@@ -402,6 +430,15 @@ impl Palette {
     /// Synchronizes `self.kind` and `self.items` with the leading prefix of `self.query`.
     fn sync_mode(&mut self, build: &mut impl FnMut(Kind) -> Vec<Item>) {
         if self.locked_env {
+            if self.kind == Kind::DiffBase {
+                let typed = super::quick_diff::rev_candidate(&self.query)
+                    .map(|r| super::quick_diff::typed_item(&r));
+                if typed.as_ref().map(|i| &i.cmd) != self.typed_item.as_ref().map(|i| &i.cmd) {
+                    self.typed_item = typed;
+                    self.selected = 0;
+                    *self.found.borrow_mut() = None;
+                }
+            }
             return;
         }
         let (target, _) = mode_from_query(&self.query);
@@ -465,6 +502,7 @@ impl Palette {
             Kind::Symbols => "Go to a label or citation key",
             Kind::GoToLine => "Go to line (e.g. 42, 42:10, +5, 50%)",
             Kind::Projects => "Switch to a recent project",
+            Kind::DiffBase => "Compare with a commit, snapshot or revision (HEAD~2, v1.0…)",
             Kind::Commands => "Type a command",
         }
     }
@@ -526,10 +564,9 @@ impl Palette {
             };
             *found = Some((self.kind, fq.to_owned(), best));
         }
-        found
+        self.typed_item
             .iter()
-            .flat_map(|f| &f.2)
-            .map(|&n| &self.items[n])
+            .chain(found.iter().flat_map(|f| &f.2).map(|&n| &self.items[n]))
             .collect()
     }
 
@@ -542,6 +579,7 @@ impl Palette {
             Kind::Symbols => "Labels & citations",
             Kind::GoToLine => "Go to line",
             Kind::Projects => "Recent projects",
+            Kind::DiffBase => "Compare with",
         }
     }
 
@@ -554,6 +592,7 @@ impl Palette {
             Kind::Symbols => "Go to label or citation",
             Kind::GoToLine => "Go to line",
             Kind::Projects => "Switch project",
+            Kind::DiffBase => "Compare the PDF with…",
         }
     }
 
@@ -575,6 +614,7 @@ impl Palette {
             (Kind::Symbols, _) => icons::BOOK_OPEN,
             (Kind::GoToLine, _) => icons::ARROW_RIGHT,
             (Kind::Projects, _) => icons::FOLDER,
+            (Kind::DiffBase, _) => icons::HISTORY,
             (Kind::Commands, Cmd::Command(id)) => match *id {
                 "recompile" => icons::REFRESH_CW,
                 "open-file" | "new-file" | "reveal" => icons::FILE_TEXT,
@@ -582,7 +622,7 @@ impl Palette {
                 "search" | "find" => icons::SEARCH,
                 "project-settings" | "preferences" => icons::SETTINGS,
                 "git" => icons::GIT_BRANCH,
-                "history" | "snapshot" => icons::HISTORY,
+                "history" | "snapshot" | "diff-against" | "diff-last-commit" => icons::HISTORY,
                 "comments" | "comment" => icons::MESSAGE_SQUARE,
                 "todos" => icons::CIRCLE_CHECK,
                 "ai-open" | "ai-ask" => icons::SPARKLES,
@@ -955,6 +995,7 @@ impl Palette {
                             Kind::Commands => "run",
                             Kind::GoToLine => "jump",
                             Kind::Projects => "switch",
+                            Kind::DiffBase => "compare",
                             _ => "open",
                         };
                         hint(&mut foot, "Enter", action_word);
@@ -1184,6 +1225,7 @@ impl Workspace {
                     })
                     .collect()
             }
+            Kind::DiffBase => self.diff_base_items(),
             Kind::GoToLine => Vec::new(),
         }
     }
@@ -1208,6 +1250,12 @@ impl Workspace {
     ) -> Option<Action> {
         let mut pal = self.overlays.palette.take()?;
         pal.active_file = self.active_file_goto_info();
+        // The commits and snapshots may arrive after the picker opened.
+        if pal.kind == Kind::DiffBase && pal.diff_signature != self.diff_base_signature() {
+            pal.diff_signature = self.diff_base_signature();
+            pal.items = self.diff_base_items();
+            *pal.found.borrow_mut() = None;
+        }
         let picked = pal.show(ctx, p, |kind| self.build_palette_items(kind, settings));
         let Some(picked) = picked else {
             self.overlays.palette = Some(pal);
@@ -1253,6 +1301,10 @@ impl Workspace {
                 }
                 None
             }
+            Some(base @ (Cmd::DiffGit(..) | Cmd::DiffSnapshot(..))) => {
+                self.quick_diff(backend, settings, base);
+                None
+            }
             Some(Cmd::Pref(i)) => Some(Action::PreferencesAt(i)),
             Some(Cmd::Command(id)) => {
                 self.nav.record_recent_command(id);
@@ -1295,6 +1347,12 @@ impl Workspace {
             "shortcuts" => self.overlays.shortcut_sheet = Some(String::new()),
             "snapshot" => self.panels.history.label = Some(String::new()),
             "history" => panel(self, SidePanel::History, settings),
+            "diff-against" => self.open_diff_picker(backend, settings),
+            "diff-last-commit" => self.quick_diff(
+                backend,
+                settings,
+                Cmd::DiffGit("HEAD".into(), "HEAD (last commit)".into()),
+            ),
             "comment" => {
                 if self.add_comment(backend, settings) {
                     return Some(Action::Settings);

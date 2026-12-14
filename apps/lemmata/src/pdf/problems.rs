@@ -168,35 +168,8 @@ impl Problems {
             .filter(|d| d.severity == Severity::Info)
             .collect();
 
-        // 32 px sidebar header: title, error/warn count pills, Raw log icon button.
-        let head = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(rect.width() - 12.0, 32.0));
-        let mut h = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(head)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        h.add_space(6.0);
-        h.spacing_mut().item_spacing.x = 6.0;
-        widgets::label(&mut h, p, "Problems");
-        if error_count > 0 {
-            widgets::chip(
-                &mut h,
-                p,
-                None,
-                &count(error_count, "error"),
-                widgets::ChipTone::Error,
-            );
-        }
-        if !warnings.is_empty() {
-            widgets::chip(
-                &mut h,
-                p,
-                None,
-                &count(warnings.len(), "warning"),
-                widgets::ChipTone::Warn,
-            );
-        }
-        h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // The header every side panel shares, then the error and warning counts on a line of their own.
+        let below_head = crate::workspace::panels::side_head(ui, p, "Problems", |ui| {
             if Button::icon(icons::SCROLL_TEXT, "Raw log")
                 .size(Size::Sm)
                 .icon_size(15.0)
@@ -208,8 +181,46 @@ impl Problems {
                 out.push(Action::RawLog(!b.raw_log_open));
             }
         });
+        let mut body_top = below_head.top();
+        if error_count > 0 || !warnings.is_empty() {
+            let row = Rect::from_min_size(
+                pos2(
+                    below_head.left() + theme::space::PANEL_INSET,
+                    below_head.top(),
+                ),
+                vec2(
+                    (below_head.width() - 2.0 * theme::space::PANEL_INSET).max(0.0),
+                    20.0,
+                ),
+            );
+            let mut h = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            h.spacing_mut().item_spacing.x = theme::space::SM;
+            if error_count > 0 {
+                widgets::chip(
+                    &mut h,
+                    p,
+                    None,
+                    &count(error_count, "error"),
+                    widgets::ChipTone::Error,
+                );
+            }
+            if !warnings.is_empty() {
+                widgets::chip(
+                    &mut h,
+                    p,
+                    None,
+                    &count(warnings.len(), "warning"),
+                    widgets::ChipTone::Warn,
+                );
+            }
+            body_top = row.bottom() + theme::space::XS;
+        }
 
-        let body = Rect::from_min_max(pos2(rect.left(), head.bottom() + 4.0), rect.max);
+        let body = Rect::from_min_max(pos2(rect.left(), body_top + 2.0), rect.max);
         if self.card_heights.as_ref().is_none_or(|(id, _)| *id != b.id) {
             self.card_heights = Some((b.id, std::collections::HashMap::new()));
         }

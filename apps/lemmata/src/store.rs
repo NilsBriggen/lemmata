@@ -95,6 +95,9 @@ pub struct Settings {
     /// Active left-sidebar panel: "files", "outline", "search", "problems", "git", "history", "comments", "todos".
     #[serde(default = "default_side_panel")]
     pub side_panel: String,
+    /// Where the side panel lives: "left", "right" or "float" (undocked, over the editor).
+    #[serde(default = "default_side_dock")]
+    pub side_dock: String,
     /// Width of the PDF pane in split layout.
     pub pdf_width: f64,
     /// Spell-check language for projects that don't choose one.
@@ -177,6 +180,10 @@ fn yes() -> bool {
     true
 }
 
+fn default_side_dock() -> String {
+    "left".into()
+}
+
 fn default_side_panel() -> String {
     "files".into()
 }
@@ -207,6 +214,7 @@ impl Default for Settings {
             sidebar_width: 232.0,
             tool_sidebar_width: 312.0,
             side_panel: "files".into(),
+            side_dock: "left".into(),
             pdf_width: 560.0,
             spell_default: "auto".into(),
             library_view: "list".into(),

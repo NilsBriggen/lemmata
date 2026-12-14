@@ -580,3 +580,139 @@ fn wf7_add_comment_with_quote_opens_comments_jumps_and_prefills_quote() {
         Some(("main.tex".into(), 4, String::new()))
     );
 }
+
+/// Drains the comment saves and the backend's messages until the queue is empty.
+fn settle_comments(ws: &mut Workspace, backend: &Backend, settings: &Settings) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ws.panels.comments.saving || !ws.panels.comments.pending_ops.is_empty() {
+        assert!(Instant::now() < deadline, "timed out saving comments");
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(backend, settings, msg);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_co_authors_synced_comment_can_be_answered_and_resolved_in_one_step() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let proj = tmp.path().join("paper");
+    let dir = proj.join(review::COMMENTS_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        proj.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nAlpha beta\n\\end{document}\n",
+    )
+    .unwrap();
+    // Two threads a co-author left (they arrive with `git pull`): one unanswered, one already
+    // answered by Ada.
+    let thread = |id: &str, replies: serde_json::Value| {
+        serde_json::json!({
+            "id": id, "file": "main.tex", "line": 3, "quote": "Alpha",
+            "body": format!("Remark {id}"), "created": 100.0, "resolved": false,
+            "author": "Grace", "replies": replies,
+        })
+    };
+    let answered = serde_json::json!([{"body": "Will do", "created": 200.0, "author": "Ada"}]);
+    for (id, replies) in [("g1", serde_json::json!([])), ("g2", answered)] {
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_string_pretty(&thread(id, replies)).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let dirs = Dirs {
+        config: tmp.path().join("config"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    let ctx = egui::Context::default();
+    let backend = Backend::new(ctx.clone(), &dirs);
+    let project = backend.next_project();
+    let analysis = backend
+        .shell
+        .open_project(project, proj.to_string_lossy().into_owned(), true)
+        .unwrap();
+    let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+    let settings = Settings::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ws.panels.comments.threads.len() < 2 {
+        assert!(Instant::now() < deadline, "timed out loading comments");
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(&backend, &settings, msg);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ws.panels.comments.author = Some("Ada".into());
+    let waiting = |ws: &Workspace| -> Vec<String> {
+        let me = ws.panels.comments.author.as_deref();
+        let mut ids: Vec<String> = ws
+            .panels
+            .comments
+            .threads
+            .iter()
+            .filter(|t| review::awaiting_reply(t, me))
+            .map(|t| t.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(waiting(&ws), ["g1"], "only the unanswered remark waits");
+
+    ws.apply_review_actions(
+        &ctx,
+        &backend,
+        vec![review::Action::ReplyResolve(
+            "g1".into(),
+            "Done, thanks".into(),
+        )],
+    );
+    settle_comments(&mut ws, &backend, &settings);
+
+    let g1 = ws
+        .panels
+        .comments
+        .threads
+        .iter()
+        .find(|t| t.id == "g1")
+        .unwrap();
+    assert!(g1.resolved);
+    assert_eq!(g1.replies.len(), 1);
+    assert_eq!(g1.replies[0].body, "Done, thanks");
+    assert_eq!(g1.replies[0].author.as_deref(), Some("Ada"));
+    assert!(waiting(&ws).is_empty());
+    // The answer and the resolution reached the thread's own file: that is what syncs back.
+    let on_disk: review::Thread =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("g1.json")).unwrap()).unwrap();
+    assert!(on_disk.resolved);
+    assert_eq!(on_disk.replies[0].body, "Done, thanks");
+    // The other co-author thread is untouched, in memory and on disk.
+    let g2 = ws
+        .panels
+        .comments
+        .threads
+        .iter()
+        .find(|t| t.id == "g2")
+        .unwrap();
+    assert!(!g2.resolved && g2.replies.len() == 1);
+    let g2_disk: review::Thread =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("g2.json")).unwrap()).unwrap();
+    assert!(!g2_disk.resolved && g2_disk.replies.len() == 1);
+
+    // An empty answer changes nothing (and does not resolve).
+    ws.apply_review_actions(
+        &ctx,
+        &backend,
+        vec![review::Action::ReplyResolve("g2".into(), "   ".into())],
+    );
+    settle_comments(&mut ws, &backend, &settings);
+    let g2 = ws
+        .panels
+        .comments
+        .threads
+        .iter()
+        .find(|t| t.id == "g2")
+        .unwrap();
+    assert!(!g2.resolved && g2.replies.len() == 1);
+}
