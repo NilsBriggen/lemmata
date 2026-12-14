@@ -2,6 +2,29 @@
 
 All notable changes to Lemmata.
 
+## 4.9.0 (2026-12-14)
+
+A major milestone bringing optional zero-knowledge cloud review & crash reporting, a Journal/Conference Pre-Flight Checker, Side-by-Side PDF Diff, dockable panels, and deep core hardening.
+
+### Added
+- **Optional Zero-Knowledge Relay (`lemmata-relay`, off by default):**
+  - **Share for review:** One-click AES-256-GCM encrypted PDF sharing where the decryption key lives only in the URL `#k=` fragment (never sent to the server), with optional password protection, one-click in-place draft updates on the same link, and SyncTeX-mapped comment syncing back into Lemmata's Comments panel.
+  - **Opt-in crash reporting:** Send path-scrubbed crash reports with an expandable exact-payload preview, plus a one-time privacy-first onboarding card and configurable self-hosted relay URL in Preferences.
+- **Journal & Conference Pre-Flight Checker:** Built-in submission profiles (`arxiv`, `ieee`, `acm`, `thesis`, `generic`) with `lemmata.toml` overrides, available both in-app (with click-to-jump and one-click arXiv export) and via `lemmata preflight` CLI.
+- **Side-by-Side PDF Compare:** Compare your current PDF against a snapshot or previous build with lock-step scrolling and zoom.
+- **Beamer Presenter Mode 2.0:** Elapsed/countdown presenter timer, next-slide preview polish, and cleaner ink/notes controls.
+- **Dockable & Resizable Side Panels:** Dock/undock and resize side panels cleanly, plus quick `latexdiff` against any Git commit or snapshot and two-way review comment resolution.
+- **Searchable Preferences & AI Markdown Tables:** Filterable Preferences screen, searchable preferences + `"Share for review"` in the Command Palette, and GFM Markdown table rendering in the AI panel.
+
+### Improved & Hardened
+- **Unified semantic theme tokens:** Replaced all hardcoded RGB literals outside `theme.rs` with semantic tokens and spacing scales.
+- **Core architecture & safety:** Consolidated all `write_atomic` implementations into `lemmata-env`'s symlink-guarded version, documented all `unsafe` blocks with `SAFETY:` comments, enabled `split-debuginfo` symbolication, unified OS branches into `lemmata-env::platform`, added a bounded UI job runner, and split monolithic `build.rs`, `editor/view`, `chrome`, `panels`, and `prefs` modules.
+- **Quality & CI:** Verified all 26 P0 bugs fixed with regression tests, fixed `BUG-098` stale instance-claim race, made `cargo deny` blocking, pinned Windows MiKTeX CI, added coverage floors and binary-size/perf tracking, and made onboarding/welcome snapshots version-independent.
+
+### Fixed
+- Clear the `session.running` marker cleanly in `App::on_exit` so self-update restarts are not misreported as crashes.
+- App tests no longer hit the live template collection.
+
 ## 4.9.0-beta.3 (2026-12-14)
 
 ### Fixed
