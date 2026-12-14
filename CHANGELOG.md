@@ -2,6 +2,11 @@
 
 All notable changes to Lemmata.
 
+## 4.9.0-beta.3 (2026-12-14)
+
+### Fixed
+- End the session marker in on_exit so a self-update restart is not reported as a crash
+
 ## 4.9.0-beta.2 (2026-12-14)
 
 ### Fixed
