@@ -3,6 +3,7 @@
 
 mod app;
 mod backend;
+mod crash;
 mod editor;
 mod icons;
 mod instance;
@@ -65,6 +66,9 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
+    // From here on this process owns the window: panics are written to the log folder, which
+    // is the only trace a Windows release build (no console) can leave.
+    crash::install(crash::log_dir(&store::Dirs::system().data));
     #[cfg(target_os = "macos")]
     macos::listen();
     let options = eframe::NativeOptions {
@@ -77,11 +81,23 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    let result = eframe::run_native(
-        "Lemmata",
-        options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    );
+    // A panic that nothing handled unwinds out of the event loop: the crash module has written
+    // its report by then; here the user is told, and the process still ends with the panic.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "Lemmata",
+            options,
+            Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        )
+    }))
+    .unwrap_or_else(|panic| {
+        crash::fatal_panic();
+        std::panic::resume_unwind(panic)
+    });
+    if let Err(e) = &result {
+        crash::startup_failed(e);
+    }
+    crash::clean_exit();
     instance::release(&store::Dirs::system().cache);
     // An installed update: the new version (or its installer) starts once this one is gone.
     if let Some((program, args)) = app::AFTER_EXIT.lock().ok().and_then(|mut a| a.take()) {

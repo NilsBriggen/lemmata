@@ -410,7 +410,7 @@ impl Project {
         let main_candidates = find_main_candidates(&root, &entries);
         let main = match &config.main {
             Some(m) => {
-                let m = PathBuf::from(m);
+                let m = tidy_main(Path::new(m));
                 if !main_inside(&root, &m) {
                     return Err(Error::MainMissing(m));
                 }
@@ -526,6 +526,17 @@ const CONFIG_KEYS: &[&str] = &[
 /// A crash mid-write must not leave a half-written file: see `lemmata_env::fs::write_atomic`.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     lemmata_env::fs::write_atomic(path, text.as_bytes()).map(|_| ())
+}
+
+/// `main` as written in `lemmata.toml` without its `.` components: `./main.tex` and
+/// `.\main.tex` (a Windows editor writes the latter) name `main.tex`. The interface keys its
+/// tabs by project-relative paths, which have no `.` component, so the open project's main file
+/// must not keep one. Anything else (`..`, an absolute path) is left for [`main_inside`] to
+/// refuse.
+pub fn tidy_main(main: &Path) -> PathBuf {
+    main.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
 }
 
 /// Is `main` (relative to `root`) an existing file inside the project?
@@ -2907,6 +2918,27 @@ mod tests {
             Project::open(d.path()).unwrap().main,
             PathBuf::from("sub/ok.tex")
         );
+    }
+
+    /// `main = "./main.tex"` (or `.\main.tex` from a Windows editor) names the same file as
+    /// `main.tex`. The open project's main file is a project-relative path the interface turns
+    /// into a tab key, which refuses a `.` component: it must be gone by then, not panic the
+    /// window when the project opens.
+    #[test]
+    fn a_main_file_written_with_a_dot_component_is_normalized() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "main.tex", "\\documentclass{article}");
+        write(d.path(), "sub/ok.tex", "x");
+        for (written, expected) in [
+            ("./main.tex", "main.tex"),
+            ("./sub/./ok.tex", "sub/ok.tex"),
+            ("sub//ok.tex", "sub/ok.tex"),
+        ] {
+            write(d.path(), CONFIG_FILE, &format!("main = \"{written}\"\n"));
+            let project = Project::open(d.path()).unwrap();
+            assert_eq!(project.main, PathBuf::from(expected), "{written}");
+            assert!(RelPath::parse(&project.main).is_some(), "{written}");
+        }
     }
 
     #[test]

@@ -238,7 +238,6 @@ pub async fn stop(
                 let _ = tokio::time::timeout(KILL_GRACE, child.wait()).await;
             }
             g.disarm();
-            return;
         }
         #[cfg(not(windows))]
         {

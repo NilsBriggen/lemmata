@@ -540,8 +540,13 @@ impl Workspace {
         } else {
             trimmed.chars().take(2000).collect()
         };
+        // `goto` reports a path that is no tab key; so must this, not panic after it.
+        let Some(key) = FileKey::parse(&file) else {
+            self.goto(backend, &file, line);
+            return;
+        };
         self.goto(backend, &file, line);
-        self.panels.comments.draft = Some((FileKey::from(&file), line, draft_quote));
+        self.panels.comments.draft = Some((key, line, draft_quote));
         self.panels.comments.ui.clear_draft();
         self.panels.comments.want_sidebar = true;
         self.panels.side_panel = SidePanel::Comments;
