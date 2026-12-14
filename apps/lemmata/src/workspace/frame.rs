@@ -195,36 +195,26 @@ impl Workspace {
         let show_editor = settings.layout != "pdf" || self.focus_mode;
         let show_pdf = settings.layout != "editor" && !self.focus_mode;
         let show_sidebar = settings.sidebar_open && !self.focus_mode;
-        let drawer_mode = full.width() <= 1000.0;
-        let wide_side = self.panels.side_panel.is_wide();
-        let side_min_w = if wide_side { 240.0 } else { 180.0 };
-        let side_max_w = 480.0_f32
-            .min((panes.width() - 360.0).max(side_min_w))
-            .min((panes.width() * 0.45).max(side_min_w));
-        let raw_side_w = if self.panels.side_panel == panels::SidePanel::Ai {
-            settings.ai.sidebar_width as f32
-        } else if wide_side {
-            settings.tool_sidebar_width as f32
-        } else {
-            settings.sidebar_width as f32
-        };
+        let drawer_mode = full.width() <= dock::DRAWER_MAX_W;
+        let dock_mode = dock::Dock::from_str(&settings.side_dock);
+        let panel = self.panels.side_panel;
+        let wide_side = panel.is_wide();
+        let (side_min_w, side_max_w) = dock::width_bounds(wide_side, panes.width(), full.width());
         let side_w = if show_sidebar {
-            raw_side_w.clamp(side_min_w, side_max_w)
+            dock::width_of(settings, panel).clamp(side_min_w, side_max_w)
         } else {
             0.0
         };
-        let card_pad = 8.0;
-        let cards_left = if show_sidebar && !drawer_mode {
-            panes.left() + side_w + card_pad
-        } else if self.focus_mode {
-            panes.left() + card_pad
-        } else {
-            panes.left()
-        };
-        let cards_rect = Rect::from_min_max(
-            pos2(cards_left, panes.top()),
-            pos2(panes.right() - card_pad, panes.bottom() - card_pad),
+        let lay = dock::layout(
+            dock_mode,
+            panes,
+            side_w,
+            show_sidebar,
+            drawer_mode,
+            self.focus_mode,
         );
+        let card_pad = dock::CARD_PAD;
+        let cards_rect = lay.cards;
         let gap = if show_pdf && show_editor {
             card_pad
         } else {
@@ -240,7 +230,7 @@ impl Workspace {
         } else {
             0.0
         };
-        let side = Rect::from_min_size(panes.min, vec2(side_w, panes.height()));
+        let side = lay.side;
         let code = Rect::from_min_max(
             cards_rect.min,
             pos2(
@@ -253,16 +243,19 @@ impl Workspace {
             cards_rect.max,
         );
 
-        if show_sidebar
-            && !drawer_mode
-            && self.show_side_panel(
+        if show_sidebar && !lay.overlay {
+            dock::publish(&ctx, Some(dock::HeaderState { dock: dock_mode }));
+            if self.show_side_panel(
                 &mut ui.new_child(egui::UiBuilder::new().max_rect(side)),
                 p,
                 backend,
                 settings,
-            )
-        {
-            action = Some(Action::Settings);
+            ) {
+                action = Some(Action::Settings);
+            }
+            if self.apply_dock_request(&ctx, settings) {
+                action = Some(Action::Settings);
+            }
         }
         if show_editor && code.width() > 2.0 {
             widgets::paint_card_bg(ui, p, code);
@@ -297,41 +290,19 @@ impl Workspace {
             widgets::finish_card_corners(ui, p, pdf);
         }
         // Splitters in the quiet 8 px gaps between panes.
-        if show_sidebar && !drawer_mode {
-            match widgets::splitter(
+        if show_sidebar
+            && !lay.overlay
+            && dock::resize_handle(
                 ui,
                 p,
-                egui::Id::unique("split-side"),
-                side.right() + card_pad / 2.0,
+                settings,
+                panel,
+                &lay,
                 cards_rect.y_range(),
-                side_w,
-                side_min_w,
-                side_max_w,
-                false,
-                "Resize the file panel",
-            ) {
-                widgets::SplitterChange::Reset => {
-                    if self.panels.side_panel == panels::SidePanel::Ai {
-                        settings.ai.sidebar_width = Settings::default().ai.sidebar_width;
-                    } else if wide_side {
-                        settings.tool_sidebar_width = Settings::default().tool_sidebar_width;
-                    } else {
-                        settings.sidebar_width = Settings::default().sidebar_width;
-                    }
-                    action = Some(Action::Settings);
-                }
-                widgets::SplitterChange::Dragged(w) => {
-                    if self.panels.side_panel == panels::SidePanel::Ai {
-                        settings.ai.sidebar_width = w as f64;
-                    } else if wide_side {
-                        settings.tool_sidebar_width = w as f64;
-                    } else {
-                        settings.sidebar_width = w as f64;
-                    }
-                    action = Some(Action::Settings);
-                }
-                widgets::SplitterChange::None => {}
-            }
+                (side_min_w, side_max_w),
+            )
+        {
+            action = Some(Action::Settings);
         }
         if show_pdf && show_editor {
             match widgets::splitter(
@@ -359,23 +330,27 @@ impl Workspace {
                 widgets::SplitterChange::None => {}
             }
         }
-        // Responsive overlay drawer at narrow window widths (<= 1000 px).
-        if show_sidebar && drawer_mode {
-            let drawer_w = side_w.min((panes.width() - 44.0).max(200.0));
-            let drawer = Rect::from_min_size(panes.min, vec2(drawer_w, panes.height()));
+        // The panel over the editor: a drawer at narrow window widths (<= 1000 px, with a scrim
+        // that closes it) or, once undocked from its header, a floating panel that leaves the
+        // editor beside it usable.
+        if show_sidebar && lay.overlay {
+            let drawer = lay.side;
             let scrim = Rect::from_min_max(pos2(drawer.right(), panes.top()), panes.max);
-            let scrim_resp = ui.interact(
-                scrim,
-                egui::Id::unique("drawer-scrim"),
-                egui::Sense::click(),
-            );
+            let scrim_resp = drawer_mode.then(|| {
+                let r = ui.interact(
+                    scrim,
+                    egui::Id::unique("drawer-scrim"),
+                    egui::Sense::click(),
+                );
+                ui.painter().rect_filled(scrim, 0, p.scrim_at(48));
+                r
+            });
             // Swallow pointer events on empty drawer space so clicks never hit the editor/PDF behind.
             let _ = ui.interact(
                 drawer,
                 egui::Id::unique("drawer-bg"),
                 egui::Sense::click_and_drag(),
             );
-            ui.painter().rect_filled(scrim, 0, p.scrim_at(48));
             ui.painter()
                 .add(p.shadow_lg.as_shape(drawer, egui::CornerRadius::ZERO));
             ui.painter().rect_filled(drawer, 0, p.app);
@@ -385,6 +360,10 @@ impl Workspace {
                 Stroke::new(1.0, p.border),
             );
             let before_nav = (self.tabs.active.clone(), self.tabs.pending_line.clone());
+            dock::publish(
+                &ctx,
+                (!drawer_mode).then_some(dock::HeaderState { dock: dock_mode }),
+            );
             if self.show_side_panel(
                 &mut ui.new_child(egui::UiBuilder::new().max_rect(drawer)),
                 p,
@@ -393,14 +372,29 @@ impl Workspace {
             ) {
                 action = Some(Action::Settings);
             }
-            let navigated =
-                self.tabs.active != before_nav.0 || self.tabs.pending_line != before_nav.1;
-            let esc = !self.modal_open()
-                && !self.app_modal_open
-                && self.menu.is_none()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            if scrim_resp.clicked() || esc || navigated {
-                settings.sidebar_open = false;
+            if self.apply_dock_request(&ctx, settings) {
+                action = Some(Action::Settings);
+            }
+            if drawer_mode {
+                let navigated =
+                    self.tabs.active != before_nav.0 || self.tabs.pending_line != before_nav.1;
+                let esc = !self.modal_open()
+                    && !self.app_modal_open
+                    && self.menu.is_none()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                if scrim_resp.is_some_and(|r| r.clicked()) || esc || navigated {
+                    settings.sidebar_open = false;
+                    action = Some(Action::Settings);
+                }
+            } else if dock::resize_handle(
+                ui,
+                p,
+                settings,
+                panel,
+                &lay,
+                panes.y_range(),
+                (side_min_w, side_max_w),
+            ) {
                 action = Some(Action::Settings);
             }
         }
@@ -1346,5 +1340,12 @@ impl Workspace {
                 _ => {}
             }
         }
+    }
+}
+
+impl Workspace {
+    /// Applies what the panel header's dock menu asked for this frame.
+    fn apply_dock_request(&self, ctx: &egui::Context, settings: &mut Settings) -> bool {
+        dock::take_request(ctx).is_some_and(|r| r.apply(settings, self.panels.side_panel))
     }
 }

@@ -1820,7 +1820,7 @@ impl Workspace {
             );
         });
     }
-    fn load_history_git(&mut self, backend: &Backend) {
+    pub(super) fn load_history_git(&mut self, backend: &Backend) {
         if !self.trusted {
             self.panels.history.git_commits.clear();
             self.panels.history.git_loading = false;
@@ -1853,7 +1853,7 @@ impl Workspace {
         );
     }
 
-    fn run_latexdiff_snapshot(
+    pub(super) fn run_latexdiff_snapshot(
         &mut self,
         backend: &Backend,
         settings: &crate::store::Settings,

@@ -5,9 +5,7 @@
 use crate::icons;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, Kind, MenuItem, MenuResult, Size};
-use eframe::egui::{
-    self, CornerRadius, FontId, Margin, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
-};
+use eframe::egui::{self, FontId, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -566,6 +564,8 @@ pub enum Action {
     CancelDraft,
     Select(Thread),
     Reply(String, String),
+    /// Answer and close the thread in one go: the usual way to settle a co-author's remark.
+    ReplyResolve(String, String),
     Resolve(String, bool),
     Delete(String),
     /// Copy all open comments formatted as Markdown (`OV-10`).
@@ -574,9 +574,85 @@ pub enum Action {
     ShareInGit,
 }
 
+/// Which threads the panel lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    Open,
+    /// Open threads whose last word is somebody else's.
+    NeedsReply,
+    Resolved,
+}
+
+impl Filter {
+    fn index(self) -> usize {
+        match self {
+            Self::Open => 0,
+            Self::NeedsReply => 1,
+            Self::Resolved => 2,
+        }
+    }
+
+    fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::NeedsReply,
+            2 => Self::Resolved,
+            _ => Self::Open,
+        }
+    }
+
+    /// Whether `t` belongs to this list, for a reader called `me`.
+    pub fn keeps(self, t: &Thread, me: Option<&str>) -> bool {
+        match self {
+            Self::Open => !t.resolved,
+            Self::NeedsReply => awaiting_reply(t, me),
+            Self::Resolved => t.resolved,
+        }
+    }
+}
+
+fn same_person(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a.map(str::trim), b.map(str::trim)) {
+        (Some(a), Some(b)) => !a.is_empty() && a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// An open thread whose last message, the comment itself or the newest reply, is by somebody
+/// other than `me`: what a co-author is still waiting to hear back on. Without a known `me`
+/// (no Git user name), or when the last message has no author, nothing can be said, so nothing
+/// is flagged.
+pub fn awaiting_reply(t: &Thread, me: Option<&str>) -> bool {
+    if t.resolved || me.is_none_or(|m| m.trim().is_empty()) {
+        return false;
+    }
+    let last = t
+        .replies
+        .iter()
+        .max_by(|a, b| a.created.total_cmp(&b.created))
+        .map_or(t.author.as_deref(), |r| r.author.as_deref());
+    last.is_some_and(|l| !l.trim().is_empty()) && !same_person(last, me)
+}
+
+/// Answers thread `id` and resolves it in one step. False when there is no such thread or the
+/// answer is empty (then nothing changes).
+pub fn reply_and_resolve(
+    threads: &mut [Thread],
+    id: &str,
+    body: String,
+    now: f64,
+    author: Option<String>,
+) -> bool {
+    let body = body.trim().to_owned();
+    if body.is_empty() || !append_reply(threads, id, body, now, author) {
+        return false;
+    }
+    set_resolved(threads, id, true)
+}
+
 #[derive(Default)]
 pub struct Review {
-    show_resolved: bool,
+    filter: Filter,
     menu_open: bool,
     text: String,
     draft_focused: bool,
@@ -590,6 +666,11 @@ fn excerpt(q: &str) -> String {
     } else {
         q.to_owned()
     }
+}
+
+/// The filter labels as the options of `widgets::segmented`.
+fn options(labels: &[String; 3]) -> Vec<(Option<icons::Icon>, &str)> {
+    labels.iter().map(|t| (None, t.as_str())).collect()
 }
 
 fn format_meta(author: Option<&str>, created: f64) -> String {
@@ -617,53 +698,33 @@ impl Review {
         threads: &[Thread],
         active: Option<&str>,
         draft: Option<(&str, usize, &str)>,
+        me: Option<&str>,
     ) -> Vec<Action> {
         let mut out = Vec::new();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.app);
         let open_count = threads.iter().filter(|t| !t.resolved).count();
+        let reply_count = threads.iter().filter(|t| awaiting_reply(t, me)).count();
 
-        // 32 px quiet sidebar header with compact Open / Resolved pill switch.
-        let head = Rect::from_min_size(rect.min, vec2(rect.width(), 32.0));
-        let mut hjob = egui::text::LayoutJob::default();
-        hjob.append(
-            "COMMENTS",
-            0.0,
-            egui::TextFormat {
-                font_id: FontId::new(11.0, theme::font::sans_600()),
-                color: p.faint,
-                extra_letter_spacing: 0.77,
-                ..Default::default()
-            },
-        );
-        let mut hleft = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    pos2(head.left() + 12.0, head.top()),
-                    pos2(head.left() + 92.0, head.bottom()),
-                ))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        hleft.label(hjob);
-        let mut hright = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    pos2(head.left() + 92.0, head.top()),
-                    pos2(head.right() - 8.0, head.bottom()),
-                ))
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
-        hright.spacing_mut().item_spacing.x = 4.0;
+        // The header every side panel shares; the filter has a row of its own beneath it.
         let was_menu_open = self.menu_open;
-        let more_resp = Button::icon(icons::ELLIPSIS, "Comment actions")
-            .size(Size::Sm)
-            .on(self.menu_open)
-            .show_icon(&mut hright, p)
-            .on_hover_text("More comment actions");
-        if more_resp.clicked() {
+        let mut more_rect = None;
+        let mut more_clicked = false;
+        let below_head = crate::workspace::panels::side_head(ui, p, "Comments", |ui| {
+            let more = Button::icon(icons::ELLIPSIS, "Comment actions")
+                .size(Size::Sm)
+                .on(was_menu_open)
+                .show_icon(ui, p)
+                .on_hover_text("More comment actions");
+            more_clicked = more.clicked();
+            more_rect = Some(more.rect);
+        });
+        if more_clicked {
             self.menu_open = !was_menu_open;
         }
-        if self.menu_open {
+        if self.menu_open
+            && let Some(anchor) = more_rect
+        {
             let items = [
                 MenuItem::new(icons::COPY, "Copy open comments as Markdown")
                     .enabled(open_count > 0),
@@ -673,7 +734,7 @@ impl Review {
                 ui.ctx(),
                 p,
                 egui::Id::unique("review-more-menu"),
-                more_resp.rect,
+                anchor,
                 true,
                 &items,
             ) {
@@ -689,79 +750,48 @@ impl Review {
                 _ => {}
             }
         }
-        // Compact pill switch: "Open N" | "Resolved".
-        let open_lbl = format!("Open {open_count}");
-        let res_lbl = "Resolved";
-        let font = FontId::new(11.5, theme::font::sans_500());
-        let ow = hright
-            .painter()
-            .layout_no_wrap(open_lbl.clone(), font.clone(), p.ink)
-            .size()
-            .x
-            + 16.0;
-        let rw = hright
-            .painter()
-            .layout_no_wrap(res_lbl.into(), font.clone(), p.ink)
-            .size()
-            .x
-            + 16.0;
-        let (track, _) = hright.allocate_exact_size(vec2(ow + rw + 4.0, 24.0), Sense::hover());
-        hright
-            .painter()
-            .rect_filled(track, CornerRadius::same(7), p.surface_3);
-        let open_rect = Rect::from_min_size(track.min + vec2(2.0, 2.0), vec2(ow, 20.0));
-        let res_rect =
-            Rect::from_min_size(pos2(open_rect.right(), track.top() + 2.0), vec2(rw, 20.0));
-        for (i, (r, lbl, on)) in [
-            (open_rect, open_lbl.as_str(), !self.show_resolved),
-            (res_rect, res_lbl, self.show_resolved),
-        ]
-        .into_iter()
-        .enumerate()
+
+        // Open | Needs reply | Resolved, in the short wording when the panel is narrow.
+        let inset = theme::space::PANEL_INSET;
+        let filter_rect = Rect::from_min_size(
+            pos2(below_head.left() + inset, below_head.top()),
+            vec2((below_head.width() - 2.0 * inset).max(0.0), 32.0),
+        );
+        let mut fui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(filter_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let long = [
+            format!("Open {open_count}"),
+            format!("Needs reply {reply_count}"),
+            "Resolved".to_owned(),
+        ];
+        let short = [
+            format!("Open {open_count}"),
+            format!("Reply {reply_count}"),
+            "Done".to_owned(),
+        ];
+        let narrow = |l: &[String; 3]| widgets::segmented_width(&fui, &options(l), false);
+        let labels = if narrow(&long) <= filter_rect.width() {
+            long
+        } else {
+            short
+        };
+        if let Some(i) =
+            widgets::segmented(&mut fui, p, &options(&labels), self.filter.index(), false)
         {
-            let resp = hright
-                .interact(r, hright.scope_id().with(("cm-tab", i)), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, lbl));
-            if on {
-                hright
-                    .painter()
-                    .add(p.shadow_card.as_shape(r, CornerRadius::same(5)));
-                hright.painter().rect(
-                    r,
-                    CornerRadius::same(5),
-                    p.surface,
-                    Stroke::new(1.0, p.card_hairline),
-                    StrokeKind::Inside,
-                );
-            }
-            hright.painter().text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                lbl,
-                font.clone(),
-                if on { p.ink } else { p.muted },
-            );
-            widgets::focus_ring(&hright, &resp, r, p, 5);
-            if resp.clicked() {
-                self.show_resolved = i == 1;
-            }
+            self.filter = Filter::from_index(i);
         }
 
         if draft.is_none() {
             self.draft_focused = false;
         }
-        let body_rect = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max);
+        let body_rect = Rect::from_min_max(pos2(rect.left(), filter_rect.bottom() + 4.0), rect.max);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         let mut shown: Vec<&Thread> = threads
             .iter()
-            .filter(|t| {
-                if self.show_resolved {
-                    t.resolved
-                } else {
-                    !t.resolved
-                }
-            })
+            .filter(|t| self.filter.keeps(t, me))
             .collect();
         shown.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
         egui::ScrollArea::vertical()
@@ -898,8 +928,10 @@ impl Review {
                                 .show(ui, |ui| {
                                     let t = if threads.is_empty() {
                                         "No comments yet. Select some text and choose Add comment (in the editor toolbar or the command palette)."
-                                    } else if self.show_resolved {
+                                    } else if self.filter == Filter::Resolved {
                                         "No resolved comments."
+                                    } else if self.filter == Filter::NeedsReply {
+                                        "Nothing is waiting for your reply."
                                     } else {
                                         "No open comments."
                                     };
@@ -928,6 +960,22 @@ impl Review {
                                                 .font(FontId::monospace(11.0))
                                                 .color(p.faint),
                                             );
+                                            if awaiting_reply(t, me) {
+                                                widgets::chip(
+                                                    ui,
+                                                    p,
+                                                    None,
+                                                    "Needs reply",
+                                                    widgets::ChipTone::Warn,
+                                                )
+                                                .widget_info(|| {
+                                                    egui::WidgetInfo::labeled(
+                                                        egui::Role::Label,
+                                                        true,
+                                                        "Needs reply",
+                                                    )
+                                                });
+                                            }
                                             let meta = format_meta(t.author.as_deref(), t.created);
                                             if !meta.is_empty() {
                                                 ui.with_layout(
@@ -1005,6 +1053,7 @@ impl Review {
                                 if is_active && !t.resolved {
                                     let reply = self.replies.entry(t.id.clone()).or_default();
                                     let mut submit_reply = false;
+                                    let mut submit_reply_resolve = false;
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let bw = 56.0;
@@ -1033,7 +1082,29 @@ impl Review {
                                             submit_reply = true;
                                         }
                                     });
-                                    if submit_reply {
+                                    // With an answer typed, it can also settle the thread.
+                                    if !reply.trim().is_empty() {
+                                        ui.allocate_ui_with_layout(
+                                            vec2(ui.available_width(), 26.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if Button::new("Reply & resolve")
+                                                    .size(Size::Sm)
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                {
+                                                    submit_reply_resolve = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                    if submit_reply_resolve {
+                                        out.push(Action::ReplyResolve(
+                                            t.id.clone(),
+                                            reply.trim().to_owned(),
+                                        ));
+                                        reply.clear();
+                                    } else if submit_reply {
                                         out.push(Action::Reply(
                                             t.id.clone(),
                                             reply.trim().to_owned(),
@@ -1480,7 +1551,9 @@ mod tests {
             |ui, state: &mut (Review, Vec<String>)| {
                 let mut t = thread("t1", "main.tex", 5, "Check equation", 10.0);
                 t.author = Some("Alice".into());
-                let actions = state.0.show(ui, &crate::theme::LIGHT, &[t], None, None);
+                let actions = state
+                    .0
+                    .show(ui, &crate::theme::LIGHT, &[t], None, None, None);
                 for a in actions {
                     match a {
                         Action::CopyOpenMarkdown => state.1.push("copy".into()),
@@ -1534,6 +1607,7 @@ mod tests {
                     &st.threads,
                     st.active.as_deref(),
                     None,
+                    None,
                 );
                 for a in actions {
                     match a {
@@ -1577,5 +1651,208 @@ mod tests {
         assert_eq!(h.state().events, vec!["resolve:t1:true", "delete:t2"]);
         assert!(!h.state().review.replies.contains_key("t2"));
         assert!(h.state().review.replies.is_empty());
+    }
+
+    fn by(id: &str, author: Option<&str>, replies: &[(&str, f64, Option<&str>)]) -> Thread {
+        let mut t = thread(id, "main.tex", 1, "Remark", 1.0);
+        t.author = author.map(str::to_owned);
+        t.replies = replies
+            .iter()
+            .map(|(body, created, author)| Reply {
+                body: (*body).into(),
+                created: *created,
+                author: author.map(str::to_owned),
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn a_thread_waits_for_a_reply_when_the_last_word_is_somebody_elses() {
+        let me = Some("Ada");
+        // Grace's remark, no answer yet.
+        assert!(awaiting_reply(&by("a", Some("Grace"), &[]), me));
+        // Answered by me: the ball is in Grace's court.
+        let answered = by("b", Some("Grace"), &[("ok", 5.0, Some("Ada"))]);
+        assert!(!awaiting_reply(&answered, me));
+        // Grace answers back: it waits for me again, whatever the order the replies are stored in.
+        let back = by(
+            "c",
+            Some("Grace"),
+            &[("again", 9.0, Some("Grace")), ("ok", 5.0, Some("Ada"))],
+        );
+        assert!(awaiting_reply(&back, me));
+        // My own remark waits for nobody; names compare without regard to case and spaces.
+        assert!(!awaiting_reply(&by("d", Some("Ada"), &[]), me));
+        assert!(!awaiting_reply(&by("e", Some(" ada "), &[]), me));
+    }
+
+    #[test]
+    fn nothing_waits_when_it_cannot_be_told_whose_turn_it_is() {
+        let t = by("a", Some("Grace"), &[]);
+        assert!(!awaiting_reply(&t, None), "no Git user name");
+        assert!(!awaiting_reply(&t, Some("  ")), "an empty name");
+        // An old thread without an author is nobody's to answer.
+        assert!(!awaiting_reply(&by("b", None, &[]), Some("Ada")));
+        // A resolved one never waits.
+        let mut done = by("c", Some("Grace"), &[]);
+        done.resolved = true;
+        assert!(!awaiting_reply(&done, Some("Ada")));
+    }
+
+    #[test]
+    fn the_filters_sort_threads_into_open_waiting_and_resolved() {
+        let me = Some("Ada");
+        let waiting = by("w", Some("Grace"), &[]);
+        let mine = by("m", Some("Ada"), &[]);
+        let mut closed = by("c", Some("Grace"), &[]);
+        closed.resolved = true;
+        let all = [&waiting, &mine, &closed];
+        let ids = |f: Filter| -> Vec<&str> {
+            all.iter()
+                .filter(|t| f.keeps(t, me))
+                .map(|t| t.id.as_str())
+                .collect()
+        };
+        assert_eq!(ids(Filter::Open), ["w", "m"]);
+        assert_eq!(ids(Filter::NeedsReply), ["w"]);
+        assert_eq!(ids(Filter::Resolved), ["c"]);
+    }
+
+    #[test]
+    fn replying_and_resolving_is_one_step_and_refuses_an_empty_answer() {
+        let mut threads = vec![by("a", Some("Grace"), &[]), by("b", Some("Grace"), &[])];
+        assert!(reply_and_resolve(
+            &mut threads,
+            "a",
+            "  Fixed  ".into(),
+            50.0,
+            Some("Ada".into())
+        ));
+        assert!(threads[0].resolved);
+        assert_eq!(threads[0].replies.len(), 1);
+        assert_eq!(threads[0].replies[0].body, "Fixed");
+        assert_eq!(threads[0].replies[0].author.as_deref(), Some("Ada"));
+        assert_eq!(threads[0].replies[0].created, 50.0);
+        // The other thread is not touched.
+        assert!(!threads[1].resolved && threads[1].replies.is_empty());
+        // Nothing to say, or no such thread: no change at all.
+        assert!(!reply_and_resolve(
+            &mut threads,
+            "b",
+            "   ".into(),
+            1.0,
+            None
+        ));
+        assert!(!reply_and_resolve(
+            &mut threads,
+            "zzz",
+            "Hi".into(),
+            1.0,
+            None
+        ));
+        assert!(!threads[1].resolved && threads[1].replies.is_empty());
+    }
+
+    struct PanelState {
+        review: Review,
+        threads: Vec<Thread>,
+        events: Vec<String>,
+    }
+
+    fn panel(threads: Vec<Thread>, review: Review) -> egui_kittest::Harness<'static, PanelState> {
+        crate::testing::cpu_harness_state(
+            [320.0, 560.0],
+            crate::theme::LIGHT,
+            |ui, st: &mut PanelState| {
+                let actions = st.review.show(
+                    ui,
+                    &crate::theme::LIGHT,
+                    &st.threads,
+                    Some("w"),
+                    None,
+                    Some("Ada"),
+                );
+                for a in actions {
+                    match a {
+                        Action::ReplyResolve(id, body) => {
+                            reply_and_resolve(&mut st.threads, &id, body.clone(), 9.0, None);
+                            st.events.push(format!("reply+resolve:{id}:{body}"));
+                        }
+                        Action::Resolve(id, r) => {
+                            set_resolved(&mut st.threads, &id, r);
+                            st.events.push(format!("resolve:{id}:{r}"));
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            PanelState {
+                review,
+                threads,
+                events: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn the_panel_counts_flags_and_filters_the_threads_waiting_for_a_reply() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = panel(
+            vec![by("w", Some("Grace"), &[]), by("m", Some("Ada"), &[])],
+            Review::default(),
+        );
+        h.run_steps(3);
+        // Both are open; one waits for Ada, and says so.
+        assert!(h.query_by_label("Open 2").is_some());
+        assert!(h.query_by_label("Needs reply 1").is_some());
+        assert_eq!(h.query_all_by_label("Needs reply").count(), 1);
+
+        // The "Needs reply" list shows only the waiting thread.
+        h.get_by_label("Needs reply 1").click();
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("Needs reply").count(), 1);
+        assert!(h.state().review.filter == Filter::NeedsReply);
+
+        // Once resolved, the thread leaves it: the empty list says so.
+        h.state_mut().threads[0].resolved = true;
+        h.run_steps(3);
+        assert!(
+            h.query_by_label("Nothing is waiting for your reply.")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_typed_answer_gets_a_reply_and_resolve_button_that_sends_both() {
+        use egui_kittest::kittest::Queryable;
+        let mut review = Review::default();
+        // The active thread is "w"; Ada has typed an answer into its reply box.
+        review.replies.insert("w".into(), "  Done  ".into());
+        let mut h = panel(vec![by("w", Some("Grace"), &[])], review);
+        h.run_steps(3);
+        h.get_by_label("Reply & resolve").click();
+        h.run_steps(3);
+        assert_eq!(h.state().events, ["reply+resolve:w:Done"]);
+        assert!(h.state().threads[0].resolved);
+        assert!(
+            h.state()
+                .review
+                .replies
+                .get("w")
+                .is_none_or(|s| s.is_empty()),
+            "the typed answer is spent"
+        );
+    }
+
+    #[test]
+    fn without_an_answer_typed_there_is_only_plain_resolve() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = panel(vec![by("w", Some("Grace"), &[])], Review::default());
+        h.run_steps(3);
+        assert!(h.query_by_label("Reply & resolve").is_none());
+        h.get_by_label("Resolve").click();
+        h.run_steps(3);
+        assert_eq!(h.state().events, ["resolve:w:true"]);
     }
 }

@@ -18,9 +18,13 @@ apps/
       workspace/        Activity rail, file tree, outline, search, problems,
                         git, history, comments, TODOs, command palette, modals,
                         citation picker and Add a source (bib.rs), the AI
-                        sidebar, hunk review and approvals (ai.rs)
+                        sidebar, hunk review and approvals (ai.rs). The big
+                        modules are directories: chrome/ (rail, toolbar, files,
+                        outline, tabs, edit bar, status bar, menus), panels/
+                        (comments, to-dos, git); dock.rs holds the panel dock and
+                        width model, quick_diff.rs the latexdiff picker.
       screens/          Library start screen, New project gallery, dialogs,
-                        Settings (prefs.rs), 4-step welcome setup (welcome.rs),
+                        Settings (prefs/: one file per section), 4-step welcome setup (welcome.rs),
                         TeX setup (onboarding.rs), What's new, updates
       writing/          Maths preview parsing and rendering, images, tables
       store.rs          Settings, recent projects, trust decisions, sessions

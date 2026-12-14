@@ -309,6 +309,36 @@ pub mod space {
     }
 }
 
+/// Sizes shared by the controls of every bar: the PDF toolbar, the presenter's header and footer,
+/// and the buttons themselves, so a pill beside a button is never a pixel off.
+pub mod control {
+    /// A compact control: `Size::Sm` buttons, pills and chips in a bar.
+    pub const SM_H: f32 = 26.0;
+    /// The default control, and the one primary action of a bar (End presentation).
+    pub const MD_H: f32 = 30.0;
+    /// A large control (`Size::Lg`).
+    pub const LG_H: f32 = 38.0;
+    /// The hairline between two groups of a bar and the room it takes (the line sits in the middle).
+    pub const DIVIDER_H: f32 = 16.0;
+    pub const DIVIDER_SLOT: f32 = 6.0;
+    /// Space between the groups of a bar in a roomy and in a narrow bar, and between the buttons
+    /// of one group.
+    pub const GAP: f32 = 10.0;
+    pub const GAP_NARROW: f32 = 6.0;
+    pub const GAP_GROUP: f32 = 2.0;
+    /// Bars narrower than this use `GAP_NARROW`.
+    pub const NARROW_BAR_W: f32 = 620.0;
+
+    /// The gap between groups in a bar `width` wide.
+    pub fn gap(width: f32) -> f32 {
+        if width <= NARROW_BAR_W {
+            GAP_NARROW
+        } else {
+            GAP
+        }
+    }
+}
+
 /// Colours that deliberately do not follow the light/dark theme: the always-dark terminal box,
 /// the editor's lint glyphs (CodeMirror's), and presentation-stage tools drawn on a slide.
 pub mod fixed {

@@ -377,12 +377,27 @@ mod tests {
     /// The index must not drift from the window: every title is a string in the Preferences code.
     #[test]
     fn every_indexed_title_is_a_row_in_preferences() {
-        let source = include_str!("prefs.rs");
+        let source = [
+            include_str!("prefs/mod.rs"),
+            include_str!("prefs/modal.rs"),
+            include_str!("prefs/rows.rs"),
+            include_str!("prefs/sections/mod.rs"),
+            include_str!("prefs/sections/appearance.rs"),
+            include_str!("prefs/sections/editing.rs"),
+            include_str!("prefs/sections/language.rs"),
+            include_str!("prefs/sections/files.rs"),
+            include_str!("prefs/sections/tex.rs"),
+            include_str!("prefs/sections/ai.rs"),
+            include_str!("prefs/sections/privacy.rs"),
+            include_str!("prefs/sections/updates.rs"),
+            include_str!("prefs/snippets.rs"),
+        ]
+        .join("\n");
         for entry in INDEX {
             let literal = format!("\"{}\"", entry.title.replace('\\', "\\\\"));
             assert!(
                 source.contains(&literal),
-                "{} is not a row in prefs.rs",
+                "{} is not a row in the prefs sources",
                 entry.title
             );
         }
