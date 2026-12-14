@@ -874,11 +874,8 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: signal 0 only checks whether this specific child still exists.
-        assert_ne!(
-            unsafe { libc::kill(pid, 0) },
-            0,
-            "the probe is still running"
-        );
+        // SAFETY: `kill(2)` with signal 0 only checks whether this specific child still exists.
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_ne!(rc, 0, "the probe is still running");
     }
 }

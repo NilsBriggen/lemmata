@@ -34,12 +34,23 @@ cd "$(dirname "$0")/.." || exit 0
 dir=target/$target/release
 [[ -d $dir ]] || dir=target/release
 
-# Windows' .pdb, split DWARF (.dwp) and separate debug files (.debug). A build that strips its
-# symbols (the release profile does on Linux and macOS) leaves nothing to send.
+# Windows' .pdb, split DWARF (.dwp) and the separate debug files scripts/split-debuginfo.sh makes
+# (Linux .debug) go as they are. A macOS .dSYM is a folder: its one DWARF file is sent as
+# <name>.dwarf. A program that was not split (a plain `cargo build --release` keeps its symbols
+# inside it) leaves nothing to send.
 files=()
-while IFS= read -r f; do files+=("$f"); done < <(
+names=()
+while IFS= read -r f; do files+=("$f"); names+=("$(basename "$f")"); done < <(
   find "$dir" -maxdepth 1 -type f \( -name 'lemmata*.pdb' -o -name 'lemmata*.dwp' -o -name 'lemmata*.debug' \) 2>/dev/null | sort
 )
+while IFS= read -r d; do
+  # <bundle>/Contents/Resources/DWARF/<program>: the Mach-O file holding the debug info.
+  for f in "$d"/Contents/Resources/DWARF/*; do
+    [[ -f $f ]] || continue
+    files+=("$f")
+    names+=("$(basename "$f").dwarf")
+  done
+done < <(find "$dir" -maxdepth 1 -type d -name 'lemmata*.dSYM' 2>/dev/null | sort)
 if [[ ${#files[@]} -eq 0 ]]; then
   echo "No debug symbol files in $dir for $target: nothing to upload."
   exit 0
@@ -49,8 +60,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 sent=0
-for file in "${files[@]}"; do
-  name=$(basename "$file")
+for i in "${!files[@]}"; do
+  file=${files[$i]}
+  name=${names[$i]}
   if ! gzip -c "$file" > "$tmp/$name.gz"; then
     echo "::warning::Could not compress $name for $target; skipped."
     continue

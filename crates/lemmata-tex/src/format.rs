@@ -239,7 +239,7 @@ pub(crate) fn reject(project: &Project) {
     if let Ok(text) = lemmata_env::fs::read_to_string(&path)
         && let Some(rest) = text.strip_prefix("ok ")
     {
-        let _ = write_atomic(&path, &format!("bad {rest}"));
+        let _ = lemmata_env::fs::write_atomic(&path, format!("bad {rest}").as_bytes());
     }
 }
 
@@ -540,7 +540,7 @@ async fn make(
             text.push_str(i);
             text.push('\n');
         }
-        let _ = write_atomic(&key_path(&project), &text);
+        let _ = lemmata_env::fs::write_atomic(&key_path(&project), text.as_bytes());
     })
     .await;
 }
@@ -793,10 +793,6 @@ fn without_id(pdf: &[u8]) -> Vec<u8> {
         out.drain(i..=i + j);
     }
     out
-}
-
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    lemmata_env::fs::write_atomic(path, text.as_bytes()).map(|_| ())
 }
 
 #[cfg(test)]

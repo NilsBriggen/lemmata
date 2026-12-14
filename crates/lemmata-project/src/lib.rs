@@ -499,7 +499,9 @@ impl Project {
                 doc.remove(key);
             }
         }
-        write_atomic(&path, &doc.to_string()).map_err(|source| Error::Io { path, source })
+        lemmata_env::fs::write_atomic(&path, doc.to_string().as_bytes())
+            .map(|_| ())
+            .map_err(|source| Error::Io { path, source })
     }
 }
 
@@ -522,11 +524,6 @@ const CONFIG_KEYS: &[&str] = &[
     "include_only",
     "ai",
 ];
-
-/// A crash mid-write must not leave a half-written file: see `lemmata_env::fs::write_atomic`.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    lemmata_env::fs::write_atomic(path, text.as_bytes()).map(|_| ())
-}
 
 /// `main` as written in `lemmata.toml` without its `.` components: `./main.tex` and
 /// `.\main.tex` (a Windows editor writes the latter) name `main.tex`. The interface keys its

@@ -1000,6 +1000,129 @@ mod tests {
         assert_eq!(mode, 0o640, "keeps its permissions");
     }
 
+    /// `write_atomic` is the one atomic writer in the workspace (the `lemmata-bib`, `-project` and
+    /// `-tex` copies were folded into it), so its symlink handling is what every caller relies on.
+    #[cfg(unix)]
+    mod symlinks {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        fn is_link(p: &Path) -> bool {
+            p.symlink_metadata().unwrap().file_type().is_symlink()
+        }
+
+        /// Nothing but the named files is left in `dir`: no `.lemmata-tmp` leftovers.
+        fn names(dir: &Path) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+
+        #[test]
+        fn a_relative_link_is_followed_and_stays_a_link() {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir(d.path().join("shared")).unwrap();
+            std::fs::write(d.path().join("shared/library.bib"), "old").unwrap();
+            symlink("shared/library.bib", d.path().join("refs.bib")).unwrap();
+
+            let written = write_atomic(&d.path().join("refs.bib"), b"new").unwrap();
+
+            assert_eq!(
+                written,
+                d.path().join("shared/library.bib").canonicalize().unwrap()
+            );
+            assert!(is_link(&d.path().join("refs.bib")), "the link stays a link");
+            assert_eq!(
+                std::fs::read_to_string(d.path().join("shared/library.bib")).unwrap(),
+                "new"
+            );
+            assert_eq!(names(d.path()), ["refs.bib", "shared"]);
+            assert_eq!(names(&d.path().join("shared")), ["library.bib"]);
+        }
+
+        #[test]
+        fn a_chain_of_links_is_followed_to_its_end() {
+            let d = tempfile::tempdir().unwrap();
+            let real = d.path().join("real.txt");
+            std::fs::write(&real, "old").unwrap();
+            symlink(&real, d.path().join("b")).unwrap();
+            symlink(d.path().join("b"), d.path().join("a")).unwrap();
+
+            write_atomic(&d.path().join("a"), b"new").unwrap();
+
+            assert!(is_link(&d.path().join("a")) && is_link(&d.path().join("b")));
+            assert!(!is_link(&real));
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        }
+
+        #[test]
+        fn a_link_in_a_parent_folder_is_followed() {
+            let d = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            symlink(elsewhere.path(), d.path().join("out")).unwrap();
+
+            write_atomic(&d.path().join("out/new.tex"), b"text").unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(elsewhere.path().join("new.tex")).unwrap(),
+                "text"
+            );
+            assert_eq!(names(elsewhere.path()), ["new.tex"]);
+        }
+
+        #[test]
+        fn a_dangling_link_is_replaced_and_never_written_through() {
+            let d = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let victim = outside.path().join("not-yet.txt");
+            symlink(&victim, d.path().join("trap.txt")).unwrap();
+
+            write_atomic(&d.path().join("trap.txt"), b"data").unwrap();
+
+            assert!(!victim.exists(), "the link's target was created");
+            assert!(!is_link(&d.path().join("trap.txt")));
+            assert_eq!(
+                std::fs::read_to_string(d.path().join("trap.txt")).unwrap(),
+                "data"
+            );
+            assert!(names(outside.path()).is_empty());
+        }
+
+        #[test]
+        fn a_link_to_a_folder_is_an_error_and_the_folder_is_untouched() {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("dir");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("inside"), "keep").unwrap();
+            symlink(&dir, d.path().join("link")).unwrap();
+
+            let err = write_atomic(&d.path().join("link"), b"x").unwrap_err();
+
+            assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+            assert!(is_link(&d.path().join("link")));
+            assert_eq!(names(&dir), ["inside"]);
+        }
+
+        #[test]
+        fn a_staged_write_that_is_dropped_leaves_the_file_and_the_folder_as_they_were() {
+            let d = tempfile::tempdir().unwrap();
+            let real = d.path().join("real.bib");
+            std::fs::write(&real, "old").unwrap();
+            symlink("real.bib", d.path().join("refs.bib")).unwrap();
+
+            let staged = stage(&d.path().join("refs.bib"), b"new").unwrap();
+            assert_eq!(staged.target(), real.canonicalize().unwrap());
+            assert!(staged.temp_path().starts_with(d.path()));
+            drop(staged);
+
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "old");
+            assert_eq!(names(d.path()), ["real.bib", "refs.bib"]);
+        }
+    }
+
     #[test]
     fn copy_atomic_replaces_cleanly_and_handles_same_file_and_long_names() {
         let d = tempfile::tempdir().unwrap();

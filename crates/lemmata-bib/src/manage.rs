@@ -792,12 +792,6 @@ pub fn free_key(base: &str, taken: &[String]) -> String {
     crate::unique_key(base.to_string(), taken)
 }
 
-/// A crash mid-write must not leave a half-written file, and a .bib that is a link (a library
-/// shared between projects) stays one: see `lemmata_env::fs::write_atomic`.
-pub fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
-    lemmata_env::fs::write_atomic(path, text.as_ref()).map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

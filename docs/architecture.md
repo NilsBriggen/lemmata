@@ -79,7 +79,7 @@ scripts/                Release, packaging, and fixture-check scripts
 ### Rendering & footprint
 - Reactive rendering: unfocused windows pause background repaint loops to keep idle CPU at zero.
 - `wgpu` backends are OS-gated in `apps/lemmata/Cargo.toml` (Metal on macOS; Vulkan + GLES on Linux; DX12 + Vulkan + GLES on Windows).
-- Release builds use ThinLTO, `panic = "unwind"` (so a PDF that crashes the renderer is caught) and stripped symbols; the CLI has its own `release-cli` profile that aborts on panic and optimises for size (`Cargo.toml`).
+- Release builds use ThinLTO, `panic = "unwind"` (so a PDF that crashes the renderer is caught) and line-table debug info; the CLI has its own `release-cli` profile that aborts on panic, optimises for size and is stripped (`Cargo.toml`). The shipped app is stripped too: `scripts/split-debuginfo.sh` moves its symbols into a `.debug` file (Linux), `.dSYM` (macOS) or `.pdb` (Windows), which `scripts/upload-symbols.sh` sends to lemmata-relay for crash symbolication.
 
 ### AI assistant (`crates/lemmata-ai`, `apps/lemmata/src/workspace/ai.rs`)
 - Off by default (`AiSettings.enabled = false`): no UI, shortcuts, servers or network traffic until enabled. A project can opt out in `lemmata.toml` (`[ai] disabled = true`) or per machine.
