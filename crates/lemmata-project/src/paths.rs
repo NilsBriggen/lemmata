@@ -43,8 +43,10 @@ fn os_bytes(os: &std::ffi::OsStr) -> Vec<u8> {
 fn os_from_wide(bytes: &[u8]) -> Option<std::ffi::OsString> {
     use std::os::windows::ffi::OsStringExt;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     (units.len() * 2 == bytes.len()).then(|| std::ffi::OsString::from_wide(&units))
 }

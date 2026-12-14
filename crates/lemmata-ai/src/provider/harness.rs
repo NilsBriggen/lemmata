@@ -92,6 +92,8 @@ pub(crate) async fn stop(child: &mut Child, guard: Option<&mut TreeGuard>) {
     g.signal(false);
     #[cfg(windows)]
     {
+        // The job object reaches the whole tree; only the Unix branch needs the pid.
+        let _ = pid;
         if tokio::time::timeout(Duration::from_millis(250), child.wait())
             .await
             .is_err()

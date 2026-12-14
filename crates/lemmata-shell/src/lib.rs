@@ -656,7 +656,7 @@ impl Shell {
             // Mutate and persist a clone first so a failed `save_config()` never mutates in-memory state (`BUG-044`).
             let mut candidate = p.clone();
             if let Some(main) = &config.main {
-                let main_path = PathBuf::from(main);
+                let main_path = lemmata_project::tidy_main(Path::new(main));
                 if !lemmata_project::main_inside(&candidate.root, &main_path) {
                     return Err(format!(
                         "The main file {main} does not exist inside the project."
