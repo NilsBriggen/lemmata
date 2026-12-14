@@ -24,6 +24,8 @@ const KEEP: usize = 10;
 const PER_SESSION: usize = 5;
 /// Exists while a session runs; a clean shutdown removes it.
 const MARKER: &str = "session.running";
+/// Holds the name of the newest report the user has answered at the opt-in dialog.
+const ANSWERED: &str = "relay-answered";
 const PREFIX: &str = "crash-";
 const SUFFIX: &str = ".log";
 
@@ -193,6 +195,52 @@ fn prune(dir: &Path, keep: usize) {
     }
 }
 
+/// The newest report file (name and text), sent or not.
+pub fn newest_report(dir: &Path) -> Option<(String, String)> {
+    let name = report_names(dir).pop()?;
+    let text = fs::read_to_string(dir.join(&name)).ok()?;
+    Some((name, text))
+}
+
+/// The newest report the user has not yet answered (sent, or declined): what the opt-in dialog
+/// offers at the next start.
+pub fn unreported(dir: &Path) -> Option<(String, String)> {
+    let answered = fs::read_to_string(dir.join(ANSWERED)).unwrap_or_default();
+    let (name, text) = newest_report(dir)?;
+    (name.as_str() > answered.trim()).then_some((name, text))
+}
+
+/// Remembers that the report `name` (and every older one) was answered. The marker has a name
+/// pruning does not match, so it outlives the reports.
+pub fn mark_answered(dir: &Path, name: &str) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(dir.join(ANSWERED), name);
+}
+
+fn report_names(dir: &Path) -> Vec<String> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX))
+        .collect();
+    names.sort();
+    names
+}
+
+/// What a report file becomes when sent to the relay: the file's text with every file path
+/// removed. `log_tail` is the project's build errors, which the user may inspect too.
+pub fn relay_payload(report: &str, log_tail: Option<&str>) -> Option<lemmata_relay::CrashPayload> {
+    lemmata_relay::CrashPayload::from_report_text(
+        report,
+        env!("LEMMATA_TARGET"),
+        log_tail,
+        crate::screens::report::scrub_paths,
+    )
+}
+
 fn start_session(dir: &Path, version: &str) {
     let _ = fs::create_dir_all(dir);
     let _ = fs::write(
@@ -315,6 +363,49 @@ mod tests {
         // A clean exit removes the marker, so the next start notes nothing.
         fs::remove_file(dir.join(MARKER)).unwrap();
         assert!(note_abnormal_end(dir, "4.5.0").is_none());
+    }
+
+    #[test]
+    fn the_opt_in_dialog_offers_each_new_report_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(unreported(dir).is_none(), "no folder, no reports");
+        write_report(dir, "first").unwrap();
+        let (first, text) = unreported(dir).expect("a new report is offered");
+        assert_eq!(text, "first");
+        mark_answered(dir, &first);
+        assert!(unreported(dir).is_none(), "answered once, not asked again");
+        // The newest is what is offered, and answering it clears the older ones too.
+        write_report(dir, "second").unwrap();
+        write_report(dir, "third").unwrap();
+        let (third, text) = unreported(dir).unwrap();
+        assert_eq!(text, "third");
+        mark_answered(dir, &third);
+        assert!(unreported(dir).is_none());
+        // The marker is no report: pruning leaves it, and it is never offered.
+        for i in 0..KEEP + 3 {
+            write_report(dir, &format!("r{i}")).unwrap();
+        }
+        assert!(dir.join(ANSWERED).exists());
+        assert_eq!(unreported(dir).unwrap().1, format!("r{}", KEEP + 2));
+    }
+
+    #[test]
+    fn a_written_report_becomes_a_scrubbed_relay_payload() {
+        let text = render(
+            "4.6.0",
+            "main",
+            "src/x.rs:3:9",
+            "could not read /home/jane/Thesis/main.tex",
+            "0: frame\n   at /home/jane/.cargo/x.rs:1\n",
+        );
+        let payload = relay_payload(&text, None).expect("our own report format parses");
+        assert_eq!(payload.version, "4.6.0");
+        assert_eq!(payload.target, env!("LEMMATA_TARGET"));
+        assert!(!payload.target.is_empty(), "build.rs names the target");
+        assert_eq!(payload.panic_location, "src/x.rs:3:9");
+        let json = payload.to_json();
+        assert!(!json.contains("jane"), "paths are removed: {json}");
     }
 
     /// Panics the hook is meant to see, including one a `catch_unwind` handles afterwards. The

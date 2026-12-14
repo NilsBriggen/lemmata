@@ -799,6 +799,24 @@ fn guard<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
+/// The width and height in points of every page of a PDF (what SyncTeX measures in), or None
+/// when it cannot be read. Used to turn a reviewer's fractional comment position into a point.
+pub fn page_sizes(bytes: Vec<u8>) -> Option<Vec<(f64, f64)>> {
+    guard(|| {
+        let pdf = Pdf::new(Arc::new(bytes)).ok()?;
+        Some(
+            pdf.pages()
+                .iter()
+                .map(|p| {
+                    let (w, h) = p.render_dimensions();
+                    (f64::from(w), f64::from(h))
+                })
+                .collect(),
+        )
+    })
+    .flatten()
+}
+
 fn blank(page: Vec2, scale: f32) -> ColorImage {
     let (w, h) = (page.x, page.y);
     let size = match fit(w, h, scale) {
@@ -1255,6 +1273,50 @@ pub(crate) fn text_of_pdf(bytes: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PDF with the given page sizes and a correct xref table.
+    fn pdf_with_pages(sizes: &[(u32, u32)]) -> Vec<u8> {
+        let n = sizes.len();
+        let mut objs: Vec<String> = vec!["<< /Type /Catalog /Pages 2 0 R >>".into()];
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i)).collect();
+        objs.push(format!(
+            "<< /Type /Pages /Count {n} /Kids [{}] >>",
+            kids.join(" ")
+        ));
+        for (w, h) in sizes {
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] >>"
+            ));
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn page_sizes_are_read_in_points_page_by_page() {
+        let sizes = page_sizes(pdf_with_pages(&[(595, 842), (612, 792)])).unwrap();
+        assert_eq!(sizes, [(595.0, 842.0), (612.0, 792.0)]);
+        assert_eq!(page_sizes(b"not a pdf".to_vec()), None);
+    }
 
     #[test]
     fn page_images_stay_within_both_caps() {

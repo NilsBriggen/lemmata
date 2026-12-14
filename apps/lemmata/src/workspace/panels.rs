@@ -420,6 +420,30 @@ impl Workspace {
         );
     }
 
+    /// Adds comments that come from outside the panel (a review sync): the ones whose id is
+    /// already here are skipped. Returns how many were added.
+    pub(super) fn import_threads(
+        &mut self,
+        backend: &Backend,
+        threads: Vec<review::Thread>,
+    ) -> usize {
+        let mut added = 0;
+        for t in threads {
+            if self.panels.comments.threads.iter().any(|x| x.id == t.id)
+                || !review::valid_thread_id(&t.id)
+            {
+                continue;
+            }
+            self.panels.comments.threads.push(t.clone());
+            self.enqueue_comment_op(backend, CommentOp::Save(t));
+            added += 1;
+        }
+        if added > 0 {
+            self.panels.comments.generation += 1;
+        }
+        added
+    }
+
     fn enqueue_comment_op(&mut self, backend: &Backend, op: CommentOp) {
         let id = op.id().to_owned();
         self.panels

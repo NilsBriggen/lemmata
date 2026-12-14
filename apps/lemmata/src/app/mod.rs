@@ -2,7 +2,9 @@
 
 use crate::backend::{Backend, Msg, Pick, PrefsMsg, UpdateMsg};
 use crate::paths::FileKey;
-use crate::screens::{dialogs, library, onboarding, prefs, report, update, welcome, whats_new};
+use crate::screens::{
+    dialogs, library, onboarding, prefs, relay, report, update, welcome, whats_new,
+};
 use crate::store::{Dirs, Groups, Recents, Settings};
 use crate::theme::{self, Palette};
 use crate::widgets;
@@ -44,6 +46,11 @@ pub struct App {
     prefs: Option<prefs::Prefs>,
     /// "Report a problem": the system summary and the errors.
     report: Option<(String, String)>,
+    /// The one-time privacy card (optional cloud tools): the two switches as the user sets them.
+    relay_card: relay::Onboarding,
+    /// A crash report the user may send: offered at the start after a crash (when crash reports
+    /// are switched on), or inside "Report a problem".
+    crash: Option<relay::CrashPrompt>,
     /// A file the OS asked to open, once its project has opened.
     open_file_after: Option<String>,
     /// What's new since the version used last, once after an update.
@@ -78,6 +85,8 @@ enum AppTask {
         dir: std::path::PathBuf,
         safe_root: Option<String>,
     },
+    /// The relay answered a crash report the user sent: its id, or what went wrong.
+    CrashSent(Result<String, String>),
 }
 
 /// Checks on a background thread whether a freshly created/example project is safe to auto-trust.
@@ -238,6 +247,8 @@ impl App {
             dialog: None,
             prefs: None,
             report: None,
+            relay_card: relay::Onboarding::default(),
+            crash: None,
             open_file_after: None,
             whats_new: Vec::new(),
             update: None,
@@ -345,7 +356,123 @@ impl App {
                 self.apply_safe_trust(safe_root);
                 self.open_project(dir.to_string_lossy().into_owned());
             }
+            AppTask::CrashSent(result) => {
+                let dir = crate::crash::log_dir(&self.dirs.data);
+                if let Some(c) = &mut self.crash {
+                    c.state = match result {
+                        Ok(_) => {
+                            // Sent: it is not offered again at the next start.
+                            crate::crash::mark_answered(&dir, &c.file);
+                            relay::SendState::Sent
+                        }
+                        Err(e) => relay::SendState::Failed(e),
+                    };
+                }
+            }
         }
+    }
+
+    /// Whether the one-time privacy card is due: not on top of the welcome or the what's-new
+    /// window, and only once the start has decided what to show.
+    fn relay_card_due(&self) -> bool {
+        self.started
+            && !self.settings.relay_onboarding_seen
+            && self.welcome.is_none()
+            && self.onboarding.is_none()
+            && self.whats_new.is_empty()
+    }
+
+    /// Whether the startup crash dialog is up: a crash report to answer, after the other first
+    /// things (the welcome, what's new, the privacy card).
+    fn startup_crash_open(&self) -> bool {
+        self.crash.as_ref().is_some_and(|c| !c.in_report)
+            && self.started
+            && self.welcome.is_none()
+            && self.whats_new.is_empty()
+            && !self.relay_card_due()
+    }
+
+    /// At the start: a crash report the user has not answered yet, if they switched crash reports
+    /// on. Nothing is read or built when they have not.
+    fn offer_crash_report(&mut self) {
+        if !self.settings.crash_reporting_enabled || self.crash.is_some() {
+            return;
+        }
+        let dir = crate::crash::log_dir(&self.dirs.data);
+        if let Some((file, text)) = crate::crash::unreported(&dir)
+            && let Some(payload) = crate::crash::relay_payload(&text, None)
+        {
+            self.crash = Some(relay::CrashPrompt::new(
+                file,
+                &payload,
+                dir.display().to_string(),
+                false,
+            ));
+        }
+    }
+
+    /// The newest report, inside "Report a problem", when crash reports are switched on.
+    fn crash_for_report(&mut self, log: &str) {
+        if !self.settings.crash_reporting_enabled || self.crash.is_some() {
+            return;
+        }
+        let dir = crate::crash::log_dir(&self.dirs.data);
+        if let Some((file, text)) = crate::crash::newest_report(&dir)
+            && let Some(payload) = crate::crash::relay_payload(&text, Some(log))
+        {
+            self.crash = Some(relay::CrashPrompt::new(
+                file,
+                &payload,
+                dir.display().to_string(),
+                true,
+            ));
+        }
+    }
+
+    fn on_crash_out(&mut self, ctx: &egui::Context, out: relay::CrashOut) {
+        let dir = crate::crash::log_dir(&self.dirs.data);
+        match out {
+            relay::CrashOut::Send => {
+                let Some(c) = &mut self.crash else { return };
+                if !c.can_send() {
+                    return;
+                }
+                c.state = relay::SendState::Sending;
+                let (json, relay_url) = (c.json.clone(), self.settings.relay_base());
+                let (tx, ctx) = (self.task_tx.clone(), ctx.clone());
+                self.backend.runtime_handle().spawn(async move {
+                    let sent = match lemmata_relay::Client::new(&relay_url) {
+                        Ok(client) => client.post_crash(&json).await,
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.send(AppTask::CrashSent(sent.map_err(|e| e.to_string())));
+                    ctx.request_repaint();
+                });
+            }
+            relay::CrashOut::Decline | relay::CrashOut::Close => {
+                // Answered: it stays on this computer and is not asked about again.
+                if let Some(c) = self.crash.take()
+                    && !c.in_report
+                {
+                    crate::crash::mark_answered(&dir, &c.file);
+                }
+            }
+            relay::CrashOut::OpenPrivacy => {
+                self.open_web(lemmata_relay::privacy_url(&self.settings.relay_base()))
+            }
+            relay::CrashOut::OpenFolder => {
+                self.backend.spawn(move |_| {
+                    Msg::Done(
+                        open::that(&dir).map_err(|e| format!("Could not open the folder: {e}")),
+                    )
+                });
+            }
+        }
+    }
+
+    fn open_web(&self, url: String) {
+        self.backend
+            .spawn(move |shell| Msg::Done(shell.open_url(url)));
     }
 
     /// Opens the project in `path`, first asking whether to trust it when the user hasn't said.
@@ -1293,6 +1420,7 @@ impl App {
                     });
                 }
             }
+            Some(prefs::Out::OpenUrl(url)) => self.open_web(url),
             Some(prefs::Out::CheckUpdates) => {
                 if let Some(st) = &mut self.prefs {
                     st.checking_updates = true;
@@ -1316,6 +1444,8 @@ impl App {
     /// Existing users (with projects) never see the welcome. A file or folder opened from the OS
     /// wins over the last project.
     fn start(&mut self) {
+        // A crash report from the last run, if the user switched crash reports on.
+        self.offer_crash_report();
         // Once after an update, what the new version can do. A fresh install gets the welcome instead.
         let used_before = self.settings.first_run_done || !self.recents.0.is_empty();
         let version = env!("CARGO_PKG_VERSION");
@@ -1817,6 +1947,8 @@ impl eframe::App for App {
         let app_modal_open = self.prefs.is_some()
             || self.dialog.is_some()
             || self.report.is_some()
+            || self.relay_card_due()
+            || self.startup_crash_open()
             || (!self.whats_new.is_empty() && self.welcome.is_none())
             || matches!(self.quit, Quit::Asking(..));
         if let Some(ws) = &mut self.project {
@@ -1838,15 +1970,39 @@ impl eframe::App for App {
             self.whats_new.clear();
         }
         if let Some((system, log)) = &self.report {
-            match report::show(&ctx, &self.palette, system, log) {
+            let in_report = self.crash.as_mut().filter(|c| c.in_report);
+            match report::show(&ctx, &self.palette, system, log, in_report) {
                 None => {}
-                Some(report::Out::Close) => self.report = None,
+                Some(report::Out::Close) => {
+                    self.report = None;
+                    self.crash = self.crash.take().filter(|c| !c.in_report);
+                }
                 Some(report::Out::Open(url)) => {
                     self.report = None;
+                    self.crash = self.crash.take().filter(|c| !c.in_report);
                     self.backend
                         .spawn(move |shell| Msg::Done(shell.open_url(url)));
                 }
+                Some(report::Out::Relay(out)) => self.on_crash_out(&ctx, out),
             }
+        }
+        if self.relay_card_due()
+            && let Some(out) = relay::show_onboarding(&ctx, &self.palette, &mut self.relay_card)
+        {
+            if out == relay::OnboardingOut::OpenPrivacy {
+                self.open_web(relay::hosted_privacy_url());
+            } else {
+                relay::apply_onboarding(&mut self.settings, &self.relay_card, out);
+                self.persist_settings();
+                // Crash reports were just switched on: a report from the last run may be waiting.
+                self.offer_crash_report();
+            }
+        }
+        if self.startup_crash_open()
+            && let Some(prompt) = &mut self.crash
+            && let Some(out) = relay::show_crash_prompt(&ctx, &self.palette, prompt)
+        {
+            self.on_crash_out(&ctx, out);
         }
         self.closing(&ctx);
     }
@@ -2011,8 +2167,9 @@ impl App {
                         .unwrap_or_default();
                     self.report = Some((
                         report::system_summary(env!("CARGO_PKG_VERSION"), self.tex.as_ref()),
-                        log,
+                        log.clone(),
                     ));
+                    self.crash_for_report(&log);
                 }
                 Some(workspace::Action::SaveTemplate(path)) => {
                     let name = library::name_of(&path).to_owned();

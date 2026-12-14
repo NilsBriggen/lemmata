@@ -28,17 +28,19 @@ pub enum AppSection {
     Files,
     Tex,
     Ai,
+    Privacy,
     Updates,
 }
 
 impl AppSection {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Editing,
         Self::Language,
         Self::Files,
         Self::Tex,
         Self::Ai,
+        Self::Privacy,
         Self::Updates,
     ];
 
@@ -50,6 +52,7 @@ impl AppSection {
             Self::Files => "Files",
             Self::Tex => "TeX",
             Self::Ai => "AI",
+            Self::Privacy => "Relay / Privacy",
             Self::Updates => "Updates",
         }
     }
@@ -62,6 +65,7 @@ impl AppSection {
             Self::Files => icons::FILES,
             Self::Tex => icons::SIGMA,
             Self::Ai => icons::SPARKLES,
+            Self::Privacy => icons::LINK,
             Self::Updates => icons::DOWNLOAD,
         }
     }
@@ -97,6 +101,10 @@ pub struct Prefs {
     pub checking_updates: bool,
     pub update_message: Option<String>,
     grammar_url_dirty: bool,
+    /// The relay address being typed; `None` while the saved one is shown.
+    relay_url_edit: Option<String>,
+    /// Why the typed relay address was not taken.
+    relay_url_error: Option<String>,
     /// Cached local AI CLI harness detection (`claude`, `gemini`, `codex`, `opencode`).
     pub ai_harnesses: Option<Vec<lemmata_ai::DetectedHarness>>,
     /// Per-profile transient API key input buffer (never persisted to settings.json).
@@ -147,6 +155,8 @@ impl Default for Prefs {
             checking_updates: false,
             update_message: None,
             grammar_url_dirty: false,
+            relay_url_edit: None,
+            relay_url_error: None,
             ai_harnesses: None,
             ai_key_inputs: Default::default(),
             ai_models: Default::default(),
@@ -240,6 +250,8 @@ pub enum Out {
     RemovePersonalWord(String),
     TestGrammar,
     CheckUpdates,
+    /// A link in Preferences (the relay's privacy policy).
+    OpenUrl(String),
     /// User clicked the project scope tab while no project working copy was open yet.
     OpenProjectScope,
     /// User clicked Save (or Save & switch) for the project working copy.
@@ -966,7 +978,13 @@ pub fn show(
 
     if close_requested {
         widgets::modal_focus_restore(ctx, "settings-modal", previous_focus);
-        if st.grammar_url_dirty || matches!(out, Some(Out::Changed)) {
+        // A relay address still being typed counts if it is a usable one.
+        let relay_typed = st
+            .relay_url_edit
+            .take()
+            .is_some_and(|typed| matches!(commit_relay_url(s, &typed), Ok(true)));
+        st.relay_url_error = None;
+        if relay_typed || st.grammar_url_dirty || matches!(out, Some(Out::Changed)) {
             s.grammar_url = s.grammar_url.trim().to_owned();
             st.grammar_url_dirty = false;
             return Some(Out::CloseAndSave);
@@ -974,6 +992,18 @@ pub fn show(
         return Some(Out::Close);
     }
     out
+}
+
+/// Takes a typed relay address: `Ok(true)` when it changed the setting, `Ok(false)` when it was
+/// the same address, `Err` with a sentence for the user when it is no usable address (the saved
+/// one stays).
+fn commit_relay_url(s: &mut Settings, typed: &str) -> Result<bool, String> {
+    let url = lemmata_relay::normalize_relay_url(typed).map_err(|e| e.to_string())?;
+    if url == s.relay_url {
+        return Ok(false);
+    }
+    s.relay_url = url;
+    Ok(true)
 }
 
 fn show_app_section(
@@ -2314,6 +2344,103 @@ fn show_app_section(
             }
         }
 
+        AppSection::Privacy => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Optional tools that use a lemmata-relay server. Both are off until you switch them on, and Lemmata works fully offline without them.",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            changed |= setting_switch(
+                ui,
+                p,
+                "Share for review",
+                Some(
+                    "Share an encrypted PDF link that reviewers open in a browser and comment on. The key stays in the link, so the relay cannot read your PDF or the comments.",
+                ),
+                &mut s.share_enabled,
+                "Share for review",
+                false,
+            );
+            changed |= setting_switch(
+                ui,
+                p,
+                "Crash reports",
+                Some(
+                    "After a crash, ask whether to send a report with file paths removed. Nothing is sent without your click, and you can inspect it first.",
+                ),
+                &mut s.crash_reporting_enabled,
+                "Crash reports",
+                false,
+            );
+            setting_row(
+                ui,
+                p,
+                "Relay address",
+                Some("The server both features use. Run your own and enter its address here."),
+                false,
+                |ui| {
+                    let shown = st.relay_url_edit.get_or_insert_with(|| s.relay_url.clone());
+                    let r = widgets::text_input(ui, p, shown, "https://", false);
+                    if r.lost_focus() {
+                        let typed = st.relay_url_edit.take().unwrap_or_default();
+                        match commit_relay_url(s, &typed) {
+                            Ok(did_change) => {
+                                st.relay_url_error = None;
+                                changed |= did_change;
+                            }
+                            Err(e) => {
+                                // Keep what was typed so it can be fixed.
+                                st.relay_url_error = Some(e);
+                                st.relay_url_edit = Some(typed);
+                            }
+                        }
+                    }
+                },
+            );
+            if let Some(e) = &st.relay_url_error {
+                ui.add(egui::Label::new(RichText::new(e).size(12.5).color(p.error)).wrap());
+            }
+            let policy = lemmata_relay::privacy_url(&s.relay_base());
+            setting_row(ui, p, "Privacy policy", Some(&policy), false, |ui| {
+                if Button::new("Open")
+                    .kind(Kind::Ghost)
+                    .size(Size::Sm)
+                    .with_icon(icons::EXTERNAL_LINK)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    *out = Some(Out::OpenUrl(policy.clone()));
+                }
+            });
+            setting_row(
+                ui,
+                p,
+                "Default relay",
+                Some(lemmata_relay::DEFAULT_RELAY_URL),
+                true,
+                |ui| {
+                    if Button::new("Use default")
+                        .kind(Kind::Ghost)
+                        .size(Size::Sm)
+                        .enabled(s.relay_url != lemmata_relay::DEFAULT_RELAY_URL)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        s.relay_url = lemmata_relay::DEFAULT_RELAY_URL.to_owned();
+                        st.relay_url_edit = None;
+                        st.relay_url_error = None;
+                        changed = true;
+                    }
+                },
+            );
+        }
+
         AppSection::Updates => {
             changed |= setting_switch(
                 ui,
@@ -3059,5 +3186,36 @@ mod tests {
             img.save(std::path::Path::new(&dir).join("ai-prefs-expanded.png"))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_typed_relay_address_is_cleaned_or_refused_and_the_saved_one_stays() {
+        let mut s = Settings::default();
+        assert_eq!(
+            commit_relay_url(&mut s, " https://relay.example.org/ "),
+            Ok(true)
+        );
+        assert_eq!(s.relay_url, "https://relay.example.org");
+        assert_eq!(
+            commit_relay_url(&mut s, "https://relay.example.org"),
+            Ok(false),
+            "the same address changes nothing"
+        );
+        let err = commit_relay_url(&mut s, "relay.example.org").unwrap_err();
+        assert!(err.contains("not a web address"), "{err}");
+        assert!(commit_relay_url(&mut s, "ftp://relay.example.org").is_err());
+        assert_eq!(
+            s.relay_url, "https://relay.example.org",
+            "a bad address is not kept"
+        );
+    }
+
+    #[test]
+    fn the_relay_section_is_listed_after_ai_and_before_updates() {
+        let titles: Vec<&str> = AppSection::ALL.iter().map(|s| s.title()).collect();
+        let at = |t: &str| titles.iter().position(|x| *x == t).unwrap();
+        assert!(
+            at("Relay / Privacy") == at("AI") + 1 && at("Relay / Privacy") + 1 == at("Updates")
+        );
     }
 }

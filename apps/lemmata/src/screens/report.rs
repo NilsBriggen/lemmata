@@ -124,11 +124,23 @@ pub fn issue_url(system: &str, log: &str) -> String {
 pub enum Out {
     Close,
     Open(String),
+    /// Something in the opt-in crash report section: send it, open the privacy page, …
+    Relay(super::relay::CrashOut),
 }
 
-/// The dialog: the details in a box, then "Copy details" and "Open GitHub".
-pub fn show(ctx: &egui::Context, p: &Palette, system: &str, log: &str) -> Option<Out> {
+/// The dialog: the details in a box, then "Copy details" and "Open GitHub". With `relay` (crash
+/// reports are switched on and a report was written) it also offers "Send crash report" and the
+/// exact payload to inspect first.
+pub fn show(
+    ctx: &egui::Context,
+    p: &Palette,
+    system: &str,
+    log: &str,
+    relay: Option<&mut super::relay::CrashPrompt>,
+) -> Option<Out> {
     let (mut open, mut cancel) = (false, false);
+    let relay_out = std::cell::Cell::new(None);
+    let relay_send = relay.as_ref().map(|r| (r.can_send(), r.state.clone()));
     let copied_id = egui::Id::unique("report-copied");
     let copied_at = ctx.data(|d| d.get_temp::<f64>(copied_id));
     let now = ctx.input(|i| i.time);
@@ -199,6 +211,25 @@ pub fn show(ctx: &egui::Context, p: &Palette, system: &str, log: &str) -> Option
                             });
                     });
                 });
+            if let Some(prompt) = relay {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "Newest crash report, saved in {} · ",
+                            prompt.folder
+                        ))
+                        .size(12.5)
+                        .color(p.muted),
+                    );
+                    if super::relay::link(ui, p, "Privacy policy").clicked() {
+                        relay_out.set(Some(super::relay::CrashOut::OpenPrivacy));
+                    }
+                });
+                super::relay::payload_section(ui, p, prompt);
+                super::relay::send_status(ui, p, &prompt.state);
+            }
         },
         Some(&mut |ui: &mut Ui| {
             if Button::new("Open GitHub")
@@ -208,6 +239,19 @@ pub fn show(ctx: &egui::Context, p: &Palette, system: &str, log: &str) -> Option
                 .clicked()
             {
                 open = true;
+            }
+            if let Some((can_send, state)) = &relay_send
+                && Button::new(if *state == super::relay::SendState::Sent {
+                    "Crash report sent"
+                } else {
+                    "Send crash report"
+                })
+                .with_icon(crate::icons::UPLOAD)
+                .enabled(*can_send)
+                .show(ui, p)
+                .clicked()
+            {
+                relay_out.set(Some(super::relay::CrashOut::Send));
             }
             if Button::new(if recently_copied {
                 "Copied"
@@ -234,6 +278,8 @@ pub fn show(ctx: &egui::Context, p: &Palette, system: &str, log: &str) -> Option
     );
     if open {
         Some(Out::Open(issue_url(system, log)))
+    } else if let Some(o) = relay_out.take() {
+        Some(Out::Relay(o))
     } else if r.closed || cancel {
         Some(Out::Close)
     } else {
@@ -339,7 +385,13 @@ mod tests {
             [900.0, 600.0],
             crate::theme::LIGHT,
             |ui, (): &mut ()| {
-                show(ui.ctx(), &crate::theme::LIGHT, "Lemmata 4.1.1\nLinux", "");
+                show(
+                    ui.ctx(),
+                    &crate::theme::LIGHT,
+                    "Lemmata 4.1.1\nLinux",
+                    "",
+                    None,
+                );
             },
             (),
         );

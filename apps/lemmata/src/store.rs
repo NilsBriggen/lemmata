@@ -143,6 +143,30 @@ pub struct Settings {
     /// Optional AI integration settings (off by default: zero UI footprint until enabled).
     #[serde(default)]
     pub ai: lemmata_ai::AiSettings,
+    /// Share for review (an end-to-end encrypted link through lemmata-relay). Off until the user
+    /// asks for it, in the one-time privacy card or in Preferences.
+    #[serde(default)]
+    pub share_enabled: bool,
+    /// Offer to send a crash report to the relay after a crash. Off until the user asks for it;
+    /// nothing is ever sent without a click on "Send crash report".
+    #[serde(default)]
+    pub crash_reporting_enabled: bool,
+    /// The relay both features talk to: the author's own, or a self-hosted one.
+    #[serde(default = "default_relay_url")]
+    pub relay_url: String,
+    /// The one-time privacy card was answered: it is shown once, on a fresh install or on the
+    /// upgrade that brought relay support.
+    #[serde(default)]
+    pub relay_onboarding_seen: bool,
+    /// Canonical project path (`trust_key`) → its active share. Machine-local like the Zotero
+    /// links: the record holds the decryption key and the owner token, so it must not sit in a
+    /// project folder that gets committed or zipped.
+    #[serde(default)]
+    pub shares: std::collections::BTreeMap<String, lemmata_relay::ShareRecord>,
+}
+
+fn default_relay_url() -> String {
+    lemmata_relay::DEFAULT_RELAY_URL.to_owned()
 }
 
 fn default_tool_sidebar_width() -> f64 {
@@ -206,6 +230,11 @@ impl Default for Settings {
             line_numbers: true,
             ui_zoom: 1.0,
             ai: lemmata_ai::AiSettings::default(),
+            share_enabled: false,
+            crash_reporting_enabled: false,
+            relay_url: default_relay_url(),
+            relay_onboarding_seen: false,
+            shares: Default::default(),
         }
     }
 }
@@ -248,6 +277,19 @@ fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
                             serde_json::from_value::<ZoteroLink>((*val).clone()).is_ok()
                         })
                         .map(|(zk, zv)| (zk.clone(), zv.clone()))
+                        .collect(),
+                )
+            } else if k.as_str() == "shares"
+                && let Value::Object(map) = v
+            {
+                // One damaged record must not cost every other project's share.
+                Value::Object(
+                    map.iter()
+                        .filter(|(_, val)| {
+                            serde_json::from_value::<lemmata_relay::ShareRecord>((*val).clone())
+                                .is_ok()
+                        })
+                        .map(|(sk, sv)| (sk.clone(), sv.clone()))
                         .collect(),
                 )
             } else {
@@ -457,6 +499,27 @@ impl Settings {
             }
         }
         removed
+    }
+
+    /// The active share of the project in `root`, if it has one.
+    pub fn share_of(&self, root: impl AsRef<Path>) -> Option<&lemmata_relay::ShareRecord> {
+        self.shares.get(&trust_key(root.as_ref()))
+    }
+
+    /// Remembers `record` as the project's share (one project has one share at a time).
+    pub fn set_share(&mut self, root: impl AsRef<Path>, record: lemmata_relay::ShareRecord) {
+        self.shares.insert(trust_key(root.as_ref()), record);
+    }
+
+    pub fn clear_share(&mut self, root: impl AsRef<Path>) -> Option<lemmata_relay::ShareRecord> {
+        self.shares.remove(&trust_key(root.as_ref()))
+    }
+
+    /// The relay address to talk to: what Preferences holds, or the default if that is not a
+    /// usable address.
+    pub fn relay_base(&self) -> String {
+        lemmata_relay::normalize_relay_url(&self.relay_url)
+            .unwrap_or_else(|_| lemmata_relay::DEFAULT_RELAY_URL.to_owned())
     }
 }
 
@@ -1323,6 +1386,114 @@ mod tests {
                 auto_sync: false,
             })
         );
+    }
+
+    #[test]
+    fn relay_features_are_off_and_unseen_until_the_user_decides() {
+        let s = Settings::default();
+        assert!(!s.share_enabled, "Share for review starts off");
+        assert!(!s.crash_reporting_enabled, "crash reports start off");
+        assert!(
+            !s.relay_onboarding_seen,
+            "the privacy card is still to be shown"
+        );
+        assert_eq!(s.relay_url, "https://relay.lemmata.briggen.dev");
+        assert!(s.shares.is_empty());
+
+        // An install from before relay support (a real settings.json has none of the new keys):
+        // everything stays off, and the card is due once.
+        let old: Map<String, Value> =
+            serde_json::from_value(json!({ "fontSize": 14.0, "firstRunDone": true })).unwrap();
+        let upgraded = Settings::from_saved(&old);
+        assert!(!upgraded.share_enabled && !upgraded.crash_reporting_enabled);
+        assert!(!upgraded.relay_onboarding_seen);
+        assert_eq!(upgraded.relay_url, lemmata_relay::DEFAULT_RELAY_URL);
+    }
+
+    #[test]
+    fn relay_choices_survive_a_restart_independently() {
+        let dir = crate::testing::tempdir().unwrap();
+        let dirs = Dirs {
+            config: dir.path().join("cfg"),
+            data: dir.path().join("data"),
+            cache: dir.path().join("cache"),
+        };
+        let mut s = Settings {
+            share_enabled: true,
+            relay_url: "https://relay.example.org".into(),
+            relay_onboarding_seen: true,
+            ..Settings::default()
+        };
+        s.save(&dirs).unwrap();
+        let back = Settings::load(&dirs);
+        assert!(back.share_enabled && !back.crash_reporting_enabled);
+        assert!(back.relay_onboarding_seen);
+        assert_eq!(back.relay_url, "https://relay.example.org");
+        s.crash_reporting_enabled = true;
+        s.share_enabled = false;
+        s.save(&dirs).unwrap();
+        let back = Settings::load(&dirs);
+        assert!(!back.share_enabled && back.crash_reporting_enabled);
+        // Stored under the keys other Lemmata settings use (camelCase).
+        let raw = std::fs::read_to_string(dirs.config.join("settings.json")).unwrap();
+        for key in [
+            "shareEnabled",
+            "crashReportingEnabled",
+            "relayUrl",
+            "relayOnboardingSeen",
+        ] {
+            assert!(raw.contains(key), "{key} missing from {raw}");
+        }
+    }
+
+    #[test]
+    fn an_active_share_is_kept_per_project_and_a_damaged_one_costs_only_itself() {
+        let dir = crate::testing::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let record = |id: &str| lemmata_relay::ShareRecord {
+            share_id: id.into(),
+            key: lemmata_relay::Key::from_bytes([3; 32]).to_base64url(),
+            owner_token: "tok".into(),
+            revision: 2,
+            expires_at: 1_900_000_000,
+            ttl_days: 14,
+            relay_url: lemmata_relay::DEFAULT_RELAY_URL.into(),
+            password_salt: None,
+            effective_key: None,
+            comment_cursor: None,
+            imported: vec!["c1".into()],
+        };
+        let mut s = Settings::default();
+        assert!(s.share_of(&a).is_none());
+        s.set_share(&a, record("one"));
+        s.set_share(&b, record("two"));
+        assert_eq!(s.share_of(&a).unwrap().share_id, "one");
+        assert_eq!(s.share_of(&b).unwrap().share_id, "two");
+        assert_eq!(s.clear_share(&a).unwrap().share_id, "one");
+        assert!(s.share_of(&a).is_none() && s.share_of(&b).is_some());
+
+        // One record with a wrong shape is dropped alone.
+        let mut saved = serde_json::to_value(&s).unwrap();
+        saved["shares"]["/gone/bad"] = json!({ "shareId": 7 });
+        let Value::Object(saved) = saved else {
+            unreachable!()
+        };
+        let loaded = Settings::from_saved(&saved);
+        assert_eq!(loaded.shares.len(), 1);
+        assert_eq!(loaded.share_of(&b).unwrap().share_id, "two");
+    }
+
+    #[test]
+    fn a_broken_relay_address_falls_back_to_the_default_for_use() {
+        let mut s = Settings::default();
+        assert_eq!(s.relay_base(), "https://relay.lemmata.briggen.dev");
+        s.relay_url = "  https://relay.example.org/  ".into();
+        assert_eq!(s.relay_base(), "https://relay.example.org");
+        s.relay_url = "not a url".into();
+        assert_eq!(s.relay_base(), lemmata_relay::DEFAULT_RELAY_URL);
     }
 
     #[cfg(unix)]

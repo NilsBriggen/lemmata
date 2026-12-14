@@ -2787,6 +2787,7 @@ dependencies = [
  "lemmata-history",
  "lemmata-log",
  "lemmata-project",
+ "lemmata-relay",
  "lemmata-shell",
  "lemmata-spell",
  "lemmata-synctex",
@@ -2934,6 +2935,23 @@ dependencies = [
  "toml",
  "toml_edit",
  "zip",
+]
+
+[[package]]
+name = "lemmata-relay"
+version = "4.6.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-normalization",
+ "url",
 ]
 
 [[package]]

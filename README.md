@@ -135,6 +135,7 @@ cargo run -p lemmata-app
 | `crates/lemmata-grammar` | The LanguageTool client |
 | `crates/lemmata-bib` | `.bib` parsing, DOI and arXiv lookup, manual entries, Zotero |
 | `crates/lemmata-ai` | The optional AI assistant: providers, tools, approvals and the MCP bridge |
+| `crates/lemmata-relay` | The optional relay client: encrypted Share for review and opt-in crash reports |
 | `crates/lemmata-pkgmap` | Which TeX package provides a missing file, and how to install it |
 | `crates/lemmata-env` | Gives programs started from the AppImage the system's libraries |
 | `crates/lemmata-cli` | The `lemmata` command-line tool |
