@@ -1,0 +1,7 @@
+{
+  "_comment": "Baselines for scripts/perf_report.py (see its docstring). Sizes in bytes, timings in seconds. Sizes fail more than fail_pct over the baseline; timings only warn. Set at v4.9.0 from a local Linux build (rustc 1.99.1, the repo's profiles); CI's ubuntu-22.04 linker may land a few percent off, so re-base from the first CI summary if it warns. The app's size is the stripped program that ships, not the build with line tables. A metric missing here is reported as new and never fails: add it once its first CI numbers are in.",
+  "app-binary/x86_64-unknown-linux-gnu": {"baseline": 51474544, "unit": "bytes", "warn_pct": 5, "fail_pct": 15},
+  "cli-binary/x86_64-unknown-linux-gnu": {"baseline": 7446408, "unit": "bytes", "warn_pct": 5, "fail_pct": 15},
+  "cli-archive/linux_x86_64": {"baseline": 2426372, "unit": "bytes", "warn_pct": 5, "fail_pct": 15},
+  "cli-startup/x86_64-unknown-linux-gnu": {"baseline": 0.005, "unit": "s", "warn_pct": 300}
+}

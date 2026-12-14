@@ -53,6 +53,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: python3 -I scripts/test_finalize_release.py
       - run: python3 -I scripts/test_coverage_floor.py
+      - run: python3 -I scripts/test_perf_report.py
       # Supply chain (deny.toml): licences, sources and wildcard bans depend only on this repo, so
       # they gate every PR. Advisories change daily without a commit; audit.yml checks those.
       - name: Install cargo-deny
@@ -98,10 +99,32 @@ jobs:
         if: ${{ !inputs.skip_cli_package }}
         shell: bash
         run: scripts/package-cli.sh ci ${{ matrix.cli }} ${{ matrix.target }}
+      # The tool's size (program and archive) and cold start, against scripts/perf-budget.json:
+      # growth past a size budget fails here, on the push that caused it. Timings only warn.
+      # On a Mac the universal program is packed and removed; the runner's own half is measured.
+      - name: Size and cold start of the command-line tool
+        if: ${{ !inputs.skip_cli_package }}
+        shell: bash
+        run: |
+          py=python3; [[ $RUNNER_OS == Windows ]] && py=python
+          exe=lemmata; [[ $RUNNER_OS == Windows ]] && exe=lemmata.exe
+          t=${{ matrix.target == 'universal' && 'aarch64-apple-darwin' || matrix.target }}
+          $py -I scripts/perf_report.py size perf.jsonl "cli-binary/$t" "target/$t/release-cli/$exe"
+          $py -I scripts/perf_report.py size perf.jsonl "cli-archive/${{ matrix.cli }}" dist/lemmata-cli_ci_${{ matrix.cli }}.*
+          $py -I scripts/perf_report.py startup perf.jsonl "cli-startup/$t" -- "target/$t/release-cli/$exe" --version
+          $py -I scripts/perf_report.py check perf.jsonl scripts/perf-budget.json --title "Command-line tool, ${{ matrix.cli }}" --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && !inputs.skip_cli_package }}
+        with:
+          name: perf-cli-${{ matrix.cli }}
+          path: perf.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
   # A line-coverage floor on the code where a silent regression costs most: lemmata-tex's build
-  # logic, lemmata-git, and lemmata-env's process and file-safety code. The floors live in
-  # scripts/coverage_floor.py; weekly.yml keeps the whole-workspace report. No TeX here, as in
+  # logic, lemmata-git, lemmata-env's process and file-safety code and its per-OS answers
+  # (platform.rs), and lemmata-relay (Share for Review's encryption, crash reports). The floors
+  # live in scripts/coverage_floor.py; weekly.yml keeps the whole-workspace report. No TeX here, as in
   # `test`: the floors are set for the builds' TeX-less tests, so a runner image that gains or
   # loses TeX cannot move them.
   coverage:
@@ -123,7 +146,7 @@ jobs:
           tool: cargo-llvm-cov
           fallback: cargo-binstall
       - name: Test the critical crates with coverage
-        run: cargo llvm-cov --locked -p lemmata-tex -p lemmata-git -p lemmata-env --json --summary-only --output-path coverage.json
+        run: cargo llvm-cov --locked -p lemmata-tex -p lemmata-git -p lemmata-env -p lemmata-relay --json --summary-only --output-path coverage.json
       - name: Coverage floors
         run: |
           set -o pipefail
@@ -151,6 +174,20 @@ jobs:
         with:
           key: release
       - run: cargo build --locked --release -p lemmata-app
+      # The size that ships: the release profile keeps line tables, which split-debuginfo.sh
+      # strips out of the packed program; a stripped copy stands in for it here.
+      - name: Size of the app
+        run: |
+          strip --strip-all -o lemmata-app.stripped target/release/lemmata-app
+          python3 -I scripts/perf_report.py size perf.jsonl app-binary/x86_64-unknown-linux-gnu lemmata-app.stripped
+          python3 -I scripts/perf_report.py check perf.jsonl scripts/perf-budget.json --title "App, linux_x86_64" --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: perf-app-linux_x86_64
+          path: perf.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
 
   # The Tectonic download and a real build on every OS, beside the tests rather than after them
   # (the first build fetches its packages, so it is slow). Intel Macs download their own Tectonic.
@@ -294,12 +331,26 @@ jobs:
         run: cargo test --locked -p lemmata-app
         env:
           LEMMATA_REQUIRE_TEX: "1"
-      # Timed, so alone: typing and resizing in a 20,000-line file (editor/view.rs).
+      # Timed, so alone: typing and resizing in a 20,000-line file (editor/view.rs). The tests
+      # fail on their own limits; the wall time is recorded too, so a slowdown that stays under
+      # them still shows in the summary (perf_report.py; timings only warn).
       - name: Editor speed in a long file
-        run: cargo test --locked -p lemmata-app -- --ignored --test-threads=1 --nocapture stay_fast
+        run: python3 -I scripts/perf_report.py time perf.jsonl test-time/editor-stay-fast -- cargo test --locked -p lemmata-app -- --ignored --test-threads=1 --nocapture stay_fast
       # Timed on a 60-chapter, 3000-entry project: fails on a tenfold slowdown of the walks after a save.
       - name: Walks after a save on a thesis-sized project
-        run: cargo test --locked -p lemmata-bib --test scale -- --ignored --test-threads=1
+        run: |
+          cargo test --locked -p lemmata-bib --test scale --no-run
+          python3 -I scripts/perf_report.py time perf.jsonl test-time/bib-scale -- cargo test --locked -p lemmata-bib --test scale -- --ignored --test-threads=1
+      - name: Timings
+        if: ${{ !cancelled() && hashFiles('perf.jsonl') != '' }}
+        run: python3 -I scripts/perf_report.py check perf.jsonl scripts/perf-budget.json --title "Timed tests" --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: perf-scenarios
+          path: perf.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
       - name: Upload the snapshots that differ
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

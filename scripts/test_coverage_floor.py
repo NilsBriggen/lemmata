@@ -82,6 +82,25 @@ def test_windows_paths_are_matched() -> None:
     assert failures == [], failures
 
 
+def test_a_single_file_module_matches_that_file_only() -> None:
+    floors = [("one", "crates/x/src/one.rs", 80.0)]
+    report, failures = cf.check(
+        export(
+            {
+                "crates/x/src/one.rs": (90, 100),
+                "crates/x/src/one.rs.orig": (0, 1000),  # same prefix, another file
+                "crates/x/src/one/deeper.rs": (0, 1000),
+            }
+        ),
+        ROOT,
+        floors,
+    )
+    assert failures == [], failures
+    assert "90/100 lines in 1 files" in report[0], report
+    _, failures = cf.check(export({"crates/x/src/other.rs": (90, 100)}), ROOT, floors)
+    assert len(failures) == 1 and "no source file" in failures[0], failures
+
+
 def test_the_command_exits_nonzero_below_a_floor() -> None:
     # The real floors, against a report where every critical module is empty.
     with tempfile.TemporaryDirectory() as tmp:
@@ -97,5 +116,6 @@ if __name__ == "__main__":
     test_a_module_under_its_floor_fails()
     test_a_module_with_no_files_fails()
     test_windows_paths_are_matched()
+    test_a_single_file_module_matches_that_file_only()
     test_the_command_exits_nonzero_below_a_floor()
     print("ok")

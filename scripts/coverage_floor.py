@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Fails when line coverage of a critical module drops below its floor.
 
-    cargo llvm-cov --locked -p lemmata-tex -p lemmata-git -p lemmata-env \\
+    cargo llvm-cov --locked -p lemmata-tex -p lemmata-git -p lemmata-env -p lemmata-relay \\
         --json --summary-only --output-path coverage.json
     python3 -I scripts/coverage_floor.py coverage.json
 
 Reads cargo-llvm-cov's JSON export and sums the line counts of every source file under each
-module's folder; test files (`tests.rs`, anything in a `tests` folder) don't count, so tests
-can't cover themselves. A module that matches no file fails too: a move or rename must not
-switch its floor off without anyone noticing.
+module's folder (a path ending in `/`), or of the one file a path names; test files
+(`tests.rs`, anything in a `tests` folder) don't count, so tests can't cover themselves. A
+module that matches no file fails too: a move or rename must not switch its floor off without
+anyone noticing.
 
 The floors sit about three points under what ci.yml's `coverage` job measured when they were set
-(Linux, no TeX: tests that need TeX skip there): 88.5% build logic, 91.7% git, 95.3% env. Raise
-a floor when coverage rises for good; lower one only with a reason in the commit message.
+(Linux, no TeX: tests that need TeX skip there): 88.5% build logic, 91.7% git, 95.3% env. The
+relay and platform.rs floors were added from a local Linux run (96.9% relay, 87.3% platform.rs;
+neither has tests that need TeX, so CI's number should match). platform.rs is inside env's
+folder too, but it is small next to the process and file-safety code, so it gets a floor of its
+own that the rest cannot hide. Its Windows and macOS branches are `cfg`-gated and not compiled on
+Linux: the floor measures the Linux side and the per-OS answers its tests check for every OS.
+Raise a floor when coverage rises for good; lower one only with a reason in the commit message.
 """
 
 from __future__ import annotations
@@ -22,12 +28,19 @@ import os
 import sys
 from pathlib import PurePosixPath
 
-# (name, folder relative to the repository root, minimum line coverage in percent)
+# (name, folder ending in "/" or one file, relative to the repository root, minimum line coverage in percent)
 FLOORS: list[tuple[str, str, float]] = [
     ("lemmata-tex build logic", "crates/lemmata-tex/src/build/", 85.0),
     ("lemmata-git", "crates/lemmata-git/src/", 88.0),
     ("lemmata-env process/sandbox", "crates/lemmata-env/src/", 92.0),
+    ("lemmata-env platform", "crates/lemmata-env/src/platform.rs", 84.0),
+    ("lemmata-relay", "crates/lemmata-relay/src/", 94.0),
 ]
+
+
+def in_module(path: str, module: str) -> bool:
+    """A folder (ending in "/") holds everything under it; any other path names one file."""
+    return path.startswith(module) if module.endswith("/") else path == module
 
 
 def is_test_file(path: str) -> bool:
@@ -52,7 +65,7 @@ def check(export: dict, root: str, floors=FLOORS) -> tuple[list[str], list[str]]
 
     report, failures = [], []
     for name, folder, floor in floors:
-        matched = [(c, n) for path, c, n in files if path.startswith(folder) and not is_test_file(path)]
+        matched = [(c, n) for path, c, n in files if in_module(path, folder) and not is_test_file(path)]
         covered = sum(c for c, _ in matched)
         count = sum(n for _, n in matched)
         if not matched or count == 0:

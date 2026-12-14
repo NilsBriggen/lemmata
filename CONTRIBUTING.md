@@ -35,6 +35,14 @@ Every `unsafe` block, `unsafe impl` and `unsafe extern` block carries a `// SAFE
 
 The release profile keeps line tables and does not strip (`Cargo.toml`). `scripts/package-app.sh` calls `scripts/split-debuginfo.sh`, which moves them out of the app into a `.debug` (Linux) or `.dSYM` (macOS) file, or checks the `.pdb` (Windows), so the installers stay stripped and `scripts/upload-symbols.sh` can send the symbols to lemmata-relay. A plain `cargo build --release` is therefore bigger than what ships.
 
+## Size and speed budgets
+
+CI measures the command-line tool's size and cold start on every push, the app's stripped size on `main` and at every release tag, and the wall time of the timed tests (`scripts/perf_report.py`, numbers in each run's summary). A size more than 15% over its baseline in `scripts/perf-budget.json` fails the job; timings only warn. If a change makes a binary grow for good, raise its baseline in the same pull request and say why; when one shrinks, lower it, or the slack hides the next growth.
+
+## Coverage floors
+
+CI's `coverage` job fails when line coverage of lemmata-tex's build logic, lemmata-git, lemmata-env (and its `platform.rs` alone) or lemmata-relay drops under the floor in `scripts/coverage_floor.py`. New code there comes with tests.
+
 ## Easy first contributions
 
 - **Install commands** for your distro in [data/install.toml](data/install.toml) and [data/distro-packages.toml](data/distro-packages.toml). No Rust needed.

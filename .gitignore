@@ -1,5 +1,7 @@
 /target
 dist/
+# CI's size and timing records (scripts/perf_report.py).
+/perf.jsonl
 .lemmata/
 *.log
 !tests/fixtures/logs/*.log
