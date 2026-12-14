@@ -2,6 +2,15 @@
 
 All notable changes to Lemmata.
 
+## 4.6.0 (2026-12-14)
+
+### Added
+- Crash reports in the data folder, message box on a fatal panic or failed start, 8 MiB main-thread stack
+
+### Fixed
+- Throbber while a turn runs, keep content inside the panel, render Markdown
+- Lemmata.toml main with a ./ component no longer panics on open; Windows-only lint fixes
+
 ## 4.6.0-beta.4 (2026-12-10)
 
 A full code review, fixed: steadier, faster typing in long documents, and safer with files.
