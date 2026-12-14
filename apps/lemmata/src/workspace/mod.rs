@@ -25,6 +25,7 @@ mod overlays;
 pub mod palette;
 pub mod panels;
 mod preamble;
+mod preflight;
 mod presentation;
 pub mod project_settings;
 mod quick_diff;

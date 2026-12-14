@@ -235,6 +235,35 @@ Files changed by other programs (another editor, `git pull`) reload automaticall
 - **Export for arXiv** builds the project, then zips exactly the files the build used plus the compiled bibliography (`.bbl`), with comments removed (but not a `%` inside verbatim environments, `\verb` or URLs). If the document doesn't build without errors, Lemmata warns first and offers **Export anyway**. That's ready to upload to arXiv.
 - **Export for arXiv as one .tex file** (in the command palette and the app menu) does the same, but puts the whole document into the main file: `\input`, `\include`, `\subfile` and `\import` are replaced by the text of the file they load, and with BibTeX the `.bbl` text replaces `\bibliography`. The files that were merged are left out of the zip. With biblatex, `\printbibliography` stays and the `.bbl` is in the zip. An input that can't be found, or that lies outside the project, is left as it is.
 
+### Pre-flight check
+
+**Pre-flight check…** (command palette, app menu) and `lemmata preflight` check the project against a submission profile before you send it off. They read the last build, so build first (`lemmata preflight --build` builds for you). Each finding is a pass, a warning or a failure, with `file:line` where it has a place; in the app, click it to go there.
+
+| Check | Fails or warns on |
+|---|---|
+| Unresolved references | `\ref`, `\pageref`, `\eqref`, `\cref`… to a label that is never defined (always a failure) |
+| Unresolved citations | `\cite`… of a key in no `.bib` file, `\bibitem` or `.bbl` (always a failure) |
+| Missing input files | `\input`, `\include`, `\includegraphics`, `\bibliography`… of a file that is not there (always a failure) |
+| Overfull boxes | `Overfull \hbox` in the build log, wider than the profile's tolerance |
+| Unused figures, unused `.bib` entries | Image files no `\includegraphics` uses; entries nothing cites |
+| TODO markers | `% TODO`, `% FIXME`, `% XXX`, `\todo{…}` and `TODO`/`FIXME` in the text |
+| Page and word count | More or fewer than the profile allows (a failure) |
+| Bundle hygiene (`arxiv` only) | `.DS_Store`, build by-products, editor backups, archives, the compiled main PDF, file names arXiv rejects |
+
+The profiles: `generic` (the default; only references, citations and missing files fail), `arxiv` (adds bundle hygiene), `ieee` (at most 8 pages; TODO markers fail; any overfull box is reported), `acm` (the same, 10 pages) and `thesis` (TODO markers fail). The page limits are common defaults, not the rules of a particular call for papers: set `max_pages` for yours. Pick a profile with `--profile`, or in `lemmata.toml`, where every value can also be overridden:
+
+```toml
+[preflight]
+profile = "ieee"          # arxiv, ieee, acm, thesis or generic
+max_pages = 6             # also min_pages, max_words, min_words
+allow_todos = true        # TODO markers are still listed, but never fail
+allow_unused_figures = true
+allow_unused_bib = true
+overfull_tolerance_pt = 2 # overfull boxes up to 2pt are not reported
+```
+
+Without a build log the page count and the overfull boxes cannot be checked, which is a warning; so is a log older than the sources. `--strict` makes warnings fail too, and `--json` prints the report for scripts. This is not the arXiv export's own check (**Export for arXiv…** also checks sizes and `00README.json`).
+
 ## The AI assistant (optional)
 
 Lemmata has an AI assistant that is **off until you turn it on** in *Preferences → AI → Enable AI assistant*. While it's off there are no AI buttons, shortcuts or background servers, and nothing is sent anywhere.
@@ -278,6 +307,7 @@ Run **Report a problem** from the command palette. It shows the details it will 
 | Command | What it does |
 |---|---|
 | `lemmata lint [dir]` | Compiles, then reports errors, citations missing from every `.bib` file and undefined labels. Exits 1 on errors; `--strict` makes warnings fail too. |
+| `lemmata preflight [dir]` | Checks the project against a submission profile (`--profile arxiv`, `ieee`, `acm`, `thesis`, `generic`): unresolved references and citations, missing files, overfull boxes, unused figures and `.bib` entries, TODO markers, page and word limits. Reads the last build; `--build` compiles first. Exits 1 on failures; `--strict` makes warnings fail too. See [Pre-flight check](#pre-flight-check). |
 | `lemmata wordcount [dir]` | Counts words in the document body, in total and per file. |
 | `lemmata bib [dir]` | Lists the bibliography entries. `--unused` lists entries no `.tex` file cites. `--missing` lists keys that are cited but in no `.bib` file, and exits 1 if there are any. |
 | `lemmata outline [dir]` | Shows the section tree with line numbers and word counts. |
@@ -285,7 +315,7 @@ Run **Report a problem** from the command palette. It shows the details it will 
 | `lemmata mcp [dir]` | Connects an assistant running in a terminal to the open Lemmata window for that project (needs *External MCP bridge* on; see [The AI assistant](#the-ai-assistant-optional)). |
 | `lemmata export --arxiv out.zip [dir]` | Builds, then zips the files the build used plus the compiled bibliography, with comments removed, like Export for arXiv in the app. `--flatten` merges `\input` and `\include` files into the main file, `--keep-comments` keeps the comments, `--anyway` exports even if the build has errors. |
 
-`dir` is the project folder and defaults to the current folder. `build`, `watch`, `lint`, `wordcount`, `bib`, `outline` and `export` take `--json` for machine-readable output. The exit status is 0 on success, 1 when a check finds problems or a build fails (`doctor` exits 1 when TeX is not ready), and 2 for a usage error such as an unknown option. For example, `lemmata lint --strict && lemmata bib --missing` fails a CI job on any warning or missing citation.
+`dir` is the project folder and defaults to the current folder. `build`, `watch`, `lint`, `preflight`, `wordcount`, `bib`, `outline` and `export` take `--json` for machine-readable output. The exit status is 0 on success, 1 when a check finds problems or a build fails (`doctor` exits 1 when TeX is not ready), and 2 for a usage error such as an unknown option. For example, `lemmata lint --strict && lemmata bib --missing` fails a CI job on any warning or missing citation.
 
 ## Not in Lemmata
 

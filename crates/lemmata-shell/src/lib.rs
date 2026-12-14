@@ -16,6 +16,7 @@ pub mod lsp;
 pub mod online_templates;
 pub mod open_with;
 pub mod overleaf;
+pub mod preflight;
 pub mod projects;
 pub mod spell;
 pub mod tectonic;

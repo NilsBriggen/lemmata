@@ -53,6 +53,10 @@ crates/
                         for review (AES-256-GCM, key only in the link fragment)
                         and opt-in crash reports (docs/relay-protocol.md)
   lemmata-pkgmap/       Maps missing LaTeX files to TeX Live & distro packages
+  lemmata-preflight/    Submission profiles (arxiv, ieee, acm, thesis, generic) and the
+                        pre-flight checks: refs, cites, overfull boxes, unused files,
+                        TODOs, page/word bounds, arXiv hygiene; one PreflightReport
+                        for the CLI and the app
   lemmata-env/          Restores host library paths when launching tools from AppImage
   lemmata-cli/          Standalone `lemmata` CLI for scripts and CI, and the
                         `lemmata mcp` stdio bridge to a running window

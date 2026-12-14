@@ -1,6 +1,7 @@
 //! The project's bibliography: which .bib files it uses, their entries for
 //! the citation picker, and adding a reference by DOI or arXiv ID.
 
+pub mod bibitem;
 pub mod manage;
 pub mod manual;
 pub mod search;

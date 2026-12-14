@@ -21,6 +21,7 @@ lemmata-log.workspace = true
 lemmata-env.workspace = true
 lemmata-project.workspace = true
 lemmata-bib.workspace = true
+lemmata-preflight.workspace = true
 lemmata-history.workspace = true
 lemmata-git.workspace = true
 serde.workspace = true

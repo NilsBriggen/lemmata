@@ -16,6 +16,8 @@ pub struct Timers {
     pub(super) analysis_seq: u64,
     /// Generation of the last arXiv preflight request, so stale results are dropped.
     pub(super) arxiv_preflight_seq: u64,
+    /// Generation of the last pre-flight request, so stale results are dropped.
+    pub(super) preflight_seq: u64,
     /// Generation counter for off-thread LSP reference resolution (`BUG-163`).
     pub(super) references_seq: u64,
 }

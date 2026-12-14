@@ -1,0 +1,25 @@
+[package]
+name = "lemmata-preflight"
+description = "Journal and conference pre-flight checks: profiles, checks and a structured report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lemmata-bib.workspace = true
+lemmata-env.workspace = true
+lemmata-log.workspace = true
+lemmata-project.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

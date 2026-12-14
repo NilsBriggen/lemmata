@@ -3181,3 +3181,43 @@ fn bug190_completion_popup_anchor_updates_immediately_on_context_switch() {
         after_rect.left()
     );
 }
+
+/// `BUG-118`: `show` and everything it calls run on the UI thread every frame, so none of the
+/// view modules may touch the disk. File work belongs in a `Shell` job.
+#[test]
+fn the_view_modules_do_no_blocking_file_io() {
+    const BLOCKING: &[&str] = &[
+        "std::fs",
+        "fs::read",
+        "fs::write",
+        "fs::copy",
+        "fs::remove",
+        "fs::metadata",
+        "File::open",
+        "File::create",
+        "read_to_string",
+        "read_dir(",
+        ".exists()",
+        ".is_file()",
+        ".is_dir()",
+        ".metadata()",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/editor/view");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".rs") || name == "tests.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if let Some(hit) = BLOCKING.iter().find(|b| code.contains(**b)) {
+                panic!("{name}:{}: `{hit}` on the UI thread: {line}", n + 1);
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked >= 10, "the view modules were not found: {checked}");
+}
