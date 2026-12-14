@@ -5887,3 +5887,168 @@ fn ai_panel_header_and_composer_never_overlap() {
             .unwrap();
     }
 }
+
+/// A project with the AI panel open and one thread of `messages`, `streaming` as given.
+fn ai_panel_with_thread(
+    tmp: &std::path::Path,
+    messages: Vec<lemmata_ai::Message>,
+    streaming: bool,
+) -> Harness<'static, App> {
+    let (mut h, _project) = minimal_project(tmp, true, "");
+    {
+        let a = h.state_mut();
+        a.settings.ai.enabled = true;
+        let mut claude =
+            lemmata_ai::AiProfile::preset("claude-1", lemmata_ai::ProviderKind::ClaudeCode);
+        claude.name = "Claude Code".into();
+        a.settings.ai.profiles = vec![claude];
+        a.settings.ai.active_profile = Some("claude-1".into());
+        a.settings.sidebar_open = true;
+        if let Some(ws) = a.project.as_mut() {
+            ws.panels.side_panel = crate::workspace::panels::SidePanel::Ai;
+            ws.ai.current_thread_mut().messages = messages;
+            ws.ai.streaming = streaming;
+        }
+    }
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn ai_panel_content_never_runs_past_the_panel() {
+    let long_token = "A".repeat(240);
+    let url = format!("https://example.org/{}", "segment/".repeat(40));
+    let md = format!(
+        "# Heading with a very long title that has to wrap inside the panel and not beyond it\n\n\
+         A paragraph with **bold**, *italic*, `inline code`, a [link](https://example.org) and a \
+         token {long_token} that cannot break at a space, plus {url} as a bare url.\n\n\
+         - a bullet item whose text is long enough that it wraps over several lines in a narrow sidebar {long_token}\n\
+         1. a numbered item {url}\n\n\
+         > a quote {long_token}\n\n\
+         ```tex\n\\newcommand{{\\verylongmacroname}}[1]{{\\textbf{{{long_token}}}}}\n```\n"
+    );
+    let mut user = lemmata_ai::Message::user(format!("question {long_token}"), Vec::new());
+    user.text.push_str(" end");
+    let mut asst = lemmata_ai::Message::assistant();
+    asst.text = md;
+    asst.tool_calls.push(lemmata_ai::ToolCallEntry {
+        id: "t1".into(),
+        name: "read_file".into(),
+        summary: format!("Read {}", "directory/".repeat(40)),
+        args_preview: String::new(),
+        output_preview: String::new(),
+        status: lemmata_ai::ToolCallStatus::Done,
+    });
+    asst.checkpoint = Some(lemmata_ai::Checkpoint {
+        id: "cp".into(),
+        label: "12 file(s) changed in this one turn".into(),
+        files: Default::default(),
+    });
+    let tmp = crate::testing::tempdir().unwrap();
+    let mut h = ai_panel_with_thread(tmp.path(), vec![user, asst], false);
+
+    let panel_right = h.get_by_label("Close AI panel").rect().right();
+    let mut over = Vec::new();
+    fn walk(node: &egui_kittest::Node<'_>, limit: f32, over: &mut Vec<String>) {
+        use egui_kittest::kittest::NodeT as _;
+        if let Some(b) = node.accesskit_node().raw_bounds()
+            && b.x1 as f32 > limit + 0.5
+            && b.x0 as f32 > limit - 400.0
+            && (b.x0 as f32) < limit
+        {
+            over.push(format!(
+                "{:?} {:?} reaches x={:.1}",
+                node.accesskit_node().role(),
+                node.accesskit_node().label(),
+                b.x1
+            ));
+        }
+        for c in node.children() {
+            walk(&c, limit, over);
+        }
+    }
+    walk(&h.root(), panel_right, &mut over);
+    assert!(
+        over.is_empty(),
+        "content past the panel edge x={panel_right}: {over:#?}"
+    );
+
+    if let Ok(dir) = std::env::var("LEMMATA_AI_PREVIEW_DIR") {
+        let _ = std::fs::create_dir_all(&dir);
+        h.render()
+            .unwrap()
+            .save(std::path::Path::new(&dir).join("ai-panel-markdown.png"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn ai_panel_shows_a_throbber_row_only_while_streaming() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let msgs = vec![
+        lemmata_ai::Message::user("hello", Vec::new()),
+        lemmata_ai::Message::assistant(),
+    ];
+    let mut h = ai_panel_with_thread(tmp.path(), msgs, true);
+    assert!(
+        h.query_all_by_label("Thinking…").next().is_some(),
+        "an empty in-flight reply shows Thinking…"
+    );
+    crate::testing::assert_timer_schedules_repaint(&h, "the throbber animates");
+    if let Ok(dir) = std::env::var("LEMMATA_AI_PREVIEW_DIR") {
+        let _ = std::fs::create_dir_all(&dir);
+        h.render()
+            .unwrap()
+            .save(std::path::Path::new(&dir).join("ai-panel-thinking.png"))
+            .unwrap();
+    }
+
+    // First token arrives, then the turn ends: the row follows the state and then goes.
+    {
+        let ws = h.state_mut().project.as_mut().unwrap();
+        ws.ai.current_thread_mut().messages[1].text = "Partial answer".into();
+    }
+    h.run_steps(3);
+    assert!(h.query_all_by_label("Writing…").next().is_some());
+    assert!(h.query_all_by_label("Thinking…").next().is_none());
+
+    h.state_mut().project.as_mut().unwrap().ai.streaming = false;
+    h.run_steps(3);
+    assert!(h.query_all_by_label("Writing…").next().is_none());
+    assert!(h.query_all_by_label("Thinking…").next().is_none());
+}
+
+#[test]
+fn ai_panel_markdown_renders_in_both_themes() {
+    let md = "## Fixing the build\n\nThe error comes from a **missing package**: `\\usepackage{amsmath}` is not loaded, \
+              so *align* fails. See [the amsmath docs](https://ctan.org/pkg/amsmath).\n\n\
+              1. Add the package to the preamble\n2. Rebuild with ~~pdflatex~~ `latexmk`\n\n\
+              - Check the log\n  - nested detail\n- Done\n\n> Tip: keep the preamble short.\n\n---\n\n\
+              ```latex\n\\usepackage{amsmath}\n```\n";
+    let mut asst = lemmata_ai::Message::assistant();
+    asst.text = md.into();
+    let tmp = crate::testing::tempdir().unwrap();
+    let mut h = ai_panel_with_thread(
+        tmp.path(),
+        vec![
+            lemmata_ai::Message::user("Why does align fail?", Vec::new()),
+            asst,
+        ],
+        false,
+    );
+    for theme in ["light", "dark"] {
+        h.state_mut().settings.theme = theme.into();
+        h.run_steps(4);
+        assert!(
+            h.query_all_by_label("Insert").next().is_some(),
+            "{theme}: code block actions"
+        );
+        if let Ok(dir) = std::env::var("LEMMATA_AI_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            h.render()
+                .unwrap()
+                .save(std::path::Path::new(&dir).join(format!("ai-panel-md-{theme}.png")))
+                .unwrap();
+        }
+    }
+}
