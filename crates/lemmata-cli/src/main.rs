@@ -272,19 +272,7 @@ enum GitCmd {
 /// The desktop app's data folder (matching `dev.briggen.lemmata`), shared for the downloaded
 /// Tectonic binary and Lemmata's history-store registry (`BUG-093`).
 fn app_data_dir() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let data = if cfg!(windows) {
-        var("APPDATA")?
-    } else if cfg!(target_os = "macos") {
-        var("HOME")?.join("Library/Application Support")
-    } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))?
-    };
-    Some(data.join("dev.briggen.lemmata"))
+    Some(lemmata_env::platform::user_data_dir()?.join("dev.briggen.lemmata"))
 }
 
 #[tokio::main]
@@ -1392,7 +1380,7 @@ fn format_cmd(
             .args(["--stdin", "--tabsize", &unit.len().to_string()]);
         c
     } else if let Some(bin) = find_formatter("latexindent", bin_dir) {
-        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let null = lemmata_env::platform::NULL_DEVICE;
         let y = if unit == "\t" {
             "\"\\t\"".to_string()
         } else {

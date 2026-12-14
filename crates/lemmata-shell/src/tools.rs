@@ -165,7 +165,7 @@ fn check_indent(indent: &str) -> CmdResult<()> {
 
 /// `latexindent - ` reads stdin, writes stdout. `-g` keeps it from writing indent.log.
 fn latexindent_args(indent: &str) -> Vec<String> {
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let null = lemmata_env::platform::NULL_DEVICE;
     // The YAML value: a double-quoted escape for a tab (the value in latexindent's own defaults), quoted spaces otherwise.
     let unit = if indent == "\t" {
         "\"\\t\"".to_string()
@@ -259,11 +259,7 @@ fn run_with_limit(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    lemmata_env::platform::no_window(&mut cmd);
     lemmata_env::proc::isolate(&mut cmd);
     // A binary that was just written (an updated formatter, or a test's fake one) can be held
     // open for writing by a child another thread forked meanwhile: exec then fails with

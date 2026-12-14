@@ -1189,11 +1189,7 @@ impl Shell {
         let Some(shown) = rel.unwrap_or(&file).to_str() else {
             return Err(lemmata_env::fs::non_utf8_error(&file));
         };
-        let path = if cfg!(windows) {
-            shown.replace('\\', "/")
-        } else {
-            shown.to_string()
-        };
+        let path = lemmata_env::platform::tex_path(shown);
         Ok(Some(SourceHit {
             path,
             line: loc.line,

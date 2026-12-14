@@ -241,12 +241,7 @@ pub fn pass_args(project: &Project, outdir: &str, fmt: Option<&str>, miktex: boo
         args.push(format!("-output-directory={outdir}"));
     }
     // TeX reads the name as it is, except on Windows, which wants forward slashes.
-    let main = main_arg(&project.main).to_string_lossy().into_owned();
-    let main = if cfg!(windows) {
-        main.replace('\\', "/")
-    } else {
-        main
-    };
+    let main = lemmata_env::platform::tex_path(&main_arg(&project.main).to_string_lossy());
     // When running from a precompiled `.fmt`, `draft` was already baked into the format shim
     // (and `shell_escape` / `include_only` are excluded by `format::eligible`), so pass `main`
     // directly for `mylatexformat` to skip the preamble cleanly (`BD-4`).

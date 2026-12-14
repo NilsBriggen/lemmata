@@ -7,6 +7,7 @@ mod crash;
 mod editor;
 mod icons;
 mod instance;
+mod jobs;
 mod lsp;
 #[cfg(target_os = "macos")]
 mod macos;

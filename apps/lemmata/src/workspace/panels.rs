@@ -261,11 +261,7 @@ fn resolve_git_user_name(root: &std::path::Path, trusted: bool) -> Option<String
         cmd.args(["config", "--global", "--get", "user.name"]);
     }
     cmd.stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    lemmata_env::platform::no_window(&mut cmd);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;

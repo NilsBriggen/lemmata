@@ -163,7 +163,7 @@ pub fn inside_rel_os(rel: &Path) -> Option<PathBuf> {
     let bytes = rel.as_os_str().as_encoded_bytes();
     let plain = !bytes.is_empty()
         && !bytes.contains(&b'\\')
-        && !(cfg!(windows) && bytes.contains(&b':'))
+        && !crate::platform::bytes_have_reserved_colon(bytes)
         && !bytes.iter().any(|b| *b < 0x20 || *b == 0x7f)
         && !rel.is_absolute()
         && rel.components().all(|c| matches!(c, Component::Normal(_)));

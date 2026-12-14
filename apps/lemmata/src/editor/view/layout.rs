@@ -13,7 +13,7 @@ pub(super) const PAD_TOP: f32 = 12.0;
 pub(super) const LINT_EM: f32 = 1.4;
 /// Height of the compact inline Git conflict action bar anchored above each `<<<<<<<` line (`OV-4`).
 pub(super) const CONFLICT_BAR_H: f32 = 24.0;
-pub(super) const MAC: bool = cfg!(target_os = "macos");
+pub(super) const MAC: bool = lemmata_env::platform::IS_MACOS;
 /// Entries kept in `Editor::height_cache` (`E-17`): roughly a megabyte of hashes and heights.
 pub(super) const HEIGHT_CACHE_MAX: usize = 16_384;
 

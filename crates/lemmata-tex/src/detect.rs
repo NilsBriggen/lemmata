@@ -488,11 +488,7 @@ fn version_output(engine: &Path, limit: std::time::Duration) -> Option<std::proc
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     lemmata_env::proc::isolate(&mut cmd);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    lemmata_env::platform::no_window(&mut cmd);
     let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn()).ok()?;
     let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
     let mut stdout_pipe = child.stdout.take()?;

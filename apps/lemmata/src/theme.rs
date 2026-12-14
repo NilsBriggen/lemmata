@@ -611,7 +611,7 @@ pub fn editor_family(ctx: &egui::Context, setting: &str) -> FontFamily {
     if state.is_none() {
         let name = setting.to_owned();
         let ctx_bg = ctx.clone();
-        std::thread::spawn(move || {
+        let queued = crate::jobs::submit(crate::jobs::Lane::Io, move || {
             let found = find_system_font(&name)
                 .and_then(|path| lemmata_env::fs::read(path).ok())
                 .map(|b| Arc::new(FontData::from_owned(b)));
@@ -624,6 +624,15 @@ pub fn editor_family(ctx: &egui::Context, setting: &str) -> FontFamily {
             }
             ctx_bg.request_repaint();
         });
+        if queued.is_err() {
+            // The I/O queue is full: forget the pending mark so the next frame asks again.
+            font_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .remove(setting);
+            ctx.request_repaint();
+        }
         return FontFamily::Monospace;
     }
     match state {

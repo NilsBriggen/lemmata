@@ -262,8 +262,7 @@ pub async fn start(
     if let Some(path) = texlab_path(stub.as_deref(), tex_bin, host_path.as_deref()) {
         cmd.env("PATH", path);
     }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    lemmata_env::platform::no_window(cmd.as_std_mut());
 
     let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| format!("Could not start texlab: {e}"))?;

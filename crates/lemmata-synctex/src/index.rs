@@ -177,7 +177,7 @@ const GENERATED_EXTS: &[&str] = &[
     "gls", "acn", "acr",
 ];
 
-const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "macos"));
+const CASE_INSENSITIVE_FS: bool = lemmata_env::platform::CASE_INSENSITIVE_FS;
 
 /// Maximum distance in PDF points to escape a `.sty`/`.cls`/generated node to a nearby
 /// project-file leaf during `backward_preferring`.

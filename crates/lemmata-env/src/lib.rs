@@ -4,6 +4,7 @@
 //! that inherits that loads those older libraries and can crash ("symbol lookup error").
 
 pub mod fs;
+pub mod platform;
 pub mod proc;
 
 use std::ffi::{OsStr, OsString};
@@ -52,8 +53,9 @@ pub fn apply_host_changes<'a>(
 ) -> &'a mut Command {
     // Programs these start (latexmk starting pdflatex, say) would look in the current folder,
     // the project, before PATH: a project's own pdflatex.exe would run.
-    #[cfg(windows)]
-    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    if platform::IS_WINDOWS {
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
     for (key, value) in changes {
         match value {
             Some(v) => cmd.env(key, v),
@@ -222,11 +224,7 @@ pub fn git_guard(git: &std::path::Path, dir: &std::path::Path) -> Option<Vec<Str
             .arg(dir)
             .arg("config")
             .args(args);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
+        platform::no_window(&mut c);
         // A git that was just replaced (an update, or a test's fake one) can be held open for
         // writing by a child forked from another thread: exec then fails with ETXTBSY.
         crate::proc::retry_executable_busy(|| c.output()).ok()
@@ -307,7 +305,7 @@ pub fn git_guard(git: &std::path::Path, dir: &std::path::Path) -> Option<Vec<Str
     // No hooks (a repository that came with a project brings its own), no custom pager or ssh
     // command, and no network: git fetches missing objects from a "promisor" remote on its own,
     // through whatever transport and helper the repository names.
-    let no_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let no_hooks = platform::NULL_DEVICE;
     for kv in [
         "core.fsmonitor=false",
         "core.pager=cat",

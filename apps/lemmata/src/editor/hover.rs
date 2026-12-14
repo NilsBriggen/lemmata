@@ -967,6 +967,7 @@ fn input_preview(
         if cache.len() > 64 {
             cache.retain(|_, s| matches!(s, PreviewSlot::Loading { .. }));
         }
+        // `None` when the I/O queue is full: nothing is cached, so the next frame asks again.
         let spawn_job = |prev: Option<String>| {
             let cell = Arc::new(Mutex::new(None));
             let (c, r, p, ctx) = (
@@ -975,16 +976,17 @@ fn input_preview(
                 rel_clean.to_owned(),
                 ctx.clone(),
             );
-            std::thread::spawn(move || {
+            crate::jobs::submit(crate::jobs::Lane::Io, move || {
                 let text = read_input_preview(&r, trusted, &p);
                 *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
                 ctx.request_repaint();
-            });
-            PreviewSlot::Loading {
+            })
+            .ok()?;
+            Some(PreviewSlot::Loading {
                 cell,
                 generation,
                 prev,
-            }
+            })
         };
 
         let needs_spawn = match cache.get(&key) {
@@ -1000,7 +1002,18 @@ fn input_preview(
             Some(PreviewSlot::Ready { .. }) | Some(PreviewSlot::Loading { .. }) => None,
         };
         if let Some(prev) = needs_spawn {
-            cache.insert(key.clone(), spawn_job(prev));
+            match spawn_job(prev.clone()) {
+                Some(slot) => {
+                    cache.insert(key.clone(), slot);
+                }
+                None => {
+                    ctx.request_repaint();
+                    return match prev {
+                        Some(p) => Preview::Ready(p),
+                        None => Preview::Loading,
+                    };
+                }
+            }
         }
 
         let slot = cache.get_mut(&key).unwrap();

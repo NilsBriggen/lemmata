@@ -161,8 +161,7 @@ pub async fn run_step(
     }
     cmd.kill_on_drop(true);
     lemmata_env::proc::isolate(cmd.as_std_mut());
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    lemmata_env::platform::no_window(cmd.as_std_mut());
     let program = Path::new(cmd.as_std().get_program())
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -289,8 +288,8 @@ pub async fn kill_tree_async(pid: Option<u32>) {
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("taskkill"));
     let mut cmd = Command::new(exe);
+    lemmata_env::platform::no_window(cmd.as_std_mut());
     cmd.args(["/T", "/F", "/PID", &pid.to_string()])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

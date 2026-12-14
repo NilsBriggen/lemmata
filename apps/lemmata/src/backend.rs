@@ -283,6 +283,9 @@ impl Backend {
         shell.start_detection();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            // `spawn_blocking` jobs (file work, git, TeX tools) would otherwise start up to 512
+            // threads when a disk or mount stalls; past this they queue.
+            .max_blocking_threads(32)
             .enable_all()
             .build()
             .expect("tokio runtime");

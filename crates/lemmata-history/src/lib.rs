@@ -132,25 +132,14 @@ fn probe_git_with(
 fn find_git() -> Option<PathBuf> {
     static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     probe_git_with(&GIT, || {
-        let git = which::which("git").ok()?;
-        if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
-            let tools = Command::new("xcode-select").arg("-p").output();
-            return tools.is_ok_and(|o| o.status.success()).then_some(git);
-        }
-        Some(git)
+        lemmata_env::platform::usable_git(which::which("git").ok()?)
     })
 }
 
 /// No console window flashes up on Windows, and git runs with the user's
 /// environment, not an AppImage's (see lemmata-env).
 fn no_window(c: &mut Command) {
-    lemmata_env::host(c);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let _ = c;
+    lemmata_env::platform::no_window(lemmata_env::host(c));
 }
 
 /// How long one git call may take before its whole process tree is stopped.
@@ -611,7 +600,7 @@ impl History {
             return Err(Error::Foreign);
         }
         lemmata_env::fs::may_write(root, false, &store).map_err(|_| Error::Foreign)?;
-        let no_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let no_hooks = lemmata_env::platform::NULL_DEVICE;
         let mut init = Command::new(&git);
         init.arg("--git-dir").arg(&store).args([
             "-c",
