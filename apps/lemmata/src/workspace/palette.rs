@@ -156,7 +156,6 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("symbols", "Insert symbol…", "symbols"),
     ("wrap-env", "Wrap selection in an environment…", "wrap-env"),
     ("words", "Word count", ""),
-    ("preflight", "Pre-flight check…", ""),
     ("shortcuts", "Keyboard shortcuts", "shortcuts"),
     ("snapshot", "Save a snapshot", "snapshot"),
     ("history", "History", ""),
