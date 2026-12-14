@@ -1460,7 +1460,6 @@ impl Workspace {
                 });
             }
             "export-zip" => self.export(backend, settings, Save::Zip),
-            "preflight" => self.open_preflight(backend),
             "export-arxiv" => self.open_arxiv_export(backend, false),
             "export-arxiv-flat" => self.open_arxiv_export(backend, true),
             "project-settings" => self.open_project_settings(),

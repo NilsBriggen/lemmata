@@ -33,7 +33,6 @@ pub fn menus(
                 "project-settings",
                 "save-template",
                 "words",
-                "preflight",
                 "",
                 "#Tools",
                 "git",
