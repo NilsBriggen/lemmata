@@ -27,6 +27,14 @@ cargo build -p lemmata-cli && scripts/check-fixtures.sh target/debug/lemmata
 
 `[profile.release.package."*"]` builds every dependency for size (`opt-level = "s"`). A dependency that runs on a hot path (every frame, keystroke or PDF render) needs its own `opt-level = 3` entry in the root `Cargo.toml`, or it silently gets the size setting: check the list there when you add one.
 
+## Unsafe code and atomic writes
+
+Every `unsafe` block, `unsafe impl` and `unsafe extern` block carries a `// SAFETY:` comment saying why its preconditions hold; clippy denies a block without one (`undocumented_unsafe_blocks`). Write files with `lemmata_env::fs::write_atomic` (or `stage` / `copy_atomic`), never with a copy of it: it keeps a symlinked file a symlink, refuses a planted temp-file link, and syncs before the rename.
+
+## Release symbols
+
+The release profile keeps line tables and does not strip (`Cargo.toml`). `scripts/package-app.sh` calls `scripts/split-debuginfo.sh`, which moves them out of the app into a `.debug` (Linux) or `.dSYM` (macOS) file, or checks the `.pdb` (Windows), so the installers stay stripped and `scripts/upload-symbols.sh` can send the symbols to lemmata-relay. A plain `cargo build --release` is therefore bigger than what ships.
+
 ## Easy first contributions
 
 - **Install commands** for your distro in [data/install.toml](data/install.toml) and [data/distro-packages.toml](data/distro-packages.toml). No Rust needed.

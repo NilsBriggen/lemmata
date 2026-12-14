@@ -61,6 +61,7 @@ pub(crate) mod test_support {
     /// another test's directory disappeared. Keeping the directories until exit
     /// leaves nothing to vanish; they are removed by an `atexit` handler.
     pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        // SAFETY: declares libc's `int atexit(void (*)(void))`; libc is always linked.
         unsafe extern "C" {
             fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
         }

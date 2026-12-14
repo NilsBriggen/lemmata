@@ -19,10 +19,12 @@ rm -rf "$out"
 
 bin="target/$target/release"
 if [[ $target == universal-apple-darwin ]]; then
-  # PREBUILT: release.yml built each architecture on a runner of its own.
+  # PREBUILT: release.yml built each architecture on a runner of its own, and split its symbols.
   if [[ -z ${PREBUILT:-} ]]; then
-    cargo build --locked --release -p lemmata-app --target aarch64-apple-darwin
-    cargo build --locked --release -p lemmata-app --target x86_64-apple-darwin
+    for arch in aarch64 x86_64; do
+      cargo build --locked --release -p lemmata-app --target "$arch-apple-darwin"
+      scripts/split-debuginfo.sh "$arch-apple-darwin" "target/$arch-apple-darwin/release/lemmata-app"
+    done
   fi
   mkdir -p "$bin"
   lipo -create -output "$bin/lemmata-app" \
@@ -31,6 +33,11 @@ if [[ $target == universal-apple-darwin ]]; then
   codesign --force --sign - "$bin/lemmata-app"
 else
   cargo build --locked --release -p lemmata-app --target "$target"
+  # The release profile keeps its symbols in the program (Cargo.toml). They go to a file of
+  # their own, next to it, for scripts/upload-symbols.sh; what is packed below is stripped.
+  exe=lemmata-app
+  [[ $target == *windows* ]] && exe=lemmata-app.exe
+  scripts/split-debuginfo.sh "$target" "$bin/$exe"
 fi
 
 # cargo-packager takes the program from target/release, whatever was built for.

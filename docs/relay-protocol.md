@@ -71,7 +71,16 @@ At most 256 KB. Nothing is sent without a click on "Send crash report".
 ## Symbol upload (CI)
 
 `scripts/upload-symbols.sh <target> <version>` runs from `release.yml` when `LEMMATA_SYMBOLS_TOKEN` is
-set, gzips each `lemmata*.pdb` / `.dwp` / `.debug` file and sends it as
+set. The release profile keeps line tables in the build (`Cargo.toml`), and
+`scripts/split-debuginfo.sh` moves them out of the program that ships, so the installers stay stripped:
+
+| Platform | Symbol file | Matched to a crash by |
+|---|---|---|
+| Linux | `lemmata-app.debug` (`objcopy --only-keep-debug`; the program keeps a `.gnu_debuglink`) | GNU build ID |
+| macOS | `lemmata-app.dwarf`, the DWARF file inside `lemmata-app.dSYM` (one per architecture) | Mach-O UUID |
+| Windows | `lemmata_app.pdb` (the linker writes it beside the `.exe`) | PDB GUID and age |
+
+The script gzips each file and sends it as
 `POST /api/v1/admin/symbols?version=<version>&target=<target>&name=<file>` with
 `Authorization: Bearer <token>`. It never fails the release: a rejected file becomes a `::warning::`
 that carries the relay's answer.

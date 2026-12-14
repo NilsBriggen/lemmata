@@ -660,9 +660,11 @@ mod tests {
             let Ok(p) = i32::try_from(pid) else {
                 return false;
             };
+            // SAFETY: declares libc's `int kill(pid_t, int)`; libc is always linked.
             unsafe extern "C" {
                 fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
             }
+            // SAFETY: `kill(2)` with signal 0 only checks whether process `p` exists.
             if unsafe { kill(p, 0) } != 0 {
                 return false;
             }

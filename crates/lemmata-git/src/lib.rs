@@ -362,13 +362,16 @@ fn exec_with_opts<S: AsRef<OsStr>>(
             // The reader threads are left to finish on their own: a helper process may still hold the pipes.
             #[cfg(unix)]
             if let Ok(group) = i32::try_from(child.id()) {
-                // Safe: a plain signal to the group git leads (process_group above). TERM first,
-                // so git removes its lock files (index.lock) before it goes.
+                // SAFETY: `kill(2)` with `-group` (`group` is this child's pid, which leads its own
+                // process group via `process_group` above) signals only that group. TERM first, so
+                // git removes its lock files (index.lock) before it goes.
                 unsafe { libc::kill(-group, libc::SIGTERM) };
                 let grace = Instant::now();
                 while grace.elapsed() < Duration::from_secs(3) && child.try_wait()?.is_none() {
                     std::thread::sleep(Duration::from_millis(15));
                 }
+                // SAFETY: same group as above; SIGKILL on a group whose leader may already be
+                // reaped can at worst fail with ESRCH, which is ignored.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
             }
             #[cfg(windows)]

@@ -36,6 +36,11 @@ define_class!(
             let m = NSAppleEventManager::sharedAppleEventManager();
             // Links (kInternetEventClass, kAEGetURL) and files (kCoreEventClass, kAEOpenDocuments).
             for (class, id) in [(b"GURL", b"GURL"), (b"aevt", b"odoc")] {
+                // SAFETY: `m` is the live shared event manager; `setEventHandler:andSelector:
+                // forEventClass:andEventID:` takes an object, a selector `Handler` implements
+                // (`handleEvent:withReplyEvent:`) and two `AEEventClass`/`AEEventID` four-byte
+                // codes (`u32`). The manager keeps the handler unretained; the handler is leaked
+                // in `listen`, so it outlives the registration.
                 let _: () = unsafe {
                     msg_send![&*m, setEventHandler: self, andSelector: sel!(handleEvent:withReplyEvent:), forEventClass: code(class), andEventID: code(id)]
                 };
@@ -43,11 +48,16 @@ define_class!(
         }
     }
 
+    // SAFETY: `Handler` is an `NSObject` subclass defined above, so it is an Objective-C object
+    // that satisfies `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for Handler {}
 );
 
 /// The event's direct object: one link, or a list of files.
 fn urls(event: &NSAppleEventDescriptor) -> Vec<url::Url> {
+    // SAFETY: `paramDescriptorForKeyword:` is declared on `NSAppleEventDescriptor` and takes a
+    // four-byte `AEKeyword` (`u32`); it returns an owned descriptor or nil, which `Option<Retained>`
+    // models.
     let direct: Option<Retained<NSAppleEventDescriptor>> =
         unsafe { msg_send![event, paramDescriptorForKeyword: code(b"----")] };
     let Some(direct) = direct else {
@@ -82,8 +92,13 @@ fn deliver(urls: Vec<url::Url>) {
 
 /// Call before the event loop starts.
 pub fn listen() {
+    // SAFETY: `+new` on a class defined with `define_class!` returns an owned, initialised
+    // instance (`init` is inherited from `NSObject`), matching `Retained<Handler>`.
     let handler: Retained<Handler> = unsafe { msg_send![Handler::class(), new] };
     let name = NSString::from_str("NSApplicationWillFinishLaunchingNotification");
+    // SAFETY: `handler` implements `willFinishLaunching:` (declared above with that exact
+    // selector) and, being leaked below, outlives the observer registration; `name` and the
+    // `None` object are valid arguments.
     unsafe {
         NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
             &handler,

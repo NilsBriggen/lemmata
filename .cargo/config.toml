@@ -1,0 +1,8 @@
+# macOS keeps its debug info in a separate <program>.dSYM, which scripts/split-debuginfo.sh leaves
+# beside the stripped program and scripts/upload-symbols.sh sends to lemmata-relay. Without
+# "packed", rustc leaves the debug info in the object files and the program holds only a map to them,
+# so nothing portable would be left once the build machine is gone. Linux splits with objcopy instead
+# (rustc's own split DWARF there needs a .dwp next to the program), and on Windows the .pdb is
+# always separate.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "split-debuginfo=packed"]

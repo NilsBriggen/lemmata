@@ -341,13 +341,9 @@ async fn download(
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent).map_err(save)?;
                 }
-                // The whole name: main.tex and main.bib must not share a temp file.
-                let tmp = target.with_file_name(format!(
-                    "{}.part",
-                    target.file_name().unwrap_or_default().to_string_lossy()
-                ));
-                std::fs::write(&tmp, &bytes).map_err(save)?;
-                std::fs::rename(&tmp, &target).map_err(save)
+                lemmata_env::fs::write_atomic(&target, &bytes)
+                    .map(|_| ())
+                    .map_err(save)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -504,6 +500,8 @@ mod tests {
             let base = serve(index(
                 &[file("main.tex", b"new"), bad.to_string()].join(","),
             ));
+            // SAFETY: `set_var` races only with concurrent environment access; the `ENV` guard held
+            // above serialises every test in this module that sets or reads this variable.
             unsafe { std::env::set_var("LEMMATA_TEMPLATES_URL", base) };
             let result = refresh(cache).await;
             assert!(result.is_err());
@@ -556,6 +554,8 @@ mod tests {
         let base = serve(index(
             &[file("main.tex", b"new"), file("refs.bib", b"bib")].join(","),
         ));
+        // SAFETY: `set_var` races only with concurrent environment access; the `ENV` guard held
+        // above serialises every test in this module that sets or reads this variable.
         unsafe { std::env::set_var("LEMMATA_TEMPLATES_URL", base) };
         assert_eq!(refresh(cache).await.unwrap(), 1);
         assert_eq!(
@@ -654,6 +654,8 @@ mod tests {
         let base = serve(index(
             &[file("main.tex", b"new"), file("refs.bib", b"bib")].join(","),
         ));
+        // SAFETY: `set_var` races only with concurrent environment access; the `ENV` guard held
+        // above serialises every test in this module that sets or reads this variable.
         unsafe { std::env::set_var("LEMMATA_TEMPLATES_URL", base) };
         let ticker = tokio::spawn(async {
             tokio::task::yield_now().await;

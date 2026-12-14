@@ -148,6 +148,8 @@ pub fn try_reflink_macos(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+    // SAFETY: declares Darwin's `int clonefile(const char *, const char *, uint32_t)`, which
+    // `libSystem` always provides on the macOS versions we support (10.12+).
     unsafe extern "C" {
         fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
         -> libc::c_int;

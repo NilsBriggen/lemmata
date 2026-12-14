@@ -152,7 +152,9 @@ jobs:
           scripts/package-app.sh ${{ matrix.target }} "$bundles"
 
       # Optional: the build's debug symbols go to lemmata-relay, so an opt-in crash report can be
-      # symbolicated. GitHub does not allow `secrets` in a step's `if`, so this step turns
+      # symbolicated. package-app.sh has already split them from the program
+      # (scripts/split-debuginfo.sh: a .debug file on Linux, a .pdb on Windows), so what is packed
+      # stays stripped. GitHub does not allow `secrets` in a step's `if`, so this step turns
       # `secrets.LEMMATA_SYMBOLS_TOKEN != ''` into an output; without the secret the next step is
       # skipped, and with it a failed upload only warns (scripts/upload-symbols.sh exits 0).
       - name: Check for the symbols token
@@ -204,6 +206,26 @@ jobs:
           save-if: false
       # LEMMATA_RELEASE_EPOCH: the updater only installs builds signed after this commit (update.rs).
       - run: LEMMATA_RELEASE_EPOCH=$(git log -1 --format=%ct) cargo build --locked --release -p lemmata-app --target ${{ matrix.arch }}-apple-darwin
+      # The build keeps its symbols (Cargo.toml): the .dSYM stays beside the program on this
+      # runner, and the program that goes on to be packed is stripped.
+      - name: Split the debug symbols from the program
+        run: scripts/split-debuginfo.sh ${{ matrix.arch }}-apple-darwin target/${{ matrix.arch }}-apple-darwin/release/lemmata-app
+      # Optional, as in the build job.
+      - name: Check for the symbols token
+        id: symbols
+        shell: bash
+        env:
+          LEMMATA_SYMBOLS_TOKEN: ${{ secrets.LEMMATA_SYMBOLS_TOKEN }}
+        run: |
+          if [[ -n "$LEMMATA_SYMBOLS_TOKEN" ]]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "enabled=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Upload debug symbols to lemmata-relay
+        if: steps.symbols.outputs.enabled == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          LEMMATA_SYMBOLS_TOKEN: ${{ secrets.LEMMATA_SYMBOLS_TOKEN }}
+          LEMMATA_RELAY_URL: ${{ vars.LEMMATA_RELAY_URL }}
+        run: scripts/upload-symbols.sh ${{ matrix.arch }}-apple-darwin "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-bin-${{ matrix.arch }}
