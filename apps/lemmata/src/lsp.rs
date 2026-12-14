@@ -212,8 +212,8 @@ pub fn from_uri(root: &std::path::Path, uri: &str) -> Option<String> {
     let norm = path.replace('\\', "/");
     // Only match case-insensitively on Windows/macOS or Windows drive paths, comparing
     // char-by-char so case-expanding Unicode (e.g. `İ`, `ẞ`) can never panic on byte offsets.
-    let case_insensitive =
-        cfg!(any(windows, target_os = "macos")) || (base.len() >= 2 && base.as_bytes()[1] == b':');
+    let case_insensitive = lemmata_env::platform::CASE_INSENSITIVE_FS
+        || (base.len() >= 2 && base.as_bytes()[1] == b':');
     if !case_insensitive {
         return norm.strip_prefix(&base).map(str::to_owned);
     }

@@ -422,11 +422,7 @@ fn parse_file_with_limit(path: &Path, project_root: &Path, limit: u64) -> LoadRe
 fn run(synctex: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new(synctex);
     lemmata_env::host(&mut cmd).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    lemmata_env::platform::no_window(&mut cmd);
     // The CLI is only a fallback; a hung binary or a wrapper stuck on a network
     // TeX install must not block the worker that asked for the sync point.
     let Some(out) = output_with_timeout(&mut cmd, CLI_TIMEOUT)? else {

@@ -134,7 +134,7 @@ fn check_name(name: &str) -> Result<&str, String> {
         || name == "."
         || name == ".."
         || name.contains(['/', '\\'])
-        || (cfg!(windows) && name.contains(':'))
+        || lemmata_env::platform::has_reserved_colon(name)
         || name.chars().any(char::is_control)
     {
         return Err("Choose a folder name without slashes.".into());

@@ -87,6 +87,8 @@ enum AppTask {
     },
     /// The relay answered a crash report the user sent: its id, or what went wrong.
     CrashSent(Result<String, String>),
+    /// A folder that would not open is a real folder without a `main.tex`: offer to create one.
+    NoMainFound(String),
 }
 
 /// Checks on a background thread whether a freshly created/example project is safe to auto-trust.
@@ -198,7 +200,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
             });
-            std::thread::spawn(crate::instance::register_scheme);
+            crate::jobs::spawn_detached(crate::jobs::Lane::Slow, crate::instance::register_scheme);
         }
         #[cfg(target_os = "macos")]
         {
@@ -342,8 +344,26 @@ impl App {
         }
     }
 
+    /// A folder that failed to open for want of a main document can get one. Whether it is such
+    /// a folder is checked on the I/O lane: it may sit on a slow or stale mount.
+    fn probe_no_main(&self, ctx: &egui::Context, dir: std::path::PathBuf) {
+        let (tx, ctx) = (self.task_tx.clone(), ctx.clone());
+        let _ = crate::jobs::submit(crate::jobs::Lane::Io, move || {
+            if dir.is_dir() && !dir.join("main.tex").exists() {
+                let _ = tx.send(AppTask::NoMainFound(dir.to_string_lossy().into_owned()));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn on_app_task(&mut self, task: AppTask) {
         match task {
+            AppTask::NoMainFound(path) => {
+                // Only the library offers it, and only for the error still on screen.
+                if self.project.is_none() && self.open_error.is_some() {
+                    self.no_main_in = Some(path);
+                }
+            }
             AppTask::MainCreated(dir, Ok(())) => {
                 self.no_main_in = None;
                 self.open_error = None;
@@ -587,7 +607,8 @@ impl App {
         let probe_bg = probe.clone();
         let shell = self.backend.shell.clone();
         let ctx = self.backend.ctx().clone();
-        std::thread::spawn(move || {
+        // The keyring can wait on a desktop prompt: the slow lane, not the UI thread.
+        crate::jobs::spawn_detached(crate::jobs::Lane::Slow, move || {
             let has = shell.overleaf_has_token().has_token;
             if let Ok(mut g) = probe_bg.lock() {
                 *g = Some(has);
@@ -905,12 +926,8 @@ impl App {
             }
             Msg::OpenPreflight(request, target, Err(e)) if request == self.open_request => {
                 self.open_file_after = None;
-                let path = target.project_root.to_string_lossy().into_owned();
-                if e.contains("main")
-                    && target.project_root.is_dir()
-                    && !target.project_root.join("main.tex").exists()
-                {
-                    self.no_main_in = Some(path);
+                if e.contains("main") {
+                    self.probe_no_main(ctx, target.project_root.clone());
                 }
                 // Only the library shows these: with a project open, say it there.
                 match &mut self.project {
@@ -950,11 +967,8 @@ impl App {
             Msg::Opened(path, Err(e)) => {
                 self.open_file_after = None;
                 // A folder without a main document can get one.
-                if e.contains("main")
-                    && std::path::Path::new(&path).is_dir()
-                    && !std::path::Path::new(&path).join("main.tex").exists()
-                {
-                    self.no_main_in = Some(path);
+                if e.contains("main") {
+                    self.probe_no_main(ctx, std::path::PathBuf::from(&path));
                 }
                 self.open_error = Some(e);
             }
@@ -1806,7 +1820,7 @@ impl App {
             A::Example => self.finish_welcome(ctx, true),
             A::Welcome => self.welcome = Some(0),
             A::Reveal(path) => {
-                std::thread::spawn(move || {
+                crate::jobs::spawn_detached(crate::jobs::Lane::Slow, move || {
                     let _ = reveal_in_file_manager(std::path::Path::new(&path));
                 });
             }
@@ -1852,12 +1866,10 @@ pub(crate) fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         let mut arg = std::ffi::OsString::from("/select,");
         arg.push(path);
-        if std::process::Command::new("explorer")
-            .arg(arg)
-            .creation_flags(0x0800_0000)
+        let mut explorer = std::process::Command::new("explorer");
+        if lemmata_env::platform::no_window(explorer.arg(arg))
             .spawn()
             .is_ok()
         {

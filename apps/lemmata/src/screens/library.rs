@@ -69,36 +69,23 @@ struct ThumbnailJob {
     ctx: egui::Context,
 }
 
-fn thumbnail_workers() -> &'static std::sync::mpsc::SyncSender<ThumbnailJob> {
-    static WORKERS: std::sync::OnceLock<std::sync::mpsc::SyncSender<ThumbnailJob>> =
-        std::sync::OnceLock::new();
-    WORKERS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbnailJob>(32);
-        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for _ in 0..2 {
-            let rx = rx.clone();
-            std::thread::spawn(move || {
-                loop {
-                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(job) = job else { break };
-                    let img = (job.read)(&job.path).and_then(|bytes| {
-                        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                            .ok()
-                            .map(|i| {
-                                let i = i.to_rgba8();
-                                let size = [i.width() as usize, i.height() as usize];
-                                egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw())
-                            })
-                    });
-                    job.decoded
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((job.path, img));
-                    job.ctx.request_repaint();
-                }
-            });
-        }
-        tx
+/// Reads and decodes one thumbnail on a [`crate::jobs::Lane::Decode`] thread.
+fn queue_thumbnail(job: ThumbnailJob) -> Result<(), crate::jobs::Rejected> {
+    crate::jobs::submit(crate::jobs::Lane::Decode, move || {
+        let img = (job.read)(&job.path).and_then(|bytes| {
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .ok()
+                .map(|i| {
+                    let i = i.to_rgba8();
+                    let size = [i.width() as usize, i.height() as usize];
+                    egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw())
+                })
+        });
+        job.decoded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((job.path, img));
+        job.ctx.request_repaint();
     })
 }
 
@@ -1531,7 +1518,7 @@ fn thumb(ui: &Ui, st: &mut State, c: &Ctx, path: &str) -> Option<egui::TextureHa
         decoded: st.decoded.clone(),
         ctx: ui.ctx().clone(),
     };
-    if thumbnail_workers().try_send(job).is_err() {
+    if queue_thumbnail(job).is_err() {
         st.pending.remove(path);
     }
     None

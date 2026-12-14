@@ -189,7 +189,7 @@ fn spawn_ai_model_fetch(
     let profile = prof.clone();
     let id = prof.id.clone();
     let wake = ctx.clone();
-    std::thread::spawn(move || {
+    let queued = crate::jobs::submit(crate::jobs::Lane::Slow, move || {
         let res = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -201,6 +201,11 @@ fn spawn_ai_model_fetch(
         let _ = tx.send((id, sig, res));
         wake.request_repaint();
     });
+    if queued.is_err() {
+        // Every slow-lane thread is busy: say so instead of spinning on "loading".
+        entry.loading = false;
+        entry.error = Some("Too many requests in flight, try again in a moment.".into());
+    }
 }
 
 impl Prefs {

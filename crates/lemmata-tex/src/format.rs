@@ -439,12 +439,7 @@ async fn make(
             let before_sources = sources(&project);
             let _ = std::fs::remove_dir_all(&tmp);
             // TeX reads the name as it is, except on Windows, which wants forward slashes.
-            let main = project.main.to_string_lossy().into_owned();
-            let main = if cfg!(windows) {
-                main.replace('\\', "/")
-            } else {
-                main
-            };
+            let main = lemmata_env::platform::tex_path(&project.main.to_string_lossy());
             std::fs::create_dir_all(&tmp).ok()?;
             std::fs::write(dir.join(SHIM_FILE), shim_for(&project, &main)).ok()?;
             Some((pre, before_sources))

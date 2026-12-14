@@ -5,7 +5,7 @@
 use eframe::egui::{self, ColorImage, TextureHandle};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How long a cached `fs::metadata` check stays valid before re-checking disk (`ED-13`, `WR-6`).
@@ -15,10 +15,6 @@ pub const STAT_TTL: Duration = Duration::from_secs(2);
 const MAX_BYTES: usize = 32 << 20;
 /// Maximum failed/empty metadata entries retained so negative cache cannot grow unbounded.
 const MAX_ENTRIES: usize = 256;
-/// Fixed thumbnail worker pool size (`WR-6`).
-const WORKER_THREADS: usize = 2;
-/// Bounded worker queue capacity (`WR-6`).
-const QUEUE_CAP: usize = 32;
 /// A card shows at most 240 points: past this a photo's pixels only cost memory (12 MP is 48 MB).
 const MAX_SIDE: usize = 1024;
 
@@ -116,49 +112,27 @@ struct Job {
     ctx: egui::Context,
 }
 
-fn worker_pool() -> &'static mpsc::SyncSender<Job> {
-    static POOL: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE_CAP);
-        let rx = Arc::new(Mutex::new(rx));
-        for idx in 0..WORKER_THREADS {
-            let rx = rx.clone();
-            // A worker that cannot start is left out: with none at all the channel is
-            // disconnected and `try_send` reports it, so thumbnails degrade instead of
-            // panicking on user data (`E-27`).
-            let _ = std::thread::Builder::new()
-                .name(format!("image-thumb-{idx}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.recv()
-                        };
-                        let Ok(job) = job else { break };
-                        let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if !lemmata_env::fs::may_read(&job.root, job.trusted, &job.path) {
-                                return None;
-                            }
-                            lemmata_env::fs::read(&job.path)
-                                .ok()
-                                .and_then(|b| {
-                                    crate::workspace::viewer::decode(
-                                        &job.path.to_string_lossy(),
-                                        &b,
-                                    )
-                                    .ok()
-                                })
-                                .map(shrink)
-                        }))
-                        .ok()
-                        .flatten();
-                        *job.cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(img);
-                        job.ctx.request_repaint();
-                    }
+/// Reads and decodes one thumbnail on a [`crate::jobs::Lane::Decode`] thread. `Err` when the
+/// queue is full, or no worker could start (`E-27`): thumbnails degrade, nothing panics.
+fn queue(job: Job) -> Result<(), crate::jobs::Rejected> {
+    crate::jobs::submit(crate::jobs::Lane::Decode, move || {
+        // Caught here so a decoder panic still resolves the slot (as a failed image) instead
+        // of leaving it loading forever.
+        let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !lemmata_env::fs::may_read(&job.root, job.trusted, &job.path) {
+                return None;
+            }
+            lemmata_env::fs::read(&job.path)
+                .ok()
+                .and_then(|b| {
+                    crate::workspace::viewer::decode(&job.path.to_string_lossy(), &b).ok()
                 })
-                .expect("image thumbnail worker starts");
-        }
-        tx
+                .map(shrink)
+        }))
+        .ok()
+        .flatten();
+        *job.cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(img);
+        job.ctx.request_repaint();
     })
 }
 
@@ -389,7 +363,7 @@ pub fn state_with_gen(
             cell: cell.clone(),
             ctx: ctx.clone(),
         };
-        if worker_pool().try_send(job).is_err() {
+        if queue(job).is_err() {
             // Worker queue is temporarily full: ask to retry on a subsequent frame without
             // inserting a permanently stuck `Loading` slot.
             ctx.request_repaint();
@@ -713,10 +687,10 @@ mod tests {
                 .unwrap()
                 .filter(|entry| {
                     std::fs::read_to_string(entry.as_ref().unwrap().path().join("comm"))
-                        .is_ok_and(|name| name.starts_with("image-thumb-"))
+                        .is_ok_and(|name| name.starts_with("decode-"))
                 })
                 .count();
-            assert_eq!(pool_threads, WORKER_THREADS);
+            assert_eq!(pool_threads, crate::jobs::DECODE_WORKERS);
         }
     }
 

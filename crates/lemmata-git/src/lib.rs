@@ -213,25 +213,14 @@ fn probe_git_with(
 fn find_git() -> Option<PathBuf> {
     static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     probe_git_with(&GIT, || {
-        let git = which::which("git").ok()?;
-        if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
-            let tools = Command::new("xcode-select").arg("-p").output();
-            return tools.is_ok_and(|o| o.status.success()).then_some(git);
-        }
-        Some(git)
+        lemmata_env::platform::usable_git(which::which("git").ok()?)
     })
 }
 
 /// No console window flashes up on Windows, and git runs with the user's
 /// environment, not an AppImage's (see lemmata-env).
 fn no_window(c: &mut Command) {
-    lemmata_env::host(c);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let _ = c;
+    lemmata_env::platform::no_window(lemmata_env::host(c));
 }
 
 struct Out {
@@ -1803,7 +1792,7 @@ fn clone_inner(url: &str, parent: &Path, name: &str, auth: Option<&GitAuthEnv>) 
         name.trim().to_string()
     };
     if name.contains(['/', '\\'])
-        || (cfg!(windows) && name.contains(':'))
+        || lemmata_env::platform::has_reserved_colon(&name)
         || name.chars().any(char::is_control)
         || name == ".."
         || name == "."

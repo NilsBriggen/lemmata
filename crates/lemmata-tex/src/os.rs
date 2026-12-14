@@ -38,20 +38,21 @@ pub struct OsInfo {
 }
 
 pub fn detect() -> OsInfo {
-    if cfg!(target_os = "macos") {
-        return OsInfo {
+    use lemmata_env::platform::{OS, Os};
+    match OS {
+        Os::MacOs => OsInfo {
             family: Family::Macos,
             name: "macOS".into(),
-        };
-    }
-    if cfg!(windows) {
-        return OsInfo {
+        },
+        Os::Windows => OsInfo {
             family: Family::Windows,
             name: "Windows".into(),
-        };
+        },
+        Os::Linux => {
+            let text = lemmata_env::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            from_os_release(&text)
+        }
     }
-    let text = lemmata_env::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    from_os_release(&text)
 }
 
 pub fn from_os_release(text: &str) -> OsInfo {

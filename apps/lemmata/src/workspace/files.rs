@@ -1473,7 +1473,7 @@ impl Workspace {
                 if let Some(rel) = target.as_ref().and_then(|t| t.path_exact()) {
                     let abs = rel.join(&self.root);
                     // The dbus call can wait up to its reply timeout: never on the UI thread.
-                    std::thread::spawn(move || {
+                    crate::jobs::spawn_detached(crate::jobs::Lane::Slow, move || {
                         let _ = crate::app::reveal_in_file_manager(&abs);
                     });
                 }
