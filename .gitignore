@@ -15,3 +15,7 @@ dist/
 /apps/lemmata/tests/snapshots/*.old.png
 /apps/lemmata/tests/snapshots/*.diff.png
 /apps/lemmata/tests/snapshots/*.new.png
+
+# Python bytecode
+__pycache__/
+*.pyc
