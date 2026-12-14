@@ -24,7 +24,9 @@ mod notices;
 mod overlays;
 pub mod palette;
 pub mod panels;
+mod pdf_compare;
 mod preamble;
+pub mod preflight;
 mod presentation;
 pub mod project_settings;
 mod quick_diff;
@@ -408,6 +410,8 @@ pub struct Workspace {
     pub cursor_col: usize,
     session_pdf: serde_json::Value,
     pub pane: crate::pdf::pane::Pane,
+    /// The side-by-side PDF comparison and what it compares with (`v4.9.0`).
+    pub compare: pdf_compare::CompareState,
     pub build: build::BuildState,
     pub pdf_current: bool,
     /// TeX was found, so builds can run; and whether it's an old TeX Live.

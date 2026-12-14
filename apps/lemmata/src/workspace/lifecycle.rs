@@ -76,6 +76,7 @@ impl Workspace {
             cursor_col: 1,
             session_pdf: serde_json::Value::Null,
             pane: crate::pdf::pane::Pane::new(backend.ctx()),
+            compare: Default::default(),
             build: build::BuildState::default(),
             pdf_current: true,
             tex_ready,

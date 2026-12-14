@@ -197,6 +197,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("zotero-sync", "Sync zotero.bib from Zotero", ""),
     ("export-pdf", "Export PDF…", ""),
     (
+        "compare-pdf",
+        "Compare PDF with the previous build or a snapshot…",
+        "",
+    ),
+    (
         "export-annotated-pdf",
         "Export annotated slides with notes…",
         "",
@@ -206,6 +211,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("open-external", "Open the PDF in an external viewer", ""),
     ("save-template", "Save as template…", ""),
     ("export-zip", "Export project (.zip)…", ""),
+    ("preflight", "Pre-Flight Check…", ""),
     ("export-arxiv", "Export for arXiv…", ""),
     (
         "export-arxiv-flat",
@@ -1437,6 +1443,12 @@ impl Workspace {
             "zotero-sync" => self.sync_zotero(backend, true),
             "export-pdf" => self.export(backend, settings, Save::Pdf),
             "export-annotated-pdf" => self.export_annotated_pdf(backend, true),
+            "compare-pdf" => {
+                if self.open_pdf_compare(backend) && settings.layout == "editor" {
+                    settings.layout = "split".into();
+                    action = Some(Action::Settings);
+                }
+            }
             "present" => self.present_with(ctx, backend),
             "present-console" => self.present_with_console(ctx, backend),
             "open-external" => self.spawn(backend, |s| Msg::Done(s.open_pdf_externally())),
@@ -1446,6 +1458,7 @@ impl Workspace {
                 });
             }
             "export-zip" => self.export(backend, settings, Save::Zip),
+            "preflight" => self.open_preflight(backend),
             "export-arxiv" => self.open_arxiv_export(backend, false),
             "export-arxiv-flat" => self.open_arxiv_export(backend, true),
             "project-settings" => self.open_project_settings(),

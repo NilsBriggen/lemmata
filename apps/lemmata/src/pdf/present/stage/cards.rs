@@ -119,15 +119,36 @@ pub(super) fn presenter_current_card(
                 for color in PenColor::ALL.into_iter().rev() {
                     let active = p.pen_color == color;
                     let (cr, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            active,
+                            color.label(),
+                        )
+                    });
                     let resp = resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(color.label());
+                    let r = CornerRadius::same(theme::R_SM);
                     if active {
-                        ui.painter()
-                            .circle_stroke(cr.center(), 9.0, Stroke::new(1.8, pal.ink));
+                        ui.painter().rect(
+                            cr,
+                            r,
+                            pal.surface_3,
+                            Stroke::new(1.0, pal.border_strong),
+                            StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(cr, r, pal.surface_2);
                     }
                     ui.painter()
-                        .circle_filled(cr.center(), 6.5, color.color32());
+                        .circle_filled(cr.center(), 6.0, color.color32());
+                    if active {
+                        ui.painter()
+                            .circle_stroke(cr.center(), 8.5, Stroke::new(1.5, pal.accent));
+                    }
+                    widgets::focus_ring(ui, &resp, cr, pal, theme::R_SM);
                     if resp.clicked() {
                         p.pen_color = color;
                     }
@@ -288,18 +309,36 @@ pub(super) fn presenter_next_card(
         );
         let title = if p.page < total {
             match p.deck_item(p.page + 1) {
-                Some(DeckItem::Whiteboard(_)) => "NEXT · WHITEBOARD".into(),
-                _ => format!("NEXT · SLIDE {}", p.page + 1),
+                Some(DeckItem::Whiteboard(_)) => "NEXT · WHITEBOARD",
+                _ => "NEXT",
             }
         } else {
-            "NEXT".into()
+            "NEXT"
         };
         let mut h = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(head.shrink2(vec2(12.0_f32.min(head.width() * 0.2), 0.0)))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        widgets::label(&mut h, pal, &title);
+        h.set_clip_rect(head);
+        widgets::label(&mut h, pal, title);
+        if p.page < total && head.width() >= 150.0 {
+            let (n, of) = (p.page + 1, total);
+            h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{n} / {of}"))
+                        .font(FontId::new(11.5, theme::font::mono_500()))
+                        .color(pal.muted),
+                )
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Label,
+                        true,
+                        format!("Next slide {n} of {of}"),
+                    )
+                });
+            });
+        }
     }
 
     let body = Rect::from_min_max(pos2(card.left(), head.bottom()), card.max);
@@ -309,7 +348,8 @@ pub(super) fn presenter_next_card(
         return;
     }
     if p.page < total {
-        let well_h = (inner.width() * 0.78).clamp(80.0_f32.min(inner.height()), inner.height());
+        // The well hugs the next slide's own shape (16:9, 4:3 …) instead of a fixed box.
+        let well_h = next_preview_height(inner.width(), inner.height(), p.slide_aspect(p.page + 1));
         let next_well = Rect::from_min_size(inner.min, vec2(inner.width(), well_h));
         let rad = CornerRadius::same(theme::R_MD);
         ui.painter().rect(
@@ -343,21 +383,43 @@ pub(super) fn presenter_next_card(
             p.go(p.page as f64 + 1.0);
         }
         let mut next_y = next_well.bottom() + 8.0;
-        if let Some(sec) = p.section_for_deck(p.page + 1)
-            && inner.bottom() - next_y >= 18.0
+        // A new section is worth a glance before the click: a chip, then the section's name.
+        let next_sec = p.section_for_deck(p.page + 1).map(str::to_owned);
+        let new_section = next_sec.is_some() && next_sec.as_deref() != p.section_for_deck(p.page);
+        if let Some(sec) = next_sec.as_deref()
+            && inner.bottom() - next_y >= 22.0
         {
+            let row = Rect::from_min_size(pos2(inner.left(), next_y), vec2(inner.width(), 22.0));
+            let mut r = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            r.set_clip_rect(row);
+            r.spacing_mut().item_spacing.x = 6.0;
+            if new_section {
+                widgets::chip(&mut r, pal, None, "NEW SECTION", ChipTone::Accent).widget_info(
+                    || egui::WidgetInfo::labeled(egui::Role::Label, true, "New section"),
+                );
+            }
+            // Painted, not a widget: the section's name is the header menu's accessible button.
+            let x = if new_section {
+                r.min_rect().right() + 6.0
+            } else {
+                inner.left() + 2.0
+            };
             let mut job = egui::text::LayoutJob::simple_singleline(
                 sec.to_owned(),
                 FontId::new(12.0, theme::font::sans_500()),
                 pal.ink_2,
             );
-            job.wrap.max_width = inner.width();
+            job.wrap.max_width = (inner.right() - x).max(1.0);
             job.wrap.max_rows = 1;
             job.wrap.overflow_character = Some('…');
             let g = ui.fonts_mut(|f| f.layout_job(job));
             ui.painter()
-                .galley(pos2(inner.left() + 2.0, next_y), g, pal.ink_2);
-            next_y += 20.0;
+                .galley(pos2(x, row.center().y - g.size().y * 0.5), g, pal.ink_2);
+            next_y += 26.0;
         }
         // Preview up to 3 lines of the next slide's speaker notes for smooth transitions.
         if let Some(next_note) = p.effective_note(p.page + 1)
@@ -492,7 +554,7 @@ pub(super) fn presenter_notes_card(
         h.spacing_mut().item_spacing.x = 6.0;
         widgets::label(&mut h, pal, "SPEAKER NOTES");
         if cur_notes.is_none()
-            && head.width() >= 260.0
+            && head.width() >= 340.0
             && let Some(origin) = p.note_origin(p.page)
         {
             widgets::chip(&mut h, pal, None, origin, ChipTone::Neutral);
@@ -559,24 +621,28 @@ pub(super) fn presenter_notes_card(
                         p.reset_editing_note_to_tex(pdf_num);
                     }
                 } else if head.width() >= 220.0 {
+                    // Steps of 2 pt; a button at its end of the range switches off instead of doing nothing.
+                    let font = p.store.notes_font_size;
                     if Button::new("A+")
                         .kind(Kind::Ghost)
                         .size(Size::Sm)
+                        .enabled(font < NOTES_FONT_MAX)
                         .show(h, pal)
-                        .on_hover_text("Larger notes text")
+                        .on_hover_text(format!("Larger notes text ({font:.0} pt)"))
                         .clicked()
                     {
-                        p.store.notes_font_size = (p.store.notes_font_size + 2.0).min(28.0);
+                        p.store.notes_font_size = step_notes_font(font, true);
                         p.mark_store_dirty();
                     }
                     if Button::new("A−")
                         .kind(Kind::Ghost)
                         .size(Size::Sm)
+                        .enabled(font > NOTES_FONT_MIN)
                         .show(h, pal)
-                        .on_hover_text("Smaller notes text")
+                        .on_hover_text(format!("Smaller notes text ({font:.0} pt)"))
                         .clicked()
                     {
-                        p.store.notes_font_size = (p.store.notes_font_size - 2.0).max(13.0);
+                        p.store.notes_font_size = step_notes_font(font, false);
                         p.mark_store_dirty();
                     }
                 }

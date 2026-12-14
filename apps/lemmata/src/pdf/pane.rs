@@ -72,6 +72,8 @@ pub enum Action {
     /// the active share's popover opens.
     Share(Rect),
     OpenExternally,
+    /// Compare the PDF with the previous build or a kept snapshot, side by side.
+    Compare,
     Present,
     /// Launch presentation directly with the dual-window Presenter Console open (`WF-8`).
     PresentConsole,
@@ -1137,6 +1139,11 @@ impl Pane {
                     let on = matches!(fit, Fit::Zoom(cur) if (cur - *z).abs() < 0.005);
                     MenuItem::check(t, on)
                 }));
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::new(
+                    icons::COLUMNS_2,
+                    "Compare with an earlier PDF…",
+                ));
                 match widgets::drop_menu(ctx, p, id, anchor, false, &items) {
                     MenuResult::Open => {}
                     MenuResult::Closed => self.menu = None,
@@ -1154,7 +1161,10 @@ impl Pane {
                                 self.view.set_layout(layout);
                                 out.push(Action::Layout(name));
                             }
-                            i if i >= 7 => self.view.set_fit(Fit::Zoom(ZOOMS[i - 7].0)),
+                            i if (7..7 + ZOOMS.len()).contains(&i) => {
+                                self.view.set_fit(Fit::Zoom(ZOOMS[i - 7].0))
+                            }
+                            i if i == 8 + ZOOMS.len() => out.push(Action::Compare),
                             _ => {}
                         }
                     }

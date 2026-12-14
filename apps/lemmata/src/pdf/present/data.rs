@@ -182,6 +182,67 @@ impl Timer {
     }
 }
 
+/// What the presenter's timer shows: the big readout, what it is counting, and how far through the
+/// talk it is. Pure so the elapsed and countdown readings (and overtime) are checked without a UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimerReadout {
+    pub text: String,
+    /// "ELAPSED", "REMAINING" or "OVERTIME": the word under the digits.
+    pub caption: &'static str,
+    /// The share of the target time used, 0..=1; `None` without a target.
+    pub progress: Option<f32>,
+}
+
+/// The reading for `elapsed` seconds. A countdown needs a target talk length; without one the
+/// timer can only count up.
+pub fn timer_readout(elapsed: f64, target_minutes: Option<u32>, countdown: bool) -> TimerReadout {
+    let target = target_minutes
+        .filter(|&m| m > 0)
+        .map(|m| f64::from(m) * 60.0);
+    let progress = target.map(|t| (elapsed / t).clamp(0.0, 1.0) as f32);
+    match (countdown, target) {
+        (true, Some(t)) => {
+            let remaining = t - elapsed;
+            TimerReadout {
+                text: format_remaining(remaining),
+                caption: if remaining <= -1.0 {
+                    "OVERTIME"
+                } else {
+                    "REMAINING"
+                },
+                progress,
+            }
+        }
+        _ => TimerReadout {
+            text: format_elapsed(elapsed),
+            caption: "ELAPSED",
+            progress,
+        },
+    }
+}
+
+/// A bigger or smaller speaker-notes text, one step (2 pt) at a time between 13 and 28 pt.
+pub const NOTES_FONT_MIN: f32 = 13.0;
+pub const NOTES_FONT_MAX: f32 = 28.0;
+
+pub fn step_notes_font(current: f32, larger: bool) -> f32 {
+    let next = if larger { current + 2.0 } else { current - 2.0 };
+    next.clamp(NOTES_FONT_MIN, NOTES_FONT_MAX)
+}
+
+/// The height of the next-slide preview that hugs a slide of `aspect` (width / height) in a
+/// column `width` wide, never taller than `max_h`, and never shorter than a thumbnail can read.
+pub fn next_preview_height(width: f32, max_h: f32, aspect: f32) -> f32 {
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(0.4, 4.0)
+    } else {
+        4.0 / 3.0
+    };
+    // The slide is drawn with 8 px of paper around it.
+    let h = (width - 16.0).max(1.0) / aspect + 16.0;
+    h.clamp(80.0_f32.min(max_h), max_h.max(0.0))
+}
+
 /// Audience screen blanking / hold modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenMode {
@@ -855,6 +916,84 @@ mod tests {
         assert!(t.started.is_some());
         t.reset();
         assert!(t.started.is_none() && t.elapsed() == 0.0);
+    }
+
+    #[test]
+    fn a_pause_keeps_the_time_and_start_adds_to_it() {
+        let mut t = Timer {
+            carried: 90.0,
+            ..Timer::default()
+        };
+        assert_eq!(t.elapsed(), 90.0);
+        t.toggle();
+        assert!(t.running && t.elapsed() >= 90.0);
+        t.toggle();
+        assert!(!t.running);
+        let held = t.elapsed();
+        assert!(held >= 90.0);
+        assert_eq!(t.elapsed(), held, "paused time does not move");
+        t.reset();
+        assert_eq!(t.elapsed(), 0.0);
+    }
+
+    #[test]
+    fn the_readout_counts_up_without_a_talk_length_even_when_countdown_is_asked_for() {
+        let r = timer_readout(83.0, None, true);
+        assert_eq!(
+            (r.text.as_str(), r.caption, r.progress),
+            ("1:23", "ELAPSED", None)
+        );
+        let r = timer_readout(83.0, Some(0), true);
+        assert_eq!(r.caption, "ELAPSED");
+        assert_eq!(r.progress, None);
+    }
+
+    #[test]
+    fn the_readout_counts_down_and_names_overtime() {
+        let r = timer_readout(5.0 * 60.0, Some(20), true);
+        assert_eq!((r.text.as_str(), r.caption), ("15:00", "REMAINING"));
+        assert_eq!(r.progress, Some(0.25));
+        let r = timer_readout(20.0 * 60.0, Some(20), true);
+        assert_eq!((r.text.as_str(), r.caption), ("0:00", "REMAINING"));
+        assert_eq!(r.progress, Some(1.0));
+        let r = timer_readout(20.0 * 60.0 + 65.0, Some(20), true);
+        assert_eq!((r.text.as_str(), r.caption), ("+1:05", "OVERTIME"));
+        assert_eq!(
+            r.progress,
+            Some(1.0),
+            "progress stops at the end of the talk"
+        );
+    }
+
+    #[test]
+    fn the_readout_can_count_up_against_a_talk_length_too() {
+        let r = timer_readout(10.0 * 60.0, Some(40), false);
+        assert_eq!((r.text.as_str(), r.caption), ("10:00", "ELAPSED"));
+        assert_eq!(r.progress, Some(0.25));
+    }
+
+    #[test]
+    fn notes_text_steps_by_two_and_stops_at_its_ends() {
+        assert_eq!(step_notes_font(15.0, true), 17.0);
+        assert_eq!(step_notes_font(15.0, false), 13.0);
+        assert_eq!(step_notes_font(NOTES_FONT_MAX, true), NOTES_FONT_MAX);
+        assert_eq!(step_notes_font(NOTES_FONT_MIN, false), NOTES_FONT_MIN);
+        assert_eq!(step_notes_font(27.0, true), NOTES_FONT_MAX);
+    }
+
+    #[test]
+    fn the_next_slide_preview_hugs_the_slides_shape() {
+        // A wide column: 16:9 is shorter than 4:3, and both fit.
+        let wide = next_preview_height(300.0, 600.0, 16.0 / 9.0);
+        let boxy = next_preview_height(300.0, 600.0, 4.0 / 3.0);
+        assert!(wide < boxy, "{wide} < {boxy}");
+        assert!((wide - ((300.0 - 16.0) / (16.0 / 9.0) + 16.0)).abs() < 1e-3);
+        // Never taller than the room, never too small to read, and junk aspects fall back to 4:3.
+        assert_eq!(next_preview_height(300.0, 120.0, 1.0), 120.0);
+        assert_eq!(next_preview_height(60.0, 600.0, 4.0), 80.0);
+        assert_eq!(next_preview_height(300.0, 600.0, f32::NAN), boxy);
+        assert_eq!(next_preview_height(300.0, 600.0, 0.0), boxy);
+        assert_eq!(next_preview_height(300.0, 40.0, 1.5), 40.0);
     }
 
     #[test]
