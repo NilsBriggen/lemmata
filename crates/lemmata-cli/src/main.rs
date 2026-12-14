@@ -49,6 +49,9 @@ enum Cmd {
         /// Print diagnostics as JSON.
         #[arg(long)]
         json: bool,
+        /// Wait for the precompiled preamble to be made, so the next build can start from it.
+        #[arg(long)]
+        warm: bool,
     },
     /// Compile now, then again whenever a file in the project changes.
     Watch {
@@ -301,9 +304,14 @@ async fn main() -> anyhow::Result<()> {
             target,
             all_targets,
             json,
+            warm,
         } => {
             if target.is_none() && !all_targets {
-                build(&dir, json).await?.status == Status::Success
+                let ok = build(&dir, json).await?.status == Status::Success;
+                if warm {
+                    lemmata_tex::wait_background(&open(&dir)?.root).await;
+                }
+                ok
             } else {
                 build_targets(&dir, target.as_deref(), all_targets, json).await?
             }
@@ -542,6 +550,9 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
     // A failing build isn't fatal here: the next edit (to lemmata.toml, say) may fix it.
     let mut last_build = std::time::SystemTime::now();
     if let Err(e) = build(&dir, json).await {
+        if e.is::<Interrupted>() {
+            return Err(e);
+        }
         eprintln!("{e:#}");
     }
     eprintln!(
@@ -579,6 +590,9 @@ async fn watch(dir: PathBuf, json: bool) -> anyhow::Result<()> {
                 outdir = updated.config.outdir;
             }
             if let Err(e) = build(&dir, json).await {
+                if e.is::<Interrupted>() {
+                    return Err(e);
+                }
                 eprintln!("{e:#}");
             }
         }
@@ -672,6 +686,9 @@ fn print_build_summary(project: &Project, outcome: &Outcome) {
             outcome.duration_ms
         ),
         None => println!("no PDF written ({} ms)", outcome.duration_ms),
+    }
+    if let Some(s) = outcome.profile.summary() {
+        println!("  {s}");
     }
 }
 
@@ -960,9 +977,68 @@ tokio::task_local! {
     static TEST_TEX_BIN: PathBuf;
 }
 
-/// Builds the project without printing anything: with latexmk, or with Tectonic when the
-/// project asks for it or no TeX is installed (the app's rule).
+/// Ctrl+C stopped the build.
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Interrupted.")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// The running build's stop switch, and whether Ctrl+C used it.
+static RUNNING: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A stop signal for one build that Ctrl+C fires. TeX runs in its own process group, so the
+/// terminal's SIGINT reaches only us; stopping the build kills TeX's whole process tree. Once
+/// tokio handles SIGINT it no longer ends the process, so Ctrl+C with no build running exits.
+fn ctrl_c_cancel() -> tokio::sync::oneshot::Receiver<()> {
+    static LISTENER: std::sync::Once = std::sync::Once::new();
+    LISTENER.call_once(|| {
+        tokio::spawn(async {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if !interrupt() {
+                    std::process::exit(130);
+                }
+            }
+        });
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// Stops the running build, if there is one.
+fn interrupt() -> bool {
+    let Some(tx) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return false;
+    };
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = tx.send(());
+    true
+}
+
+/// Builds the project without printing anything; Ctrl+C stops it with [`Interrupted`].
 async fn compile(project: &Project) -> anyhow::Result<Outcome> {
+    let res = run_compile(project, ctrl_c_cancel()).await;
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(Interrupted.into());
+    }
+    res
+}
+
+/// Builds with latexmk, or with Tectonic when the project asks for it or no TeX is installed
+/// (the app's rule).
+async fn run_compile(
+    project: &Project,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<Outcome> {
     // Like the app: a project runs nothing of its own unless the user says so (--trust).
     let mut project = project.clone();
     project.trusted = project.trusted || TRUST.load(std::sync::atomic::Ordering::Relaxed);
@@ -970,7 +1046,6 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
     #[cfg(test)]
     if let Ok(bin) = TEST_TEX_BIN.try_with(|p| p.clone()) {
         let latexmk = bin.join("latexmk");
-        let (_cancel, rx) = tokio::sync::oneshot::channel();
         let opts = BuildOptions {
             latexmk: &latexmk,
             bin_dir: Some(&bin),
@@ -978,7 +1053,7 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
             miktex: false,
             perl_dir: None,
         };
-        return Ok(lemmata_tex::build_with(project, &opts, rx, false, false).await?);
+        return Ok(lemmata_tex::build_with(project, &opts, cancel, false, false).await?);
     }
     let det = lemmata_tex::detect(&[]);
     let has_engine = det.tool(project.config.engine.binary()).is_some();
@@ -990,15 +1065,13 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
                 "This project uses Tectonic, which isn't installed. Install it from Lemmata's start screen, or put tectonic on PATH."
             );
         };
-        let (_cancel, rx) = tokio::sync::oneshot::channel();
-        return Ok(lemmata_tex::tectonic::build(project, exe, rx, false, &|_| {}).await?);
+        return Ok(lemmata_tex::tectonic::build(project, exe, cancel, false, &|_| {}).await?);
     }
     let latexmk = match det.tool("latexmk") {
         Some(p) => p,
         None if has_engine => Path::new(""),
         None => bail!("latexmk not found. Run `lemmata doctor` for install instructions."),
     };
-    let (_cancel, rx) = tokio::sync::oneshot::channel();
     let opts = BuildOptions {
         latexmk,
         bin_dir: det.bin_dir.as_deref(),
@@ -1006,7 +1079,7 @@ async fn compile(project: &Project) -> anyhow::Result<Outcome> {
         miktex: matches!(det.distribution, lemmata_tex::Distribution::Miktex { .. }),
         perl_dir: det.tool("perl").and_then(|p| p.parent()),
     };
-    Ok(lemmata_tex::build_with(project, &opts, rx, !latexmk.is_file(), false).await?)
+    Ok(lemmata_tex::build_with(project, &opts, cancel, !latexmk.is_file(), false).await?)
 }
 
 /// `s` without control characters other than line breaks and tabs: text from a document or a
@@ -1165,8 +1238,21 @@ fn run_formatter_command(
     input: &[u8],
     timeout: std::time::Duration,
 ) -> anyhow::Result<Vec<u8>> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::process::Stdio;
+
+    // The most of a formatter's output that is kept: a runaway formatter must not exhaust memory.
+    const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+    fn read_capped(reader: impl std::io::Read, limit: u64) -> (Vec<u8>, bool) {
+        let mut buf = Vec::new();
+        let _ = reader.take(limit.saturating_add(1)).read_to_end(&mut buf);
+        if buf.len() as u64 > limit {
+            buf.truncate(limit as usize);
+            (buf, true)
+        } else {
+            (buf, false)
+        }
+    }
 
     lemmata_env::host(&mut cmd);
     lemmata_env::proc::isolate(&mut cmd)
@@ -1181,20 +1267,14 @@ fn run_formatter_command(
             let _ = stdin.write_all(&input);
         })
     });
-    let out_reader = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
-    let err_reader = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
+    let out_reader = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_capped(s, MAX_OUTPUT)));
+    let err_reader = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_capped(s, MAX_OUTPUT)));
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         if let Some(st) = child.try_wait()? {
@@ -1219,12 +1299,50 @@ fn run_formatter_command(
     if let Some(t) = writer {
         let _ = t.join();
     }
-    let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
-    let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stdout, truncated) = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, _) = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    if truncated {
+        bail!("The formatter output exceeded the 16 MB limit and was stopped.");
+    }
     if !status.success() {
         bail!("{}", plain(String::from_utf8_lossy(&stderr).trim()));
     }
     Ok(stdout)
+}
+
+/// An empty temporary working directory removed on drop, so the formatter never reads
+/// `localSettings.yaml` or `tex-fmt.toml` from an untrusted project or the user's CWD.
+struct IsolatedDir(Option<PathBuf>);
+
+impl IsolatedDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(".lemmata-fmt-{pid}-{n}"));
+            if std::fs::create_dir(&dir).is_ok() {
+                return Self(Some(dir));
+            }
+        }
+        Self(None)
+    }
+
+    /// The isolated directory, or `None` when none could be created: callers must then fail
+    /// rather than fall back to the shared temp root, where a planted config could be read.
+    fn path(&self) -> Option<PathBuf> {
+        self.0.clone()
+    }
+}
+
+impl Drop for IsolatedDir {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 fn format_cmd(
@@ -1255,13 +1373,23 @@ fn format_cmd(
             .ok_or_else(|| anyhow::anyhow!("--indent must be 1..=8 or \"tab\""))?;
         " ".repeat(n)
     };
+    // The formatter reads its settings from its working directory: the project only when the
+    // user trusts it, else an empty folder, never wherever `lemmata` happened to be run.
+    let isolated = (!project.trusted).then(IsolatedDir::new);
+    let cwd = match &isolated {
+        Some(iso) => iso
+            .path()
+            .ok_or_else(|| anyhow::anyhow!("Could not create an isolated formatter directory."))?,
+        None => project.root.clone(),
+    };
     let det = lemmata_tex::detect(&[]);
     let bin_dir = det.bin_dir.as_deref();
     let cmd = if unit != "\t"
         && let Some(bin) = find_formatter("tex-fmt", bin_dir)
     {
         let mut c = Command::new(bin);
-        c.args(["--stdin", "--tabsize", &unit.len().to_string()]);
+        c.current_dir(&cwd)
+            .args(["--stdin", "--tabsize", &unit.len().to_string()]);
         c
     } else if let Some(bin) = find_formatter("latexindent", bin_dir) {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -1271,7 +1399,8 @@ fn format_cmd(
             format!("'{unit}'")
         };
         let mut c = Command::new(bin);
-        c.args(["-g", null, &format!("-y=defaultIndent: {y}"), "-"]);
+        c.current_dir(&cwd)
+            .args(["-g", null, &format!("-y=defaultIndent: {y}"), "-"]);
         c
     } else {
         bail!("Formatting needs tex-fmt or latexindent.");
@@ -1510,7 +1639,7 @@ mod tests {
 
     #[test]
     fn watch_ignores_only_the_configured_output_tree() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let root = tmp.path();
         for name in [
             "build/main.pdf",
@@ -1591,7 +1720,7 @@ mod tests {
     /// while ignoring build artifacts written to the project root.
     #[test]
     fn watch_handles_root_outdir_without_ignoring_sources_or_looping_on_artifacts() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let root = tmp.path();
         for name in [
             "main.tex",
@@ -1676,7 +1805,7 @@ mod tests {
     /// and nested subdirectories without creating a shadow store.
     #[test]
     fn enclosing_git_repo_returns_untrusted_repo_error() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert!(matches!(
@@ -1792,7 +1921,7 @@ mod tests {
 
     #[test]
     fn resolve_targets_selects_named_and_all_configured_targets() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("paper.tex"),
             "\\documentclass{article}\n\\begin{document}Paper\\end{document}\n",
@@ -1833,7 +1962,7 @@ mod tests {
 
     #[test]
     fn new_and_init_commands_create_projects_safely() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         // `lemmata new --list` succeeds.
         new_cmd(None, None, true, false).unwrap();
 
@@ -1867,7 +1996,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn formatter_timeout_kills_grandchild_process_group() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let pidfile = tmp.path().join("grandchild.pid");
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c").arg(format!(
@@ -1906,7 +2035,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn host_path_filtering_skips_appimage_formatter_entries() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let appdir = tmp.path().join("appdir");
         let app_bin = appdir.join("usr/bin");
         let host_bin = tmp.path().join("host-bin");
@@ -1929,14 +2058,73 @@ mod tests {
         );
     }
 
+    /// Builds share one Ctrl+C switch: tests that build take turns.
+    #[cfg(unix)]
+    static BUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Ctrl+C during a build stops the TeX process, which runs in its own process group and so
+    /// never sees the terminal's SIGINT itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ctrl_c_stops_the_running_tex_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = BUILDS.lock().await;
+        let tmp = crate::test_support::tempdir().unwrap();
+        let (proj, bin) = (tmp.path().join("proj"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n",
+        )
+        .unwrap();
+        let pid_file = tmp.path().join("tex.pid");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && {{ echo 'latexmk 4.83'; exit 0; }}\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        );
+        for tool in ["latexmk", "pdflatex"] {
+            let path = bin.join(tool);
+            std::fs::write(&path, &script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let project = Project::open(&proj).unwrap();
+        let run = TEST_TEX_BIN.scope(bin, async move { compile(&project).await });
+        let build = tokio::spawn(run);
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(started.elapsed().as_secs() < 10, "TeX never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(interrupt(), "a build was running");
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), build)
+            .await
+            .expect("the build stopped")
+            .unwrap();
+        assert!(res.unwrap_err().is::<Interrupted>());
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "TeX is still running");
+        assert!(!interrupt(), "nothing to stop once the build is over");
+    }
+
     /// End-to-end async test covering `lemmata build --all-targets`, `lemmata lint --all-targets`,
     /// and `lemmata export --arxiv --preflight --readme` using an isolated mock `latexmk`.
     #[cfg(unix)]
     #[tokio::test]
     async fn build_all_targets_lint_all_targets_and_export_arxiv_preflight_readme() {
         use std::os::unix::fs::PermissionsExt;
+        let _turn = BUILDS.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir().unwrap();
         let proj = tmp.path().join("proj");
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&proj).unwrap();
@@ -2064,5 +2252,49 @@ printf 'PWD %s\nINPUT %s\n' "$PWD" "$tex" > "$outdir/$stem.fls"
                 }
             })
             .await;
+    }
+}
+
+/// Helpers shared by the crate's inline test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use ::tempfile::*;
+
+    /// Test directories still on disk, removed when the test binary exits.
+    static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn remove_kept() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for path in kept.drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// A temporary directory that lives until the test binary exits.
+    ///
+    /// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory
+    /// when it starts, and exits fatally if a directory entry vanishes between listing it and
+    /// looking it up. Tests run in parallel and drop their temporary directories all the
+    /// time, so a TeX run in one test would die when another test's directory disappeared.
+    /// Keeping the directories until exit leaves nothing to vanish; an `atexit` handler
+    /// removes them at the end.
+    pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only touches a static list and the filesystem, and runs
+            // after the test harness has joined every test thread.
+            unsafe {
+                atexit(remove_kept);
+            }
+        });
+        let mut dir = ::tempfile::tempdir()?;
+        dir.disable_cleanup(true);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.path().to_path_buf());
+        Ok(dir)
     }
 }

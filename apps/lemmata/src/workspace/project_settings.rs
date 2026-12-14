@@ -103,11 +103,17 @@ impl Workspace {
         let timeout = config.timeout_secs.to_string();
         // Prefer the open (possibly unsaved) main editor buffer over stale disk text (`BUG-082`);
         // if closed, reuse cached chapters and refresh off-thread (`BUG-163`).
-        let (chapters, chapters_pending) = match self.editors.get(&self.info.main) {
+        let (chapters, chapters_pending) = match self.tabs.editors.get(&self.info.main) {
             Some(ed) => (lemmata_project::included_chapters(&ed.doc.text()), false),
-            None => (self.cached_main_chapters.clone().unwrap_or_default(), true),
+            None => (
+                self.analysis
+                    .cached_main_chapters
+                    .clone()
+                    .unwrap_or_default(),
+                true,
+            ),
         };
-        self.project_settings = Some(ProjectSettings {
+        self.overlays.project_settings = Some(ProjectSettings {
             chapters,
             chapters_pending,
             orig_config: config.clone(),
@@ -127,14 +133,14 @@ impl Workspace {
 
     /// Reads the closed main `.tex` file off-thread to populate `\include` chapters (`BUG-163`).
     pub(super) fn load_project_settings_chapters(&mut self, backend: &Backend) {
-        let Some(ps) = &mut self.project_settings else {
+        let Some(ps) = &mut self.overlays.project_settings else {
             return;
         };
         if !ps.chapters_pending {
             return;
         }
         ps.chapters_pending = false;
-        if let Some(ed) = self.editors.get(&self.info.main) {
+        if let Some(ed) = self.tabs.editors.get(&self.info.main) {
             ps.chapters = lemmata_project::included_chapters(&ed.doc.text());
             return;
         }
@@ -152,9 +158,9 @@ impl Workspace {
                 if ws.info.main != main {
                     return;
                 }
-                ws.cached_main_chapters = Some(chapters.clone());
-                if !ws.editors.contains_key(&main)
-                    && let Some(ps) = &mut ws.project_settings
+                ws.analysis.cached_main_chapters = Some(chapters.clone());
+                if !ws.tabs.editors.contains_key(&main)
+                    && let Some(ps) = &mut ws.overlays.project_settings
                 {
                     ps.chapters = chapters;
                 }
@@ -174,7 +180,7 @@ impl Workspace {
 
     /// Commits the open project's Settings working copy to `lemmata.toml` (and trust store).
     pub fn save_project_settings(&mut self, backend: &Backend, settings: &mut Settings) {
-        let Some(d) = &mut self.project_settings else {
+        let Some(d) = &mut self.overlays.project_settings else {
             return;
         };
         if !d.is_valid() || d.busy {
@@ -201,11 +207,11 @@ impl Workspace {
                 config,
                 Some(Box::new(move |ws, b, r| match r {
                     Ok(info) => {
-                        ws.project_settings = None;
+                        ws.overlays.project_settings = None;
                         ws.project_settings_saved = true;
-                        ws.checks.grammar.ignored =
+                        ws.spelling.checks.grammar.ignored =
                             info.config.grammar_ignore.iter().cloned().collect();
-                        ws.checks.grammar.generation += 1;
+                        ws.spelling.checks.grammar.generation += 1;
                         ws.on_info(b, Ok(info));
                         if main_changed {
                             let main = ws.info.main.clone();
@@ -221,7 +227,7 @@ impl Workspace {
                     Err(e) => {
                         // The dialog stays open, so the choices aren't lost.
                         let msg = format!("Could not change the project settings: {e}");
-                        if let Some(d) = &mut ws.project_settings {
+                        if let Some(d) = &mut ws.overlays.project_settings {
                             d.busy = false;
                             d.error = Some(msg.clone());
                         }
@@ -560,7 +566,7 @@ pub fn show_trust_section(
             hint(
                 ui,
                 p,
-                "Allow the document to run external programs during compilation (needed by packages like minted and svg).",
+                "Lets the document run external programs while it compiles. Keep it off unless a package needs it (minted, svg).",
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -608,30 +614,27 @@ pub fn show_trust_section(
         .hline(ui.max_rect().x_range(), y2, Stroke::new(1.0, p.border));
     ui.add_space(10.0);
 
-    // Repository-level AI lock in lemmata.toml (`[ai] disabled = true`).
+    // Repository-level AI lock in lemmata.toml (`[ai] disabled = true`), shown as "on = allowed".
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 48.0).max(160.0);
         ui.vertical(|ui| {
             ui.set_width(w);
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.label(
-                RichText::new("Disable AI for this project")
+                RichText::new("AI for everyone on this project")
                     .font(FontId::new(13.5, theme::font::sans_500()))
                     .color(p.ink),
             );
             hint(
                 ui,
                 p,
-                "Saved in lemmata.toml ([ai] disabled = true) so AI features stay off for this manuscript across all collaborators.",
+                "Turn off to keep AI features off for every collaborator. Saved with the project.",
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::switch(
-                ui,
-                p,
-                &mut c.ai.disabled,
-                "Disable AI for this project in lemmata.toml",
-            );
+            let mut on = !c.ai.disabled;
+            widgets::switch(ui, p, &mut on, "AI for everyone on this project");
+            c.ai.disabled = !on;
         });
     });
 }
@@ -717,7 +720,7 @@ mod tests {
 
     #[test]
     fn tectonic_project_settings_preserves_bib_auto_in_lemmata_toml() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("tectonic-paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -745,9 +748,12 @@ mod tests {
 
         // Opening Project Settings and rendering the Build section must NOT mutate `Bib::Auto`.
         ws.open_project_settings();
-        assert_eq!(ws.project_settings.as_ref().unwrap().config.bib, Bib::Auto);
+        assert_eq!(
+            ws.overlays.project_settings.as_ref().unwrap().config.bib,
+            Bib::Auto
+        );
         let candidates = ws.main_candidates();
-        let ps = ws.project_settings.take().unwrap();
+        let ps = ws.overlays.project_settings.take().unwrap();
         let mut h = crate::testing::cpu_harness_state(
             [680.0, 520.0],
             crate::theme::LIGHT,
@@ -769,7 +775,7 @@ mod tests {
         let mut settings = Settings::default();
         ws.save_project_settings(&backend, &mut settings);
         // Drain `after_writes` immediately since no dirty buffers are open.
-        for then in std::mem::take(&mut ws.after_writes) {
+        for then in std::mem::take(&mut ws.saves.after_writes) {
             then(&mut ws, &backend);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -795,7 +801,7 @@ mod tests {
     fn open_project_settings_reads_dirty_main_buffer_and_save_serializes_with_write_config() {
         // BUG-082: open_project_settings_on reads the dirty main editor buffer for `\include`
         // chapters, and save_project_settings serializes behind in-flight `write_config` writes.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("thesis");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -820,13 +826,13 @@ mod tests {
 
         // Edit `main.tex` in memory without saving to disk.
         let dirty = "\\documentclass{article}\n\\begin{document}\n\\include{ch1}\n\\include{ch2_unsaved}\n\\end{document}\n";
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new(dirty, true),
         );
         ws.open_project_settings();
         assert_eq!(
-            ws.project_settings.as_ref().unwrap().chapters,
+            ws.overlays.project_settings.as_ref().unwrap().chapters,
             vec!["ch1".to_owned(), "ch2_unsaved".to_owned()],
             "open_project_settings_on must inspect the dirty main editor buffer"
         );
@@ -835,11 +841,11 @@ mod tests {
         // Project Settings; the Project Settings write must queue cleanly instead of racing.
         ws.update_config(&backend, |c| c.words.push("lemmata".into()));
         assert!(ws.config_writing);
-        ws.project_settings.as_mut().unwrap().config.engine = Engine::Xelatex;
+        ws.overlays.project_settings.as_mut().unwrap().config.engine = Engine::Xelatex;
         let mut settings = Settings::default();
         ws.save_project_settings(&backend, &mut settings);
-        // Drain `after_writes` immediately (no dirty buffers tracked in `ws.buffers`).
-        for then in std::mem::take(&mut ws.after_writes) {
+        // Drain `after_writes` immediately (no dirty buffers tracked in `ws.saves.buffers`).
+        for then in std::mem::take(&mut ws.saves.after_writes) {
             then(&mut ws, &backend);
         }
         assert!(

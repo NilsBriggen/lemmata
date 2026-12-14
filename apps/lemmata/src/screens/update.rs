@@ -67,7 +67,26 @@ pub fn show(ctx: &egui::Context, p: &Palette, t: &Toast, bottom_offset: f32) -> 
                                 (None, Some(_)) => format!("Downloading Lemmata {v}…"),
                                 (None, None) => format!("Lemmata {v} is available."),
                             };
-                            ui.add(egui::Label::new(egui::RichText::new(text).color(p.ink)).wrap());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(text).color(p.ink)).wrap(),
+                                );
+                                if t.error.is_none() && t.progress.is_none() {
+                                    // Quitting saves every file first (app.rs), so restarting loses nothing.
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "You have {}. Your work is saved before Lemmata restarts.",
+                                                env!("CARGO_PKG_VERSION")
+                                            ))
+                                            .size(12.0)
+                                            .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
                         });
                         if t.progress.is_none() {
                             ui.with_layout(
@@ -89,6 +108,18 @@ pub fn show(ctx: &egui::Context, p: &Palette, t: &Toast, bottom_offset: f32) -> 
                                         .clicked()
                                     {
                                         out = Some(Out::Later);
+                                    }
+                                    if Button::new("What's new")
+                                        .kind(Kind::Ghost)
+                                        .size(Size::Sm)
+                                        .show(ui, p)
+                                        .on_hover_text("Opens the release notes in the browser")
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                            "https://github.com/NilsBriggen/lemmata/releases/tag/v{}",
+                                            t.update.version
+                                        )));
                                     }
                                 },
                             );

@@ -365,8 +365,7 @@ async fn probe_acp_session_models(bin: &str, args: &[String]) -> Result<Vec<Mode
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| Error::Harness(format!("Could not start `{bin}`: {e}")))?;
     let mut stdin = child
         .stdin

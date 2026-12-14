@@ -147,14 +147,99 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<u64
 /// letter). Names from snapshots, archives and documents go through this before they are joined
 /// onto a project folder.
 pub fn inside_rel(rel: &str) -> Option<PathBuf> {
-    let p = Path::new(rel);
-    let plain = !rel.is_empty()
-        && !rel.contains('\\')
-        && !(cfg!(windows) && rel.contains(':'))
-        && !rel.chars().any(char::is_control)
-        && !p.is_absolute()
-        && p.components().all(|c| matches!(c, Component::Normal(_)));
-    plain.then(|| p.to_path_buf())
+    // The text-level check keeps the old answer for every `str` (it also rejects the
+    // non-ASCII control characters, which have no single byte in their encoded form).
+    if rel.chars().any(char::is_control) {
+        return None;
+    }
+    inside_rel_os(Path::new(rel))
+}
+
+/// [`inside_rel`] for a path that may not be UTF-8 (an `OsStr` name from a snapshot or an
+/// archive): relative, made only of plain names, no `\` separator (a legal name byte on Unix,
+/// but a path written on Windows could smuggle one) and, on Windows, no `:` drive letter.
+/// Control bytes are checked in the platform encoding, so a non-UTF-8 name is still rejected.
+pub fn inside_rel_os(rel: &Path) -> Option<PathBuf> {
+    let bytes = rel.as_os_str().as_encoded_bytes();
+    let plain = !bytes.is_empty()
+        && !bytes.contains(&b'\\')
+        && !(cfg!(windows) && bytes.contains(&b':'))
+        && !bytes.iter().any(|b| *b < 0x20 || *b == 0x7f)
+        && !rel.is_absolute()
+        && rel.components().all(|c| matches!(c, Component::Normal(_)));
+    plain.then(|| rel.to_path_buf())
+}
+
+/// The user-facing reason a path can't be used as a `String`: the UI and every
+/// project-relative API address files by text, and a lossy conversion of this name would
+/// address a different file.
+pub const NON_UTF8_PATH: &str =
+    "This file/folder name isn't valid UTF-8; Lemmata can't safely edit it. Rename it to open it.";
+
+/// `path` as text only when that text names the same file: the exact conversion, never
+/// `to_string_lossy`.
+pub fn exact_str(path: &Path) -> Option<&str> {
+    path.to_str()
+}
+
+/// `path` for a message or a label: invalid bytes are shown as `\xNN` (and a Windows lone
+/// surrogate as its WTF-8 bytes), so two look-alike names still differ.
+pub fn display_escaped(path: &Path) -> String {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                return out;
+            }
+            Err(e) => {
+                let (valid, after) = rest.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                let bad = e.error_len().unwrap_or(after.len());
+                for b in &after[..bad] {
+                    out.push_str(&format!("\\x{b:02x}"));
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+}
+
+/// [`NON_UTF8_PATH`] naming `path` in [`display_escaped`] form.
+pub fn non_utf8_error(path: &Path) -> String {
+    format!("{NON_UTF8_PATH} ({})", display_escaped(path))
+}
+
+/// A child of `parent` whose name is not valid UTF-8 but reads as `name` when converted
+/// lossily: acting on `name` would open, save over or move that other file. `name` must
+/// itself be UTF-8 (it came from a `String` path).
+pub fn lossy_shadow(parent: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let wanted = name.to_str()?;
+    let read = std::fs::read_dir(parent).ok()?;
+    read.flatten().find_map(|e| {
+        let real = e.file_name();
+        (real.to_str().is_none() && real.to_string_lossy() == wanted).then(|| e.path())
+    })
+}
+
+/// [`lossy_shadow`] for every component of `rel` under `root`: `Some` when any folder or file
+/// on the way is only nameable in lossy form, with its real path. Checked even when the exact
+/// path exists: with both `bad\xff.tex` and `bad\u{fffd}.tex` present, either name is ambiguous
+/// and neither should be touched.
+pub fn shadow_in_path(root: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        if let Some(shadow) = lossy_shadow(&cur, name) {
+            return Some(shadow);
+        }
+        cur.push(name);
+    }
+    None
 }
 
 /// `path` canonicalized, on Windows without the `\\?\` prefix `canonicalize` adds.
@@ -292,7 +377,10 @@ pub fn read_project_bytes(
         ));
     }
     let full = root.join(rel);
-    if !trusted && !may_read(root, false, &full) {
+    if trusted {
+        return read_limited(&full, max_bytes);
+    }
+    if !may_read(root, false, &full) {
         let root_real = canonical_clean(root);
         if root_real.is_none()
             && root
@@ -321,7 +409,77 @@ pub fn read_project_bytes(
             ),
         ));
     }
-    read_limited(&full, max_bytes)
+    read_confined(&full, root, rel, max_bytes)
+}
+
+/// Reads `full`, a path just checked to be inside `root`, through a single opened file. The
+/// descriptor must be a regular file within `max_bytes`, and on Unix it must be the file the
+/// containment check resolves to now, so a link swapped in after the check can neither redirect
+/// the read outside the project nor hang it on a pipe.
+fn read_confined(full: &Path, root: &Path, rel: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is outside the project, and Lemmata reads outside the project only when trusted",
+                rel.display()
+            ),
+        )
+    };
+    // Reject a pipe or device before opening: opening a FIFO would wait for a writer.
+    if !std::fs::metadata(full)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(full)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds maximum size of {}",
+                format_size_limit(max_bytes)
+            ),
+        ));
+    }
+    let (Some(root_real), Some(target)) = (canonical_clean(root), canonical_clean(full)) else {
+        return Err(outside());
+    };
+    if !target.starts_with(&root_real) {
+        return Err(outside());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let resolved = std::fs::metadata(&target).map_err(|_| outside())?;
+        if (resolved.dev(), resolved.ino()) != (meta.dev(), meta.ino()) {
+            return Err(outside());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &target;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds maximum size of {}",
+                format_size_limit(max_bytes)
+            ),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Reads a project text file at `rel` under `root` with the same sandbox, regular-file, and
@@ -645,6 +803,70 @@ mod tests {
         // A colon is a drive letter only on Windows; elsewhere it is a name like any other.
         assert_eq!(inside_rel("C:x").is_none(), cfg!(windows));
         assert_eq!(inside_rel("Fig: a.pdf").is_none(), cfg!(windows));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inside_rel_os_keeps_non_utf8_names_but_rejects_escapes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let ok = Path::new(OsStr::from_bytes(b"ch/caf\xe9/\xff.tex"));
+        assert_eq!(inside_rel_os(ok), Some(ok.to_path_buf()));
+        for bad in [
+            &b""[..],
+            b"/etc/passwd",
+            b"../x",
+            b"a/../../x",
+            b"./a",
+            b"a\\..\\b",
+            b"a\nb",
+            b"a\x7fb",
+        ] {
+            let p = Path::new(OsStr::from_bytes(bad));
+            assert!(inside_rel_os(p).is_none(), "{bad:?}");
+        }
+    }
+
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_name_is_escaped_and_never_looks_exact() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(OsStr::from_bytes(b"dir/bad\xff.tex"));
+        assert_eq!(exact_str(bad), None);
+        assert_eq!(display_escaped(bad), "dir/bad\\xff.tex");
+        assert!(non_utf8_error(bad).contains("isn't valid UTF-8"));
+        assert!(non_utf8_error(bad).contains("bad\\xff.tex"));
+
+        let good = Path::new("dir/ok.tex");
+        assert_eq!(exact_str(good), Some("dir/ok.tex"));
+        assert_eq!(display_escaped(good), "dir/ok.tex");
+
+        // A real file and the U+FFFD name its lossy conversion gives: the exact-looking
+        // name is ambiguous and must be refused, with the real file named.
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
+        std::fs::write(&real, "real").unwrap();
+        assert_eq!(
+            shadow_in_path(d.path(), Path::new("bad\u{fffd}.tex")),
+            Some(real.clone())
+        );
+        std::fs::write(d.path().join("bad\u{fffd}.tex"), "look").unwrap();
+        assert_eq!(
+            shadow_in_path(d.path(), Path::new("bad\u{fffd}.tex")),
+            Some(real)
+        );
+        assert_eq!(shadow_in_path(d.path(), Path::new("other.tex")), None);
+
+        // Also for a folder on the way, not just the final name.
+        let dir = d.path().join(OsStr::from_bytes(b"ch\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.tex"), "a").unwrap();
+        assert_eq!(
+            shadow_in_path(d.path(), Path::new("ch\u{fffd}/a.tex")),
+            Some(dir)
+        );
     }
 
     #[test]

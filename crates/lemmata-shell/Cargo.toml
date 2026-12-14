@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 lemmata-tex.workspace = true
@@ -24,22 +28,22 @@ which.workspace = true
 toml.workspace = true
 regex.workspace = true
 trash = "5"
-notify = "8"
-notify-debouncer-mini = "0.7"
+notify.workspace = true
+notify-debouncer-mini.workspace = true
 zip.workspace = true
-open = "5"
-url = "2"
+open.workspace = true
+url.workspace = true
 # The template collection: the same reqwest/rustls/ring line as lemmata-bib and lemmata-spell;
 # gzip because GitHub serves dictionaries and templates compressed (36 MB -> 14 MB for Turkish).
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "gzip"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-ring = "0.17"
+reqwest = { workspace = true, features = ["gzip"] }
+rustls.workspace = true
+ring.workspace = true
 # The self-updater: the Tauri updater's signatures and versions.
 minisign-verify = "0.3"
 semver = "1"
-base64 = "0.23"
+base64.workspace = true
 # Overleaf Git token storage in the OS keychain (with session-memory fallback when no daemon exists).
-keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+keyring.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

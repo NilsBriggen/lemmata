@@ -368,8 +368,9 @@ pub fn segmented(
             painter.rect(
                 rect,
                 CornerRadius::same(theme::R),
-                p.surface,
-                Stroke::new(1.0, p.card_hairline),
+                p.segment_on,
+                // Accent edge: the choice reads at a glance in both themes, not by shade alone.
+                Stroke::new(1.5, p.accent),
                 StrokeKind::Inside,
             );
         }
@@ -447,7 +448,7 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Respon
             .animate_bool_with_time(r.id, *value, theme::ease_secs());
         let alpha = if enabled { 1.0 } else { 0.5 };
         let track = p
-            .border_strong
+            .toggle_off
             .lerp_to_gamma(p.accent, t)
             .gamma_multiply(alpha);
         let painter = ui.painter();
@@ -1307,21 +1308,21 @@ pub fn radial_glow(
 
 /// `.input`: 32 px tall, 10 px padding, `--border-strong`, accent border and a soft glow on focus.
 pub fn text_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str, mono: bool) -> Response {
-    text_input_inner(ui, p, text, hint, mono, false)
+    text_input_with(ui, p, text, hint, mono, |edit| edit)
 }
 
-/// Password-masked `.input` matching [`text_input`].
-pub fn password_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> Response {
-    text_input_inner(ui, p, text, hint, true, true)
+/// Masked `.input` matching [`text_input`] for API keys and tokens.
+pub fn masked_input(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> Response {
+    text_input_with(ui, p, text, hint, true, |edit| edit.password(true))
 }
 
-fn text_input_inner(
+fn text_input_with(
     ui: &mut Ui,
     p: &Palette,
     text: &mut String,
     hint: &str,
     mono: bool,
-    password: bool,
+    configure: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
 ) -> Response {
     let font = if mono {
         FontId::monospace(12.5)
@@ -1330,16 +1331,17 @@ fn text_input_inner(
     };
     // The fill goes under the text, so its slot is taken before the text is drawn.
     let fill_slot = ui.painter().add(egui::Shape::Noop);
-    let out = egui::TextEdit::singleline(text)
-        .password(password)
-        .hint_text(egui::RichText::new(hint).font(font.clone()).color(p.faint))
-        .font(font)
-        .text_color(p.ink)
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 0)))
-        .align(egui::Align2::LEFT_CENTER)
-        .min_size(Vec2::new(0.0, 32.0))
-        .desired_width(ui.available_width())
-        .show(ui);
+    let edit = configure(
+        egui::TextEdit::singleline(text)
+            .hint_text(egui::RichText::new(hint).font(font.clone()).color(p.faint))
+            .font(font)
+            .text_color(p.ink)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 0)))
+            .align(egui::Align2::LEFT_CENTER)
+            .min_size(Vec2::new(0.0, 32.0))
+            .desired_width(ui.available_width()),
+    );
+    let out = edit.show(ui);
     let response = out.response.response;
     if let Some(name) = ui.data(|d| d.get_temp::<String>(field_label_id())) {
         ui.ctx()
@@ -2349,6 +2351,25 @@ pub fn splitter(
         }
     }
     SplitterChange::None
+}
+
+/// Fades the bottom of a scroll area into `bg` while more content sits below, so a clipped last
+/// row reads as "scroll for more" rather than as cut off.
+pub fn scroll_fade<R>(ui: &Ui, bg: Color32, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let below = out.content_size.y - out.state.clamped_offset().y - out.inner_rect.height();
+    if below <= 1.0 {
+        return;
+    }
+    let r = out.inner_rect;
+    let top = egui::pos2(r.left(), r.bottom() - 28.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(top, Color32::TRANSPARENT);
+    mesh.colored_vertex(egui::pos2(r.right(), top.y), Color32::TRANSPARENT);
+    mesh.colored_vertex(r.right_bottom(), bg);
+    mesh.colored_vertex(r.left_bottom(), bg);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
 }
 
 #[cfg(test)]

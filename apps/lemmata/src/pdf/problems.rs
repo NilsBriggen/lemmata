@@ -17,8 +17,9 @@ use std::time::Instant;
 pub struct Problems {
     show_info: bool,
     show_secondary: bool,
-    /// The raw log and the build it was read after.
-    log: Option<(u64, Result<String, String>)>,
+    /// The outcome of the build's log and the build it was read after. The text itself lives
+    /// only in `log_lines`, so a multi-megabyte log is not kept twice.
+    log: Option<(u64, Result<(), String>)>,
     /// Split lines and cached max line character count per build id for virtualized log rendering.
     log_lines: Option<(u64, Vec<String>, usize)>,
     log_query: String,
@@ -33,6 +34,9 @@ pub struct Problems {
     copied: Option<(usize, Instant)>,
     /// Mirrored from `Workspace::ai_enabled(settings)`; hides all AI actions when false.
     pub ai_enabled: bool,
+    /// Measured card heights for the current build id, so off-screen cards can be skipped
+    /// while keeping the scrollbar stable.
+    card_heights: Option<(u64, std::collections::HashMap<usize, f32>)>,
 }
 
 /// The file as written in the log, without a leading `./`.
@@ -70,18 +74,27 @@ fn format_location(ui: &Ui, path: &str, line: Option<u32>, max_w: f32) -> String
         return tail;
     }
     // Even the basename is wider than the pill: keep the right end (extension + `:line`).
+    // Width grows monotonically with the kept character count, so binary-search the longest
+    // suffix that fits instead of laying out every prefix once per card per frame.
     let chars: Vec<char> = full.chars().collect();
-    let mut keep = chars.len();
-    while keep > 4 {
-        keep -= 1;
-        let cand: String = std::iter::once('…')
+    let cand = |keep: usize| -> String {
+        std::iter::once('…')
             .chain(chars[chars.len() - keep..].iter().copied())
-            .collect();
-        if fits(&cand) {
-            return cand;
+            .collect()
+    };
+    let (mut lo, mut hi) = (4usize, chars.len());
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = cand(mid);
+        if fits(&c) {
+            best = Some(c);
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
     }
-    tail
+    best.unwrap_or(tail)
 }
 
 impl Problems {
@@ -91,7 +104,7 @@ impl Problems {
             let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(80);
             (build, lines, max_chars)
         });
-        self.log = Some((build, log));
+        self.log = Some((build, log.map(|_| ())));
         self.log_query_key = None;
     }
 
@@ -170,7 +183,7 @@ impl Problems {
                 &mut h,
                 p,
                 None,
-                &error_count.to_string(),
+                &count(error_count, "error"),
                 widgets::ChipTone::Error,
             );
         }
@@ -179,7 +192,7 @@ impl Problems {
                 &mut h,
                 p,
                 None,
-                &warnings.len().to_string(),
+                &count(warnings.len(), "warning"),
                 widgets::ChipTone::Warn,
             );
         }
@@ -197,6 +210,9 @@ impl Problems {
         });
 
         let body = Rect::from_min_max(pos2(rect.left(), head.bottom() + 4.0), rect.max);
+        if self.card_heights.as_ref().is_none_or(|(id, _)| *id != b.id) {
+            self.card_heights = Some((b.id, std::collections::HashMap::new()));
+        }
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body));
         egui::ScrollArea::vertical()
             .id_salt("problems-sidebar")
@@ -274,8 +290,10 @@ impl Problems {
                                 ui.add_space(6.0);
                             });
                         }
+                        // One excerpt per source line, even when several problems point at it.
+                        let mut excerpted = std::collections::HashSet::new();
                         for (i, d) in primary_errors.iter().enumerate() {
-                            self.card(ui, p, d, i, b, &mut out);
+                            self.card(ui, p, d, i, b, &mut out, &mut excerpted);
                         }
                         if !secondary_errors.is_empty() {
                             let n = secondary_errors.len();
@@ -286,16 +304,16 @@ impl Problems {
                             widgets::checkbox(ui, p, &mut self.show_secondary, &text);
                             if self.show_secondary {
                                 for (i, d) in secondary_errors.iter().enumerate() {
-                                    self.card(ui, p, d, primary_errors.len() + i, b, &mut out);
+                                    self.card(ui, p, d, primary_errors.len() + i, b, &mut out, &mut excerpted);
                                 }
                             }
                         }
                         for (i, d) in warnings.iter().enumerate() {
-                            self.card(ui, p, d, error_count + i, b, &mut out);
+                            self.card(ui, p, d, error_count + i, b, &mut out, &mut excerpted);
                         }
                         if self.show_info {
                             for (i, d) in infos.iter().enumerate() {
-                                self.card(ui, p, d, error_count + warnings.len() + i, b, &mut out);
+                                self.card(ui, p, d, error_count + warnings.len() + i, b, &mut out, &mut excerpted);
                             }
                         }
                         if !infos.is_empty() {
@@ -385,8 +403,7 @@ impl Problems {
                 .max(std::time::Duration::from_millis(50));
             tb.ctx().request_repaint_after(left);
         }
-        let raw_ok = self.log.as_ref().and_then(|(_, r)| r.as_ref().ok());
-        if Button::new(if copied_recently {
+        let clicked = Button::new(if copied_recently {
             "Copied"
         } else {
             "Copy log"
@@ -397,13 +414,19 @@ impl Problems {
             icons::COPY
         })
         .size(Size::Sm)
-        .enabled(raw_ok.is_some())
+        .enabled(self.log_lines.is_some())
         .show(&mut tb, p)
-        .clicked()
-            && let Some(t) = raw_ok
-        {
-            tb.ctx().copy_text(t.clone());
-            self.log_copied = Some(Instant::now());
+        .clicked();
+        if clicked {
+            // Join only on click: a multi-MB log must not be copied every frame.
+            let text = self
+                .log_lines
+                .as_ref()
+                .map(|(_, lines, _)| lines.join("\n"));
+            if let Some(t) = text {
+                tb.ctx().copy_text(t);
+                self.log_copied = Some(Instant::now());
+            }
         }
         let hit_count = self.log_hits.len();
         if Button::icon(icons::CHEVRON_DOWN, "Next log match")
@@ -532,6 +555,7 @@ impl Problems {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn card(
         &mut self,
         ui: &mut Ui,
@@ -540,6 +564,7 @@ impl Problems {
         i: usize,
         b: &Build,
         out: &mut Vec<Action>,
+        excerpted: &mut std::collections::HashSet<(String, u32)>,
     ) {
         let (edge, icon) = match d.severity {
             Severity::Error if d.secondary => (p.muted, icons::CIRCLE_X),
@@ -547,7 +572,21 @@ impl Problems {
             Severity::Warning => (p.warn, icons::TRIANGLE_ALERT),
             Severity::Info => (p.faint, icons::INFO),
         };
-        egui::Frame::new()
+        // A card that is off screen in the sidebar scroll area is skipped using its measured
+        // height from an earlier frame, so only visible cards are laid out.
+        let width = ui.available_width();
+        let cached = self
+            .card_heights
+            .as_ref()
+            .and_then(|(_, m)| m.get(&i).copied());
+        if let Some(h) = cached {
+            let r = Rect::from_min_size(ui.cursor().min, vec2(width, h));
+            if !r.intersects(ui.clip_rect()) {
+                ui.allocate_space(vec2(width, h));
+                return;
+            }
+        }
+        let framed = egui::Frame::new()
             .fill(if d.secondary { p.surface_2 } else { p.surface })
             .stroke(Stroke::new(1.0, p.card_hairline))
             .corner_radius(9)
@@ -629,6 +668,7 @@ impl Problems {
                 if d.severity == Severity::Error
                     && i < 12
                     && let (Some(f), Some(line)) = (file_of(d), d.line)
+                    && excerpted.insert((f.to_owned(), line))
                 {
                     let line = line as usize;
                     let from = line.saturating_sub(2).max(1);
@@ -748,6 +788,9 @@ impl Problems {
                     });
                 }
             });
+        if let Some((_, heights)) = self.card_heights.as_mut() {
+            heights.insert(i, framed.response.rect.height());
+        }
     }
 }
 
@@ -851,7 +894,7 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
                 },
             );
             job.wrap.max_width = code_w;
-            job.wrap.break_anywhere = true;
+            job.wrap.break_anywhere = false; // wrap at spaces, never mid-word
             ui.fonts_mut(|f| f.layout_job(job))
         })
         .collect();
@@ -873,7 +916,9 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
         let row = Rect::from_min_size(pos2(rect.left() + 1.0, y), vec2(w - 2.0, h));
         let hit = n == line;
         if hit {
-            clip.rect_filled(row, 0, p.error_soft);
+            clip.rect_filled(row, 0, Palette::mix(p.error, 18.0));
+            // stripe keeps the line visible where error_soft is faint (dark theme)
+            clip.rect_filled(Rect::from_min_size(row.min, vec2(3.0, h)), 0, p.error);
         }
         clip.text(
             pos2(row.left() + num_right, y + row_h / 2.0),
@@ -891,9 +936,32 @@ fn excerpt(ui: &mut Ui, p: &Palette, lines: &[String], from: usize, line: usize)
     }
 }
 
+/// "1 error", "4 warnings": the one wording for problem counts everywhere in the window.
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "1 error · 4 warnings", leaving out a kind there is none of.
+pub fn summary(errors: usize, warnings: usize) -> String {
+    match (errors, warnings) {
+        (0, 0) => "No problems".into(),
+        (e, 0) => count(e, "error"),
+        (0, w) => count(w, "warning"),
+        (e, w) => format!("{} · {}", count(e, "error"), count(w, "warning")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problem_counts_read_the_same_everywhere() {
+        assert_eq!(summary(0, 0), "No problems");
+        assert_eq!(summary(1, 0), "1 error");
+        assert_eq!(summary(0, 4), "4 warnings");
+        assert_eq!(summary(3, 1), "3 errors · 1 warning");
+    }
 
     #[test]
     fn format_location_preserves_filename_and_line_on_long_external_paths() {

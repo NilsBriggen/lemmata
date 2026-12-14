@@ -19,6 +19,11 @@ pub struct Search {
     /// Matches as char ranges, for the text version and query they were found for.
     matches: Vec<(usize, usize)>,
     found_for: Option<(u64, String, bool, bool, bool)>,
+    /// The document text the matches were found in, with its version: a query keystroke reuses
+    /// it instead of copying the whole document again (`E-03`).
+    doc_text: Option<(u64, String)>,
+    /// The compiled query, by `(query, case_sensitive, regexp)`: typing reuses it (`E-03`).
+    compiled: Option<(String, bool, bool, Option<regex::Regex>)>,
     current: Option<(usize, usize)>,
     focus_query: bool,
     /// The regular expression doesn't parse.
@@ -39,6 +44,8 @@ impl Search {
             goto: None,
             matches: Vec::new(),
             found_for: None,
+            doc_text: None,
+            compiled: None,
             current: None,
             focus_query: true,
             invalid: false,
@@ -81,29 +88,63 @@ impl Search {
 
     /// Finds the matches again if the text or the query changed (the text is only copied then).
     fn refresh(&mut self, doc: &Doc) {
-        let key = (
+        // Compared field by field: building the key cloned the query every frame (`E-03`).
+        let same = self.found_for.as_ref().is_some_and(|k| {
+            k.0 == doc.version
+                && k.1 == self.query
+                && k.2 == self.case_sensitive
+                && k.3 == self.regexp
+                && k.4 == self.whole_word
+        });
+        if same {
+            return;
+        }
+        // A query keystroke keeps the text copy; only an edit recopies the document.
+        if self
+            .doc_text
+            .as_ref()
+            .is_none_or(|(v, _)| *v != doc.version)
+        {
+            self.doc_text = Some((doc.version, doc.text()));
+        }
+        let whole_word = self.whole_word;
+        self.ensure_compiled();
+        let re = self.compiled.as_ref().and_then(|(_, _, _, r)| r.as_ref());
+        let text = &self.doc_text.as_ref().expect("just filled").1;
+        self.matches = match re {
+            Some(re) => find_all_with(re, text, whole_word),
+            None => Vec::new(),
+        };
+        self.found_for = Some((
             doc.version,
             self.query.clone(),
             self.case_sensitive,
             self.regexp,
             self.whole_word,
-        );
-        if self.found_for.as_ref() == Some(&key) {
-            return;
-        }
-        self.matches = find_all(
-            &doc.text(),
-            &self.query,
-            self.case_sensitive,
-            self.regexp,
-            self.whole_word,
-        );
-        self.found_for = Some(key);
+        ));
         self.invalid = self.regexp
             && !self.query.is_empty()
-            && regex(&self.query, self.case_sensitive, true).is_err();
+            && self
+                .compiled
+                .as_ref()
+                .is_some_and(|(_, _, _, r)| r.is_none());
         if self.current.is_some_and(|c| !self.matches.contains(&c)) {
             self.current = None;
+        }
+    }
+
+    /// The query as a compiled regex, rebuilt only when the query or its options change.
+    fn ensure_compiled(&mut self) {
+        let hit = self.compiled.as_ref().is_some_and(|(q, c, r, _)| {
+            *q == self.query && *c == self.case_sensitive && *r == self.regexp
+        });
+        if !hit {
+            let re = if self.query.is_empty() {
+                None
+            } else {
+                regex(&self.query, self.case_sensitive, self.regexp).ok()
+            };
+            self.compiled = Some((self.query.clone(), self.case_sensitive, self.regexp, re));
         }
     }
 }
@@ -164,6 +205,11 @@ pub fn find_all(
     let Ok(re) = regex(query, case_sensitive, regexp) else {
         return Vec::new();
     };
+    find_all_with(&re, text, whole_word)
+}
+
+/// [`find_all`] with the query already compiled (the Find panel keeps it across keystrokes, `E-03`).
+fn find_all_with(re: &regex::Regex, text: &str, whole_word: bool) -> Vec<(usize, usize)> {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     // Byte offsets to char offsets, counted on from the previous match.
     let (mut byte, mut ch) = (0, 0);
@@ -765,5 +811,41 @@ mod tests {
         assert_eq!(s.matches_between(5, 8).collect::<Vec<_>>(), vec![(0, 8)]);
         // Line 3: "baz" (9..12) — does not overlap
         assert!(s.matches_between(9, 12).collect::<Vec<_>>().is_empty());
+    }
+
+    #[test]
+    fn a_query_keystroke_reuses_the_document_copy_and_the_compiled_regex() {
+        // E-03: typing in Find must not re-copy the whole document.
+        let doc = Doc::new(&"some text to search\n".repeat(2000));
+        let mut s = Search::open(None, "", false);
+        s.query = "text".into();
+        s.refresh(&doc);
+        assert_eq!(s.matches.len(), 2000);
+        let before = s.doc_text.as_ref().unwrap().1.as_ptr();
+        s.query = "text t".into();
+        s.refresh(&doc);
+        let after = s.doc_text.as_ref().unwrap().1.as_ptr();
+        assert_eq!(before, after, "a query keystroke must keep the text copy");
+        assert_eq!(s.matches.len(), 2000);
+        assert_eq!(s.compiled.as_ref().unwrap().0, "text t", "compiled once");
+    }
+
+    #[test]
+    fn typing_in_find_over_a_large_file_stays_quick() {
+        // E-29: a non-ignored latency guard with a generous bound, so a regression to
+        // copy-and-compile per keystroke shows up in CI rather than only on a user's laptop.
+        let text: String = (0..20_000)
+            .map(|i| format!("Line {i}: the quick brown fox jumps over the lazy dog. \\alpha\n"))
+            .collect();
+        let doc = Doc::new(&text);
+        let mut s = Search::open(None, "", false);
+        let t = std::time::Instant::now();
+        for q in ["q", "qu", "qui", "quic", "quick", "quick b", "quick br"] {
+            s.query = q.into();
+            s.refresh(&doc);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(!s.matches.is_empty());
+        assert!(ms < 5000.0, "seven Find keystrokes took {ms:.0} ms");
     }
 }

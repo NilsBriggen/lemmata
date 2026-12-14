@@ -1290,7 +1290,7 @@ mod tests {
 
     #[test]
     fn bug040_input_preview_caches_without_ui_syscalls_and_invalidates_on_generation() {
-        let proj = tempfile::tempdir().unwrap();
+        let proj = crate::testing::tempdir().unwrap();
         let file = proj.path().join("ch1.tex");
         std::fs::write(&file, "Line 1\nLine 2\n").unwrap();
         let ctx = egui::Context::default();
@@ -1319,8 +1319,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_input_preview_blocks_external_symlinks_fifos_and_cache_after_revocation() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::testing::tempdir().unwrap();
+        let outside = crate::testing::tempdir().unwrap();
         std::fs::create_dir_all(proj.path().join("chapters")).unwrap();
         std::fs::write(outside.path().join("secret.tex"), "SECRET_LINE\n").unwrap();
         std::fs::write(proj.path().join("chapters/local.tex"), "LOCAL_LINE\n").unwrap();
@@ -1371,7 +1371,7 @@ mod tests {
     fn wf1_clickable_hover_headers_emit_goto_and_open_actions() {
         use egui_kittest::kittest::Queryable;
 
-        let proj = tempfile::tempdir().unwrap();
+        let proj = crate::testing::tempdir().unwrap();
         std::fs::write(proj.path().join("chapters_intro.tex"), "\\section{Intro}\n").unwrap();
         let look = Lookups {
             labels: vec![lemmata_project::extras::Label {

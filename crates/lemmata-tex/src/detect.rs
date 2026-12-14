@@ -493,7 +493,7 @@ fn version_output(engine: &Path, limit: std::time::Duration) -> Option<std::proc
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd.spawn().ok()?;
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn()).ok()?;
     let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
     let mut stdout_pipe = child.stdout.take()?;
     // Drain stdout continuously on a background thread (retaining at most `VERSION_CAP` bytes) so
@@ -570,6 +570,7 @@ pub fn parse_version(text: &str) -> Distribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support as tempfile;
 
     #[test]
     fn identifies_the_usual_installs_from_their_path() {
@@ -834,17 +835,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn version_output_drains_large_stdout_without_deadlocking_and_caps_at_4kib() {
-        use std::os::unix::fs::PermissionsExt;
-
         // BUG-133: >64 KiB stdout (exceeding the Linux pipe buffer) must not deadlock or exceed 4 KiB.
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("pdflatex");
-        std::fs::write(
-            &exe,
+        crate::test_support::write_exe(&(exe),
             "#!/bin/sh\nprintf 'pdfTeX 3.14 (TeX Live 2025)\\n'\nhead -c 262144 /dev/zero | tr '\\0' 'x'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let started = std::time::Instant::now();
         let out = version_output(&exe, std::time::Duration::from_secs(3))
             .expect("large stdout probe must succeed instead of timing out");
@@ -863,17 +860,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_timed_out_probe_is_killed_and_reaped() {
-        use std::os::unix::fs::PermissionsExt;
-
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("pdflatex");
         let pid = d.path().join("pid");
-        std::fs::write(
-            &exe,
+        crate::test_support::write_exe(
+            &(exe),
             format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(version_output(&exe, std::time::Duration::from_millis(50)).is_none());
         let pid: i32 = std::fs::read_to_string(pid)
             .unwrap()

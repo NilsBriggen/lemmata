@@ -63,7 +63,7 @@ fn clip(text: &str) -> String {
 }
 
 static COMMENT_TODO: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"(?i)^%\s*(todo|fixme|xxx)\b:?\s*(.*)$").unwrap());
+    std::sync::LazyLock::new(|| Regex::new(r"(?i)^%+\s*(todo|fixme|xxx)\b:?\s*(.*)$").unwrap());
 static NOTE_TODO: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\\todo(?:\[[^\]]*\])?\s*\{").unwrap());
 
@@ -116,7 +116,11 @@ fn scan_entries(
         } else if Path::new(&e.name)
             .extension()
             .and_then(|x| x.to_str())
-            .is_some_and(|x| x.eq_ignore_ascii_case("tex"))
+            .is_some_and(|x| {
+                ["tex", "sty", "cls"]
+                    .iter()
+                    .any(|t| x.eq_ignore_ascii_case(t))
+            })
         {
             let full = root.join(&e.path);
             if lemmata_env::fs::may_read(root, trusted, &full)
@@ -128,8 +132,8 @@ fn scan_entries(
     }
 }
 
-/// Every TODO, FIXME, XXX comment and `\todo` note in the project's `.tex`
-/// files, sorted by file and line. The build folder is skipped.
+/// Every TODO, FIXME, XXX comment and `\todo` note in the project's `.tex`,
+/// `.sty` and `.cls` files, sorted by file and line. The build folder is skipped.
 pub fn scan_project(root: &Path, outdir: &str, trusted: bool) -> Vec<Todo> {
     let mut out = Vec::new();
     scan_entries(
@@ -261,8 +265,10 @@ fn run_with_limit(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     lemmata_env::proc::isolate(&mut cmd);
-    let mut child = cmd
-        .spawn()
+    // A binary that was just written (an updated formatter, or a test's fake one) can be held
+    // open for writing by a child another thread forked meanwhile: exec then fails with
+    // ETXTBSY until that child execs or exits. `retry_executable_busy` retries briefly.
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| format!("Could not start the formatter: {e}"))?;
     let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
     let mut stdin = child.stdin.take().expect("piped stdin");
@@ -401,6 +407,22 @@ mod tests {
     }
 
     #[test]
+    fn multi_percent_comments_count() {
+        assert_eq!(kinds("%% TODO a\n%%% FIXME: b").len(), 2);
+    }
+
+    #[test]
+    fn scans_sty_and_cls_files() {
+        let dir = std::env::temp_dir().join(format!("lemmata-todo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my.sty"), "% TODO x\n").unwrap();
+        std::fs::write(dir.join("my.cls"), "% FIXME y\n").unwrap();
+        let todos = scan_project(&dir, "build", true);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(todos.len(), 2, "{todos:?}");
+    }
+
+    #[test]
     fn finds_comment_markers_case_insensitively() {
         assert_eq!(
             kinds("x\n% TODO: fix this\n%fixme later\n  % xxx\n"),
@@ -454,7 +476,7 @@ mod tests {
 
     #[test]
     fn project_scan_skips_build_and_hidden_folders() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path();
         for (rel, text) in [
             ("main.tex", "\\documentclass{article}\n% TODO one\n"),
@@ -545,7 +567,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_kills_grandchild_process_group_on_timeout() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
         let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
         let mut cmd = Command::new("sh");
@@ -580,13 +602,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn format_with_isolates_cwd_when_untrusted_and_uses_root_when_trusted() {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = tempfile::tempdir().unwrap();
+        let bin = crate::test_support::tempdir().unwrap();
         let fake_fmt = bin.path().join("tex-fmt");
-        std::fs::write(&fake_fmt, "#!/bin/sh\npwd\n").unwrap();
-        std::fs::set_permissions(&fake_fmt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake_fmt), "#!/bin/sh\npwd\n").unwrap();
 
-        let proj = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
         let proj_real = std::fs::canonicalize(proj.path()).unwrap();
 
         let untrusted_cwd = format_with(Some(bin.path()), None, "hi", "  ").unwrap();
@@ -611,8 +631,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn scan_project_blocks_untrusted_external_symlinks() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         std::fs::write(
             outside.path().join("secret.tex"),
             "% TODO external secret\n",
@@ -657,7 +677,7 @@ mod tests {
             true
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let pid_file = dir.path().join("detached.pid");
         // Leader writes stdout, spawns a detached grandchild that inherits stdout/stderr, and exits 0.
         let script = format!(

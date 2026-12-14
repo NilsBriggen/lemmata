@@ -7,6 +7,7 @@ use crate::backend::Backend;
 use crate::editor::commands::{self as cmd, Indent};
 use crate::editor::view;
 use crate::icons::{self, Icon};
+use crate::paths::{FileKey, FolderKey};
 use crate::shortcuts::{display, keys_of};
 use crate::store::Settings;
 use crate::theme::{self, Palette};
@@ -64,8 +65,14 @@ pub fn rail(
     let errors = ws.build.errors();
     let warnings = ws.build.warnings();
     let issues = errors + warnings;
-    let git_changes = ws.git.status.len();
-    let open_comments = ws.comments.threads.iter().filter(|t| !t.resolved).count();
+    let git_changes = ws.panels.git.status.len();
+    let open_comments = ws
+        .panels
+        .comments
+        .threads
+        .iter()
+        .filter(|t| !t.resolved)
+        .count();
     let open = settings.sidebar_open && !ws.focus_mode;
 
     let nav_items: [(Icon, &str, &str, SidePanel); 3] = [
@@ -89,7 +96,7 @@ pub fn rail(
             p,
             icon,
             label,
-            open && ws.side_panel == panel,
+            open && ws.panels.side_panel == panel,
             true,
             None,
         )
@@ -164,7 +171,7 @@ pub fn rail(
             p,
             icon,
             label,
-            open && ws.side_panel == panel,
+            open && ws.panels.side_panel == panel,
             true,
             badge,
         )
@@ -185,7 +192,7 @@ pub fn rail(
             p,
             icons::SPARKLES,
             "AI",
-            open && ws.side_panel == SidePanel::Ai,
+            open && ws.panels.side_panel == SidePanel::Ai,
             true,
             ai_badge,
         )
@@ -366,7 +373,7 @@ pub fn toolbar(
             Some(Menu::Main(prect))
         };
     }
-    if let Some(active) = ws.active.as_deref()
+    if let Some(active) = ws.tabs.active.as_deref()
         && l.available_width() > 64.0
     {
         l.label(egui::RichText::new("/").size(13.0).color(p.faint));
@@ -474,8 +481,17 @@ pub fn toolbar(
         use lemmata_tex::Status;
         if o.status == Status::Success {
             let secs = o.duration_ms as f64 / 1000.0;
-            let visual = format!("Compiled {secs:.1} s");
-            let a11y = format!("Compiled in {secs:.1} s");
+            let partial = ws.build.partial.as_deref();
+            let (visual, a11y) = match partial {
+                Some(ch) => (
+                    format!("Compiled {secs:.1} s · one chapter"),
+                    format!("Compiled {ch} only, in {secs:.1} s"),
+                ),
+                None => (
+                    format!("Compiled {secs:.1} s"),
+                    format!("Compiled in {secs:.1} s"),
+                ),
+            };
             let g = r.painter().layout_no_wrap(
                 visual.clone(),
                 FontId::new(12.0, theme::font::sans_500()),
@@ -491,15 +507,28 @@ pub fn toolbar(
                 g,
                 p.ok,
             );
-            if let Some(at) = ws
+            let finished = ws
                 .build
                 .finished_at
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                sresp.on_hover_text(format!(
-                    "Finished at {}",
-                    crate::when::time_ms(at.as_millis() as f64)
-                ));
+                .map(|at| {
+                    format!(
+                        "Finished at {}",
+                        crate::when::time_ms(at.as_millis() as f64)
+                    )
+                });
+            let only = partial.map(|ch| {
+                format!(
+                    "Only {ch} was built while you type. Saving with Ctrl+S, Recompile and exports build all chapters."
+                )
+            });
+            let hover = [only, finished, o.profile.summary()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !hover.is_empty() {
+                sresp.on_hover_text(hover);
             }
         } else {
             let errors = ws.build.errors();
@@ -621,9 +650,9 @@ pub fn files_panel(
         }
     });
     match act_click {
-        Some("Add files") => ws.upload(backend, String::new()),
-        Some("New folder") => ws.new_item(true, String::new()),
-        Some("New file") => ws.new_item(false, String::new()),
+        Some("Add files") => ws.upload(backend, None),
+        Some("New folder") => ws.new_item(true, None),
+        Some("New file") => ws.new_item(false, None),
         _ => {}
     }
     if let Some(r) = sort_rect {
@@ -636,10 +665,10 @@ pub fn files_panel(
 
     // Optional bottom Git branch footer when the project is a git repo.
     let branch_info = if ws.trusted {
-        match &ws.git.overview {
+        match &ws.panels.git.overview {
             Some(lemmata_git::Overview::Repo(r)) => Some((
                 r.branch.clone().unwrap_or_else(|| "detached".into()),
-                ws.git.status.len(),
+                ws.panels.git.status.len(),
             )),
             _ => None,
         }
@@ -1030,28 +1059,29 @@ pub(crate) fn filter_outline_with_floats(
 }
 
 /// Collects project figures/tables strictly in memory: cached per-version scan of open `.tex`
-/// editors combined with `ws.lookups.labels` for closed files (zero UI-thread disk I/O).
+/// editors combined with `ws.analysis.lookups.labels` for closed files (zero UI-thread disk I/O).
 fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFloat> {
     let mut floats = Vec::new();
     let mut open_tex: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (path, ed) in &ws.editors {
+    for (path, ed) in &ws.tabs.editors {
         if !tree::is_tex(path) {
             continue;
         }
         open_tex.insert(path.as_str());
         let cache_id = egui::Id::unique(("outline-editor-floats", ws.project, path));
-        let cached: Option<(u64, Vec<OutlineFloat>)> = ctx.data(|d| d.get_temp(cache_id));
+        let cached: Option<(u64, std::sync::Arc<Vec<OutlineFloat>>)> =
+            ctx.data(|d| d.get_temp(cache_id));
         let list = match cached {
             Some((v, list)) if v == ed.doc.version => list,
             _ => {
-                let scanned = scan_tex_floats(path, &ed.doc.text());
+                let scanned = std::sync::Arc::new(scan_tex_floats(path, &ed.doc.text()));
                 ctx.data_mut(|d| d.insert_temp(cache_id, (ed.doc.version, scanned.clone())));
                 scanned
             }
         };
-        floats.extend(list);
+        floats.extend(list.iter().cloned());
     }
-    for l in &ws.lookups.labels {
+    for l in &ws.analysis.lookups.labels {
         if open_tex.contains(l.file.as_str()) {
             continue;
         }
@@ -1070,14 +1100,14 @@ fn collect_outline_floats(ctx: &egui::Context, ws: &Workspace) -> Vec<OutlineFlo
 }
 
 /// Finds the `\label{...}` attached to heading `idx` purely in memory (open editor buffer or
-/// `ws.lookups.labels`), for *Copy `\ref{...}`* in the outline row context menu (`WF-5`).
+/// `ws.analysis.lookups.labels`), for *Copy `\ref{...}`* in the outline row context menu (`WF-5`).
 fn heading_label(ws: &Workspace, idx: usize) -> Option<String> {
-    let h = ws.headings.get(idx)?;
-    let next_line = ws.headings[idx + 1..]
+    let h = ws.analysis.headings.get(idx)?;
+    let next_line = ws.analysis.headings[idx + 1..]
         .iter()
         .find(|other| other.file == h.file)
         .map_or(u32::MAX, |other| other.line);
-    if let Some(ed) = ws.editors.get(&h.file) {
+    if let Some(ed) = ws.tabs.editors.get(&h.file) {
         let start = (h.line as usize).saturating_sub(1);
         let max_line = ((h.line.saturating_add(3)).min(next_line.saturating_sub(1)) as usize)
             .min(ed.doc.line_count());
@@ -1096,7 +1126,8 @@ fn heading_label(ws: &Workspace, idx: usize) -> Option<String> {
         }
         return None;
     }
-    ws.lookups
+    ws.analysis
+        .lookups
         .labels
         .iter()
         .find(|l| {
@@ -1117,7 +1148,7 @@ pub fn outline_panel(ui: &mut Ui, p: &Palette, ws: &mut Workspace, backend: &Bac
     if ws.menu.is_some() {
         state.context = None;
     }
-    let words = ws.total_words;
+    let words = ws.analysis.total_words;
     let rest = super::panels::side_head(ui, p, "Outline", |ui| {
         // Right-to-left: search toggle button, Figs/Tables toggle pill, optional word count.
         let filter_active = state.filter_open || !state.filter.trim().is_empty();
@@ -1277,22 +1308,53 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         .unwrap_or_default();
     let w = ui.available_width();
     let mut open = None;
-    let mut toggle = None;
+    let mut toggle: Option<FileKey> = None;
     let mut click = None;
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());
-    let dropped: Vec<String> = ui.input(|i| {
-        i.raw
-            .dropped_files
-            .iter()
-            .map(|f| f.path().to_string_lossy().into_owned())
-            .collect()
+    let (dropped, bad_drop): (Vec<String>, Option<std::path::PathBuf>) = ui.input(|i| {
+        let mut exact = Vec::new();
+        let mut bad = None;
+        for f in &i.raw.dropped_files {
+            let path = f.path();
+            // Exact only: a lossy name could copy another file (F10).
+            match path.to_str() {
+                Some(text) => exact.push(text.to_string()),
+                None => bad = Some(path.to_path_buf()),
+            }
+        }
+        (exact, bad)
     });
+    if let Some(bad) = bad_drop {
+        ws.notice(lemmata_env::fs::non_utf8_error(&bad), Tone::Error);
+    }
     // What the pointer is over this frame, for the next one's highlight.
-    let mut over_folder: Option<String> = None;
+    let mut over_folder: Option<FolderKey> = None;
+    // The git status is asked for every row every frame: indexed once here instead of a linear
+    // search per row (and a `format!` per folder for the dot).
+    let git_status: std::collections::HashMap<String, String> =
+        ws.panels.git.status.iter().cloned().collect();
+    let git_dirs: std::collections::HashSet<String> = ws
+        .panels
+        .git
+        .status
+        .iter()
+        .flat_map(|(path, _)| {
+            let mut dirs = Vec::new();
+            let mut s = path.as_str();
+            while let Some(i) = s.rfind('/') {
+                s = &s[..i];
+                dirs.push(s.to_owned());
+            }
+            dirs
+        })
+        .collect();
     for (e, depth, count) in rows.iter() {
         let (rect, r) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
-        if ws.tree_cursor.as_deref() == Some(e.path.as_str()) {
+        let key = FileKey::from_entry(e).unwrap_or_else(|| FileKey::from(e.path.clone()));
+        // The exact name as text: a non-UTF-8 name shows its bytes, never a look-alike.
+        let shown = tree::display_name(e);
+        if ws.tree_cursor.as_ref() == Some(&key) {
             ws.sel.cursor_rect = Some(rect);
         }
         // Rows scrolled out of the panel only keep their place.
@@ -1300,20 +1362,20 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             continue;
         }
         // A folder takes what is dropped on it; a file's row stands for its folder.
-        let folder = if e.is_dir {
-            e.path.clone()
+        let folder: FolderKey = if e.is_dir {
+            Some(key.clone())
         } else {
-            super::files::parent_of(&e.path).to_owned()
+            key.parent()
         };
         if pointer.is_some_and(|pt| rect.contains(pt) && ui.clip_rect().contains(pt)) {
             over_folder = Some(folder.clone());
         }
         if r.drag_started() && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
-            let paths = ws.targets(Some(&e.path));
+            let paths = ws.targets(Some(&key));
             let name = if paths.len() > 1 {
                 format!("{} items", paths.len())
             } else {
-                e.name.clone()
+                shown.clone()
             };
             ws.tree_drag = Some(super::files::TreeDrag {
                 paths,
@@ -1324,13 +1386,13 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         let dragging = ws
             .tree_drag
             .as_ref()
-            .is_some_and(|d| d.paths.contains(&e.path));
+            .is_some_and(|d| d.paths.contains(&key));
         let drop_here = e.is_dir
             && (ws
                 .tree_drag
                 .as_ref()
-                .is_some_and(|d| d.target.as_deref() == Some(e.path.as_str()))
-                || ws.os_drop.as_deref() == Some(e.path.as_str()));
+                .is_some_and(|d| d.target.as_ref() == Some(&folder))
+                || ws.os_drop.as_ref() == Some(&folder));
         let row_pill = rect.shrink2(vec2(6.0, 0.0));
         if drop_here {
             ui.painter().rect(
@@ -1341,15 +1403,15 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 StrokeKind::Inside,
             );
         }
-        let active = ws.active.as_deref() == Some(e.path.as_str());
-        let cursor = ws.tree_cursor.as_deref() == Some(e.path.as_str());
-        let selected = ws.sel.is_selected(&e.path);
+        let active = ws.tabs.active.as_ref() == Some(&key);
+        let cursor = ws.tree_cursor.as_ref() == Some(&key);
+        let selected = ws.sel.is_selected(&key);
         r.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::Role::TreeItem,
                 true,
                 active || cursor || selected,
-                &e.name,
+                &shown,
             )
         });
         let painter = ui.painter();
@@ -1361,7 +1423,8 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         } else if r.hovered() {
             painter.rect_filled(row_pill, CornerRadius::same(6), p.surface_3);
         }
-        let opens = tree::is_text_file(&e.path) || tree::is_viewer_file(&e.path);
+        let opens = tree::is_text_file_path(key.rel().as_path())
+            || tree::is_viewer_file_path(key.rel().as_path());
         let ink = if active {
             p.ink
         } else if !e.is_dir && !opens {
@@ -1371,7 +1434,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         };
         let mut x = rect.left() + 12.0 + *depth as f32 * 14.0;
         if e.is_dir {
-            let open_dir = !ws.collapsed.contains(&e.path);
+            let open_dir = !ws.collapsed.contains(&key);
             icons::paint_rotated(
                 painter,
                 Rect::from_min_size(pos2(x, rect.center().y - 6.0), Vec2::splat(12.0)),
@@ -1395,11 +1458,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 p.warn,
             );
             x += 14.0 + 6.0;
-            let has_git_dot = ws
-                .git
-                .status
-                .iter()
-                .any(|(path, _)| path.starts_with(&format!("{}/", e.path)));
+            let has_git_dot = git_dirs.contains(&e.path);
             let count_g = (!open_dir).then(|| {
                 painter.layout_no_wrap(count.to_string(), FontId::proportional(11.0), p.faint)
             });
@@ -1407,7 +1466,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 + count_g.as_ref().map_or(0.0, |g| g.size().x + 18.0);
             let max_name_w = (rect.right() - right_reserve - x).max(20.0);
             let mut job = egui::text::LayoutJob::simple_singleline(
-                e.name.clone(),
+                shown.clone(),
                 FontId::new(
                     12.5,
                     if active {
@@ -1437,11 +1496,11 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 painter.galley(b.center() - g.size() / 2.0, g, p.faint);
             }
             if r.clicked() {
-                toggle = Some(e.path.clone());
+                toggle = e.path_exact().map(FileKey::from_rel);
             }
         } else {
             x += 14.0;
-            let (icon, color) = kind_icon(tree::kind(&e.name), p);
+            let (icon, color) = kind_icon(tree::kind(&shown), p);
             icons::paint(
                 painter,
                 Rect::from_min_size(pos2(x, rect.center().y - 7.0), Vec2::splat(14.0)),
@@ -1449,14 +1508,15 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 color,
             );
             x += 14.0 + 6.0;
-            let git_entry = ws.git.status.iter().find(|(path, _)| *path == e.path);
-            let is_main = e.path == ws.info.main;
+            let git_entry = git_status.get(e.path.as_str());
+            let is_main = e.path_exact().and_then(|p| p.to_str().map(str::to_owned))
+                == Some(ws.info.main.clone());
             let right_reserve = 14.0
                 + if is_main { 46.0 } else { 0.0 }
                 + if git_entry.is_some() { 18.0 } else { 0.0 };
             let max_name_w = (rect.right() - right_reserve - x).max(20.0);
             let mut job = egui::text::LayoutJob::simple_singleline(
-                e.name.clone(),
+                shown.clone(),
                 FontId::new(
                     12.5,
                     if active {
@@ -1474,7 +1534,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
             let painter = ui.painter();
             painter.galley(pos2(x, rect.center().y - name.size().y / 2.0), name, ink);
             let mut git_note = String::new();
-            if let Some((_, st)) = git_entry {
+            if let Some(st) = git_entry {
                 let (c, title) = match st.as_str() {
                     "M" => (p.warn, "Changed since the last git commit"),
                     "R" => (p.warn, "Renamed, not committed yet"),
@@ -1523,18 +1583,22 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 painter.rect_filled(b, CornerRadius::same(4), p.accent_soft);
                 painter.galley(b.center() - g.size() / 2.0, g, p.accent_text);
             }
-            let tip = format!(
-                "{}{}{}{git_note}",
-                e.path,
-                if opens { "" } else { " (not a text file)" },
-                if e.size > 0 {
-                    format!("\n{}", tree::format_size(e.size))
-                } else {
-                    String::new()
-                }
-            );
-            if r.clone().on_hover_text(tip).clicked() && opens {
-                open = Some(e.path.clone());
+            // Built only when the pointer is over the row, not for every row every frame.
+            let hovered = r.clone().on_hover_ui(|ui| {
+                let tip = format!(
+                    "{}{}{}{git_note}",
+                    e.path,
+                    if opens { "" } else { " (not a text file)" },
+                    if e.size > 0 {
+                        format!("\n{}", tree::format_size(e.size))
+                    } else {
+                        String::new()
+                    }
+                );
+                ui.label(tip);
+            });
+            if hovered.clicked() && opens {
+                open = Some(key.clone());
             }
         }
         if dragging {
@@ -1542,20 +1606,23 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
                 .rect_filled(row_pill, CornerRadius::same(6), p.app.gamma_multiply(0.55));
         }
         if r.clicked() {
-            click = Some((e.path.clone(), ui.input(|i| i.modifiers)));
+            click = Some((key.clone(), ui.input(|i| i.modifiers)));
         }
         if r.secondary_clicked()
             && let Some(at) = r.interact_pointer_pos()
         {
             ws.menu = Some(Menu::Tree(
-                Some(e.path.clone()),
+                Some(key.clone()),
                 Rect::from_min_size(at, Vec2::ZERO),
             ));
         }
     }
     tree_drops(ui, p, ws, backend, settings, over_folder, os_hover, dropped);
     if let Some((path, mods)) = click {
-        let paths: Vec<String> = rows.iter().map(|(e, ..)| e.path.clone()).collect();
+        let paths: Vec<FileKey> = rows
+            .iter()
+            .filter_map(|(e, ..)| FileKey::from_entry(e))
+            .collect();
         ws.tree_click(&path, &paths, mods);
         ui.ctx().memory_mut(|m| {
             if let Some(f) = m.focused() {
@@ -1574,7 +1641,7 @@ fn tree_rows(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, 
         ws.collapsed.insert(t);
     }
     if let Some(path) = open {
-        ws.open_file(backend, &path);
+        ws.open_file_key(backend, &path);
     }
 }
 
@@ -1588,19 +1655,19 @@ fn tree_drops(
     ws: &mut Workspace,
     backend: &Backend,
     settings: &Settings,
-    over: Option<String>,
+    over: Option<FolderKey>,
     os_hover: bool,
     dropped: Vec<String>,
 ) {
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let rest = ui.available_rect_before_wrap();
     let in_tree = pointer.is_some_and(|pt| ui.clip_rect().contains(pt));
-    let folder = over
-        .or_else(|| (in_tree && pointer.is_some_and(|pt| pt.y >= rest.top())).then(String::new));
+    let folder: Option<FolderKey> =
+        over.or_else(|| (in_tree && pointer.is_some_and(|pt| pt.y >= rest.top())).then_some(None));
     if let Some(d) = &mut ws.tree_drag {
         d.target = folder
             .clone()
-            .filter(|f| super::files::can_move(&d.paths, f));
+            .filter(|f| super::files::can_move(&d.paths, f.clone()));
         if ui.input(|i| !i.pointer.any_down()) {
             let d = ws.tree_drag.take().expect("dragging");
             if let Some(f) = d.target {
@@ -1629,8 +1696,8 @@ fn tree_drops(
     if ws
         .tree_drag
         .as_ref()
-        .is_some_and(|d| d.target.as_deref() == Some(""))
-        || ws.os_drop.as_deref() == Some("")
+        .is_some_and(|d| d.target.as_ref().is_some_and(|t| t.is_none()))
+        || ws.os_drop.as_ref().is_some_and(|t| t.is_none())
     {
         ui.painter().rect_stroke(
             ui.clip_rect(),
@@ -1701,7 +1768,7 @@ impl OutlineMeta {
 
 /// Computes tab display labels in O(T), disambiguating duplicate basenames with their parent
 /// folder name (`BUG-162`).
-pub(crate) fn tab_display_names(tabs: &[String]) -> Vec<String> {
+pub(crate) fn tab_display_names(tabs: &[FileKey]) -> Vec<String> {
     let mut counts: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::with_capacity(tabs.len());
     for t in tabs {
@@ -1806,11 +1873,11 @@ fn outline_rows(
         Vec::new()
     };
     let (before_floats, after_floats, top_level_floats) = if state.show_floats {
-        attach_floats_in_document_order(&ws.headings, &floats, &ws.info.main)
+        attach_floats_in_document_order(&ws.analysis.headings, &floats, &ws.info.main)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    if ws.headings.is_empty() && top_level_floats.is_empty() {
+    if ws.analysis.headings.is_empty() && top_level_floats.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.label(
@@ -1821,24 +1888,26 @@ fn outline_rows(
         });
         return;
     }
-    if ws.outline_meta.totals.len() != ws.headings.len() {
-        ws.outline_meta = OutlineMeta::from_headings(&ws.headings);
+    if ws.analysis.outline_meta.totals.len() != ws.analysis.headings.len() {
+        ws.analysis.outline_meta = OutlineMeta::from_headings(&ws.analysis.headings);
     }
     let filtering = !state.filter.trim().is_empty();
     let q_lower = state.filter.trim().to_lowercase();
     let (visible, direct) = filter_outline_with_floats(
-        &ws.headings,
+        &ws.analysis.headings,
         &before_floats,
         &after_floats,
         &state.filter,
         state.show_floats,
     );
-    let min_level = ws.outline_meta.min_level;
-    let totals = &ws.outline_meta.totals;
-    let keys = &ws.outline_meta.keys;
+    let min_level = ws.analysis.outline_meta.min_level;
+    let totals = &ws.analysis.outline_meta.totals;
+    let keys = &ws.analysis.outline_meta.keys;
     let current = ws.current_heading();
-    let has_children =
-        |i: usize| i + 1 < ws.headings.len() && ws.headings[i + 1].level > ws.headings[i].level;
+    let has_children = |i: usize| {
+        i + 1 < ws.analysis.headings.len()
+            && ws.analysis.headings[i + 1].level > ws.analysis.headings[i].level
+    };
     let w = ui.available_width();
     let mut hide_below: Option<u8> = None;
     let mut jump = None;
@@ -1861,7 +1930,7 @@ fn outline_rows(
             &mut ctx_menu,
         );
     }
-    for (i, h) in ws.headings.iter().enumerate() {
+    for (i, h) in ws.analysis.headings.iter().enumerate() {
         if !filtering {
             if let Some(l) = hide_below {
                 if h.level > l {
@@ -2047,6 +2116,18 @@ fn outline_rows(
 
 // ── Tabs ───────────────────────────────────────────────────────────────────
 
+/// The tab strip's labels and laid-out galleys, kept while the tab list, the active tab and the
+/// label colours stay the same (SH-12).
+#[derive(Clone)]
+struct TabStrip {
+    tabs: Vec<FileKey>,
+    active: Option<FileKey>,
+    ink: egui::Color32,
+    muted: egui::Color32,
+    names: Vec<String>,
+    galleys: Vec<std::sync::Arc<egui::Galley>>,
+}
+
 pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, backend: &Backend) {
     let rect = ui.max_rect();
     ui.set_clip_rect(ui.clip_rect().intersect(rect));
@@ -2069,38 +2150,67 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     let mut close = None;
     let mut pin = None;
     let drag_id = egui::Id::unique("tab-drag");
-    let dragging: Option<String> = ui.data(|d| d.get_temp(drag_id));
+    let dragging: Option<FileKey> = ui.data(|d| d.get_temp(drag_id));
     let mut drop_at = None;
-    let tabs = ws.tabs.clone();
+    let tabs = ws.tabs.list.clone();
     let mut tab_rects = Vec::new();
-    let names = tab_display_names(&tabs);
-    let label_galleys: Vec<std::sync::Arc<egui::Galley>> = tabs
-        .iter()
-        .zip(&names)
-        .map(|(t, name)| {
-            let on = ws.active.as_deref() == Some(t.as_str());
-            let ink = if on { p.ink } else { p.muted };
-            ui.painter().layout_no_wrap(
-                name.clone(),
-                FontId::new(
-                    12.5,
-                    if on {
-                        theme::font::sans_500()
-                    } else {
-                        egui::FontFamily::Proportional
-                    },
-                ),
-                ink,
-            )
-        })
-        .collect();
+    // Names and galleys are laid out once per tab-list/look change, not every frame (SH-12).
+    let cache_id = egui::Id::unique("tab-strip-layout");
+    let cached: Option<TabStrip> = ui.data(|d| d.get_temp(cache_id));
+    let fresh = cached.as_ref().is_some_and(|c| {
+        c.tabs == tabs && c.active == ws.tabs.active && c.ink == p.ink && c.muted == p.muted
+    });
+    let strip = if fresh {
+        cached.unwrap()
+    } else {
+        let names = tab_display_names(&tabs);
+        let galleys = tabs
+            .iter()
+            .zip(&names)
+            .map(|(t, name)| {
+                let on = ws.tabs.active.as_deref() == Some(t.as_str());
+                let ink = if on { p.ink } else { p.muted };
+                ui.painter().layout_no_wrap(
+                    name.clone(),
+                    FontId::new(
+                        12.5,
+                        if on {
+                            theme::font::sans_500()
+                        } else {
+                            egui::FontFamily::Proportional
+                        },
+                    ),
+                    ink,
+                )
+            })
+            .collect();
+        let strip = TabStrip {
+            tabs: tabs.clone(),
+            active: ws.tabs.active.clone(),
+            ink: p.ink,
+            muted: p.muted,
+            names,
+            galleys,
+        };
+        ui.data_mut(|d| d.insert_temp(cache_id, strip.clone()));
+        strip
+    };
+    let names = &strip.names;
+    let label_galleys = &strip.galleys;
     let naturals: Vec<f32> = tabs
         .iter()
-        .zip(&label_galleys)
+        .zip(label_galleys)
         .map(|(t, g)| {
-            let dirty_w = if ws.buffers.is_dirty(t) { 10.0 } else { 0.0 };
-            ((if ws.pinned.contains(t) { 10.0 } else { 14.0 })
-                + if tree::is_viewer_file(t) { 18.0 } else { 0.0 }
+            let dirty_w = if ws.saves.buffers.is_dirty(t) {
+                10.0
+            } else {
+                0.0
+            };
+            ((if ws.tabs.pinned.contains(t) {
+                10.0
+            } else {
+                14.0
+            }) + if tree::is_viewer_file(t) { 18.0 } else { 0.0 }
                 + g.size().x
                 + dirty_w
                 + 4.0
@@ -2121,10 +2231,10 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
     };
     let full: f32 = widths.iter().sum();
     let scroll_id = ui.make_persistent_id("tab-scroll");
-    let (mut off, seen): (f32, Option<String>) =
+    let (mut off, seen): (f32, Option<FileKey>) =
         ui.data(|d| d.get_temp(scroll_id)).unwrap_or((0.0, None));
-    if seen != ws.active
-        && let Some(i) = tabs.iter().position(|t| Some(t) == ws.active.as_ref())
+    if seen != ws.tabs.active
+        && let Some(i) = tabs.iter().position(|t| Some(t) == ws.tabs.active.as_ref())
     {
         let (a0, a1) = (
             widths[..i].iter().sum::<f32>(),
@@ -2137,17 +2247,23 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         off -= d.x + d.y;
     }
     off = off.clamp(0.0, (full - rect.width()).max(0.0));
-    ui.data_mut(|d| d.insert_temp(scroll_id, (off, ws.active.clone())));
+    ui.data_mut(|d| d.insert_temp(scroll_id, (off, ws.tabs.active.clone())));
     let mut x = rect.left() - off;
     for (idx, t) in tabs.iter().enumerate() {
         let name = names[idx].clone();
         let viewer = tree::is_viewer_file(t);
-        let pinned = ws.pinned.contains(t);
-        let dirty = ws.buffers.is_dirty(t);
+        let pinned = ws.tabs.pinned.contains(t);
+        let dirty = ws.saves.buffers.is_dirty(t);
         let w = widths[idx];
         let tr = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height() - 1.0));
         tab_rects.push(tr);
-        let on = ws.active.as_deref() == Some(t.as_str());
+        // A scrolled-out tab keeps its slot (the widths need every tab) but isn't drawn or
+        // interacted with: nothing of it would be visible anyway (SH-12).
+        if !tr.intersects(rect) {
+            x = tr.right();
+            continue;
+        }
+        let on = ws.tabs.active.as_deref() == Some(t.as_str());
         let r = ui.interact(
             tr,
             ui.make_persistent_id(("tab", t)),
@@ -2274,7 +2390,10 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
         }
         if r.secondary_clicked() {
             let at = r.interact_pointer_pos().unwrap_or(tr.left_bottom());
-            ws.menu = Some(Menu::Tab(t.clone(), Rect::from_min_size(at, Vec2::ZERO)));
+            ws.menu = Some(Menu::Tab(
+                t.as_str().to_owned(),
+                Rect::from_min_size(at, Vec2::ZERO),
+            ));
         }
         if r.drag_started() {
             ui.data_mut(|d| d.insert_temp(drag_id, t.clone()));
@@ -2294,15 +2413,15 @@ pub fn tabs(ui: &mut Ui, p: &Palette, ws: &mut Workspace, settings: &Settings, b
             drop_at = Some((dragged.clone(), over));
         }
         if !ui.input(|i| i.pointer.any_down()) {
-            ui.data_mut(|d| d.remove::<String>(drag_id));
+            ui.data_mut(|d| d.remove::<FileKey>(drag_id));
             if let Some((path, mut to)) = drop_at
-                && let Some(from) = ws.tabs.iter().position(|t| *t == path)
+                && let Some(from) = ws.tabs.list.iter().position(|t| *t == path)
             {
-                let t = ws.tabs.remove(from);
+                let t = ws.tabs.list.remove(from);
                 if to > from {
                     to -= 1;
                 }
-                ws.tabs.insert(to.min(ws.tabs.len()), t);
+                ws.tabs.list.insert(to.min(ws.tabs.list.len()), t);
                 ws.pin_first();
             }
         }
@@ -2342,11 +2461,12 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
         rect.bottom() - 0.5,
         Stroke::new(1.0, p.border),
     );
-    let disabled = !ws.active.as_deref().is_some_and(tree::is_tex);
+    let disabled = !ws.tabs.active.as_deref().is_some_and(tree::is_tex);
     let has_editor = ws
+        .tabs
         .active
         .as_deref()
-        .is_some_and(|a| ws.editors.contains_key(a));
+        .is_some_and(|a| ws.tabs.editors.contains_key(a));
     let avail_w = rect.width() - 20.0;
     // Compact mode uses icons for Cite/Comment/Show in PDF so nothing clips in Split layout;
     // overflow mode moves secondary insert/list buttons into a `…` menu at narrow widths (< 490 px).
@@ -2377,9 +2497,10 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
     let c = &mut bar;
     // Style picker ("Paragraph ▾" or current heading level; AccessKit label "Heading").
     let style_label = ws
+        .tabs
         .active
         .as_deref()
-        .and_then(|a| ws.editors.get(a))
+        .and_then(|a| ws.tabs.editors.get(a))
         .map(|ed| {
             let line = ed.doc.line(ed.doc.line_of(ed.doc.selection.main().head));
             let trimmed = line.trim_start();
@@ -2502,7 +2623,9 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
         .on_hover_text(tip("Math & LaTeX symbols", "symbols"))
         .clicked()
     {
-        todo = Some(Box::new(|ws| ws.symbols = Some(Default::default())));
+        todo = Some(Box::new(|ws| {
+            ws.overlays.symbols = Some(Default::default())
+        }));
     }
     if !overflow {
         if ibtn(c, icons::LINK, "Link")
@@ -2632,17 +2755,19 @@ pub fn edit_bar(ui: &mut Ui, p: &Palette, ws: &mut Workspace) -> (bool, bool, bo
 /// Runs a command on the open file's editor with its indentation, and shows the result.
 fn with_editor(ws: &mut Workspace, f: impl FnOnce(&mut view::Editor, Indent)) {
     let indent = ws.indent;
-    let Some(active) = ws.active.clone() else {
+    let Some(active) = ws.tabs.active.clone() else {
         return;
     };
-    if let Some(ed) = ws.editors.get_mut(&active) {
+    if let Some(ed) = ws.tabs.editors.get_mut(&active) {
         let before = ed.doc.version;
         f(ed, indent);
         view::after_command(ed);
         if ed.doc.version != before {
             ed.mark_reported();
-            let delay = ws.buffers.autosave_ms;
-            ws.buffers.edit(&active, std::time::Instant::now(), delay);
+            let delay = ws.saves.buffers.autosave_ms;
+            ws.saves
+                .buffers
+                .edit(&active, std::time::Instant::now(), delay);
         }
     }
 }
@@ -2822,9 +2947,10 @@ pub fn status_bar(
             .color(color)
     };
     let is_editor = ws
+        .tabs
         .active
         .as_deref()
-        .is_some_and(|a| ws.editors.contains_key(a));
+        .is_some_and(|a| ws.tabs.editors.contains_key(a));
 
     // Precompute right-side Tier 1 Active Exceptions so they are always reserved and never
     // displaced by Tier 2/3/4 indicators.
@@ -2895,8 +3021,8 @@ pub fn status_bar(
             c.label(small(format!("{} selected", ws.selection_words), p.muted))
                 .on_hover_text("Words in the selection");
         }
-        if let Some(a) = ws.active.clone() {
-            let failed = ws.buffers.failed.contains(&a);
+        if let Some(a) = ws.tabs.active.clone() {
+            let failed = ws.saves.buffers.failed.iter().any(|f| f == a.as_str());
             if failed {
                 // Failed save is an active exception (Tier 1): always visible.
                 c.label(
@@ -2904,7 +3030,7 @@ pub fn status_bar(
                         .font(FontId::new(11.5, theme::font::sans_600())),
                 );
             } else if !tight {
-                let text = if ws.buffers.is_dirty(&a) {
+                let text = if ws.saves.buffers.is_dirty(&a) {
                     "Unsaved"
                 } else {
                     "Saved"
@@ -2912,7 +3038,7 @@ pub fn status_bar(
                 c.label(small(text.into(), p.faint));
             }
         }
-    } else if let Some(a) = ws.active.as_deref() {
+    } else if let Some(a) = ws.tabs.active.as_deref() {
         c.label(small(tree::base_name(a).to_owned(), p.muted));
     }
 
@@ -2969,7 +3095,7 @@ pub fn status_bar(
     // capped at `<= 160 px` and never crowding out Tier 1 exceptions.
     if show_breadcrumb
         && let Some(idx) = ws.current_heading()
-        && let Some(title) = ws.headings.get(idx).map(|h| h.title.clone())
+        && let Some(title) = ws.analysis.headings.get(idx).map(|h| h.title.clone())
     {
         let room = c.available_width() - tier1_right_w - 8.0;
         if room >= 48.0 {
@@ -3018,8 +3144,8 @@ pub fn status_bar(
             }
         }
         // Tier 2: Word count (`>= 340 px`, drops only if space needed for Tier 1).
-        if !tight && ws.total_words > 0 {
-            let words_txt = format!("{} words", super::sheets::group_digits(ws.total_words));
+        if !tight && ws.analysis.total_words > 0 {
+            let words_txt = format!("{} words", super::sheets::group_digits(ws.analysis.total_words));
             let need = text_w(c, &words_txt) + gap + remaining_t1;
             if c.available_width() >= need
                 && status_link(
@@ -3121,7 +3247,7 @@ pub fn status_bar(
 
         // Tier 4 secondary statuses (`>= 430 px`, only when ample room remains).
         if show_secondary_wide
-            && let Some(err) = ws.checks.grammar.error.clone()
+            && let Some(err) = ws.spelling.checks.grammar.error.clone()
             && c.available_width() >= text_w(c, "Grammar error") + gap + remaining_t1
             && status_link(
                 c,
@@ -3132,9 +3258,9 @@ pub fn status_bar(
             )
             .clicked()
         {
-            ws.checks.grammar.error = None;
-            ws.checks.grammar.asked.clear();
-            ws.checks.grammar.generation += 1;
+            ws.spelling.checks.grammar.error = None;
+            ws.spelling.checks.grammar.asked.clear();
+            ws.spelling.checks.grammar.generation += 1;
             ws.notice(format!("Retrying grammar check ({err})"), Tone::Info);
         }
         if show_secondary_wide
@@ -3315,8 +3441,8 @@ pub fn menus(
             let chapters_hint = if live_inc { "! ▸" } else { "▸" };
             let mut items = vec![
                 MenuItem::Heading("Compile"),
-                MenuItem::check("As I type", settings.auto_compile),
-                MenuItem::check("With Ctrl+S", !settings.auto_compile),
+                MenuItem::check("Every save", settings.auto_compile),
+                MenuItem::check("Only on Ctrl+S", !settings.auto_compile),
                 MenuItem::Separator,
                 MenuItem::Heading("Compiler"),
             ];
@@ -3360,8 +3486,8 @@ pub fn menus(
                 MenuResult::Clicked(i) => {
                     if let MenuItem::Item { label, .. } = items[i] {
                         match label {
-                            "As I type" | "With Ctrl+S" => {
-                                settings.auto_compile = label == "As I type";
+                            "Every save" | "Only on Ctrl+S" => {
+                                settings.auto_compile = label == "Every save";
                                 *action = Some(Action::Settings);
                             }
                             "Normal" | "Fast (draft)" => ws.set_config(backend, settings, |c| {
@@ -3677,20 +3803,25 @@ pub fn menus(
         }
         Menu::Tree(entry, at) => ws.tree_menu(ctx, p, backend, settings, entry, at),
         Menu::Tab(path, anchor) => {
-            let pinned = ws.pinned.contains(&path);
-            let has_unpinned_others = ws.tabs.iter().any(|t| *t != path && !ws.pinned.contains(t));
-            let has_unpinned_right = tabs_to_the_right(&ws.tabs, &path)
+            let pinned = ws.tabs.pinned.iter().any(|p| p.as_str() == path.as_str());
+            let has_unpinned_others = ws
+                .tabs
+                .list
                 .iter()
-                .any(|t| !ws.pinned.contains(t));
-            let has_unpinned_any = ws.tabs.iter().any(|t| !ws.pinned.contains(t));
+                .any(|t| *t != path && !ws.tabs.pinned.contains(t));
+            let has_unpinned_right = tabs_to_the_right(&ws.tabs.list, &path)
+                .iter()
+                .any(|t| !ws.tabs.pinned.contains(t));
+            let has_unpinned_any = ws.tabs.list.iter().any(|t| !ws.tabs.pinned.contains(t));
             let reopen = ws
+                .tabs
                 .closed
                 .first()
                 .map(|c| format!("Reopen {}", tree::base_name(c)));
             let mut items = vec![
                 MenuItem::plain(if pinned { "Unpin" } else { "Pin" }),
                 MenuItem::Separator,
-                MenuItem::plain("Close"),
+                MenuItem::plain("Close").enabled(!pinned),
                 MenuItem::plain("Close others").enabled(has_unpinned_others),
                 MenuItem::plain("Close to the right").enabled(has_unpinned_right),
                 MenuItem::plain("Close all").enabled(has_unpinned_any),
@@ -3705,9 +3836,9 @@ pub fn menus(
                 MenuResult::Clicked(k) => {
                     ws.menu = None;
                     // Closing "the others" or "all" leaves pinned tabs alone.
-                    let unpinned = |ws: &Workspace, list: Vec<String>| {
+                    let unpinned = |ws: &Workspace, list: Vec<FileKey>| {
                         list.into_iter()
-                            .filter(|t| !ws.pinned.contains(t))
+                            .filter(|t| !ws.tabs.pinned.contains(t))
                             .collect::<Vec<_>>()
                     };
                     let victims = match k {
@@ -3715,13 +3846,18 @@ pub fn menus(
                             ws.toggle_pin(&path);
                             vec![]
                         }
-                        2 => vec![path.clone()],
+                        2 => unpinned(ws, vec![FileKey::from(&path)]),
                         3 => unpinned(
                             ws,
-                            ws.tabs.iter().filter(|t| **t != path).cloned().collect(),
+                            ws.tabs
+                                .list
+                                .iter()
+                                .filter(|t| **t != path)
+                                .cloned()
+                                .collect(),
                         ),
-                        4 => unpinned(ws, tabs_to_the_right(&ws.tabs, &path).to_vec()),
-                        5 => unpinned(ws, ws.tabs.clone()),
+                        4 => unpinned(ws, tabs_to_the_right(&ws.tabs.list, &path).to_vec()),
+                        5 => unpinned(ws, ws.tabs.list.clone()),
                         7 => {
                             ws.reopen_closed(backend);
                             vec![]
@@ -3729,7 +3865,7 @@ pub fn menus(
                         _ => vec![],
                     };
                     for t in victims {
-                        ws.close_tab(backend, &t, settings);
+                        ws.close_tab(backend, t.as_str(), settings);
                     }
                 }
             }
@@ -4002,7 +4138,7 @@ fn heading(e: &mut view::Editor, name: &str, indent: Indent) {
 }
 
 /// Tabs to the right of `path`, or empty if `path` is missing or last (BUG-021).
-fn tabs_to_the_right<'a>(tabs: &'a [String], path: &str) -> &'a [String] {
+fn tabs_to_the_right<'a>(tabs: &'a [FileKey], path: &str) -> &'a [FileKey] {
     tabs.iter()
         .position(|t| t == path)
         .and_then(|i| i.checked_add(1))
@@ -4012,11 +4148,15 @@ fn tabs_to_the_right<'a>(tabs: &'a [String], path: &str) -> &'a [String] {
 
 #[cfg(test)]
 mod tests {
-    use super::tabs_to_the_right;
+    use super::{FileKey, tabs_to_the_right};
 
     #[test]
     fn tabs_to_the_right_handles_empty_missing_and_boundary_tabs() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let s = |xs: &[&str]| {
+            xs.iter()
+                .map(|x| crate::paths::FileKey::from(*x))
+                .collect::<Vec<_>>()
+        };
         assert!(tabs_to_the_right(&[], "main.tex").is_empty());
         assert!(tabs_to_the_right(&s(&["a.tex", "b.tex"]), "gone.tex").is_empty());
         assert!(tabs_to_the_right(&s(&["a.tex", "b.tex"]), "b.tex").is_empty());
@@ -4034,7 +4174,7 @@ mod tests {
     fn compile_menu_tectonic_selection_does_not_mutate_config_bib() {
         // BUG-081 / EGM-M3: switching compiler to Tectonic via Menu::Compile updates only
         // `config.engine` and leaves `config.bib` (Auto or Biber) unmutated.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -4128,7 +4268,7 @@ mod tests {
     #[test]
     fn tab_display_names_disambiguates_duplicates_in_linear_time() {
         // BUG-162: O(T) HashMap basename count matches exact disambiguation semantics.
-        let tabs: Vec<String> = [
+        let tabs: Vec<FileKey> = [
             "main.tex",
             "chapters/intro.tex",
             "appendix/intro.tex",
@@ -4136,7 +4276,7 @@ mod tests {
             "sub/main.tex",
         ]
         .into_iter()
-        .map(String::from)
+        .map(FileKey::from)
         .collect();
         assert_eq!(
             super::tab_display_names(&tabs),
@@ -4149,8 +4289,8 @@ mod tests {
             ]
         );
 
-        let many: Vec<String> = (0..1_000)
-            .map(|i| format!("dir{}/section_{}.tex", i, i % 500))
+        let many: Vec<FileKey> = (0..1_000)
+            .map(|i| FileKey::from(format!("dir{}/section_{}.tex", i, i % 500)))
             .collect();
         let names = super::tab_display_names(&many);
         assert_eq!(names.len(), 1_000);
@@ -4162,7 +4302,7 @@ mod tests {
     fn ov8_chapters_submenu_status_pill_and_live_includeonly_warning() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("thesis");
         std::fs::create_dir_all(&proj).unwrap();
         let main_tex = "\
@@ -4197,8 +4337,8 @@ mod tests {
         // Populate main.tex editor live so chapters & live `\includeonly` are immediate.
         let mut ed = crate::editor::view::Editor::new(main_tex, true);
         ed.path = "main.tex".into();
-        ws.editors.insert("main.tex".into(), ed);
-        ws.active = Some("main.tex".into());
+        ws.tabs.editors.insert("main.tex".into(), ed);
+        ws.tabs.active = Some("main.tex".into());
         assert_eq!(
             ws.main_included_chapters(),
             vec!["ch1".to_owned(), "ch2".to_owned(), "ch3".to_owned()]
@@ -4383,7 +4523,7 @@ mod tests {
                 .iter()
                 .chain(&before)
                 .all(|b| b.iter().all(|f| f.file != "unused_draft.tex")),
-            "floats in files outside ws.headings must be omitted"
+            "floats in files outside ws.analysis.headings must be omitted"
         );
 
         // Filtering by "ablation" preserves ancestor chain: Chapter One -> Evaluation -> Ablation Study, hiding Chapter Two.
@@ -4425,7 +4565,7 @@ mod tests {
     fn wf5_outline_panel_filter_figs_tables_and_context_menu() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let main_tex = "\
@@ -4458,9 +4598,9 @@ mod tests {
         let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
         let mut ed = crate::editor::view::Editor::new(main_tex, true);
         ed.path = "main.tex".into();
-        ws.editors.insert("main.tex".into(), ed);
-        ws.active = Some("main.tex".into());
-        ws.headings = vec![
+        ws.tabs.editors.insert("main.tex".into(), ed);
+        ws.tabs.active = Some("main.tex".into());
+        ws.analysis.headings = vec![
             lemmata_project::Heading {
                 level: 2,
                 title: "Intro".into(),
@@ -4524,7 +4664,7 @@ mod tests {
     fn contract7_exception_prioritized_four_tier_status_bar_widths_and_focus_mode() {
         use egui_kittest::kittest::Queryable;
 
-        let make_ws = |tmp: &tempfile::TempDir| {
+        let make_ws = |tmp: &crate::testing::TempDir| {
             let proj = tmp.path().join("thesis");
             std::fs::create_dir_all(&proj).unwrap();
             let main_tex = "\
@@ -4554,12 +4694,12 @@ Body words here.
             let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, false);
             let mut ed = crate::editor::view::Editor::new(main_tex, true);
             ed.path = "main.tex".into();
-            ws.editors.insert("main.tex".into(), ed);
-            ws.active = Some("main.tex".into());
+            ws.tabs.editors.insert("main.tex".into(), ed);
+            ws.tabs.active = Some("main.tex".into());
             ws.cursor = ("main.tex".into(), 6);
             ws.cursor_col = 3;
-            ws.total_words = 1234;
-            ws.headings = vec![lemmata_project::Heading {
+            ws.analysis.total_words = 1234;
+            ws.analysis.headings = vec![lemmata_project::Heading {
                 level: 2,
                 title: "A Very Long Methodology Section Title That Must Truncate Cleanly".into(),
                 file: "main.tex".into(),
@@ -4588,7 +4728,7 @@ Body words here.
         };
 
         let render_at = |width: f32, focus_mode: bool, with_exceptions: bool| {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::testing::tempdir().unwrap();
             let (mut ws, backend, settings) = make_ws(&tmp);
             ws.focus_mode = focus_mode;
             if !with_exceptions {
@@ -4661,7 +4801,7 @@ Body words here.
         crumb.click();
         h640.run_steps(2);
         assert_eq!(
-            h640.state().0.palette.as_ref().map(|p| p.kind),
+            h640.state().0.overlays.palette.as_ref().map(|p| p.kind),
             Some(super::super::palette::Kind::Headings),
             "clicking heading breadcrumb must open Headings palette"
         );

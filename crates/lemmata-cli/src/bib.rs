@@ -269,8 +269,8 @@ line break \\bibitem{not_a_bibitem}
     #[cfg(unix)]
     #[test]
     fn untrusted_missing_keys_ignores_external_symlinks() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         std::fs::write(
             outside.path().join("secret.bib"),
             "@misc{extbib, title={Secret}}\n",

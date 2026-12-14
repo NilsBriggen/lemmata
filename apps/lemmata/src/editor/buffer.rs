@@ -5,6 +5,7 @@
 //! inverted for undo and positions can be mapped across it.
 
 use ropey::Rope;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -148,6 +149,11 @@ impl ChangeSet {
         self.0.is_empty()
     }
 
+    /// Bytes of inserted text held by the changes: what a journal entry can pin in memory.
+    pub fn text_bytes(&self) -> usize {
+        self.0.iter().map(|c| c.insert.len()).sum()
+    }
+
     /// Where `pos` ends up. Inside a replaced range it goes to the range's start (`assoc < 0`) or
     /// past the inserted text (`assoc > 0`); at an insertion point, likewise.
     pub fn map(&self, pos: usize, assoc: i8) -> usize {
@@ -223,10 +229,28 @@ const GROUP_DELAY: Duration = Duration::from_millis(500);
 /// Maximum undo steps kept per document (`BUG-121`).
 pub const MAX_UNDO: usize = 1000;
 
+/// Maximum bytes of inverse/redo text kept on the undo stack (`E-17`): a few whole-document
+/// replacements can otherwise pin hundreds of megabytes.
+const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+
+fn changes_bytes(cs: &ChangeSet) -> usize {
+    cs.text_bytes()
+}
+
+fn step_bytes(step: &Step) -> usize {
+    step.inverses
+        .iter()
+        .chain(&step.redos)
+        .map(changes_bytes)
+        .sum()
+}
+
 pub struct Doc {
     pub rope: Rope,
     pub selection: Selection,
     undo: VecDeque<Step>,
+    /// Bytes of text in `undo`'s steps, to bound the history by memory as well as by count (`E-17`).
+    undo_bytes: usize,
     redo: Vec<Step>,
     last: Option<(Instant, EditKind)>,
     /// Bumped on every change, so views know to re-highlight and re-measure.
@@ -242,8 +266,10 @@ pub struct Doc {
     /// (texlab was off), so it gets the whole text instead.
     lsp_edits: Option<Vec<LspEdit>>,
     /// The `\begin`/`\end` tokens of a version (envs::tokens), asked for several times a key.
-    pub(super) env_tokens:
-        std::cell::RefCell<Option<(u64, std::sync::Arc<Vec<super::envs::Token>>)>>,
+    pub(super) env_tokens: std::cell::RefCell<Option<super::envs::EnvCache>>,
+    /// The lines edited since the env-token cache last patched itself, kept (unlike `edit`) so
+    /// `envs::tokens` can update incrementally (`E-02`): base version, first line, unchanged tail.
+    pub(super) env_edit: Cell<Option<(u64, usize, usize)>>,
 }
 
 /// One change in LSP terms: the replaced range, as lines and UTF-16 columns of the text before
@@ -300,6 +326,7 @@ impl Doc {
             rope: Rope::from_str(text),
             selection: Selection::cursor(0),
             undo: VecDeque::new(),
+            undo_bytes: 0,
             redo: Vec::new(),
             last: None,
             version: 0,
@@ -311,6 +338,7 @@ impl Doc {
             },
             lsp_edits: Some(Vec::new()),
             env_tokens: Default::default(),
+            env_edit: Cell::new(None),
         }
     }
 
@@ -339,6 +367,12 @@ impl Doc {
             t.pop();
         }
         t
+    }
+
+    /// Line `n` as a borrowed rope slice: read-only paths that don't need an owned `String`
+    /// (the editor's paint loop, `E-09`).
+    pub fn line_slice(&self, n: usize) -> ropey::RopeSlice<'_> {
+        self.rope.line(n)
     }
 
     /// Characters on line `n`, without its line break, and without copying it.
@@ -378,7 +412,11 @@ impl Doc {
     pub fn apply(&mut self, changes: ChangeSet, selection: Selection, kind: EditKind) {
         let before = self.selection.clone();
         if changes.is_empty() {
+            // Not an edit: no version bump (caches stay valid) and the undo group closes, so a
+            // later same-kind edit doesn't merge into the step before this cursor move (`E-18`).
+            // The redo stack is kept: a selection move is not a change, as in CodeMirror.
             self.selection = selection;
+            self.last = None;
             return;
         }
         self.note_edit(&changes);
@@ -395,10 +433,12 @@ impl Doc {
                 .is_some_and(|(t, k)| k == kind && now.duration_since(t) < GROUP_DELAY)
             && !self.undo.is_empty();
         if merge {
+            let added = changes_bytes(&inverse) + changes_bytes(&changes);
             let step = self.undo.back_mut().unwrap();
             step.inverses.push(inverse);
             step.redos.push(changes);
             step.after = self.selection.clone();
+            self.undo_bytes += added;
         } else {
             self.push_undo(Step {
                 inverses: vec![inverse],
@@ -411,10 +451,15 @@ impl Doc {
     }
 
     fn push_undo(&mut self, step: Step) {
-        if self.undo.len() >= MAX_UNDO {
-            self.undo.pop_front();
-        }
+        self.undo_bytes += step_bytes(&step);
         self.undo.push_back(step);
+        while self.undo.len() > 1
+            && (self.undo.len() > MAX_UNDO || self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            if let Some(front) = self.undo.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(step_bytes(&front));
+            }
+        }
     }
 
     /// Number of steps currently retained on the undo stack.
@@ -439,7 +484,19 @@ impl Doc {
             .selection
             .ranges
             .iter()
-            .map(|r| Range::new(changes.map(r.anchor, -1), changes.map(r.head, -1)))
+            .map(|r| {
+                // Keep the range's direction: a forward range's head follows the inserted text,
+                // a backward range's head stays before it (`E-19`). A collapsed range is one
+                // cursor, not a range over the inserted text.
+                if r.head == r.anchor {
+                    let p = changes.map(r.anchor, -1);
+                    Range::new(p, p)
+                } else if r.head > r.anchor {
+                    Range::new(changes.map(r.anchor, -1), changes.map(r.head, 1))
+                } else {
+                    Range::new(changes.map(r.anchor, 1), changes.map(r.head, -1))
+                }
+            })
             .collect();
         let sel = Selection::normalized(ranges, self.selection.main);
         self.note_edit(&changes);
@@ -451,6 +508,7 @@ impl Doc {
         self.redo.clear();
         match self.undo.back_mut() {
             Some(step) => {
+                self.undo_bytes += changes_bytes(&inverse) + changes_bytes(&changes);
                 step.inverses.push(inverse);
                 step.redos.push(changes);
                 step.after = self.selection.clone();
@@ -476,6 +534,12 @@ impl Doc {
             Some((f, t)) => (f.min(from), t.min(tail)),
             None => (from, tail),
         });
+        // Same span for the env-token cache, which cannot consume `edit` (`E-02`) and needs the
+        // version the span's coordinates belong to.
+        self.env_edit.set(Some(match self.env_edit.get() {
+            Some((base, f, t)) => (base, f.min(from), t.min(tail)),
+            None => (self.version, from, tail),
+        }));
     }
 
     /// The lines changed since the last call: the first, and how many at the end are as they
@@ -493,6 +557,7 @@ impl Doc {
         let Some(step) = self.undo.pop_back() else {
             return false;
         };
+        self.undo_bytes = self.undo_bytes.saturating_sub(step_bytes(&step));
         for inv in step.inverses.iter().rev() {
             self.note_edit(inv);
             lsp_record(&self.rope, &mut self.lsp_edits, inv);
@@ -1041,6 +1106,45 @@ mod tests {
         d.apply_merged(ChangeSet::new(vec![Change::insert(4, "Z")]));
         assert_eq!(d.text(), "XabcZ");
         assert!(!d.redo(), "apply_merged must clear redo stack");
+    }
+
+    #[test]
+    fn apply_merged_maps_a_ranges_head_past_inserted_text() {
+        // E-19: the head sits exactly at an insertion point, so it follows the text while the
+        // anchor stays before it.
+        let mut d = doc("abc", &[(0, 1)]);
+        d.apply_merged(ChangeSet::new(vec![Change::insert(1, "XY")]));
+        assert_eq!(d.selection.main(), Range::new(0, 3));
+
+        // A backward range keeps its direction: the anchor follows, the head stays.
+        let mut d = doc("abc", &[(1, 0)]);
+        d.apply_merged(ChangeSet::new(vec![Change::insert(1, "XY")]));
+        assert_eq!(d.selection.main(), Range::new(3, 0));
+
+        // A collapsed range stays one cursor at an insertion point; it must not grow into a
+        // selection over the inserted text.
+        let mut d = doc("abc", &[(1, 1)]);
+        d.apply_merged(ChangeSet::new(vec![Change::insert(1, "XY")]));
+        assert_eq!(d.selection.main(), Range::cursor(1));
+    }
+
+    #[test]
+    fn a_selection_only_apply_closes_the_undo_group_and_keeps_redo() {
+        // E-18: an empty change set is not an edit, but it must not leave the group open.
+        let mut d = doc("abc", &[(0, 0)]);
+        type_text(&mut d, "X");
+        d.apply(
+            ChangeSet::new(Vec::new()),
+            Selection::cursor(2),
+            EditKind::Input,
+        );
+        // A same-kind edit right after the cursor move starts a new step, not a merge.
+        type_text(&mut d, "Y");
+        assert_eq!(d.undo_len(), 2);
+        assert!(d.undo());
+        assert_eq!(d.text(), "Xabc");
+        // Redo survives the selection-only apply (a cursor move is not a change).
+        assert!(d.redo());
     }
 
     #[test]

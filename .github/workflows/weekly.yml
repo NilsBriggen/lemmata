@@ -15,12 +15,36 @@ jobs:
   downloads:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: false
       - name: texlab
         run: cargo test --locked -p lemmata-shell -- --ignored downloads_and_verifies_texlab
       - name: Dictionaries
         run: cargo test --locked -p lemmata-spell -- --ignored downloads_every_dictionary
+
+  # A coverage report for the whole workspace, to see whether the thin crates (lemmata-ai,
+  # lemmata-synctex) and the app are actually risky or just test-light by ratio. Not a gate.
+  coverage:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-llvm-cov
+          fallback: cargo-binstall
+      # The app's UI tests draw headless with wgpu, which needs a Vulkan driver (as in ci.yml).
+      - name: Install a software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Coverage summary
+        run: cargo llvm-cov --locked --workspace --summary-only

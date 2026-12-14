@@ -100,33 +100,42 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// The value of a `% !TeX root = …` line.
+fn tex_root_value(line: &str) -> Option<&str> {
+    let rest = line
+        .trim_start()
+        .strip_prefix('%')?
+        .trim_start()
+        .strip_prefix('!')?;
+    let rest = rest.trim_start();
+    // ASCII-only prefix, so slicing at its length is safe.
+    let rest = rest
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("tex root"))
+        .map(|_| &rest[8..])?;
+    let value = rest.trim_start().strip_prefix('=')?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
 /// The main file named by a `% !TeX root = ../main.tex` comment, if it exists.
 fn magic_root(file: &Path) -> Option<PathBuf> {
     use std::io::{BufRead, Read};
     // Only the top of the file: a big .bib or .sty needn't be read through.
     let head = std::fs::File::open(file).ok()?.take(16 << 10);
-    let lines = std::io::BufReader::new(head).lines();
-    lines
-        .take(MAGIC_LINES)
-        .map_while(Result::ok)
-        .find_map(|line| {
-            let rest = line
-                .trim_start()
-                .strip_prefix('%')?
-                .trim_start()
-                .strip_prefix('!')?;
-            let rest = rest.trim_start();
-            // ASCII-only prefix, so slicing at its length is safe.
-            let rest = rest
-                .get(..8)
-                .filter(|p| p.eq_ignore_ascii_case("tex root"))
-                .map(|_| &rest[8..])?;
-            let value = rest.trim_start().strip_prefix('=')?.trim();
-            if value.is_empty() {
-                return None;
-            }
-            Some(normalize(&file.parent()?.join(value)))
-        })
+    let mut reader = std::io::BufReader::new(head);
+    let mut buf = Vec::new();
+    // Bytes, not `lines()`: a Windows-1252 comment before the directive must not stop the scan.
+    for _ in 0..MAGIC_LINES {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).ok()? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if let Some(value) = tex_root_value(line.trim_end_matches(['\r', '\n'])) {
+            return Some(normalize(&file.parent()?.join(value)));
+        }
+    }
+    None
 }
 
 /// Whether `dir` is too broad (filesystem root or the user's home folder / an ancestor of it)
@@ -179,6 +188,10 @@ fn project_root_of(file: &Path) -> PathBuf {
 
 fn target_from_path(path: &Path) -> Option<OpenTarget> {
     if path.is_dir() {
+        // A web link (or a stray argument) must not adopt `/` or the home folder as a project.
+        if is_too_broad_root(path) {
+            return None;
+        }
         return Some(OpenTarget {
             project_root: path.to_path_buf(),
             file: None,
@@ -190,29 +203,30 @@ fn target_from_path(path: &Path) -> Option<OpenTarget> {
     }
     let project_root = project_root_of(path);
     let rel = path.strip_prefix(&project_root).ok()?;
-    let file = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        // Exact only: a lossy component could open a different file (F10).
+        parts.push(c.as_os_str().to_str()?);
+    }
     Some(OpenTarget {
         project_root,
-        file: Some(file),
+        file: Some(parts.join("/")),
     })
 }
 
 /// The first of `args` that is a `lemmata://` link or names a project folder or a
 /// .tex/.bib/.sty/.cls file. `args` excludes the program name; relative paths are
 /// taken from `cwd`. Flags (`--`, `-psn_0_123`, ...) and anything that isn't there are skipped.
-pub(crate) fn request_from_args(args: &[String], cwd: &Path) -> Option<Request> {
+pub(crate) fn request_from_args(args: &[std::ffi::OsString], cwd: &Path) -> Option<Request> {
     args.iter()
-        .filter(|a| !a.starts_with('-') && !a.is_empty())
+        .filter(|a| !a.is_empty() && a.as_encoded_bytes().first() != Some(&b'-'))
         .find_map(|a| {
-            if a.starts_with(&format!("{SCHEME}:")) {
-                from_link(a)
-            } else {
-                target_from_path(&normalize(&cwd.join(a))).map(Request::Open)
+            if let Some(text) = a.to_str()
+                && text.starts_with(&format!("{SCHEME}:"))
+            {
+                return from_link(text);
             }
+            target_from_path(&normalize(&cwd.join(a))).map(Request::Open)
         })
 }
 
@@ -227,10 +241,8 @@ pub(crate) struct OpenRequest {
 impl OpenRequest {
     /// Remembers the target from this launch's command line.
     pub(crate) fn from_command_line() -> Self {
-        let args: Vec<String> = std::env::args_os()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        // Kept as OS strings: a non-UTF-8 project path can still be opened exactly (F10).
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         let cwd = std::env::current_dir().unwrap_or_default();
         OpenRequest {
             pending: Mutex::new(request_from_args(&args, &cwd)),
@@ -257,23 +269,34 @@ impl Shell {
 
     /// Call from the single-instance callback (`args` still has the program name first).
     pub fn on_second_launch(&self, args: &[String], cwd: &str) {
-        if let Some(t) = request_from_args(args.get(1..).unwrap_or_default(), Path::new(cwd)) {
+        let args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        self.on_second_launch_os(&args, Path::new(cwd));
+    }
+
+    /// [`Shell::on_second_launch`] for exact arguments and working directory.
+    pub fn on_second_launch_os(&self, args: &[std::ffi::OsString], cwd: &Path) {
+        if let Some(t) = request_from_args(args.get(1..).unwrap_or_default(), cwd) {
             self.deliver(t);
         }
     }
 
     /// Call when the OS hands over files or links as URLs (macOS Apple Events).
     pub fn on_opened(&self, urls: &[url::Url]) {
-        // file:// URLs for opened files, lemmata:// for links.
-        let args: Vec<String> = urls
-            .iter()
-            .map(|u| match u.to_file_path() {
-                Ok(p) if u.scheme() == "file" => p.to_string_lossy().into_owned(),
-                _ => u.to_string(),
-            })
-            .collect();
-        if let Some(t) = request_from_args(&args, Path::new("/")) {
-            self.deliver(t);
+        // file:// URLs for opened files, lemmata:// for links. The file path is kept as a
+        // Path, never round-tripped through a lossy String (F10).
+        for u in urls {
+            let target = if u.scheme() == "file" {
+                match u.to_file_path() {
+                    Ok(p) => target_from_path(&normalize(&p)).map(Request::Open),
+                    Err(_) => None,
+                }
+            } else {
+                from_link(u.as_str())
+            };
+            if let Some(t) = target {
+                self.deliver(t);
+                return;
+            }
         }
     }
 
@@ -298,8 +321,8 @@ mod tests {
     }
     use std::fs;
 
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+    fn args(a: &[&str]) -> Vec<std::ffi::OsString> {
+        a.iter().map(std::ffi::OsString::from).collect()
     }
 
     fn at(root: &Path, file: Option<&str>) -> Option<Request> {
@@ -309,9 +332,23 @@ mod tests {
         }))
     }
 
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_path_is_not_opened_through_a_lossy_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let f = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
+        fs::write(&f, "x").unwrap();
+        assert_eq!(target_from_path(&f), None);
+        // And the mangled name names nothing: no other file is opened for it.
+        assert_eq!(target_from_path(&d.path().join("bad\u{FFFD}.tex")), None);
+    }
+
     #[test]
     fn folder_is_a_project() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         assert_eq!(
             request_from_args(&args(&["--", "-psn_0_42", "proj"]), p),
@@ -330,7 +367,7 @@ mod tests {
 
     #[test]
     fn file_without_config_opens_its_folder() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir(p.join("a")).unwrap();
         fs::write(p.join("a/main.TEX"), "\\documentclass{article}").unwrap();
@@ -349,15 +386,16 @@ mod tests {
 
     #[test]
     fn lemmata_toml_above_decides_the_root() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir_all(p.join("thesis/chapters")).unwrap();
         fs::write(p.join("thesis/lemmata.toml"), "").unwrap();
         fs::write(p.join("thesis/chapters/one.tex"), "x").unwrap();
-        let f = p
+        let f: std::ffi::OsString = p
             .join("thesis/chapters/one.tex")
             .to_string_lossy()
-            .into_owned();
+            .into_owned()
+            .into();
         assert_eq!(
             request_from_args(&[f], Path::new("/nonexistent")),
             at(&p.join("thesis"), Some("chapters/one.tex"))
@@ -366,7 +404,7 @@ mod tests {
 
     #[test]
     fn tex_root_comment_points_to_a_parent_main() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir_all(p.join("book/ch")).unwrap();
         fs::write(p.join("book/main.tex"), "\\documentclass{book}").unwrap();
@@ -390,9 +428,42 @@ mod tests {
         );
     }
 
+    /// A Windows-1252 comment before the root directive must not stop the scan (`F22`).
+    #[test]
+    fn tex_root_comment_survives_a_non_utf8_line() {
+        let d = crate::test_support::tempdir().unwrap();
+        let p = d.path();
+        fs::create_dir_all(p.join("book/ch")).unwrap();
+        fs::write(p.join("book/main.tex"), "\\documentclass{book}").unwrap();
+        fs::write(
+            p.join("book/ch/a.tex"),
+            b"% Gr\xfc\xdfe\n% !TeX root = ../main.tex\ntext",
+        )
+        .unwrap();
+        assert_eq!(
+            request_from_args(&args(&["book/ch/a.tex"]), p),
+            at(&p.join("book"), Some("ch/a.tex"))
+        );
+    }
+
+    /// A link must not adopt the home folder or a filesystem root as a project (`F21`).
+    #[test]
+    fn a_directory_target_that_is_too_broad_is_refused() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home) = home.filter(|h| h.is_dir()) {
+            assert_eq!(target_from_path(&home), None);
+        }
+        assert_eq!(
+            target_from_path(Path::new(std::path::MAIN_SEPARATOR_STR)),
+            None
+        );
+    }
+
     #[test]
     fn links_open_clone_and_start_projects_and_refuse_anything_else() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let p = d.path();
         fs::create_dir(p.join("proj")).unwrap();
         let open = format!("lemmata://open?path={}", p.join("proj").display());

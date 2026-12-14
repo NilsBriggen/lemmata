@@ -63,20 +63,34 @@ fn shim_for(project: &Project, main: &str) -> String {
 
 /// Whether this project's builds may use a precompiled preamble at all.
 pub(crate) fn eligible(project: &Project, miktex: bool) -> bool {
+    refusal(project, miktex).is_none()
+}
+
+/// Why this project's builds can't use a precompiled preamble, or `None` when they can.
+pub(crate) fn refusal(project: &Project, miktex: bool) -> Option<&'static str> {
     let c = &project.config;
     // Paths go into TeX code and onto the command line unquoted.
     let plain = |s: &str| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-/\\".contains(c))
+        s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || "._-/".contains(c) || (cfg!(windows) && c == '\\')
+        })
     };
-    c.fast_preamble
-        && c.engine == Engine::Pdflatex
-        && !c.shell_escape
+    if !c.fast_preamble {
+        Some("turned off in settings")
+    } else if c.engine != Engine::Pdflatex {
+        Some("only pdfLaTeX")
+    } else if c.shell_escape {
+        Some("shell escape")
+    } else if !c.include_only_names().is_empty() {
         // \includeonly must come before the preamble, which the format has already read.
-        && c.include_only_names().is_empty()
-        && !miktex
-        && plain(&c.outdir)
-        && plain(&project.main.to_string_lossy())
+        Some("chapter filter")
+    } else if miktex {
+        Some("MiKTeX")
+    } else if !plain(&c.outdir) || !plain(&project.main.to_string_lossy()) {
+        Some("file name")
+    } else {
+        None
+    }
 }
 
 /// The `-fmt` argument for a usable format of the current preamble.
@@ -182,12 +196,24 @@ pub fn stop_background(root: &Path) {
 
 /// Stops any background format runs under `root` and awaits their cleanup (`BUG-045`).
 pub async fn stop_background_async(root: &Path) {
+    settle_background(root, true).await;
+}
+
+/// Waits for the background format runs under `root` to finish, so the next build can use the
+/// format (`lemmata build --warm`).
+pub async fn wait_background(root: &Path) {
+    settle_background(root, false).await;
+}
+
+async fn settle_background(root: &Path, stop: bool) {
     let waiters: Vec<Arc<Notify>> = {
         let busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
         busy.iter()
             .filter(|j| j.dir.starts_with(root))
             .map(|j| {
-                let _ = j.stop.send(true);
+                if stop {
+                    let _ = j.stop.send(true);
+                }
                 Arc::clone(&j.done)
             })
             .collect()
@@ -412,7 +438,13 @@ async fn make(
                 .and_then(|t| preamble(&t).map(String::from))?;
             let before_sources = sources(&project);
             let _ = std::fs::remove_dir_all(&tmp);
-            let main = project.main.to_string_lossy().replace('\\', "/");
+            // TeX reads the name as it is, except on Windows, which wants forward slashes.
+            let main = project.main.to_string_lossy().into_owned();
+            let main = if cfg!(windows) {
+                main.replace('\\', "/")
+            } else {
+                main
+            };
             std::fs::create_dir_all(&tmp).ok()?;
             std::fs::write(dir.join(SHIM_FILE), shim_for(&project, &main)).ok()?;
             Some((pre, before_sources))
@@ -690,7 +722,8 @@ fn copy_build(from: &Path, to: &Path, skip: &Path) -> std::io::Result<()> {
                 copy_build(&src, &to.join(&name), skip)?;
             }
         } else if !skipped(&n) {
-            lemmata_env::fs::copy(&src, to.join(&name))?;
+            // Reflink when the filesystem has it: the check copies the whole build folder twice.
+            crate::build::copy_reflink_or_atomic(&src, &to.join(&name))?;
         }
     }
     Ok(())
@@ -768,6 +801,8 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support as tempfile;
+
     /// stop_background ends a background run at once, not at its time limit; without a stop,
     /// the run goes on (a dropped switch isn't a stop).
     #[cfg(unix)]
@@ -832,6 +867,14 @@ mod tests {
         p.config.fast_preamble = true;
         p.config.outdir = "my build".into();
         assert!(!eligible(&p, false), "a space in a path");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_name_refuses_the_format_on_unix() {
+        let (_d, mut p) = project("\\documentclass{article}\n\\begin{document}\n\\end{document}\n");
+        p.main = "chapter\\1.tex".into();
+        assert!(!eligible(&p, false));
     }
 
     #[test]
@@ -1037,11 +1080,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_background_async_waits_for_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
         let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
         let fake = d.path().join("fake-pdflatex");
-        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake), "#!/bin/sh\nsleep 30\n").unwrap();
         let tree = lemmata_project::tree(&p.root, &p.config.outdir);
         spawn_with_tree(p.clone(), fake, None, Duration::from_secs(60), &tree);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1084,12 +1125,11 @@ mod tests {
     async fn make_offloads_blocking_fs_and_cleans_up_temp_dirs() {
         // BUG-126: `make` runs blocking FS/tree-snapshot steps via `spawn_blocking` and leaves no
         // stray `tmp/` or `check/` directories after completion.
-        use std::os::unix::fs::PermissionsExt;
+
         let (d, p) = project("\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n");
         let fake = d.path().join("fake-pdflatex");
         // Exit non-zero immediately so `make` runs prep, ini, post_ini, and final key write.
-        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_exe(&(fake), "#!/bin/sh\nexit 1\n").unwrap();
         let tree = lemmata_project::tree(&p.root, &p.config.outdir);
         spawn_with_tree(
             p.clone(),

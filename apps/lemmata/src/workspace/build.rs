@@ -3,6 +3,7 @@
 
 use super::{Notice, NoticeAction, Tone, Workspace};
 use crate::backend::{Backend, Msg, Save};
+use crate::paths::FileKey;
 use crate::pdf::pane::{self, Action as PaneAction};
 use crate::store::Settings;
 use lemmata_log::{Diagnostic, Kind, Severity};
@@ -21,8 +22,9 @@ fn is_editable_source(path: &str, inside_project: bool, outdir: &str) -> bool {
 }
 
 /// Automatic builds wait this long after the last autosave, so a build isn't started and
-/// cancelled again while typing (`BD-3`).
-const AUTO_COMPILE_DELAY: Duration = Duration::from_millis(800);
+/// cancelled again while typing (`BD-3`). Short: the autosave already waited for a pause, an edit
+/// cancels a running build at once, and this wait is about a third of a warm build of a thesis.
+const AUTO_COMPILE_DELAY: Duration = Duration::from_millis(300);
 
 fn engine_label(engine: lemmata_project::Engine) -> &'static str {
     match engine {
@@ -324,6 +326,15 @@ pub struct BuildState {
     pub note: Option<String>,
     /// A build waits until then; `force` with it.
     pub deadline: Option<(Instant, bool)>,
+    /// Every request behind `deadline` came from an autosave, so the build may cover only the
+    /// chapter being edited (focus build).
+    focus_ok: bool,
+    /// The chapter the running build covers alone, if it is a focus build.
+    focus_running: Option<String>,
+    /// The chapter the shown PDF covers alone: it came from a focus build.
+    pub partial: Option<String>,
+    /// The finished build's PDF is being read; until it lands an early one may be on screen.
+    pub(crate) pdf_loading: bool,
     /// Beamer `\pause` count captured during `sync_forward` for `Msg::Synced` tie-breaking.
     pending_sync_pause: Option<usize>,
     told_no_tex: bool,
@@ -365,6 +376,10 @@ impl Default for BuildState {
             want_problems: false,
             note: None,
             deadline: None,
+            focus_ok: false,
+            focus_running: None,
+            partial: None,
+            pdf_loading: false,
             pending_sync_pause: None,
             told_no_tex: false,
             last_thumbnail: None,
@@ -414,14 +429,23 @@ impl BuildState {
         }
     }
 
+    /// What the Problems panel lists (the build's diagnostics plus the live check's that don't
+    /// repeat them), so every count in the window is the same; the build's own until that list
+    /// is made for the current diagnostics.
+    fn counted(&self) -> &[Diagnostic] {
+        match &self.panel_diagnostics {
+            Some((g, v)) if *g == self.diag_gen => v,
+            _ => &self.diagnostics,
+        }
+    }
     pub fn errors(&self) -> usize {
-        self.diagnostics
+        self.counted()
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count()
     }
     pub fn warnings(&self) -> usize {
-        self.diagnostics
+        self.counted()
             .iter()
             .filter(|d| d.severity == Severity::Warning)
             .count()
@@ -458,6 +482,37 @@ fn slice_excerpt(text: &str, from: usize, to: usize) -> Vec<String> {
 }
 
 impl BuildState {
+    /// Work a build still has in flight, named for a test's settle timeout message.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.building {
+            pending.push("a build running");
+        }
+        if self.deadline.is_some() {
+            pending.push("a scheduled build");
+        }
+        if self.pdf_loading {
+            pending.push("the built PDF loading");
+        }
+        if self.after_config {
+            pending.push("a build waiting for the project settings");
+        }
+        if self.export_check.is_some() {
+            pending.push("an export freshness check");
+        }
+        if self.export.is_some() {
+            pending.push("an export");
+        }
+        if self.arxiv.is_some() {
+            pending.push("an arXiv export");
+        }
+        if !self.sources_missing.borrow().is_empty() {
+            pending.push("source excerpts waiting to be read");
+        }
+        pending
+    }
+
     /// Lines `from..=to` (1-based, inclusive) of `file` from the per-`diag_gen` cache (`BUG-163`).
     /// Never performs synchronous disk I/O on the UI thread; on cache miss, queues `file` to be
     /// read by [`Self::flush_missing_sources`] via `Workspace::job` and returns empty until ready.
@@ -578,6 +633,20 @@ impl BuildState {
     }
 }
 
+/// Whether a build diagnostic already covers a live texlab one: the same line and an equal or
+/// higher severity, or the same message (the build one may carry a hint after it). Shared by the
+/// editor's problems and the Problems panel so they never disagree (`B-12`).
+fn covers(
+    build_line: usize,
+    build_rank: u8,
+    build_msg: &str,
+    lsp_line: usize,
+    lsp_rank: u8,
+    lsp_msg: &str,
+) -> bool {
+    build_line == lsp_line && (build_rank <= lsp_rank || build_msg.starts_with(lsp_msg))
+}
+
 impl Workspace {
     /// The last build's problems in `path`, for its editor: 1-based line, optional 0-based char
     /// column range, severity, and message with hint. texlab's live diagnostics join them unless
@@ -604,7 +673,8 @@ impl Workspace {
             })
             .collect();
         let build_len = list.len();
-        let ed_ref = self.editors.get(path);
+        let ed_ref = self.tabs.editors.get(path);
+        let mut seen: HashSet<(usize, u8, String)> = HashSet::new();
         for d in self.lsp.diagnostics.get(path).into_iter().flatten() {
             let sev = match d.severity {
                 crate::lsp::Severity::Error => S::Error,
@@ -613,17 +683,11 @@ impl Workspace {
             };
             // Never let a build Warning/Info hide a live texlab Error on the same line;
             // skip only if the build already reported an equal-or-more-severe diagnostic on that line
-            // or the exact same message.
-            let build_worst = list[..build_len]
+            // or the same message. The Problems panel uses the same rule (`covers`).
+            let masked_by_build = list[..build_len]
                 .iter()
-                .filter(|b| b.0 == d.line)
-                .map(|b| b.2 as u8)
-                .min();
-            let masked_by_build = build_worst.is_some_and(|w| w <= sev as u8)
-                || list[..build_len]
-                    .iter()
-                    .any(|b| b.0 == d.line && b.3.starts_with(&d.message));
-            if !masked_by_build {
+                .any(|b| covers(b.0, b.2 as u8, &b.3, d.line, sev as u8, &d.message));
+            if !masked_by_build && seen.insert((d.line, sev as u8, d.message.clone())) {
                 let cols = match (d.start_col, d.end_col) {
                     (Some(a), Some(b)) if b > a => {
                         if let Some(ed) = ed_ref
@@ -650,7 +714,7 @@ impl Workspace {
     /// Build diagnostics combined with non-masked live texlab diagnostics for the Problems panel,
     /// cached on `BuildState` keyed by `diag_gen` so per-frame redraws do zero cloning/merging
     /// (`BUG-160`).
-    fn ensure_panel_diagnostics(&mut self) {
+    pub(crate) fn ensure_panel_diagnostics(&mut self) {
         if self
             .build
             .panel_diagnostics
@@ -682,7 +746,7 @@ impl Workspace {
                 seen.insert((f.to_owned(), line, rank, b.message.clone()));
             }
         }
-        let mut lsp_paths: Vec<&String> = self.lsp.diagnostics.keys().collect();
+        let mut lsp_paths: Vec<&FileKey> = self.lsp.diagnostics.keys().collect();
         lsp_paths.sort();
         for path in lsp_paths {
             let Some(list) = self.lsp.diagnostics.get(path) else {
@@ -700,11 +764,13 @@ impl Workspace {
                     build_by_loc
                         .get(&(path.as_str(), line))
                         .is_some_and(|(worst, msgs)| {
-                            *worst <= rank || msgs.iter().any(|&m| m == d.message)
+                            msgs.iter().any(|&m| {
+                                covers(line as usize, *worst, m, line as usize, rank, &d.message)
+                            })
                         });
                 if !masked {
                     let msg = if let (Some(a), Some(b), Some(ed)) =
-                        (d.start_col, d.end_col, self.editors.get(path))
+                        (d.start_col, d.end_col, self.tabs.editors.get(path))
                         && b > a
                         && d.line >= 1
                         && d.line <= ed.doc.line_count()
@@ -726,11 +792,11 @@ impl Workspace {
                     } else {
                         d.message.clone()
                     };
-                    if seen.insert((path.clone(), line, rank, msg.clone())) {
+                    if seen.insert((path.as_str().to_owned(), line, rank, msg.clone())) {
                         out.push(Diagnostic {
                             severity: sev,
                             kind: Kind::Other,
-                            file: Some(path.clone()),
+                            file: Some(path.as_str().to_owned()),
                             line: Some(line),
                             message: msg,
                             hint: Some("Live check (texlab)".into()),
@@ -755,9 +821,10 @@ impl Workspace {
     }
 
     pub fn next_build_problem(&mut self, backend: &Backend, direction: i8) {
+        self.ensure_panel_diagnostics();
         let mut problems: Vec<(String, usize, String)> = self
             .build
-            .diagnostics
+            .counted()
             .iter()
             .filter_map(|d| {
                 Some((
@@ -776,15 +843,24 @@ impl Workspace {
         if problems.is_empty() {
             return;
         }
-        let file = self.active.clone().unwrap_or_default();
-        let line = self.editors.get(&file).map_or(1, |ed| ed.cursor_line());
+        let active = self.tabs.active.clone();
+        let line = active
+            .as_ref()
+            .and_then(|f| self.tabs.editors.get(f))
+            .map_or(1, |ed| ed.cursor_line());
         let position = self
             .build
             .problem
             .as_ref()
-            .filter(|(f, l, _)| *f == file && *l == line)
+            .filter(|(f, l, _)| {
+                active.as_ref().is_some_and(|k| k.as_str() == f.as_str()) && *l == line
+            })
             .cloned()
-            .unwrap_or((file, line, String::new()));
+            .unwrap_or((
+                active.as_ref().map(|f| f.to_string()).unwrap_or_default(),
+                line,
+                String::new(),
+            ));
         let picked = if direction > 0 {
             problems
                 .iter()
@@ -808,9 +884,12 @@ impl Workspace {
         self.build.problem = Some((file.clone(), line, message));
         self.build.problem_focus = Some(file.clone());
         self.goto(backend, &file, line);
-        self.notices.retain(|n| !n.text.starts_with("Problem "));
+        self.notices.retain(|n| !n.text.ends_with(" with problems"));
         self.notice(
-            format!("Problem {n} of {}: {file}:{line}", problems.len()),
+            format!(
+                "{file} line {line} · {n} of {} places with problems",
+                problems.len()
+            ),
             Tone::Info,
         );
     }
@@ -823,8 +902,31 @@ impl Workspace {
             } else {
                 Duration::ZERO
             };
+        let pending = self.build.deadline.is_some();
         let force = force || self.build.deadline.is_some_and(|(_, f)| f);
+        self.build.focus_ok = auto && !force && (!pending || self.build.focus_ok);
         self.build.deadline = Some((at, force));
+    }
+
+    /// The `\include` chapter being edited, when a build of it alone stands for the document:
+    /// the main file includes several chapters, and nothing else filters chapters already.
+    fn focus_chapter(&self) -> Option<String> {
+        if !self.info.config.include_only.is_empty()
+            || self.info.config.engine == lemmata_project::Engine::Tectonic
+            || self.main_has_live_includeonly()
+        {
+            return None;
+        }
+        let active = self.tabs.active.as_deref()?;
+        let name = active.strip_suffix(".tex")?.trim_start_matches("./");
+        let chapters = self.main_included_chapters();
+        (chapters.len() > 1)
+            .then(|| {
+                chapters
+                    .into_iter()
+                    .find(|c| c.trim_start_matches("./").trim_end_matches(".tex") == name)
+            })
+            .flatten()
     }
 
     /// Recompile: everything saved, then built even if nothing changed.
@@ -834,8 +936,8 @@ impl Workspace {
 
     /// Saves without the build a save would start.
     pub fn save_all_quietly(&mut self, backend: &Backend, settings: &Settings) {
-        for p in self.buffers.unsaved() {
-            self.no_build.insert(p.clone());
+        for p in self.saves.buffers.unsaved() {
+            self.saves.no_build.insert(p.clone());
             self.write(backend, &p, settings);
         }
     }
@@ -848,26 +950,26 @@ impl Workspace {
         then: impl FnOnce(&mut Workspace, &Backend) + 'static,
     ) {
         self.save_all_quietly(backend, settings);
-        self.after_writes.push(Box::new(move |ws, b| {
-            let left = ws.buffers.unsaved();
+        self.saves.after_writes.push(Box::new(move |ws, b| {
+            let left = ws.saves.buffers.unsaved();
             if left.is_empty() {
                 then(ws, b);
                 return;
             }
             ws.build.export_check = None;
-            ws.history.busy = None;
-            ws.git.busy = None;
-            if let Some(d) = &mut ws.project_settings {
+            ws.panels.history.busy = None;
+            ws.panels.git.busy = None;
+            if let Some(d) = &mut ws.overlays.project_settings {
                 d.busy = false;
             }
-            if let Some(d) = &mut ws.rename {
+            if let Some(d) = &mut ws.overlays.rename {
                 d.busy = false;
             }
-            if let Some(c) = &mut ws.cite {
+            if let Some(c) = &mut ws.overlays.cite {
                 c.adding = false;
                 c.adding_doi.clear();
             }
-            if let Some(m) = &mut ws.bib_manager {
+            if let Some(m) = &mut ws.overlays.bib_manager {
                 m.loading = false;
                 m.busy = false;
             }
@@ -929,22 +1031,28 @@ impl Workspace {
         self.build.seq += 1;
         self.build.building = true;
         self.build.note = None;
+        // A read for the build this one replaces answers under an old number and is dropped.
+        self.build.pdf_loading = false;
         let seq = self.build.seq;
+        let focus = std::mem::take(&mut self.build.focus_ok)
+            .then(|| self.focus_chapter())
+            .flatten()
+            .filter(|_| !force);
+        self.build.focus_running = focus.clone();
         // Whether the project may run programs is the shell's to know (`Shell::open_project`).
         self.spawn_async(backend, move |shell| async move {
-            Msg::Built(seq, shell.build(force).await)
+            Msg::Built(seq, shell.build_focus(force, focus).await)
         });
     }
 
     pub fn stop_build(&mut self, backend: &Backend) {
         self.build.seq += 1;
         self.build.building = false;
+        self.build.pdf_loading = false;
         self.build.cancelled_seq = None;
         self.build.deadline = None;
-        self.spawn(backend, |shell| {
-            shell.stop_build();
-            Msg::Done(Ok(()))
-        });
+        // Now, not queued: a stop that ran after the next build started would cancel that one.
+        backend.shell.stop_build();
     }
 
     pub fn clean(&mut self, backend: &Backend) {
@@ -976,7 +1084,7 @@ impl Workspace {
         if let Some(png) = self.pane.view.png.take() {
             let root = self.root.clone();
             self.spawn(backend, move |shell| {
-                Msg::Done(shell.save_thumbnail(&root, &png))
+                Msg::Done(shell.save_thumbnail_path(&root, &png))
             });
         }
     }
@@ -1019,10 +1127,11 @@ impl Workspace {
 
     fn sync_forward_at(&mut self, backend: &Backend, file: &str, line: usize, col: Option<usize>) {
         let line = line.max(1);
-        if self.buffers.is_dirty(file) {
+        if self.saves.buffers.is_dirty(file) {
             self.notice(UNBUILT_EDITS, Tone::Info);
         }
         let lines: Option<Vec<String>> = self
+            .tabs
             .editors
             .get(file)
             .map(|e| (0..e.doc.line_count()).map(|i| e.doc.line(i)).collect());
@@ -1049,10 +1158,11 @@ impl Workspace {
 
     /// Show this line in the PDF (Ctrl+J, "Go to PDF").
     pub fn sync_forward(&mut self, backend: &Backend) {
-        let Some(path) = self.active.clone() else {
+        let Some(path) = self.tabs.active.clone() else {
             return;
         };
         let Some((line, col)) = self
+            .tabs
             .editors
             .get(&path)
             .map(|e| (e.cursor_line(), e.cursor_col().saturating_sub(1)))
@@ -1175,7 +1285,7 @@ impl Workspace {
         self.ensure_panel_diagnostics();
         let problems_open = settings.sidebar_open
             && !self.focus_mode
-            && self.side_panel == super::panels::SidePanel::Problems;
+            && self.panels.side_panel == super::panels::SidePanel::Problems;
         let build = &self.build;
         let combined_diags = build.panel_diagnostics_slice();
         let source = |f: &str, from: usize, to: usize| build.cached_source_excerpt(f, from, to);
@@ -1209,7 +1319,7 @@ impl Workspace {
                 PaneAction::RawLog(open) => {
                     self.build.raw_log_open = open;
                     if open {
-                        self.history.clear_viewer();
+                        self.panels.history.clear_viewer();
                         if settings.layout == "editor" {
                             settings.layout = "split".into();
                             settings_changed = true;
@@ -1244,7 +1354,7 @@ impl Workspace {
                                         Tone::Info,
                                     );
                                 } else {
-                                    if ws.buffers.is_dirty(&hit.path) {
+                                    if ws.saves.buffers.is_dirty(&hit.path) {
                                         ws.notice(UNBUILT_EDITS, Tone::Info);
                                     }
                                     ws.add_comment_with_quote(
@@ -1326,8 +1436,8 @@ impl Workspace {
     fn add_package(&mut self, backend: &Backend, settings: &Settings, pkg: String) {
         // The main file is saved first, so the package goes into what the user sees.
         let main = self.info.main.clone();
-        if self.buffers.is_dirty(&main) {
-            self.no_build.insert(main.clone());
+        if self.saves.buffers.is_dirty(&main) {
+            self.saves.no_build.insert(main.clone().into());
             self.write(backend, &main, settings);
             self.adding_package = Some(pkg);
         } else {
@@ -1339,8 +1449,8 @@ impl Workspace {
 
     /// A file was saved: the build it asks for, and a package waiting for the main file.
     pub fn after_save(&mut self, backend: &Backend, settings: &Settings, path: &str) {
-        let quiet = self.no_build.remove(path);
-        let auto = self.auto_writes.remove(path);
+        let quiet = self.saves.no_build.remove(path);
+        let auto = self.saves.auto_writes.remove(path);
         if settings.auto_compile && !quiet {
             self.build_soon(auto, false);
             if self.build.building {
@@ -1406,9 +1516,15 @@ impl Workspace {
                         let wrote = o.pdf.is_some();
                         let has_display_pdf = o.display_pdf().is_some();
                         let ok = o.status == Status::Success;
+                        // Without a new PDF the one shown stays, and so does what it covers.
+                        let focus = self.build.focus_running.take();
+                        if wrote {
+                            self.build.partial = focus;
+                        }
                         self.build.outcome = Some(o);
                         self.refresh_synctex_flag(backend);
                         if wrote {
+                            self.build.pdf_loading = true;
                             self.spawn(backend, move |shell| Msg::Pdf {
                                 seq,
                                 result: shell.read_pdf(),
@@ -1428,6 +1544,7 @@ impl Workspace {
                         {
                             // No new PDF (up to date, or failed with a surviving `.last-good.pdf`):
                             // load the best available PDF without blanking the viewer if none exists.
+                            self.build.pdf_loading = true;
                             self.spawn(backend, move |shell| Msg::Pdf {
                                 seq,
                                 result: shell.read_pdf(),
@@ -1503,10 +1620,11 @@ impl Workspace {
                 seq,
                 result: Ok(bytes),
             } if seq == self.build.seq => {
-                if self.presentation.is_some() {
+                self.build.pdf_loading = false;
+                if self.presenting.presentation.is_some() {
                     let pdf_arc = std::sync::Arc::new(bytes.clone());
                     let ctx = backend.ctx().clone();
-                    let drift = self.presentation.as_mut().and_then(|pres| {
+                    let drift = self.presenting.presentation.as_mut().and_then(|pres| {
                         let existing_notes: HashMap<usize, String> = pres
                             .tex_notes
                             .iter()
@@ -1523,12 +1641,22 @@ impl Workspace {
                 self.refresh_synctex_flag(backend);
             }
             // No PDF has been built yet, or an older read answered late.
-            Msg::Pdf { .. } => {}
+            Msg::Pdf { seq, .. } => {
+                if seq == self.build.seq {
+                    self.build.pdf_loading = false;
+                }
+            }
+            // Until the build has finished: a late read must not cover its final PDF.
+            Msg::EarlyPdf {
+                seq,
+                result: Ok(bytes),
+            } if seq == self.build.seq && self.build.building => self.pane.view.load(bytes),
+            Msg::EarlyPdf { .. } => {}
             Msg::Synced(Ok(boxes)) => {
                 let pause_count = self.build.pending_sync_pause.take();
                 if let Some((page, page_boxes)) = pick_forward_sync_boxes(&boxes, pause_count) {
                     self.build.raw_log_open = false;
-                    self.history.clear_viewer();
+                    self.panels.history.clear_viewer();
                     let ctx = backend.ctx().clone();
                     self.pane.view.show_boxes(&ctx, page, &page_boxes);
                 } else {
@@ -1549,7 +1677,7 @@ impl Workspace {
                 if !is_editable_source(&hit.path, hit.inside_project, &self.info.config.outdir) {
                     self.notice("That text comes from a generated or system file, not from your project.", Tone::Info);
                 } else {
-                    if self.buffers.is_dirty(&hit.path) {
+                    if self.saves.buffers.is_dirty(&hit.path) {
                         self.notice(UNBUILT_EDITS, Tone::Info);
                     }
                     self.goto(backend, &hit.path, hit.line as usize);
@@ -1568,7 +1696,7 @@ impl Workspace {
             }
             Msg::Cleaned(Err(e)) => self.notice(e, Tone::Error),
             Msg::SaveTo(project, _, None) if project == self.project => {
-                self.pending_annotated_export = None;
+                self.presenting.pending_annotated_export = None;
             }
             Msg::SaveTo(project, Save::AnnotatedPdf { include_notes }, Some(dest))
                 if project == self.project =>
@@ -1577,7 +1705,7 @@ impl Workspace {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let (bytes, preloaded_store) = match self.pending_annotated_export.take() {
+                let (bytes, preloaded_store) = match self.presenting.pending_annotated_export.take() {
                     Some((bytes, store)) => (bytes, Some(store)),
                     None => {
                         let Some(bytes) = self.pane.view.shown_bytes() else {
@@ -1587,7 +1715,7 @@ impl Workspace {
                         (bytes, None)
                     }
                 };
-                if let Some(pres) = &mut self.presentation {
+                if let Some(pres) = &mut self.presenting.presentation {
                     pres.set_status("Exporting annotated PDF…");
                 }
                 let what = Save::AnnotatedPdf { include_notes };
@@ -1657,7 +1785,7 @@ impl Workspace {
                 }
                 Save::Pdf => self.notice(format!("Saved {name}."), Tone::Info),
                 Save::AnnotatedPdf { include_notes } => {
-                    if let Some(pres) = &mut self.presentation {
+                    if let Some(pres) = &mut self.presenting.presentation {
                         pres.mark_exported();
                         pres.set_status(format!("Saved {name}"));
                     }
@@ -1687,7 +1815,7 @@ impl Workspace {
                 } => self.notice(format!("Exported {n} files with comments removed, including the compiled bibliography."), Tone::Info),
             },
             Msg::Exported(Save::AnnotatedPdf { .. }, _, Err(e)) => {
-                if let Some(pres) = &mut self.presentation {
+                if let Some(pres) = &mut self.presenting.presentation {
                     pres.set_status(format!("Export failed: {e}"));
                 }
                 self.notice(e, Tone::Error);
@@ -1701,6 +1829,16 @@ impl Workspace {
             }
             Msg::PackageAdded(Err(e)) => self.open_error = Some(e),
             Msg::Event(lemmata_shell::Event::BuildProgress(note)) => self.build.note = Some(note),
+            // The first pass's PDF while the build settles references: shown at once, replaced
+            // by the final one under the same build number.
+            Msg::Event(lemmata_shell::Event::EarlyPdf(path)) if self.build.building => {
+                let seq = self.build.seq;
+                self.build.note = Some("Updating references…".into());
+                self.spawn(backend, move |_| Msg::EarlyPdf {
+                    seq,
+                    result: lemmata_env::fs::read(&path).map_err(|e| e.to_string()),
+                });
+            }
             Msg::Event(lemmata_shell::Event::BuildStarted) => {}
             Msg::Event(lemmata_shell::Event::EngineChanged(engine)) => {
                 self.apply_magic_engine(engine);
@@ -1762,13 +1900,14 @@ impl Workspace {
             NoticeAction::UndoFiles => self.undo_files(backend, settings),
             NoticeAction::ProjectSettings => self.open_project_trust_settings(),
             NoticeAction::PasteAsText(path, from, table, text) => {
-                if let Some(ed) = self.editors.get_mut(&path) {
+                if let Some(ed) = self.tabs.editors.get_mut(&path) {
                     let to = from.saturating_add(table.chars().count());
                     if to <= ed.doc.len() && ed.doc.slice(from, to) == table {
                         ed.replace_range(from, to, &text);
                         ed.refocus = true;
                         ed.mark_reported();
-                        self.buffers
+                        self.saves
+                            .buffers
                             .edit(&path, Instant::now(), Self::autosave_ms(settings));
                     }
                 }
@@ -1886,7 +2025,7 @@ impl Workspace {
         settings: &Settings,
         reason: &str,
     ) {
-        let stuck: Vec<String> = self.in_flight.iter().cloned().collect();
+        let stuck: Vec<String> = self.saves.in_flight.iter().cloned().collect();
         for path in stuck {
             let _ = self.on_msg(
                 backend,
@@ -1905,13 +2044,13 @@ impl Workspace {
     /// `Msg::FileWritten`, exercising `BUG-019`'s panic-to-`FileWritten(Err)` recovery end to end.
     #[cfg(test)]
     pub(crate) fn write_panicking(&mut self, backend: &Backend, path: &str) {
-        if self.in_flight.contains(path) {
+        if self.saves.in_flight.contains(path) {
             return;
         }
-        if self.buffers.begin_write(path).is_none() {
+        if self.saves.buffers.begin_write(path).is_none() {
             return;
         }
-        self.in_flight.insert(path.into());
+        self.saves.in_flight.insert(path.into());
         backend.spawn_project_write(self.project, path.to_owned(), |_| {
             panic!("simulated write worker panic")
         });
@@ -1921,7 +2060,7 @@ impl Workspace {
     /// calling `begin_write`, exercising `App::reconcile_stuck_writes`.
     #[cfg(test)]
     pub(crate) fn mark_orphaned_in_flight(&mut self, path: &str) {
-        self.in_flight.insert(path.into());
+        self.saves.in_flight.insert(path.into());
     }
 }
 
@@ -1978,7 +2117,7 @@ mod tests {
 
     #[test]
     fn source_excerpt_handles_zero_inverted_and_huge_bounds_without_panicking() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2094,7 +2233,7 @@ mod tests {
     fn all_panel_diagnostics_caches_by_diag_gen_and_merges_lsp_without_duplicates() {
         // BUG-160: merged diagnostics are cached on `BuildState` keyed by `diag_gen`, avoiding
         // per-frame cloning and nested scans across `problems_sidebar` and `pdf_pane`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2117,7 +2256,7 @@ mod tests {
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
 
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new(
                 "\\documentclass{article}\n\\begin{document}\n\\badcmd\n\\end{document}\n",
@@ -2305,21 +2444,70 @@ mod tests {
     }
 
     #[test]
-    fn auto_compile_delay_is_fixed_800ms() {
-        assert_eq!(AUTO_COMPILE_DELAY, Duration::from_millis(800));
+    fn counts_follow_the_problems_list_once_it_is_made() {
+        let d = |severity, message: &str| Diagnostic {
+            severity,
+            kind: Kind::Other,
+            file: Some("main.tex".into()),
+            line: Some(1),
+            message: message.into(),
+            hint: None,
+            fix: None,
+            secondary: false,
+        };
+        let mut b = BuildState {
+            diagnostics: vec![d(Severity::Error, "build")],
+            diag_gen: 3,
+            ..BuildState::default()
+        };
+        assert_eq!(
+            (b.errors(), b.warnings()),
+            (1, 0),
+            "the build's own until then"
+        );
+        // The live check adds a warning the build didn't report: the Problems panel lists it.
+        b.panel_diagnostics = Some((
+            3,
+            vec![d(Severity::Error, "build"), d(Severity::Warning, "live")],
+        ));
+        assert_eq!((b.errors(), b.warnings()), (1, 1));
+        // A newer build makes that list stale until it is made again.
+        b.diag_gen = 4;
+        assert_eq!((b.errors(), b.warnings()), (1, 0));
+    }
+
+    #[test]
+    fn auto_compile_delay_is_fixed_300ms() {
+        assert_eq!(AUTO_COMPILE_DELAY, Duration::from_millis(300));
     }
 
     fn test_workspace(
         trusted: bool,
-    ) -> (tempfile::TempDir, eframe::egui::Context, Backend, Workspace) {
-        let tmp = tempfile::tempdir().unwrap();
-        let proj = tmp.path().join("paper");
-        std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(
-            proj.join("main.tex"),
+    ) -> (
+        crate::testing::TempDir,
+        eframe::egui::Context,
+        Backend,
+        Workspace,
+    ) {
+        test_workspace_with(
+            trusted,
             "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n",
         )
-        .unwrap();
+    }
+
+    fn test_workspace_with(
+        trusted: bool,
+        main: &str,
+    ) -> (
+        crate::testing::TempDir,
+        eframe::egui::Context,
+        Backend,
+        Workspace,
+    ) {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), main).unwrap();
         let dirs = crate::store::Dirs {
             config: tmp.path().join("config"),
             data: tmp.path().join("data"),
@@ -2333,6 +2521,43 @@ mod tests {
             .unwrap();
         let ws = Workspace::open(analysis, &dirs, &backend, true, 1, trusted);
         (tmp, ctx, backend, ws)
+    }
+
+    #[test]
+    fn only_autosave_builds_of_an_included_chapter_build_it_alone() {
+        let main = "\\documentclass{book}\n\\begin{document}\n\\include{chapters/a}\n\\include{chapters/b}\n\\end{document}\n";
+        let (_tmp, _ctx, backend, mut ws) = test_workspace_with(true, main);
+        // The app reads the main file's chapters off-thread; the test gives them directly.
+        ws.analysis.cached_main_chapters = Some(lemmata_project::included_chapters(main));
+        ws.tabs.active = Some("chapters/a.tex".into());
+        assert_eq!(ws.focus_chapter().as_deref(), Some("chapters/a"));
+        ws.tabs.active = Some("main.tex".into());
+        assert_eq!(ws.focus_chapter(), None, "the main file is no chapter");
+
+        // Opening queued the first build, which covers everything.
+        ws.build_soon(true, false);
+        assert!(!ws.build.focus_ok, "joined the opening build");
+        ws.build.deadline = None;
+        ws.build_soon(true, false);
+        assert!(ws.build.focus_ok, "an autosave");
+        ws.build_soon(false, false);
+        assert!(
+            !ws.build.focus_ok,
+            "an explicit save joined it: all chapters"
+        );
+        ws.build.deadline = None;
+        ws.build_soon(true, true);
+        assert!(!ws.build.focus_ok, "Recompile builds everything");
+
+        // Ctrl+S with nothing left to save still builds all chapters after a focus build.
+        ws.build.deadline = None;
+        ws.build.partial = Some("chapters/a".into());
+        ws.save_all(&backend, &Settings::default());
+        assert!(ws.build.deadline.is_some() && !ws.build.focus_ok);
+
+        ws.tabs.active = Some("chapters/a.tex".into());
+        ws.info.config.include_only = vec!["chapters/b".into()];
+        assert_eq!(ws.focus_chapter(), None, "the project's own filter wins");
     }
 
     #[test]
@@ -2356,14 +2581,17 @@ mod tests {
             "BD-8: must not silently enable shell_escape on untrusted project"
         );
         assert_eq!(
-            ws.project_settings.as_ref().map(|ps| ps.initial_section),
+            ws.overlays
+                .project_settings
+                .as_ref()
+                .map(|ps| ps.initial_section),
             Some(super::super::project_settings::ProjectSection::Trust),
             "BD-8: should open Project Settings on the Trust section"
         );
 
         // Trusted project: EnableShellEscape updates config directly.
         ws.trusted = true;
-        ws.project_settings = None;
+        ws.overlays.project_settings = None;
         ws.handle_pane_actions(
             &ctx,
             vec![PaneAction::EnableShellEscape],
@@ -2389,19 +2617,19 @@ mod tests {
 
         // Simulate an open editor and an in-flight build (as `run_build` leaves `deadline = None`).
         let text = "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n";
-        ws.editors.insert(
+        ws.tabs.editors.insert(
             "main.tex".into(),
             crate::editor::view::Editor::new(text, true),
         );
-        ws.buffers.loaded("main.tex", text);
+        ws.saves.buffers.loaded("main.tex", text);
         ws.build.deadline = None;
         ws.build.seq = 1;
         ws.build.building = true;
 
         // 1. Editing during an in-flight build with `autosave_ms == 0.0` (manual save only) MUST
         // NOT cancel the in-flight build because no replacement build is scheduled (`BD-3`).
-        ws.editors.get_mut("main.tex").unwrap().doc.version += 1;
-        ws.buffers.edit("main.tex", Instant::now(), 0);
+        ws.tabs.editors.get_mut("main.tex").unwrap().doc.version += 1;
+        ws.saves.buffers.edit("main.tex", Instant::now(), 0);
         ws.poll_build(&ctx, &backend);
         assert!(
             ws.build.building && ws.build.cancelled_seq.is_none(),
@@ -2409,18 +2637,18 @@ mod tests {
         );
 
         // 2. Editing a conflicted file during an in-flight build MUST NOT cancel either.
-        ws.buffers.conflict("main.tex");
-        ws.editors.get_mut("main.tex").unwrap().doc.version += 1;
-        ws.buffers.edit("main.tex", Instant::now(), 600);
+        ws.saves.buffers.conflict("main.tex");
+        ws.tabs.editors.get_mut("main.tex").unwrap().doc.version += 1;
+        ws.saves.buffers.edit("main.tex", Instant::now(), 600);
         ws.poll_build(&ctx, &backend);
         assert!(
             ws.build.building && ws.build.cancelled_seq.is_none(),
             "BD-3: conflicted buffer edit must not cancel in-flight build"
         );
-        ws.buffers.resolve("main.tex", true);
+        ws.saves.buffers.resolve("main.tex", true);
 
         // 3. Saving while a build is running (`after_save` with `auto_compile = true`) cancels
-        // immediately, keeps `building == true` until `Msg::Built` arrives, and arms the 800ms
+        // immediately, keeps `building == true` until `Msg::Built` arrives, and arms the 300ms
         // debounce deadline (`BD-3`).
         ws.build.seq = 2;
         ws.build.building = true;
@@ -2431,7 +2659,7 @@ mod tests {
             include_readme: true,
         };
         ws.build.arxiv = Some((2, req));
-        ws.auto_writes.insert("main.tex".into());
+        ws.saves.auto_writes.insert("main.tex".into());
         let before_save = Instant::now();
         ws.after_save(&backend, &settings, "main.tex");
         assert!(
@@ -2443,12 +2671,12 @@ mod tests {
         assert!(!force);
         let delay = deadline.saturating_duration_since(before_save);
         assert!(
-            delay >= Duration::from_millis(750) && delay <= Duration::from_millis(950),
-            "BD-3: expected ~800ms debounce, got {delay:?}"
+            delay >= Duration::from_millis(250) && delay <= Duration::from_millis(450),
+            "BD-3: expected ~300ms debounce, got {delay:?}"
         );
 
         // 4. Pending export & arXiv requests survive edit-cancel when `Msg::Built(2, Cancelled)`
-        // arrives while the replacement build's 800ms debounce is still pending!
+        // arrives while the replacement build's 300ms debounce is still pending!
         ws.on_build_msg(
             &backend,
             &settings,
@@ -2463,6 +2691,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );
@@ -2501,6 +2730,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );
@@ -2532,6 +2762,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );
@@ -2559,6 +2790,7 @@ mod tests {
                     last_good_synctex: None,
                     diagnostics: Vec::new(),
                     latexmk_failed: false,
+                    profile: Default::default(),
                 }),
             ),
         );

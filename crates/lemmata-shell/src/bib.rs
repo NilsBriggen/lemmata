@@ -66,6 +66,8 @@ impl Shell {
     /// same edit to the buffer instead. `None` when nothing was missing.
     pub fn bib_setup(&self, bib_file: String, needs_url: bool) -> CmdResult<Option<SetupDone>> {
         let p = project(self)?;
+        // The main file may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let main = p.main_abs();
         let text = lemmata_env::fs::read_text(&main).map_err(crate::err)?;
         let Some(s) = lemmata_bib::manual::setup(&text, &bib_file, prefers_biblatex(&p), needs_url)
@@ -96,7 +98,14 @@ impl Shell {
                 .map(|e| e.entry.key)
                 .collect();
         let free = lemmata_bib::manage::free_key(&key, &taken);
-        let text = text.replacen(&format!("{{{key},"), &format!("{{{free},"), 1);
+        // Rename the entry's real key (it may be `@misc{ key,` or spaced), not a `{key,` that
+        // could sit inside a field value.
+        let found = lemmata_bib::manage::scan(&text)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "The entry couldn't be read back: it holds no entry.".to_string())?;
+        let text = lemmata_bib::manage::rename_entry(&text, &found.key, found.line, &free)
+            .map_err(|e| format!("The entry couldn't be read back: {e}"))?;
         lemmata_bib::parse_bib(&text)
             .map_err(|e| format!("The entry couldn't be read back: {e}"))?;
         append_and_record(self, &p, &p.root.join(&norm_file), &text)?;
@@ -198,6 +207,8 @@ fn write_and_record(
     bytes: &[u8],
 ) -> CmdResult<()> {
     writable(p, path)?;
+    // The files may change: no cached tree may outlive this (`F6`).
+    lemmata_project::invalidate_tree(&p.root);
     let committed = lemmata_env::fs::write_atomic(path, bytes).map_err(crate::err)?;
     record_written(state, path, &committed, bytes);
     Ok(())
@@ -367,6 +378,8 @@ impl Shell {
             return Ok(0);
         }
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let mut by_file: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
         for (file, key, line) in &targets {
             let norm = normalize_bib_rel(file)?;
@@ -414,6 +427,8 @@ impl Shell {
         mut before_tex_commit: impl FnMut(&str, &Path) -> CmdResult<()>,
     ) -> CmdResult<MergeResult> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let kept_rel = normalize_bib_rel(&kept_file)?;
         if discarded.is_empty() {
             return Ok(MergeResult {
@@ -593,6 +608,8 @@ impl Shell {
         new_key: String,
     ) -> CmdResult<Vec<String>> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let taken = lemmata_bib::entries(&p.root, p.trusted, &lemmata_bib::bib_files(&p))
             .into_iter()
             .any(|e| e.key.eq_ignore_ascii_case(&new_key));
@@ -653,7 +670,7 @@ impl Shell {
             .collect();
         let wanted: Vec<String> = lemmata_bib::cited_keys(&p)
             .into_iter()
-            .filter(|k| !known.contains(&k.to_ascii_lowercase()))
+            .filter(|k| k != "*" && !known.contains(&k.to_ascii_lowercase()))
             .collect();
         let (text, missing) = if wanted.is_empty() {
             (String::new(), Vec::new())
@@ -771,6 +788,7 @@ impl Shell {
 
 /// A link out of the project is written through only in a trusted one.
 fn writable(p: &lemmata_project::Project, path: &std::path::Path) -> CmdResult<()> {
+    crate::files::refuse_lossy(&p.root, path)?;
     lemmata_env::fs::may_write(&p.root, p.trusted, path).map_err(|e| format!("{e}."))
 }
 
@@ -841,7 +859,7 @@ mod link_tests {
 mod zotero_link_in_an_included_file_tests {
     #[test]
     fn the_bibliography_can_be_declared_in_an_included_file() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().join("p");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -883,7 +901,7 @@ mod phase4_tests {
 
     #[test]
     fn bib_remove_entries_groups_by_file_descending_and_records_written() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -902,7 +920,7 @@ mod phase4_tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)
@@ -938,7 +956,7 @@ mod phase4_tests {
 
     #[test]
     fn bib_merge_duplicates_merges_fields_rewrites_cites_and_aborts_on_tex_failure() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::create_dir_all(root.join("chapters")).unwrap();
         std::fs::write(
@@ -957,7 +975,7 @@ mod phase4_tests {
         std::fs::write(root.join("refs.bib"), refs_orig).unwrap();
         std::fs::write(root.join("extra.bib"), extra_orig).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)
@@ -1039,7 +1057,7 @@ mod phase4_tests {
 
     #[test]
     fn zotero_collection_sync_sha256_large_warning_and_bug_128_project_switch() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let proj_a = d.path().join("proj-a");
         let proj_b = d.path().join("proj-b");
         std::fs::create_dir_all(&proj_a).unwrap();
@@ -1055,7 +1073,7 @@ mod phase4_tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, proj_a.to_string_lossy().into_owned(), true)
@@ -1123,8 +1141,8 @@ mod phase4_tests {
 mod first_citation_tests {
     use super::*;
 
-    fn opened(main: &str) -> (tempfile::TempDir, std::path::PathBuf, Shell) {
-        let d = tempfile::tempdir().unwrap();
+    fn opened(main: &str) -> (crate::test_support::TempDir, std::path::PathBuf, Shell) {
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), main).unwrap();
         let dirs = crate::Dirs {
@@ -1195,6 +1213,47 @@ mod first_citation_tests {
             shell
                 .bib_add_manual("@misc{a b,}".into(), "a b".into(), "refs.bib".into())
                 .is_err()
+        );
+    }
+
+    /// A hand-made entry's real key is renamed: `@misc{ key,` kept its key with a literal
+    /// `{key,` replace, and a `{key,` inside a field value was the one touched (`F17`).
+    #[test]
+    fn a_manual_entry_renames_its_real_key_not_a_field_value() {
+        let (_d, root, shell) =
+            opened("\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n");
+        // Takes `key`, so the next one must get a free variant of it.
+        shell
+            .bib_add_manual(
+                "@misc{key,\n  title = {T},\n}\n".into(),
+                "key".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        // Spaced key, now taken: it must still be renamed.
+        let a = shell
+            .bib_add_manual(
+                "@misc{ key,\n  title = {U},\n}\n".into(),
+                "key".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert_eq!(a.key, "keya");
+        let bib = std::fs::read_to_string(root.join("refs.bib")).unwrap();
+        assert!(bib.contains("keya,"), "the spaced key was renamed: {bib}");
+        // A field value that looks like `{key,` is not the key.
+        let b = shell
+            .bib_add_manual(
+                "@misc{other,\n  note = {key, not a key},\n}\n".into(),
+                "other".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert_eq!(b.key, "other");
+        let bib = std::fs::read_to_string(root.join("refs.bib")).unwrap();
+        assert!(
+            bib.contains("note = {key, not a key}"),
+            "the field value was left alone: {bib}"
         );
     }
 

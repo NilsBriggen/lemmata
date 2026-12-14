@@ -3,10 +3,11 @@
 //!
 //! Completely dormant when `Settings::ai.enabled == false` or disabled for the project.
 
-use super::{Tone, Workspace, panels};
+use super::{Tone, Workspace, ai_markdown, panels};
 use crate::backend::{Backend, Msg};
 use crate::icons;
 use crate::panels::hunks::{self, Hunk};
+use crate::paths::FileKey;
 use crate::store::{Dirs, Settings};
 use crate::theme::{self, Palette};
 use crate::widgets::{Button, Kind, Size};
@@ -41,6 +42,42 @@ pub struct PendingApproval {
     pub responder: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
+/// Hunks for one file, keyed by the document version and baseline they were computed from.
+pub struct HunkCache {
+    path: FileKey,
+    /// The editor instance the hunks were computed for: `Doc::version` is only unique within
+    /// one `Doc`, so a re-opened file at the same version must not reuse them (F-05).
+    editor_id: u64,
+    doc_version: u64,
+    base: String,
+    hunks: Arc<Vec<Hunk>>,
+    /// The editor lines the hunks cover, shared with the editor's `ai_diff_lines`.
+    lines: Arc<HashSet<usize>>,
+    /// Unique per computation, so a consumer can tell a reused list from a rebuilt one.
+    generation: u64,
+}
+
+/// The editor lines (0-based) the hunks cover, for the in-editor shading set.
+fn hunk_lines(hunks: &[Hunk]) -> HashSet<usize> {
+    let mut lines = HashSet::new();
+    for h in hunks {
+        let count = h.new_text.lines().count().max(1);
+        let start0 = h.line.saturating_sub(1);
+        lines.extend(start0..start0 + count);
+    }
+    lines
+}
+
+/// Sends `StreamEvent::Done` when the turn task ends for any reason, including a panic or an
+/// abort on shutdown, so the composer never stays stuck in the streaming state (AI-15).
+struct DoneGuard(mpsc::UnboundedSender<StreamEvent>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(StreamEvent::Done);
+    }
+}
+
 pub struct AiState {
     pub threads: Vec<Thread>,
     pub active: usize,
@@ -54,29 +91,57 @@ pub struct AiState {
     pub cancel_tx: Option<watch::Sender<bool>>,
     pub approvals: Vec<PendingApproval>,
     /// Unreviewed AI edits: relative file path -> pre-edit baseline text for live hunk review.
-    pub pending_edits: BTreeMap<String, String>,
+    pub pending_edits: BTreeMap<FileKey, String>,
+    /// Last computed hunks for one file, reused until its document or baseline changes (SH-03).
+    pub hunk_cache: std::cell::RefCell<Option<HunkCache>>,
+    /// Where `hunk_gen` is: bumped whenever `hunk_cache` is rebuilt (SH-03).
+    hunk_gen: std::cell::Cell<u64>,
+    /// The hunk generation last written into each file's editor `ai_diff_lines` (SH-03).
+    hunk_lines_applied: std::cell::RefCell<BTreeMap<FileKey, u64>>,
     /// Pre-turn baseline captured before the first edit in the current turn (`None` = newly created).
-    pub turn_checkpoint: BTreeMap<String, Option<String>>,
+    pub turn_checkpoint: BTreeMap<FileKey, Option<String>>,
     pub changed_tray_open: bool,
     pub expanded_tools: HashSet<String>,
     pub attach_menu_open: bool,
     pub mcp: Option<McpHandle>,
     pub mcp_external_published: bool,
+    /// A `McpHandle::start` is in flight on the runtime; don't spawn another.
+    pub mcp_starting: bool,
+    /// When a start last failed, so a failing bind is retried on a timer, not every frame.
+    pub mcp_retry_at: Option<std::time::Instant>,
+    /// Bumped when AI is disabled so a late start result can't re-enable the server.
+    pub mcp_epoch: u64,
     /// Shared trust flag read dynamically by `WorkspaceToolBridge` so revoking trust takes effect immediately.
     pub bridge_trusted: Arc<AtomicBool>,
     pub sessions: SessionStore,
     pub app_cache_dir: PathBuf,
     pub trust_key: String,
+    /// Project data dir, so thread files can be listed off the UI thread (AI-25).
+    pub data_dir: PathBuf,
+    /// Whether thread files have been read from disk; they load on a worker after open.
+    pub threads_loaded: bool,
 }
 
 impl AiState {
-    pub fn new(dirs: &Dirs, project_root: &str) -> Self {
+    /// Background work the AI panel still has in flight, named for a test's settle timeout.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = Vec::new();
+        if self.streaming || self.stream_rx.is_some() {
+            pending.push("an AI turn streaming");
+        }
+        if self.mcp_starting {
+            pending.push("the AI tool server starting");
+        }
+        pending
+    }
+
+    pub fn new(dirs: &Dirs, project_root: &std::path::Path) -> Self {
         let trust_key = crate::store::trust_key(project_root);
         let sessions = SessionStore::for_project(&dirs.data, &trust_key);
-        let mut threads = sessions.list();
-        if threads.is_empty() {
-            threads.push(Thread::new(new_id("t"), now_unix()));
-        }
+        // Reading and parsing every thread file is deferred to a worker (AI-25): start with
+        // one empty thread so the panel is usable immediately.
+        let threads = vec![Thread::new(new_id("t"), now_unix())];
         Self {
             threads,
             active: 0,
@@ -90,16 +155,24 @@ impl AiState {
             cancel_tx: None,
             approvals: Vec::new(),
             pending_edits: BTreeMap::new(),
+            hunk_cache: std::cell::RefCell::new(None),
+            hunk_gen: std::cell::Cell::new(0),
+            hunk_lines_applied: std::cell::RefCell::new(BTreeMap::new()),
             turn_checkpoint: BTreeMap::new(),
             changed_tray_open: true,
             expanded_tools: HashSet::new(),
             attach_menu_open: false,
             mcp: None,
             mcp_external_published: false,
+            mcp_starting: false,
+            mcp_retry_at: None,
+            mcp_epoch: 0,
             bridge_trusted: Arc::new(AtomicBool::new(false)),
             sessions,
             app_cache_dir: dirs.cache.clone(),
             trust_key,
+            data_dir: dirs.data.clone(),
+            threads_loaded: false,
         }
     }
 
@@ -276,17 +349,37 @@ impl ToolBridge for WorkspaceToolBridge {
                         .get("case_sensitive")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    match self
-                        .run_on_ui(move |ws, _| ws.ai_search_text(&query, case_sens))
-                        .await
-                    {
-                        Ok(hits) => ToolOutput::ok(hits),
+                    // Snapshot what the worker needs on the UI thread (live buffers win over
+                    // disk), then do every file read off it.
+                    let gathered = self
+                        .run_on_ui(|ws, _| {
+                            let mut paths = Vec::new();
+                            collect_tree_paths(&ws.info.tree, &mut paths);
+                            let live: std::collections::HashMap<String, String> = ws
+                                .tabs
+                                .editors
+                                .iter()
+                                .map(|(p, e)| (p.as_str().to_owned(), e.doc.text()))
+                                .collect();
+                            (ws.info.root.clone(), paths, live)
+                        })
+                        .await;
+                    match gathered {
+                        Ok((root, paths, live)) => {
+                            let hits = tokio::task::spawn_blocking(move || {
+                                search_project_text(&root, &paths, &live, &query, case_sens)
+                            })
+                            .await
+                            .unwrap_or_else(|e| format!("Search failed: {e}"));
+                            ToolOutput::ok(hits)
+                        }
                         Err(e) => ToolOutput::err(e),
                     }
                 }
                 "get_outline" => match self
                     .run_on_ui(|ws, _| {
-                        ws.headings
+                        ws.analysis
+                            .headings
                             .iter()
                             .map(|h| format!("{}:{}  {}", h.file, h.line, h.title))
                             .collect::<Vec<_>>()
@@ -444,34 +537,31 @@ impl ToolBridge for WorkspaceToolBridge {
                         return ToolOutput::err("Git is disabled in restricted projects.");
                     }
                     let path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
+                    // `lemmata_git::diff` runs under the git guard (`--no-ext-diff --no-textconv`
+                    // and disabled filters), so a repo-configured diff driver can't execute here.
                     let res = tokio::task::spawn_blocking(move || {
-                        let mut cmd = std::process::Command::new("git");
-                        lemmata_env::host(&mut cmd);
-                        cmd.current_dir(&root).arg("diff");
-                        if let Some(p) = path {
-                            cmd.arg("--").arg(p);
-                        }
-                        cmd.output()
+                        lemmata_git::diff(&root, path.as_deref(), false)
                     })
                     .await;
                     match res {
-                        Ok(Ok(out)) => {
-                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                            if text.is_empty() {
+                        Ok(Ok(text)) => {
+                            if text.trim().is_empty() {
                                 ToolOutput::ok("No unstaged Git diff.")
                             } else {
                                 ToolOutput::ok(text.chars().take(12_000).collect::<String>())
                             }
                         }
-                        _ => ToolOutput::err("Could not run git diff."),
+                        Ok(Err(e)) => ToolOutput::err(e.to_string()),
+                        Err(e) => ToolOutput::err(e.to_string()),
                     }
                 }
                 "list_comments" => match self
                     .run_on_ui(|ws, _| {
-                        if ws.comments.threads.is_empty() {
+                        if ws.panels.comments.threads.is_empty() {
                             return "No review comments.".into();
                         }
-                        ws.comments
+                        ws.panels
+                            .comments
                             .threads
                             .iter()
                             .map(|t| {
@@ -533,12 +623,16 @@ impl ToolBridge for WorkspaceToolBridge {
                     }
                 }
                 "build_project" => {
-                    let _ = self
-                        .run_on_ui(|ws, backend| {
-                            ws.ai_flush_dirty_to_disk(backend);
-                        })
-                        .await;
-                    match shell.build(true).await {
+                    // Building files that failed to save would report on stale text.
+                    if let Ok(Err(e)) = self
+                        .run_on_ui(|ws, backend| ws.ai_flush_dirty_to_disk(backend))
+                        .await
+                    {
+                        return ToolOutput::err(format!("{e}. Nothing was built."));
+                    }
+                    // Not forced: unchanged sources reuse the last good build, and a warm
+                    // rebuild may start from the precompiled preamble.
+                    match shell.build(false).await {
                         Ok(outcome) => {
                             let mut lines = vec![format!(
                                 "Build {:?} ({} diagnostics)",
@@ -700,29 +794,36 @@ impl ToolBridge for WorkspaceToolBridge {
                             c
                         };
                         lemmata_env::host(&mut cmd);
-                        lemmata_env::proc::isolate(&mut cmd);
-                        cmd.current_dir(&root).output()
+                        cmd.current_dir(&root);
+                        run_shell_capped(cmd)
                     })
                     .await;
                     match res {
-                        Ok(Ok(out)) => {
-                            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-                            let err = String::from_utf8_lossy(&out.stderr);
-                            if !err.is_empty() {
+                        Ok(Ok((status, stdout, stderr, timed_out))) => {
+                            let mut s = stdout;
+                            if !stderr.is_empty() {
                                 s.push_str("\n[stderr]\n");
-                                s.push_str(&err);
+                                s.push_str(&stderr);
                             }
-                            if out.status.success() {
+                            if timed_out {
+                                ToolOutput::err(format!(
+                                    "Command timed out after {}s and was stopped.\n{}",
+                                    SHELL_TIMEOUT.as_secs(),
+                                    s.chars().take(4_000).collect::<String>()
+                                ))
+                            } else if status.success() {
                                 ToolOutput::ok(s.chars().take(12_000).collect::<String>())
                             } else {
                                 ToolOutput::err(format!(
-                                    "Exit {}: {}",
-                                    out.status,
+                                    "Exit {status}: {}",
                                     s.chars().take(4_000).collect::<String>()
                                 ))
                             }
                         }
-                        _ => ToolOutput::err("Failed to execute shell command."),
+                        Ok(Err(e)) => {
+                            ToolOutput::err(format!("Failed to execute shell command: {e}"))
+                        }
+                        Err(e) => ToolOutput::err(e.to_string()),
                     }
                 }
                 other => ToolOutput::err(format!("Unknown tool: {other}")),
@@ -741,6 +842,156 @@ impl ToolBridge for WorkspaceToolBridge {
         let _ = self.apply_tx.send(Msg::Apply(self.project_gen, job));
         self.egui_ctx.request_repaint();
         Box::pin(async move { rx.await.unwrap_or(ApprovalDecision::Deny) })
+    }
+}
+
+/// Wall-clock limit for one `run_shell` command before its process tree is stopped.
+const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bytes kept per stream from `run_shell`; the rest is drained and dropped.
+const SHELL_OUTPUT_CAP: u64 = 256 * 1024;
+
+/// Minimum wait between failed MCP server starts.
+const MCP_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the loopback MCP server may be started again given the last failure time.
+fn mcp_retry_due(retry_at: Option<std::time::Instant>) -> bool {
+    retry_at.is_none_or(|at| at.elapsed() >= MCP_RETRY)
+}
+
+/// Runs an AI-requested shell command with a byte cap per stream and a wall-clock timeout that
+/// stops the whole process tree (`yes` or a hung build must neither OOM nor wedge the turn).
+/// Returns `(status, stdout, stderr, timed_out)`.
+fn run_shell_capped(
+    cmd: std::process::Command,
+) -> std::io::Result<(std::process::ExitStatus, String, String, bool)> {
+    run_shell_capped_with(cmd, SHELL_TIMEOUT, SHELL_OUTPUT_CAP)
+}
+
+/// [`run_shell_capped`] with explicit limits, so the caps and the timeout are testable.
+fn run_shell_capped_with(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    cap: u64,
+) -> std::io::Result<(std::process::ExitStatus, String, String, bool)> {
+    use std::io::Read as _;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    lemmata_env::proc::isolate(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let mut guard = lemmata_env::proc::TreeGuard::attach(&child);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let drain = |mut r: Box<dyn std::io::Read + Send>, tag: u8| {
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.by_ref().take(cap).read_to_end(&mut v);
+            let truncated = v.len() as u64 == cap && {
+                let mut probe = [0u8; 1];
+                matches!(r.read(&mut probe), Ok(n) if n > 0)
+            };
+            // Keep draining so the child never blocks on a full pipe, but drop the rest.
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+            let mut s = String::from_utf8_lossy(&v).into_owned();
+            if truncated {
+                s.push_str("\n… (output truncated)");
+            }
+            let _ = tx.send((tag, s));
+        })
+    };
+    drain(Box::new(child.stdout.take().unwrap()), 0);
+    drain(Box::new(child.stderr.take().unwrap()), 1);
+    drop(done_tx);
+
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            // Reaped normally: don't SIGKILL a possibly reused group on drop.
+            guard.disarm();
+            break st;
+        }
+        if start.elapsed() > timeout {
+            timed_out = true;
+            guard.kill_child(&mut child, std::time::Duration::from_secs(3));
+            break child.wait()?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    };
+
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    // A grandchild still holding the pipe open must not hang the turn after the leader exits.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match done_rx.recv_timeout(left) {
+            Ok((0, s)) => stdout = s,
+            Ok((_, s)) => stderr = s,
+            Err(_) => break,
+        }
+    }
+    Ok((status, stdout, stderr, timed_out))
+}
+
+/// Searches `paths` under `root` for `query` (at most 60 matching lines), preferring the live
+/// editor text in `live` over disk. Runs on a worker, never the UI thread (AI-17).
+fn search_project_text(
+    root: &std::path::Path,
+    paths: &[String],
+    live: &std::collections::HashMap<String, String>,
+    query: &str,
+    case_sensitive: bool,
+) -> String {
+    if query.is_empty() {
+        return "Empty query.".into();
+    }
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        if out.len() >= 60 {
+            break;
+        }
+        let text = match live.get(p) {
+            Some(t) => t.clone(),
+            None => {
+                if lemmata_env::fs::inside_rel(p).is_none() {
+                    continue;
+                }
+                // Always enforce containment under the project root for AI reads.
+                match lemmata_env::fs::read_project_text(
+                    root,
+                    false,
+                    std::path::Path::new(p),
+                    2 * 1024 * 1024,
+                ) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                }
+            }
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let hay = if case_sensitive {
+                line.to_owned()
+            } else {
+                line.to_lowercase()
+            };
+            if hay.contains(&needle) {
+                out.push(format!("{p}:{}: {}", idx + 1, line.trim()));
+                if out.len() >= 60 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        "No matches found.".into()
+    } else {
+        out.join("\n")
     }
 }
 
@@ -776,7 +1027,41 @@ impl Workspace {
         if !enabled {
             self.ai.mcp = None;
             self.ai.mcp_external_published = false;
+            self.ai.mcp_starting = false;
+            self.ai.mcp_retry_at = None;
+            self.ai.mcp_epoch = self.ai.mcp_epoch.wrapping_add(1);
             return;
+        }
+        // Thread files load once, on a worker, after the project opens (AI-25).
+        if !self.ai.threads_loaded {
+            self.ai.threads_loaded = true;
+            let data = self.ai.data_dir.clone();
+            let key = self.ai.trust_key.clone();
+            let tx = backend.apply_sender();
+            let project = backend.project();
+            let ctx = backend.egui_ctx();
+            backend.runtime_handle().spawn(async move {
+                let loaded = tokio::task::spawn_blocking(move || {
+                    SessionStore::for_project(&data, &key).list()
+                })
+                .await
+                .unwrap_or_default();
+                if loaded.is_empty() {
+                    return;
+                }
+                let job: crate::backend::Job = Box::new(move |ws, _| {
+                    // Keep a conversation already started in the placeholder thread.
+                    let current = ws.ai.current_thread().clone();
+                    let mut merged = loaded;
+                    if !current.messages.is_empty() {
+                        merged.insert(0, current);
+                    }
+                    ws.ai.threads = merged;
+                    ws.ai.active = 0;
+                });
+                let _ = tx.send(Msg::Apply(project, job));
+                ctx.request_repaint();
+            });
         }
         let allow_shell = settings.ai.active().is_some_and(|p| p.allow_shell);
         let (eff_mode, _) = effective_mode(self.ai.mode, self.trusted, None);
@@ -799,6 +1084,12 @@ impl Workspace {
             }
             return;
         }
+        // Start the loopback server off the UI thread, at most once at a time: a failing bind
+        // used to be retried with `block_on` every frame, each attempt blocking the UI and
+        // spawning another server task.
+        if self.ai.mcp_starting || !mcp_retry_due(self.ai.mcp_retry_at) {
+            return;
+        }
         let bridge = Arc::new(WorkspaceToolBridge {
             project_gen: backend.project(),
             project_root: self.info.root.clone(),
@@ -810,32 +1101,71 @@ impl Workspace {
         let cache = self.ai.app_cache_dir.clone();
         let root = self.info.root.clone();
         let publish = settings.ai.external_mcp;
-        if let Ok(mut handle) = backend
-            .runtime_handle()
-            .block_on(McpHandle::start(bridge, policy))
-        {
-            if publish {
-                handle.set_external_published(&cache, &root, true);
-            }
-            self.ai.mcp_external_published = publish;
-            self.ai.mcp = Some(handle);
-        }
+        let epoch = self.ai.mcp_epoch;
+        self.ai.mcp_starting = true;
+        let tx = backend.apply_sender();
+        let project = backend.project();
+        let ctx = backend.egui_ctx();
+        backend.runtime_handle().spawn(async move {
+            let outcome: Result<McpHandle, String> =
+                match tokio::spawn(async move { McpHandle::start(bridge, policy).await }).await {
+                    Ok(Ok(handle)) => Ok(handle),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(format!("MCP start task failed: {e}")),
+                };
+            let job: crate::backend::Job = Box::new(move |ws, _backend| {
+                ws.ai.mcp_starting = false;
+                if ws.ai.mcp_epoch != epoch {
+                    return;
+                }
+                match outcome {
+                    Ok(mut handle) => {
+                        if publish {
+                            handle.set_external_published(&cache, &root, true);
+                        }
+                        ws.ai.mcp_external_published = publish;
+                        ws.ai.mcp = Some(handle);
+                        ws.ai.mcp_retry_at = None;
+                    }
+                    Err(e) => {
+                        ws.ai.mcp_retry_at = Some(std::time::Instant::now());
+                        eprintln!("AI MCP server failed to start: {e}");
+                    }
+                }
+            });
+            let _ = tx.send(Msg::Apply(project, job));
+            ctx.request_repaint();
+        });
     }
 
     /// Drains streaming events from an active AI turn on every UI frame.
     pub fn poll_ai(&mut self) {
         let mut finished = false;
+        let mut disconnected = false;
         let mut events = Vec::new();
         if let Some(rx) = &mut self.ai.stream_rx {
-            while let Ok(ev) = rx.try_recv() {
-                if matches!(ev, StreamEvent::Done) {
-                    finished = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if matches!(ev, StreamEvent::Done) {
+                            finished = true;
+                        }
+                        events.push(ev);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    // The turn task (and every sender) is gone without a Done: treat it as one.
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                events.push(ev);
             }
         }
-        if events.is_empty() {
+        if events.is_empty() && !disconnected {
             return;
+        }
+        if disconnected {
+            finished = true;
         }
         for ev in events {
             match ev {
@@ -897,7 +1227,12 @@ impl Workspace {
                 m.checkpoint = Some(Checkpoint {
                     id: new_id("cp"),
                     label: format!("{} file(s) changed", cp.len()),
-                    files: cp,
+                    // The history file is JSON: keys are the exact text of a UTF-8 path, which
+                    // every AI edit already is (tool arguments are strings).
+                    files: cp
+                        .into_iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), v))
+                        .collect(),
                 });
             }
             self.ai.current_thread_mut().updated_unix_secs = now_unix();
@@ -910,22 +1245,34 @@ impl Workspace {
         if !self.ai_enabled(settings) {
             return;
         }
-        if let Some(path) = self.active.clone()
-            && let Some(ed) = self.editors.get(&path)
+        if let Some(path) = self.tabs.active.clone()
+            && self.tabs.editors.contains_key(&path)
         {
-            let sel = ed.doc.selection.main();
-            if sel.from() != sel.to() {
-                let start_line = ed.doc.rope.char_to_line(sel.from()) + 1;
-                let end_line = ed.doc.rope.char_to_line(sel.to()) + 1;
-                let text = ed.doc.slice(sel.from(), sel.to());
-                self.ai.attachments.push(Attachment::Selection {
-                    path,
-                    start_line,
-                    end_line,
-                    text,
-                });
-            } else {
-                self.ai.attachments.push(Attachment::File { path });
+            // The AI tools take paths as JSON strings: a non-UTF-8 name can't cross that
+            // boundary exactly, so refuse instead of handing over a look-alike name (§7.8).
+            let Some(path_text) = path.rel().to_str().map(str::to_owned) else {
+                self.notice(lemmata_env::fs::NON_UTF8_PATH, Tone::Error);
+                self.open_side(panels::SidePanel::Ai, backend, settings);
+                self.ai.focus_composer = true;
+                return;
+            };
+            if let Some(ed) = self.tabs.editors.get(&path) {
+                let sel = ed.doc.selection.main();
+                if sel.from() != sel.to() {
+                    let start_line = ed.doc.rope.char_to_line(sel.from()) + 1;
+                    let end_line = ed.doc.rope.char_to_line(sel.to()) + 1;
+                    let text = ed.doc.slice(sel.from(), sel.to());
+                    self.ai.attachments.push(Attachment::Selection {
+                        path: path_text,
+                        start_line,
+                        end_line,
+                        text,
+                    });
+                } else {
+                    self.ai
+                        .attachments
+                        .push(Attachment::File { path: path_text });
+                }
             }
         }
         self.open_side(panels::SidePanel::Ai, backend, settings);
@@ -959,7 +1306,7 @@ impl Workspace {
         if lemmata_env::fs::inside_rel(path).is_none() {
             return Err(format!("Path `{path}` escapes project root."));
         }
-        if let Some(ed) = self.editors.get(path) {
+        if let Some(ed) = self.tabs.editors.get(path) {
             return Ok(ed.doc.text());
         }
         // Always enforce containment under project_root for AI reads, even in trusted projects.
@@ -972,63 +1319,33 @@ impl Workspace {
         .map_err(|e| format!("Could not read `{path}`: {e}"))
     }
 
-    fn ai_search_text(&self, query: &str, case_sensitive: bool) -> String {
-        if query.is_empty() {
-            return "Empty query.".into();
+    /// Saves every unsaved buffer; the first failure is returned after trying them all.
+    fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) -> Result<(), String> {
+        let mut first_err = Ok(());
+        for p in self.saves.buffers.unsaved() {
+            if let Err(e) = self.ai_write_buffer_to_disk(&p, backend) {
+                first_err = first_err.and(Err(e));
+            }
         }
-        let needle = if case_sensitive {
-            query.to_owned()
-        } else {
-            query.to_lowercase()
+        first_err
+    }
+
+    /// On failure the buffer stays dirty, so autosave retries and the tab shows it unsaved.
+    fn ai_write_buffer_to_disk(&mut self, path: &str, backend: &Backend) -> Result<(), String> {
+        let _ = backend;
+        let Some(ed) = self.tabs.editors.get(path) else {
+            return Ok(());
         };
-        let mut paths = Vec::new();
-        collect_tree_paths(&self.info.tree, &mut paths);
-        let mut out = Vec::new();
-        for p in paths {
-            if out.len() >= 60 {
-                break;
-            }
-            let Ok(text) = self.ai_read_live_or_disk(&p) else {
-                continue;
-            };
-            for (idx, line) in text.lines().enumerate() {
-                let hay = if case_sensitive {
-                    line.to_owned()
-                } else {
-                    line.to_lowercase()
-                };
-                if hay.contains(&needle) {
-                    out.push(format!("{p}:{}: {}", idx + 1, line.trim()));
-                    if out.len() >= 60 {
-                        break;
-                    }
-                }
-            }
-        }
-        if out.is_empty() {
-            "No matches found.".into()
-        } else {
-            out.join("\n")
-        }
-    }
-
-    fn ai_flush_dirty_to_disk(&mut self, backend: &Backend) {
-        let dirty = self.buffers.unsaved();
-        for p in dirty {
-            self.ai_write_buffer_to_disk(&p, backend);
-        }
-    }
-
-    fn ai_write_buffer_to_disk(&mut self, path: &str, backend: &Backend) {
-        if let Some(ed) = self.editors.get(path) {
-            let text = ed.doc.text();
-            let full = self.info.root.join(path);
-            if lemmata_env::fs::write_atomic(&full, text.as_bytes()).is_ok() {
-                self.buffers.loaded(path, &text);
-                self.buffers.dirty.remove(path);
-                let _ = backend;
-            }
-        }
+        let text = ed.doc.text();
+        let full = self.info.root.join(path);
+        // A symlinked directory could otherwise stage the atomic temp file outside the project.
+        lemmata_env::fs::may_write(&self.info.root, self.trusted, &full)
+            .map_err(|e| format!("Could not save `{path}`: {e}"))?;
+        lemmata_env::fs::write_atomic(&full, text.as_bytes())
+            .map_err(|e| format!("Could not save `{path}`: {e}"))?;
+        self.saves.buffers.loaded(path, &text);
+        self.saves.buffers.dirty.remove(path);
+        Ok(())
     }
 
     fn ai_apply_file_edit(
@@ -1056,29 +1373,33 @@ impl Workspace {
 
         self.ai
             .turn_checkpoint
-            .entry(path.to_owned())
+            .entry(FileKey::from(path))
             .or_insert_with(|| Some(current.clone()));
         self.ai
             .pending_edits
-            .entry(path.to_owned())
+            .entry(FileKey::from(path))
             .or_insert_with(|| current.clone());
 
-        if !self.editors.contains_key(path) {
-            self.editors.insert(
-                path.to_owned(),
+        if !self.tabs.editors.contains_key(path) {
+            self.tabs.editors.insert(
+                path.into(),
                 crate::editor::view::Editor::new(&current, true),
             );
-            self.buffers.loaded(path, &current);
+            self.saves.buffers.loaded(path, &current);
         }
-        if let Some(ed) = self.editors.get_mut(path) {
+        if let Some(ed) = self.tabs.editors.get_mut(path) {
             ed.doc.replace_all(&updated);
         }
-        if !self.tabs.iter().any(|t| t == path) {
-            self.tabs.push(path.to_owned());
+        if !self.tabs.list.iter().any(|t| t == path) {
+            self.tabs.list.push(path.into());
         }
-        self.buffers
-            .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
-        self.ai_write_buffer_to_disk(path, backend);
+        self.saves.buffers.edit(
+            path,
+            std::time::Instant::now(),
+            self.saves.buffers.autosave_ms,
+        );
+        self.ai_write_buffer_to_disk(path, backend)
+            .map_err(|e| format!("{e}. The change is in the editor buffer but not on disk."))?;
         Ok(format!("Updated `{path}` in live editor buffer."))
     }
 
@@ -1092,6 +1413,10 @@ impl Workspace {
             return Err(format!("Path `{path}` escapes project root."));
         }
         let full = self.info.root.join(path);
+        // Resolve through existing ancestors first: a `figures -> ~/x` symlink must not let the
+        // atomic write stage its temp file outside the project.
+        lemmata_env::fs::may_write(&self.info.root, self.trusted, &full)
+            .map_err(|e| format!("Could not write `{path}`: {e}"))?;
         if full.exists() {
             return Err(format!(
                 "`{path}` already exists; use edit_file to modify existing files."
@@ -1099,23 +1424,25 @@ impl Workspace {
         }
         self.ai
             .turn_checkpoint
-            .entry(path.to_owned())
+            .entry(FileKey::from(path))
             .or_insert(None);
-        self.ai.pending_edits.entry(path.to_owned()).or_default();
+        self.ai
+            .pending_edits
+            .entry(FileKey::from(path))
+            .or_default();
         if let Some(parent) = full.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         lemmata_env::fs::write_atomic(&full, content.as_bytes())
             .map_err(|e| format!("Could not write `{path}`: {e}"))?;
-        self.editors.insert(
-            path.to_owned(),
-            crate::editor::view::Editor::new(content, true),
-        );
-        self.buffers.loaded(path, content);
-        if !self.tabs.iter().any(|t| t == path) {
-            self.tabs.push(path.to_owned());
+        self.tabs
+            .editors
+            .insert(path.into(), crate::editor::view::Editor::new(content, true));
+        self.saves.buffers.loaded(path, content);
+        if !self.tabs.list.iter().any(|t| t == path) {
+            self.tabs.list.push(path.into());
         }
-        self.active = Some(path.to_owned());
+        self.tabs.active = Some(path.into());
         self.spawn(backend, |s| Msg::Info(s.project_info_cmd()));
         Ok(format!("Created `{path}`."))
     }
@@ -1127,9 +1454,13 @@ impl Workspace {
         text: &str,
         backend: &Backend,
     ) -> Result<String, String> {
+        // `path` is model-controlled: never build a `FileKey` from it unguarded.
+        if lemmata_env::fs::inside_rel(path).is_none() {
+            return Err(format!("Path `{path}` escapes project root."));
+        }
         let thread = crate::panels::review::Thread {
             id: new_id("c"),
-            file: path.to_owned(),
+            file: crate::paths::FileKey::from(path),
             line,
             quote: String::new(),
             body: text.to_owned(),
@@ -1138,7 +1469,7 @@ impl Workspace {
             replies: Vec::new(),
             resolved: false,
         };
-        self.comments.threads.push(thread.clone());
+        self.panels.comments.threads.push(thread.clone());
         let root = self.info.root.clone();
         let trusted = self.trusted;
         Self::job(
@@ -1197,22 +1528,86 @@ impl Workspace {
 
     // ── Live-buffer hunk review (reusing panels/hunks.rs) ──────────────────
 
-    pub fn ai_hunks_for(&self, path: &str) -> Vec<Hunk> {
+    pub fn ai_hunks_for(&self, path: &str) -> Arc<Vec<Hunk>> {
         let Some(base) = self.ai.pending_edits.get(path) else {
-            return Vec::new();
+            return Arc::new(Vec::new());
         };
-        let Some(ed) = self.editors.get(path) else {
-            return Vec::new();
+        let Some(ed) = self.tabs.editors.get(path) else {
+            return Arc::new(Vec::new());
         };
+        let version = ed.doc.version;
+        // The diff is O(document): reuse it while neither the text nor the baseline moved.
+        if let Some(c) = self.ai.hunk_cache.borrow().as_ref()
+            && c.path == path
+            && c.editor_id == ed.id
+            && c.doc_version == version
+            && c.base == *base
+        {
+            return c.hunks.clone();
+        }
         let current = ed.doc.text();
-        hunks::compute(base, &current)
+        let hunks = Arc::new(hunks::compute(base, &current));
+        let lines = hunk_lines(&hunks);
+        let generation = self.ai.hunk_gen.get() + 1;
+        self.ai.hunk_gen.set(generation);
+        *self.ai.hunk_cache.borrow_mut() = Some(HunkCache {
+            path: FileKey::from(path),
+            editor_id: ed.id,
+            doc_version: version,
+            base: base.clone(),
+            hunks: hunks.clone(),
+            lines: Arc::new(lines),
+            generation,
+        });
+        hunks
+    }
+
+    /// Forgets a finished hunk review: the editor's AI shading and the cached generation.
+    /// Left behind after the last hunk was kept/reverted (or all of them, or a checkpoint
+    /// restore), they would keep the green diff lines forever (F-02).
+    fn ai_forget_hunks(&mut self, path: &str) {
+        if let Some(ed) = self.tabs.editors.get_mut(path) {
+            ed.ai_diff_lines.clear();
+        }
+        self.ai.hunk_lines_applied.borrow_mut().remove(path);
+        let mut cache = self.ai.hunk_cache.borrow_mut();
+        if cache.as_ref().is_some_and(|c| c.path == path) {
+            *cache = None;
+        }
+    }
+
+    /// The active file's hunks, writing their lines into its editor shading only when the cached
+    /// hunk list changed (SH-03): the diff and the per-line set are rebuilt per edit, not per frame.
+    pub fn sync_ai_diff_lines(&mut self, path: &str) -> Arc<Vec<Hunk>> {
+        let hunks = self.ai_hunks_for(path);
+        let (generation, lines) = {
+            let cache = self.ai.hunk_cache.borrow();
+            match cache.as_ref().filter(|c| c.path == path) {
+                Some(c) => (c.generation, Some(c.lines.clone())),
+                None => (0, None),
+            }
+        };
+        let applied = self.ai.hunk_lines_applied.borrow().get(path).copied();
+        if applied != Some(generation) {
+            if let Some(ed) = self.tabs.editors.get_mut(path) {
+                ed.ai_diff_lines.clear();
+                if let Some(lines) = &lines {
+                    ed.ai_diff_lines.extend(lines.iter().copied());
+                }
+            }
+            self.ai
+                .hunk_lines_applied
+                .borrow_mut()
+                .insert(FileKey::from(path), generation);
+        }
+        hunks
     }
 
     pub fn ai_keep_hunk(&mut self, path: &str, key: &str) {
         let Some(base) = self.ai.pending_edits.get(path).cloned() else {
             return;
         };
-        let Some(ed) = self.editors.get(path) else {
+        let Some(ed) = self.tabs.editors.get(path) else {
             return;
         };
         let current = ed.doc.text();
@@ -1224,8 +1619,9 @@ impl Workspace {
             next_base.push_str(&base[h.old_to..]);
             if next_base == current {
                 self.ai.pending_edits.remove(path);
+                self.ai_forget_hunks(path);
             } else {
-                self.ai.pending_edits.insert(path.to_owned(), next_base);
+                self.ai.pending_edits.insert(FileKey::from(path), next_base);
             }
         }
     }
@@ -1234,7 +1630,7 @@ impl Workspace {
         let Some(base) = self.ai.pending_edits.get(path).cloned() else {
             return;
         };
-        let Some(ed) = self.editors.get_mut(path) else {
+        let Some(ed) = self.tabs.editors.get_mut(path) else {
             return;
         };
         let current = ed.doc.text();
@@ -1245,26 +1641,37 @@ impl Workspace {
             ed.doc.replace_all(&restored);
             if restored == base {
                 self.ai.pending_edits.remove(path);
+                self.ai_forget_hunks(path);
             }
-            self.buffers
-                .edit(path, std::time::Instant::now(), self.buffers.autosave_ms);
-            self.ai_write_buffer_to_disk(path, backend);
+            self.saves.buffers.edit(
+                path,
+                std::time::Instant::now(),
+                self.saves.buffers.autosave_ms,
+            );
+            let _ = self.ai_write_buffer_to_disk(path, backend);
         }
     }
 
     pub fn ai_keep_all(&mut self) {
+        for path in self.ai.pending_edits.keys().cloned().collect::<Vec<_>>() {
+            self.ai_forget_hunks(path.as_str());
+        }
         self.ai.pending_edits.clear();
     }
 
     pub fn ai_revert_all(&mut self, backend: &Backend) {
         let edits = std::mem::take(&mut self.ai.pending_edits);
         for (path, orig) in edits {
-            if let Some(ed) = self.editors.get_mut(&path) {
+            if let Some(ed) = self.tabs.editors.get_mut(&path) {
                 ed.doc.replace_all(&orig);
-                self.buffers
-                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
-                self.ai_write_buffer_to_disk(&path, backend);
+                self.saves.buffers.edit(
+                    &path,
+                    std::time::Instant::now(),
+                    self.saves.buffers.autosave_ms,
+                );
+                let _ = self.ai_write_buffer_to_disk(&path, backend);
             }
+            self.ai_forget_hunks(path.as_str());
         }
     }
 
@@ -1272,14 +1679,14 @@ impl Workspace {
         for (path, orig) in &cp.files {
             match orig {
                 Some(text) => {
-                    if let Some(ed) = self.editors.get_mut(path) {
+                    if let Some(ed) = self.tabs.editors.get_mut(path) {
                         ed.doc.replace_all(text);
-                        self.buffers.edit(
+                        self.saves.buffers.edit(
                             path,
                             std::time::Instant::now(),
-                            self.buffers.autosave_ms,
+                            self.saves.buffers.autosave_ms,
                         );
-                        self.ai_write_buffer_to_disk(path, backend);
+                        let _ = self.ai_write_buffer_to_disk(path, backend);
                     } else {
                         let full = self.info.root.join(path);
                         let _ = lemmata_env::fs::write_atomic(&full, text.as_bytes());
@@ -1292,6 +1699,7 @@ impl Workspace {
                     self.ai.pending_edits.remove(path);
                 }
             }
+            self.ai_forget_hunks(path.as_str());
         }
         self.notice("Restored files from AI checkpoint.", Tone::Info);
     }
@@ -1341,8 +1749,9 @@ impl Workspace {
             .get(&profile.id, profile.env_var.as_deref())
             .map(|(k, _)| k);
 
-        let active_cursor = self.active.as_deref().and_then(|p| {
-            self.editors
+        let active_cursor = self.tabs.active.as_deref().and_then(|p| {
+            self.tabs
+                .editors
                 .get(p)
                 .map(|ed| ed.doc.rope.char_to_line(ed.doc.selection.main().head) + 1)
         });
@@ -1356,10 +1765,11 @@ impl Workspace {
         let auto_context = lemmata_ai::types::AutoContext {
             project_name: self.info.name.clone(),
             main_file: Some(self.info.main.clone()),
-            active_file: self.active.clone(),
+            active_file: self.tabs.active.as_ref().map(|f| f.to_string()),
             cursor_line: active_cursor,
-            open_tabs: self.tabs.clone(),
+            open_tabs: self.tabs.list.iter().map(|f| f.to_string()).collect(),
             outline_summary: self
+                .analysis
                 .headings
                 .iter()
                 .map(|h| format!("{} ({}:{})", h.title, h.file, h.line))
@@ -1420,6 +1830,7 @@ impl Workspace {
             }
         });
         rt.spawn(async move {
+            let _done = DoneGuard(fwd_tx.clone());
             let _ = lemmata_ai::run_turn(req, bridge, fwd_tx, cancel_rx).await;
         });
     }
@@ -1565,6 +1976,10 @@ impl Workspace {
             .max_height(thread_rect.height())
             .stick_to_bottom(true)
             .show(&mut thread_ui, |ui| {
+                // Everything in the thread wraps or truncates inside this width; a long token or
+                // code line may never widen the content past the panel.
+                let thread_w = ui.available_width();
+                ui.set_max_width(thread_w);
                 let is_empty = self.ai.current_thread().messages.is_empty();
                 if is_empty {
                     ui.add_space(16.0);
@@ -1600,6 +2015,7 @@ impl Workspace {
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         if !msg.attachments.is_empty() {
                                             ui.horizontal_wrapped(|ui| {
                                                 for att in &msg.attachments {
@@ -1624,6 +2040,8 @@ impl Workspace {
                                     } else {
                                         icons::CHEVRON_RIGHT
                                     };
+                                    // One line: a long summary is cut with an ellipsis (full text
+                                    // on hover), not allowed to run past the panel edge.
                                     let clicked = ui
                                         .horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1634,8 +2052,10 @@ impl Workspace {
                                                         .size(11.5)
                                                         .color(tone),
                                                 )
-                                                .frame(false),
+                                                .frame(false)
+                                                .truncate(),
                                             )
+                                            .on_hover_text(&tc.summary)
                                             .clicked()
                                         })
                                         .inner;
@@ -1653,18 +2073,19 @@ impl Workspace {
                                             .corner_radius(CornerRadius::same(4))
                                             .inner_margin(Margin::same(6))
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&tc.output_preview)
-                                                        .font(FontId::monospace(11.0))
-                                                        .color(p.muted),
-                                                );
+                                                ui.set_width(ui.available_width());
+                                                ui.add(egui::Label::new(wrapped_mono(
+                                                    &tc.output_preview,
+                                                    11.0,
+                                                    p.muted,
+                                                    ui.available_width(),
+                                                )));
                                             });
                                     }
                                 }
                                 if !msg.text.is_empty() {
                                     ui.add_space(2.0);
-                                    if let Some(code) = render_assistant_markdown(ui, p, &msg.text)
-                                    {
+                                    if let Some(code) = ai_markdown::render(ui, p, &msg.text) {
                                         insert_snippet = Some(code);
                                     }
                                 }
@@ -1676,6 +2097,7 @@ impl Workspace {
                                         .corner_radius(CornerRadius::same(5))
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
                                             ui.label(RichText::new(err).size(12.0).color(p.error));
                                         });
                                 }
@@ -1687,38 +2109,31 @@ impl Workspace {
                                         .corner_radius(CornerRadius::same(5))
                                         .inner_margin(Margin::symmetric(8, 4))
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Checkpoint · {}",
-                                                        cp.label
-                                                    ))
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(format!("Checkpoint · {}", cp.label))
                                                     .size(11.5)
                                                     .color(p.muted),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if Button::new("Restore")
-                                                            .kind(Kind::Ghost)
-                                                            .size(Size::Sm)
-                                                            .show(ui, p)
-                                                            .clicked()
-                                                        {
-                                                            restore_cp = Some(cp.clone());
-                                                        }
-                                                        if Button::new("View changes")
-                                                            .kind(Kind::Ghost)
-                                                            .size(Size::Sm)
-                                                            .show(ui, p)
-                                                            .clicked()
-                                                        {
-                                                            open_first_changed = true;
-                                                        }
-                                                    },
-                                                );
+                                            );
+                                            // Wrapped, so the two buttons drop to a second row
+                                            // in a narrow panel instead of running off its edge.
+                                            ui.horizontal_wrapped(|ui| {
+                                                if Button::new("View changes")
+                                                    .kind(Kind::Ghost)
+                                                    .size(Size::Sm)
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                {
+                                                    open_first_changed = true;
+                                                }
+                                                if Button::new("Restore")
+                                                    .kind(Kind::Ghost)
+                                                    .size(Size::Sm)
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                {
+                                                    restore_cp = Some(cp.clone());
+                                                }
                                             });
                                         });
                                 }
@@ -1726,6 +2141,14 @@ impl Workspace {
                         }
                         ui.add_space(8.0);
                     }
+                }
+
+                if self.ai.streaming {
+                    let status = turn_status(
+                        self.ai.current_thread().messages.last(),
+                        !self.ai.approvals.is_empty(),
+                    );
+                    working_row(ui, p, &status);
                 }
 
                 let mut decided: Vec<(usize, ApprovalDecision)> = Vec::new();
@@ -1736,6 +2159,7 @@ impl Workspace {
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.label(
                                 RichText::new(&appr.req.summary)
                                     .size(12.0)
@@ -1744,11 +2168,12 @@ impl Workspace {
                             );
                             if !appr.req.detail.is_empty() {
                                 ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(&appr.req.detail)
-                                        .font(FontId::monospace(11.0))
-                                        .color(p.muted),
-                                );
+                                ui.add(egui::Label::new(wrapped_mono(
+                                    &appr.req.detail,
+                                    11.0,
+                                    p.muted,
+                                    ui.available_width(),
+                                )));
                             }
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -1852,13 +2277,8 @@ impl Workspace {
                         });
                         if self.ai.changed_tray_open {
                             ui.add_space(4.0);
-                            for (path, base) in &self.ai.pending_edits {
-                                let cur = self
-                                    .editors
-                                    .get(path)
-                                    .map(|e| e.doc.text())
-                                    .unwrap_or_default();
-                                let hs = hunks::compute(base, &cur);
+                            for path in self.ai.pending_edits.keys() {
+                                let hs = self.ai_hunks_for(path);
                                 let added: usize =
                                     hs.iter().map(|h| h.new_text.lines().count()).sum();
                                 let removed: usize =
@@ -1867,13 +2287,15 @@ impl Workspace {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(path).size(11.5).color(p.ink),
+                                                RichText::new(path.as_str())
+                                                    .size(11.5)
+                                                    .color(p.ink),
                                             )
                                             .frame(false),
                                         )
                                         .clicked()
                                     {
-                                        jump_file = Some(path.clone());
+                                        jump_file = Some(path.as_str().to_owned());
                                     }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1945,6 +2367,7 @@ impl Workspace {
                             }
                         }
                         for h in self
+                            .analysis
                             .headings
                             .iter()
                             .filter(|h| q.is_empty() || h.title.to_lowercase().contains(&q))
@@ -2042,7 +2465,7 @@ impl Workspace {
                     // Context row: active file chip on the left, compact `+` attach icon on the right.
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if let Some(active) = &self.active {
+                        if let Some(active) = &self.tabs.active {
                             let base = active.rsplit(['/', '\\']).next().unwrap_or(active);
                             chip_badge(ui, p, base);
                         }
@@ -2164,17 +2587,20 @@ impl Workspace {
             self.ai_restore_checkpoint(&cp, backend);
         }
         if let Some(code) = insert_snippet
-            && let Some(path) = self.active.clone()
+            && let Some(path) = self.tabs.active.clone()
         {
             let indent = self.indent;
-            if let Some(ed) = self.editors.get_mut(&path) {
+            if let Some(ed) = self.tabs.editors.get_mut(&path) {
                 ed.insert_literal_block(&code, indent);
-                self.buffers
-                    .edit(&path, std::time::Instant::now(), self.buffers.autosave_ms);
+                self.saves.buffers.edit(
+                    &path,
+                    std::time::Instant::now(),
+                    self.saves.buffers.autosave_ms,
+                );
             }
         }
         if open_first_changed && let Some(first) = self.ai.pending_edits.keys().next().cloned() {
-            self.goto(backend, &first, 1);
+            self.goto(backend, first.as_str(), 1);
         }
         if let Some(st) = starter_prompt {
             self.ai.composer = st.into();
@@ -2340,103 +2766,376 @@ fn trailing_mention(s: &str) -> Option<(usize, &str)> {
     tok.strip_prefix('@').map(|q| (start, q))
 }
 
-/// Renders assistant markdown with headings, bullet items, and fenced code blocks
-/// (with Copy and Insert at cursor buttons). Returns code to insert if the user clicked Insert.
-fn render_assistant_markdown(ui: &mut Ui, p: &Palette, text: &str) -> Option<String> {
-    let mut to_insert: Option<String> = None;
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_buf = String::new();
+/// Monospace text that wraps at `width`, breaking inside a word when one is wider than the line
+/// (tool output, shell commands, paths).
+fn wrapped_mono(text: &str, size: f32, color: egui::Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: FontId::monospace(size),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = width;
+    job.wrap.break_anywhere = true;
+    job
+}
 
-    for line in text.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix("```") {
-            if in_code {
-                let snippet = code_buf.trim_end_matches('\n').to_owned();
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let lbl = if code_lang.is_empty() {
-                                "code"
-                            } else {
-                                code_lang.as_str()
-                            };
-                            ui.label(RichText::new(lbl).size(10.5).color(p.muted));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if Button::new("Insert")
-                                        .kind(Kind::Ghost)
-                                        .size(Size::Sm)
-                                        .show(ui, p)
-                                        .clicked()
-                                    {
-                                        to_insert = Some(snippet.clone());
-                                    }
-                                    if Button::new("Copy")
-                                        .kind(Kind::Ghost)
-                                        .size(Size::Sm)
-                                        .show(ui, p)
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(snippet.clone());
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(&snippet)
-                                .font(FontId::monospace(11.5))
-                                .color(p.ink),
-                        );
-                    });
-                ui.add_space(4.0);
-                code_buf.clear();
-                code_lang.clear();
-                in_code = false;
-            } else {
-                in_code = true;
-                code_lang = rest.trim().to_owned();
-            }
-            continue;
-        }
-        if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(h) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
-            ui.add_space(2.0);
-            ui.label(RichText::new(h).size(13.0).strong().color(p.ink));
-        } else if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new("•").size(12.5).color(p.muted));
-                ui.label(RichText::new(item).size(12.5).color(p.ink));
-            });
-        } else if !trimmed.is_empty() {
-            ui.label(RichText::new(line).size(12.5).color(p.ink));
-        } else {
-            ui.add_space(3.0);
-        }
+/// What the assistant is doing while a turn streams: the line beside the throbber. A pending
+/// approval wins (nothing moves until the user answers), then a running tool, then whether any
+/// text has arrived yet.
+fn turn_status(last: Option<&Message>, awaiting_approval: bool) -> String {
+    if awaiting_approval {
+        return "Waiting for your approval…".into();
     }
-    if in_code && !code_buf.is_empty() {
-        ui.label(
-            RichText::new(code_buf.trim_end())
-                .font(FontId::monospace(11.5))
-                .color(p.ink),
+    let Some(m) = last.filter(|m| m.role == Role::Assistant) else {
+        return "Thinking…".into();
+    };
+    if let Some(tc) = m
+        .tool_calls
+        .iter()
+        .rev()
+        .find(|c| matches!(c.status, ToolCallStatus::Running))
+    {
+        return format!("Running {}", tc.summary);
+    }
+    if m.text.is_empty() {
+        "Thinking…".into()
+    } else {
+        "Writing…".into()
+    }
+}
+
+/// A spinning arc over a faint ring, in the palette's accent: the "working" mark of a turn in flight.
+fn throbber(ui: &mut Ui, p: &Palette, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let center = rect.center();
+    let radius = size * 0.5 - 1.5;
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, Stroke::new(2.0, p.border_strong));
+    let tau = std::f32::consts::TAU;
+    let start = (ui.input(|i| i.time) as f32 * tau / 0.9).rem_euclid(tau);
+    let steps = 14;
+    let points = (0..=steps)
+        .map(|k| {
+            let a = start + tau * 0.28 * k as f32 / steps as f32;
+            center + radius * vec2(a.cos(), a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(2.5, p.accent)));
+}
+
+/// The throbber row at the end of the thread while a turn streams.
+fn working_row(ui: &mut Ui, p: &Palette, status: &str) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        throbber(ui, p, 16.0);
+        ui.add(
+            egui::Label::new(RichText::new(status).size(12.0).color(p.muted))
+                .truncate()
+                .selectable(false),
+        );
+    });
+    ui.add_space(6.0);
+    // The arc turns on its own clock: keep frames coming while it is on screen.
+    ui.ctx().request_repaint_after(theme::ANIMATION_FRAME);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::store::Dirs;
+
+    #[test]
+    fn edit_file_reports_a_failed_disk_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        let doc = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n";
+        std::fs::write(proj.join("main.tex"), doc).unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+
+        // A read-only folder makes the atomic write (temp file + rename) fail.
+        std::fs::set_permissions(&proj, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = ws.ai_apply_file_edit("main.tex", Some("Hello."), "Bye.", &backend);
+        std::fs::set_permissions(&proj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = res.expect_err("a failed save must not be reported as success");
+        assert!(err.contains("main.tex"), "{err}");
+        assert_eq!(std::fs::read_to_string(proj.join("main.tex")).unwrap(), doc);
+    }
+
+    #[test]
+    fn create_file_refuses_a_symlinked_directory_escape() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("figures")).unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        // Untrusted: a symlinked directory must not let the write land outside the project.
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, false);
+
+        let err = ws
+            .ai_create_file("figures/escape.tex", "x", &backend)
+            .expect_err("a write through a symlinked directory must be refused");
+        assert!(err.contains("figures/escape.tex"), "{err}");
+        assert!(
+            !outside.join("escape.tex").exists(),
+            "the file was created outside the project"
         );
     }
-    to_insert
+
+    #[test]
+    fn run_shell_caps_output() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "head -c 1000000 /dev/zero"]);
+        let (status, out, _err, timed_out) =
+            run_shell_capped_with(cmd, std::time::Duration::from_secs(30), 1024).unwrap();
+        assert!(status.success());
+        assert!(!timed_out);
+        assert!(out.contains("output truncated"), "{out:?}");
+        assert!(out.len() < 1200, "cap was {out:?}");
+    }
+
+    #[test]
+    fn run_shell_times_out_and_stops_the_tree() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let start = std::time::Instant::now();
+        let (_status, _out, _err, timed_out) =
+            run_shell_capped_with(cmd, std::time::Duration::from_millis(150), 1024).unwrap();
+        assert!(timed_out);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn mcp_retry_backs_off_after_a_failure() {
+        assert!(mcp_retry_due(None));
+        assert!(!mcp_retry_due(Some(std::time::Instant::now())));
+        assert!(mcp_retry_due(Some(std::time::Instant::now() - MCP_RETRY)));
+    }
+
+    #[test]
+    fn ai_hunks_follow_the_document() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\na\nb\n\\end{document}\n",
+        )
+        .unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        ws.tabs.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("a\nb\n", false),
+        );
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+
+        let first = ws.ai_hunks_for("main.tex");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].new_text.contains('b'));
+
+        // The editor shading is rebuilt when the hunks change, not on every frame (SH-03).
+        let synced = ws.sync_ai_diff_lines("main.tex");
+        assert!(std::sync::Arc::ptr_eq(&synced, &first));
+        let shaded = ws.tabs.editors["main.tex"].ai_diff_lines.clone();
+        assert!(!shaded.is_empty());
+        let again = ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            std::sync::Arc::ptr_eq(&again, &synced),
+            "an unchanged hunk list must not be recomputed"
+        );
+        assert_eq!(ws.tabs.editors["main.tex"].ai_diff_lines, shaded);
+
+        ws.tabs
+            .editors
+            .get_mut("main.tex")
+            .unwrap()
+            .doc
+            .replace_all("a\nc\n");
+        let second = ws.ai_hunks_for("main.tex");
+        assert!(
+            second.iter().any(|h| h.new_text.contains('c')),
+            "the cache must follow the edited document: {second:?}"
+        );
+        let resynced = ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            !std::sync::Arc::ptr_eq(&resynced, &synced),
+            "an edit must rebuild the hunk list and the shading"
+        );
+    }
+
+    /// A workspace over a one-file project, with the tempdir outliving every other value.
+    fn ai_workspace() -> (crate::testing::TempDir, Dirs, Backend, Workspace) {
+        let tmp = crate::testing::tempdir().unwrap();
+        let proj = tmp.path().join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        let backend = Backend::new(eframe::egui::Context::default(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        (tmp, dirs, backend, ws)
+    }
+
+    /// F-02: keeping the last hunk ends the review, so its green shading must be cleared, not
+    /// left behind by the cached generation.
+    #[test]
+    fn keeping_the_last_ai_hunk_clears_the_diff_shading() {
+        let (_tmp, _dirs, _backend, mut ws) = ai_workspace();
+        ws.tabs.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("a\nb\n", false),
+        );
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+        let hunks = ws.ai_hunks_for("main.tex");
+        assert_eq!(hunks.len(), 1);
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(!ws.tabs.editors["main.tex"].ai_diff_lines.is_empty());
+
+        ws.ai_keep_hunk("main.tex", &hunks[0].key);
+        assert!(!ws.ai.pending_edits.contains_key("main.tex"));
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            ws.tabs.editors["main.tex"].ai_diff_lines.is_empty(),
+            "the kept hunk's shading must not survive the end of the review"
+        );
+    }
+
+    /// F-02, the other way: rejecting the last hunk restores the baseline and clears the shading.
+    #[test]
+    fn rejecting_the_last_ai_hunk_clears_the_diff_shading() {
+        let (_tmp, _dirs, backend, mut ws) = ai_workspace();
+        ws.tabs.editors.insert(
+            "main.tex".into(),
+            crate::editor::view::Editor::new("a\nb\n", false),
+        );
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+        let hunks = ws.ai_hunks_for("main.tex");
+        assert_eq!(hunks.len(), 1);
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(!ws.tabs.editors["main.tex"].ai_diff_lines.is_empty());
+
+        ws.ai_reject_hunk("main.tex", &hunks[0].key, &backend);
+        assert!(!ws.ai.pending_edits.contains_key("main.tex"));
+        assert_eq!(ws.tabs.editors["main.tex"].doc.text(), "a\n");
+        ws.sync_ai_diff_lines("main.tex");
+        assert!(
+            ws.tabs.editors["main.tex"].ai_diff_lines.is_empty(),
+            "the rejected hunk's shading must not survive the end of the review"
+        );
+    }
+
+    /// F-05: `Doc::version` restarts at 0 for a new editor, so a cache keyed by path, version
+    /// and baseline alone would hand the old editor's hunks to the new one.
+    #[test]
+    fn the_hunk_cache_does_not_leak_between_editors_of_the_same_path() {
+        let (_tmp, _dirs, _backend, mut ws) = ai_workspace();
+        let first = crate::editor::view::Editor::new("a\nb\n", false);
+        let first_id = first.id;
+        ws.tabs.editors.insert("main.tex".into(), first);
+        ws.ai.pending_edits.insert("main.tex".into(), "a\n".into());
+        let before = ws.ai_hunks_for("main.tex");
+        assert!(before.iter().any(|h| h.new_text.contains('b')));
+
+        // Same path, same document version and baseline: only the editor id differs.
+        let second = crate::editor::view::Editor::new("a\nc\n", false);
+        assert_ne!(second.id, first_id);
+        assert_eq!(second.doc.version, 0);
+        ws.tabs.editors.insert("main.tex".into(), second);
+        let after = ws.ai_hunks_for("main.tex");
+        assert!(
+            after.iter().any(|h| h.new_text.contains('c')),
+            "the old editor's hunks leaked: {after:?}"
+        );
+        assert!(!after.iter().any(|h| h.new_text.contains('b')));
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use lemmata_ai::ToolCallEntry;
+
+    fn tool(summary: &str, status: ToolCallStatus) -> ToolCallEntry {
+        ToolCallEntry {
+            id: summary.into(),
+            name: "t".into(),
+            summary: summary.into(),
+            args_preview: String::new(),
+            output_preview: String::new(),
+            status,
+        }
+    }
+
+    #[test]
+    fn status_follows_the_turn() {
+        assert_eq!(turn_status(None, false), "Thinking…");
+        let user = Message::user("hi", Vec::new());
+        assert_eq!(turn_status(Some(&user), false), "Thinking…");
+
+        let mut m = Message::assistant();
+        assert_eq!(turn_status(Some(&m), false), "Thinking…");
+        m.text = "partial".into();
+        assert_eq!(turn_status(Some(&m), false), "Writing…");
+
+        m.tool_calls
+            .push(tool("Read main.tex", ToolCallStatus::Done));
+        assert_eq!(turn_status(Some(&m), false), "Writing…");
+        m.tool_calls
+            .push(tool("Edit main.tex", ToolCallStatus::Running));
+        assert_eq!(turn_status(Some(&m), false), "Running Edit main.tex");
+
+        assert_eq!(turn_status(Some(&m), true), "Waiting for your approval…");
+    }
 }

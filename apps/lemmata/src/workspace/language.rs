@@ -3,6 +3,7 @@
 
 use super::{Tone, Workspace};
 use crate::backend::{Backend, Msg};
+use crate::paths::FileKey;
 use std::collections::HashMap;
 
 impl Workspace {
@@ -30,8 +31,8 @@ impl Workspace {
         }
         for what in self.lsp.expire(std::time::Duration::from_secs(10)) {
             match what {
-                crate::lsp::Pending::Hover { .. } => self.lookups.hover = None,
-                crate::lsp::Pending::CodeActions { .. } => self.lookups.code_actions = None,
+                crate::lsp::Pending::Hover { .. } => self.analysis.lookups.hover = None,
+                crate::lsp::Pending::CodeActions { .. } => self.analysis.lookups.code_actions = None,
                 crate::lsp::Pending::Definition | crate::lsp::Pending::References => self.notice(
                     "texlab didn't answer, so this can't be answered now. \"Go to a label or citation…\" in the command palette finds them by name.",
                     Tone::Info,
@@ -39,13 +40,15 @@ impl Workspace {
                 _ => {}
             }
         }
-        let mut edits: HashMap<String, _> = self
+        let mut edits: HashMap<FileKey, _> = self
+            .tabs
             .editors
             .iter_mut()
             .map(|(p, e)| (p.clone(), e.doc.take_lsp_edits()))
             .collect();
         #[allow(clippy::type_complexity)]
-        let texts: Vec<(String, u64, Box<dyn Fn() -> String + '_>)> = self
+        let texts: Vec<(FileKey, u64, Box<dyn Fn() -> String + '_>)> = self
+            .tabs
             .editors
             .iter()
             .map(|(p, e)| {
@@ -78,18 +81,19 @@ impl Workspace {
                 items,
             } => {
                 let prefix = self
+                    .tabs
                     .editors
                     .get(&path)
                     .and_then(|ed| ed.server_prefix_for(from, head));
                 if let Some(prefix) = prefix {
-                    self.lookups.server = Some(crate::editor::complete::ServerCache {
-                        path,
+                    self.analysis.lookups.server = Some(crate::editor::complete::ServerCache {
+                        path: path.as_str().to_owned(),
                         from,
                         prefix,
                         is_incomplete,
                         items,
                     });
-                    self.lookups.generation += 1;
+                    self.analysis.lookups.generation += 1;
                 }
             }
             Answer::Hover {
@@ -99,7 +103,8 @@ impl Workspace {
                 col,
                 text,
             } => {
-                self.lookups.hover = Some((path, version, line, col, text));
+                self.analysis.lookups.hover =
+                    Some((path.as_str().to_owned(), version, line, col, text));
             }
             Answer::CodeActions {
                 path,
@@ -107,11 +112,12 @@ impl Workspace {
                 line,
                 actions,
             } => {
-                self.lookups.code_actions = Some((path, version, line, actions));
+                self.analysis.lookups.code_actions =
+                    Some((path.as_str().to_owned(), version, line, actions));
             }
             // Editors take the new list with the build's (`problems_of`).
             Answer::Diagnostics(_) => {
-                self.lookups.code_actions = None;
+                self.analysis.lookups.code_actions = None;
                 self.build.diag_gen += 1;
             }
             Answer::Locations {
@@ -119,7 +125,7 @@ impl Workspace {
                 places,
             } => {
                 if let Some((path, line, utf16_col)) = places.into_iter().next() {
-                    if let Some(e) = self.editors.get(&path)
+                    if let Some(e) = self.tabs.editors.get(&path)
                         && line >= 1
                         && line <= e.doc.line_count()
                     {
@@ -153,12 +159,12 @@ impl Workspace {
                 references: true,
                 places,
             } => {
-                self.references_seq = self.references_seq.wrapping_add(1);
-                let seq = self.references_seq;
+                self.timers.references_seq = self.timers.references_seq.wrapping_add(1);
+                let seq = self.timers.references_seq;
                 let mut open_lines: HashMap<(String, usize), String> = HashMap::new();
                 let mut need_disk = false;
                 for (path, line, _) in &places {
-                    if let Some(e) = self.editors.get(path)
+                    if let Some(e) = self.tabs.editors.get(path)
                         && *line >= 1
                         && *line <= e.doc.line_count()
                     {
@@ -181,7 +187,7 @@ impl Workspace {
                             (path, line, col, text.trim().to_owned())
                         })
                         .collect();
-                    self.references = Some(rows);
+                    self.panels.references = Some(rows);
                 } else {
                     let root = self.info.root.clone();
                     Self::job(
@@ -217,8 +223,8 @@ impl Workspace {
                                 .collect::<Vec<_>>()
                         },
                         move |ws, _, rows| {
-                            if ws.references_seq == seq {
-                                ws.references = Some(rows);
+                            if ws.timers.references_seq == seq {
+                                ws.panels.references = Some(rows);
                             }
                         },
                     );

@@ -25,6 +25,20 @@ pub struct Completion {
 
 const ROWS: usize = 6;
 
+/// Estimated height of the documentation footer for `it`. The footer is laid out later in the
+/// same `Area`, so its exact height is unknown when the popup decides to open below or above the
+/// line; overestimating keeps it on screen (`E-33`). Only free-form documentation text can grow
+/// unboundedly; a rendered maths preview has a small fixed height.
+fn footer_estimate(it: &Item) -> f32 {
+    if let Some(info) = &it.info {
+        // ~36 chars per line at the footer width; explicit line breaks count too.
+        let lines: usize = info.lines().map(|l| (l.chars().count() / 36).max(1)).sum();
+        (lines as f32 * 16.0 + 16.0).max(42.0)
+    } else {
+        42.0
+    }
+}
+
 impl Completion {
     pub fn step(&mut self, by: isize) {
         let n = self.items.len() as isize;
@@ -151,7 +165,14 @@ pub fn show(
         .items
         .get(c.selected)
         .is_some_and(|(it, _)| it.info.is_some() || it.preview.is_some());
-    let est_h = list_h + if has_info { 42.0 } else { 0.0 };
+    let est_h = list_h
+        + if has_info {
+            c.items
+                .get(c.selected)
+                .map_or(42.0, |(it, _)| footer_estimate(it))
+        } else {
+            0.0
+        };
     // Below the line, or above it anchored at LEFT_BOTTOM so tall info footers never cover the line (`BUG-110`).
     let below = anchor.y + line_h + 4.0 + est_h <= screen.bottom();
     let (pivot, pos) = if below {
@@ -181,7 +202,7 @@ pub fn show(
                 let (it, hits) = &c.items[i];
                 let selected = i == c.selected;
                 let base_ink = if selected { p.ink } else { p.ink_2 };
-                let label = it.display.as_deref().unwrap_or(&it.label);
+                let label = it.display.as_deref().unwrap_or(it.label.as_ref());
                 let job = build_label_job(label, hits, &mono, &mono_bold, base_ink, p.accent_text);
                 let label_g = ui.fonts_mut(|f| f.layout_job(job));
                 let detail_g = it.detail.as_deref().map(|d| {
@@ -225,7 +246,7 @@ pub fn show(
                             egui::WidgetInfo::labeled(
                                 egui::Role::ListBoxOption,
                                 true,
-                                it.display.as_deref().unwrap_or(&it.label),
+                                it.display.as_deref().unwrap_or(it.label.as_ref()),
                             )
                         });
                         let selected = i == c.selected;
@@ -385,7 +406,7 @@ mod tests {
                     let mut no_glyph = |_: &Ui, _: &str, _: Pos2, _: f32| 0.0;
                     let mut render_info = |ui: &mut Ui, it: &Item| {
                         if let Some(txt) = &it.info {
-                            ui.label(txt);
+                            ui.label(txt.as_ref());
                         }
                     };
                     show(

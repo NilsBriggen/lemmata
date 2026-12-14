@@ -10,6 +10,7 @@
 //!   dependencies), ensuring the entire process tree is terminated on `JobHandle::terminate` or
 //!   when the handle is dropped.
 
+use std::io;
 use std::process::{Child, Command};
 use std::time::Duration;
 
@@ -29,6 +30,47 @@ pub fn isolate(cmd: &mut Command) -> &mut Command {
         cmd.process_group(0);
     }
     cmd
+}
+
+/// True for the error `exec` returns while the program file is still open for writing
+/// somewhere else (`ETXTBSY`).
+fn executable_busy(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::ExecutableFileBusy {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // ETXTBSY is 26 on every Unix we run on (Linux, macOS, the BSDs); the stable
+        // ErrorKind for it exists, but older toolchains may not map the raw error.
+        if e.raw_os_error() == Some(26) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs `spawn` until it succeeds or fails with something other than `ETXTBSY`.
+///
+/// A program that was just written (an updated tool, or a test's fake one) can be held
+/// open for writing by a child that another thread forked meanwhile: `exec` then fails
+/// with `ETXTBSY` until that child execs or exits. Retry briefly instead of failing.
+pub fn retry_executable_busy<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const TRIES: u32 = 10;
+    let mut tries = 0;
+    loop {
+        match spawn() {
+            Err(e) if executable_busy(&e) && tries < TRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// [`Command::spawn`] with [`retry_executable_busy`] around it.
+pub fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    retry_executable_busy(|| cmd.spawn())
 }
 
 #[cfg(unix)]
@@ -832,5 +874,47 @@ mod tests {
         job.terminate(1).unwrap();
         let status = child.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn retry_executable_busy_retries_then_succeeds() {
+        let mut calls = 0;
+        let got = retry_executable_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::new(io::ErrorKind::ExecutableFileBusy, "busy"))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(got.unwrap(), 3);
+    }
+
+    #[test]
+    fn retry_executable_busy_gives_up_after_ten_tries_and_keeps_other_errors() {
+        let mut calls = 0;
+        let err = retry_executable_busy::<()>(|| {
+            calls += 1;
+            Err(io::Error::new(io::ErrorKind::ExecutableFileBusy, "busy"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 11);
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+
+        let mut calls = 0;
+        let err = retry_executable_busy::<()>(|| {
+            calls += 1;
+            Err(io::Error::new(io::ErrorKind::NotFound, "gone"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_raw_etxtbsy_error_counts_as_busy() {
+        assert!(executable_busy(&io::Error::from_raw_os_error(26)));
+        assert!(!executable_busy(&io::Error::from_raw_os_error(2)));
     }
 }

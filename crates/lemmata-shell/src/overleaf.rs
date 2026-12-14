@@ -868,7 +868,11 @@ impl Shell {
             let cloned = run_with_askpass(&token, |auth| {
                 g::clone_with_auth(&normalized, Path::new(&parent), &name, auth)
             })?;
-            Ok(cloned.to_string_lossy().into_owned())
+            // The app opens this path as a String: a lossy one could open another project (F10).
+            match cloned.to_str() {
+                Some(path) => Ok(path.to_string()),
+                None => Err(lemmata_env::fs::non_utf8_error(&cloned)),
+            }
         })
         .await
         .map_err(err)?
@@ -1212,8 +1216,8 @@ mod tests {
         );
     }
 
-    fn setup_overleaf_local_pair() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-        let d = tempfile::tempdir().unwrap();
+    fn setup_overleaf_local_pair() -> (crate::test_support::TempDir, PathBuf, PathBuf, PathBuf) {
+        let d = crate::test_support::tempdir().unwrap();
         let remote = d.path().join("remote.git");
         let local = d.path().join("local");
         let peer = d.path().join("peer");

@@ -136,8 +136,17 @@ pub fn install_texlab(data: &Path) -> Result<PathBuf, String> {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
         }
-        let _ = std::fs::remove_file(&dest);
-        std::fs::rename(&bin, &dest).map_err(|e| e.to_string())?;
+        // Never delete a working texlab first: on Windows a running one holds its binary, so
+        // the remove is silently ignored and the rename then fails after the download was
+        // verified. The destination is versioned, so an existing binary is the same version and
+        // can simply be kept.
+        match std::fs::rename(&bin, &dest) {
+            Ok(()) => {}
+            Err(e) if dest.is_file() => {
+                let _ = e;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
         Ok(dest.clone())
     })();
     let _ = std::fs::remove_dir_all(&work);
@@ -256,8 +265,7 @@ pub async fn start(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let mut child = cmd
-        .spawn()
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| format!("Could not start texlab: {e}"))?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
@@ -308,11 +316,27 @@ impl Server {
 async fn read_message<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<String>> {
+    // A real header is a few dozen bytes; a corrupt or looping server must not grow it forever.
+    const MAX_LINE: usize = 8 * 1024;
+    const MAX_HEADER: usize = 64 * 1024;
     let mut length: Option<usize> = None;
+    let mut total = 0;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        // Read at most MAX_LINE bytes: `read_line` alone would grow `line` without bound.
+        let n = {
+            let mut limited = reader.take(MAX_LINE as u64);
+            limited.read_line(&mut line).await?
+        };
+        if n == 0 {
             return Ok(None);
+        }
+        total += n;
+        if total > MAX_HEADER || (line.len() >= MAX_LINE && !line.ends_with('\n')) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "message header too large",
+            ));
         }
         let line = line.trim_end();
         if line.is_empty() {
@@ -356,8 +380,8 @@ mod tests {
             return;
         }
         for trusted in [false, true] {
-            let d = tempfile::tempdir().unwrap();
-            let data = tempfile::tempdir().unwrap();
+            let d = crate::test_support::tempdir().unwrap();
+            let data = crate::test_support::tempdir().unwrap();
             let marker = d.path().join("marker");
             let main = "\\documentclass{article}\\begin{document}x\\end{document}\n";
             std::fs::write(d.path().join("main.tex"), main).unwrap();
@@ -408,7 +432,7 @@ mod tests {
     #[test]
     #[ignore]
     fn downloads_and_verifies_texlab() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let bin = install_texlab(dir.path()).unwrap();
         assert!(bin.is_file());
         assert!(find_texlab(dir.path()).is_some());
@@ -446,13 +470,18 @@ mod tests {
         );
         assert_eq!(read_message(&mut r).await.unwrap().as_deref(), Some("{}"));
         assert_eq!(read_message(&mut r).await.unwrap(), None);
+
+        // A header line that never ends is an error, not unbounded memory.
+        let giant = vec![b'x'; 32 * 1024];
+        let mut r = BufReader::new(&giant[..]);
+        assert!(read_message(&mut r).await.is_err());
     }
 
     /// BUG-049: `latexmk_stub` writes atomically under concurrency and `texlab_path` works with
     /// cleaned `lemmata_env::host_path()` entries.
     #[test]
     fn latexmk_stub_is_atomic_under_concurrency_and_texlab_path_preserves_order() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let data = std::sync::Arc::new(d.path().to_path_buf());
         let handles: Vec<_> = (0..8)
             .map(|_| {

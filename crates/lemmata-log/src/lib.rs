@@ -204,10 +204,9 @@ pub fn parse_with_inputs(
             let mut j = i + 1;
             while j < lines.len() && !lines[j].trim().is_empty() {
                 let next = lines[j].as_str();
-                if let Some(pc) = PACKAGE_CONT.captures(next) {
-                    text.push(' ');
-                    text.push_str(pc[1].trim());
-                } else if starts_new_message(next)
+                // File, page and error markers end a warning before a "(pkg) text" line is
+                // taken for its continuation: a closed "(file)" line is not a package name.
+                if starts_new_message(next)
                     || next.starts_with(')')
                     || (next.starts_with('[')
                         && next.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()))
@@ -216,6 +215,9 @@ pub fn parse_with_inputs(
                     || next.trim_start().starts_with("(/")
                 {
                     break;
+                } else if let Some(pc) = PACKAGE_CONT.captures(next) {
+                    text.push(' ');
+                    text.push_str(pc[1].trim());
                 } else if next.starts_with(' ') || !next.contains(':') && !next.starts_with('(') {
                     text.push(' ');
                     text.push_str(next.trim());
@@ -429,6 +431,9 @@ fn starts_new_message(line: &str) -> bool {
         || line.starts_with("Overfull ")
         || line.starts_with("Underfull ")
         || line.starts_with("No file ")
+        // pdfTeX messages that are diagnostics of their own, not the rest of a wrapped line.
+        || line.starts_with("Missing character:")
+        || line.starts_with("pdfTeX warning")
         || CONTEXT_LINE.is_match(line)
         || FILE_LINE_ERROR.is_match(line)
 }
@@ -1165,6 +1170,24 @@ mod tests {
             unwrap_lines(&long),
             vec![format!("{}rest", "x".repeat(WRAP))]
         );
+    }
+
+    #[test]
+    fn a_full_wrap_line_before_a_pdftex_message_is_not_joined() {
+        // Exactly WRAP bytes looks wrapped, but "Missing character:" starts its own message.
+        let log = format!(
+            "{}\nMissing character: There is no x in font y!\n",
+            "x".repeat(WRAP)
+        );
+        assert_eq!(unwrap_lines(&log).len(), 2);
+    }
+
+    #[test]
+    fn a_closed_file_marker_ends_a_warning_instead_of_continuing_it() {
+        let log = "Package hyperref Warning: something odd\n(./chapter.tex) not warning text\n\n";
+        let d = parse(log);
+        let w = d.iter().find(|d| d.severity == Severity::Warning).unwrap();
+        assert!(!w.message.contains("not warning text"), "{:?}", w.message);
     }
 
     #[test]

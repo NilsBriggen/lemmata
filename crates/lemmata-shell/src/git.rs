@@ -70,6 +70,10 @@ impl Shell {
         with(self, |r| g::abort(&r)).await
     }
 
+    pub async fn git_continue(&self) -> CmdResult<String> {
+        with(self, |r| g::continue_op(&r)).await
+    }
+
     pub async fn git_push(&self) -> CmdResult<String> {
         with(self, |r| g::push(&r)).await
     }
@@ -139,11 +143,15 @@ impl Shell {
     /// Clones into `parent/name` (the name defaults to the URL's last part) and returns the new folder.
     /// Needs no open project: it runs from the start screen.
     pub async fn git_clone(&self, url: String, parent: String, name: String) -> CmdResult<String> {
-        tokio::task::spawn_blocking(move || g::clone(&url, parent.as_ref(), &name))
+        let cloned = tokio::task::spawn_blocking(move || g::clone(&url, parent.as_ref(), &name))
             .await
             .map_err(err)?
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(err)
+            .map_err(err)?;
+        // The app opens this path as a String: a lossy one could open another project (F10).
+        match cloned.to_str() {
+            Some(path) => Ok(path.to_string()),
+            None => Err(lemmata_env::fs::non_utf8_error(&cloned)),
+        }
     }
 }
 
@@ -167,7 +175,7 @@ mod tests {
 
     #[test]
     fn git_share_comments_rewrites_gitignore_and_requires_trust() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -176,7 +184,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join(".gitignore"), ".lemmata/\n*.aux\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
 
         // Untrusted project refuses Git operations.
@@ -203,7 +211,7 @@ mod tests {
 
     #[test]
     fn bug_129_git_and_history_share_single_git_lock() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -211,7 +219,7 @@ mod tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), true)

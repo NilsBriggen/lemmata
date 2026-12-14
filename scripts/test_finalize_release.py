@@ -129,12 +129,17 @@ def test_a_stable_release_missing_a_platform_stops() -> None:
     raise AssertionError("a stable release went out without the Linux ARM build")
 
 
-def test_prerelease_never_writes_the_updater_manifest() -> None:
+def test_a_beta_gets_beta_json_and_never_latest_json() -> None:
     out = run("0.3.0-beta.1", "v0.3.0-beta.1")
+    # Stable users only read latest.json: a beta must never write it.
     assert not (out / "latest.json").exists()
-    assert not (out / "beta.json").exists()
-    # The installers are still published.
+    manifest = json.loads((out / "beta.json").read_text())
+    assert manifest["version"] == "0.3.0-beta.1"
+    assert manifest["platforms"]["linux-x86_64"]["url"].endswith(
+        "/v0.3.0-beta.1/Lemmata_0.3.0-beta.1_linux_x86_64.AppImage"
+    )
     assert (out / "Lemmata_0.3.0-beta.1_linux_x86_64.AppImage").exists()
+    assert "beta.json" in (out / "SHA256SUMS.txt").read_text()
 
 
 if __name__ == "__main__":
@@ -142,5 +147,5 @@ if __name__ == "__main__":
     test_a_misnamed_command_line_archive_stops_the_release()
     test_an_installer_with_an_unknown_name_stops_the_release()
     test_a_stable_release_missing_a_platform_stops()
-    test_prerelease_never_writes_the_updater_manifest()
+    test_a_beta_gets_beta_json_and_never_latest_json()
     print("ok")

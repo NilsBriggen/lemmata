@@ -18,30 +18,98 @@ pub const MAX_MATCHES: usize = 2000;
 
 /// A project-relative path that can't escape the project.
 pub(crate) fn safe_rel(rel: &str) -> CmdResult<PathBuf> {
-    lemmata_env::fs::inside_rel(rel)
-        .ok_or_else(|| format!("{rel} isn't a path inside the project."))
+    safe_rel_os(Path::new(rel))
+}
+
+/// [`safe_rel`] for an exact OS path: same rule, and a non-UTF-8 name is fine.
+pub(crate) fn safe_rel_os(rel: &Path) -> CmdResult<PathBuf> {
+    lemmata_env::fs::inside_rel_os(rel).ok_or_else(|| {
+        format!(
+            "{} isn't a path inside the project.",
+            lemmata_env::fs::display_escaped(rel)
+        )
+    })
+}
+
+/// [`safe_rel`] for a path that is about to be used under `root`: also refuses a name
+/// that exists only in lossy form (a non-UTF-8 sibling that reads the same), so an
+/// operation can never land on the file the UI showed as `rel` (F10).
+pub(crate) fn safe_project_rel(root: &Path, rel: &str) -> CmdResult<PathBuf> {
+    safe_project_rel_os(root, Path::new(rel))
+}
+
+/// [`safe_project_rel`] for an exact OS path: a non-UTF-8 name is allowed, a lossy shadow is not.
+pub(crate) fn safe_project_rel_os(root: &Path, rel: &Path) -> CmdResult<PathBuf> {
+    let path = safe_rel_os(rel)?;
+    if let Some(shadow) = lemmata_env::fs::shadow_in_path(root, &path) {
+        return Err(lemmata_env::fs::non_utf8_error(&shadow));
+    }
+    Ok(path)
+}
+
+/// Refuses `full` (under `root`) when a non-UTF-8 sibling would also read as it.
+pub(crate) fn refuse_lossy(root: &Path, full: &Path) -> CmdResult<()> {
+    let rel = full.strip_prefix(root).unwrap_or(full);
+    match lemmata_env::fs::shadow_in_path(root, rel) {
+        Some(shadow) => Err(lemmata_env::fs::non_utf8_error(&shadow)),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn text_files(project: &lemmata_project::Project) -> Vec<String> {
+    text_files_in(&lemmata_project::tree_with_trust(
+        &project.root,
+        &project.config.outdir,
+        project.trusted,
+    ))
+}
+
+/// [`text_files`] for a tree the caller already walked.
+fn text_files_in(entries: &[lemmata_project::Entry]) -> Vec<String> {
     fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
         for e in entries {
             if e.is_dir {
                 walk(&e.children, out);
-            } else if Path::new(&e.name)
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| TEXT_EXTS.contains(&x.to_ascii_lowercase().as_str()))
-            {
+            } else if is_text_name(std::ffi::OsStr::new(&e.name)) {
                 out.push(e.path.clone());
             }
         }
     }
     let mut out = Vec::new();
-    walk(
-        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
-        &mut out,
-    );
+    walk(entries, &mut out);
     out
+}
+
+/// [`text_files`] with exact paths: what a `*_path` API should use.
+pub(crate) fn text_files_exact(
+    project: &lemmata_project::Project,
+) -> Vec<lemmata_project::RelPath> {
+    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<lemmata_project::RelPath>) {
+        for e in entries {
+            if e.is_dir {
+                walk(&e.children, out);
+            } else if is_text_name(e.name_exact())
+                && let Some(path) = e.path_exact()
+            {
+                out.push(path);
+            }
+        }
+    }
+    let tree = lemmata_project::tree_all_with_trust(
+        &project.root,
+        &project.config.outdir,
+        project.trusted,
+    );
+    let mut out = Vec::new();
+    walk(&tree, &mut out);
+    out
+}
+
+fn is_text_name(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| TEXT_EXTS.contains(&x.to_ascii_lowercase().as_str()))
 }
 
 #[derive(Deserialize, Clone)]
@@ -85,23 +153,48 @@ pub struct FileMatches {
 }
 
 pub fn search_in(text: &str, re: &Regex) -> Vec<LineMatch> {
-    let char_at = |line: &str, byte: usize| line[..byte].chars().count();
-    text.lines()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            let ranges: Vec<_> = re
-                .find_iter(line)
-                .filter(|m| !m.is_empty())
-                .map(|m| (char_at(line, m.start()), char_at(line, m.end())))
-                .collect();
-            (!ranges.is_empty()).then(|| LineMatch {
+    search_in_capped(text, re, usize::MAX).0
+}
+
+/// [`search_in`] that stops after `cap` matching lines, returning them and whether the cap cut
+/// the search short. Character offsets are computed in one forward pass per line, so a broad
+/// pattern on a very long line costs one pass over the line, not one pass per match, and a
+/// capped search never allocates more than `cap` ranges.
+pub fn search_in_capped(text: &str, re: &Regex, cap: usize) -> (Vec<LineMatch>, bool) {
+    let mut out: Vec<LineMatch> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if out.len() >= cap {
+            return (out, true);
+        }
+        let mut ranges = Vec::new();
+        let mut chars_before = 0usize;
+        let mut byte_cursor = 0usize;
+        let mut cut = false;
+        for m in re.find_iter(line).filter(|m| !m.is_empty()) {
+            chars_before += line[byte_cursor..m.start()].chars().count();
+            let start = chars_before;
+            let len = line[m.start()..m.end()].chars().count();
+            ranges.push((start, start + len));
+            chars_before += len;
+            byte_cursor = m.end();
+            if out.len() + ranges.len() >= cap {
+                cut = true;
+                break;
+            }
+        }
+        if !ranges.is_empty() {
+            out.push(LineMatch {
                 line: i as u32 + 1,
                 text: line.to_string(),
                 ranges,
                 replaced: None,
-            })
-        })
-        .collect()
+            });
+        }
+        if cut {
+            return (out, true);
+        }
+    }
+    (out, false)
 }
 
 /// The text of one line after replacing every match in it.
@@ -182,7 +275,8 @@ impl Shell {
             let Ok(text) = lemmata_env::fs::read_text(&abs) else {
                 continue;
             };
-            let mut matches = search_in(&text, &re);
+            let (mut matches, truncated) =
+                search_in_capped(&text, &re, MAX_MATCHES.saturating_sub(total));
             if let Some(r) = &replacement {
                 for m in &mut matches {
                     m.replaced = Some(replace_line(&m.text, &re, r, options.regex));
@@ -193,7 +287,7 @@ impl Shell {
             }
             total += matches.len();
             out.push(FileMatches { path: rel, matches });
-            if total >= MAX_MATCHES {
+            if truncated || total >= MAX_MATCHES {
                 break;
             }
         }
@@ -218,6 +312,8 @@ impl Shell {
         targets: Vec<ReplaceTarget>,
     ) -> CmdResult<usize> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let re = build_regex(&options)?;
         replace_across(
             &p,
@@ -249,9 +345,15 @@ fn replace_across(
     let mut count = 0;
     let mut writes = Vec::new();
     for (rel, lines) in by_file {
-        let path = p.root.join(safe_rel(&rel)?);
-        let text =
-            lemmata_env::fs::read_text(&path).map_err(|e| format!("Could not read {rel}: {e}"))?;
+        let target = safe_project_rel(&p.root, &rel)?;
+        let path = p.root.join(&target);
+        let text = lemmata_env::fs::read_project_text(
+            &p.root,
+            p.trusted,
+            &target,
+            lemmata_env::fs::TEXT_LIMIT,
+        )
+        .map_err(|e| format!("Could not read {rel}: {e}"))?;
         let (new, n) = replace_on_lines(&text, re, replacement, regex_mode, &lines);
         if n > 0 {
             writes.push((path, new));
@@ -272,6 +374,7 @@ fn write_all_atomic(
 ) -> CmdResult<()> {
     let mut staged = Vec::with_capacity(writes.len());
     for (path, text) in writes {
+        refuse_lossy(&p.root, path)?;
         lemmata_env::fs::may_write(&p.root, p.trusted, path)
             .map_err(|e| format!("Could not save {}: {e}.", path.display()))?;
         let bytes = lemmata_env::fs::encode_like_disk(path, text)
@@ -280,13 +383,32 @@ fn write_all_atomic(
             .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
         staged.push((s, hash_bytes(&bytes)));
     }
+    // Commit one by one, remembering what each file held, so a failure halfway puts the files
+    // already written back instead of leaving the caller told nothing changed.
+    let mut committed: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     for (s, hash) in staged {
         let shown = s.target().display().to_string();
-        let target = s
-            .commit()
-            .map_err(|e| format!("Could not save {shown}: {e}"))?;
-        if let Some(w) = written {
-            w.lock_safe().insert(target, hash);
+        let before = lemmata_env::fs::read(s.target()).ok();
+        match s.commit() {
+            Ok(target) => {
+                if let Some(w) = written {
+                    w.lock_safe().insert(target.clone(), hash);
+                }
+                committed.push((target, before));
+            }
+            Err(e) => {
+                for (path, before) in committed.into_iter().rev() {
+                    if let Some(bytes) = before
+                        && let Ok(s) = lemmata_env::fs::stage(&path, &bytes)
+                    {
+                        let _ = s.commit();
+                    }
+                    if let Some(w) = written {
+                        w.lock_safe().remove(&path);
+                    }
+                }
+                return Err(format!("Could not save {shown}: {e}"));
+            }
         }
     }
     Ok(())
@@ -325,6 +447,8 @@ impl Shell {
     ) -> CmdResult<Vec<String>> {
         use lemmata_project::symbols::{Role, rename_in_text, scan, valid_name};
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         if !valid_name(&new) {
             return Err(
                 "A name can't be empty or contain spaces, commas, braces or backslashes.".into(),
@@ -349,9 +473,15 @@ impl Shell {
         let mut changed = Vec::new();
         let mut writes = Vec::new();
         for f in files {
-            let path = p.root.join(safe_rel(&f)?);
-            let text = lemmata_env::fs::read_text(&path)
-                .map_err(|e| format!("Could not read {f}: {e}"))?;
+            let target = safe_project_rel(&p.root, &f)?;
+            let path = p.root.join(&target);
+            let text = lemmata_env::fs::read_project_text(
+                &p.root,
+                p.trusted,
+                &target,
+                lemmata_env::fs::TEXT_LIMIT,
+            )
+            .map_err(|e| format!("Could not read {f}: {e}"))?;
             let (out, n) = rename_in_text(&f, &text, f.ends_with(".bib"), kind, &old, &new);
             if n > 0 {
                 writes.push((path, out));
@@ -363,11 +493,21 @@ impl Shell {
     }
 
     pub fn create_path(&self, path: String, dir: bool) -> CmdResult<()> {
+        self.create_path_os(Path::new(&path), dir)
+    }
+
+    /// [`Shell::create_path`] for an exact OS path.
+    pub fn create_path_os(&self, path: &Path, dir: bool) -> CmdResult<()> {
         let p = project(self)?;
-        let full = p.root.join(safe_rel(&path)?);
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        let full = p.root.join(safe_project_rel_os(&p.root, path)?);
         lemmata_env::fs::may_write(&p.root, p.trusted, &full).map_err(err)?;
         if full.exists() {
-            return Err(format!("{path} already exists."));
+            return Err(format!(
+                "{} already exists.",
+                lemmata_env::fs::display_escaped(path)
+            ));
         }
         if dir {
             std::fs::create_dir_all(&full).map_err(err)
@@ -443,8 +583,22 @@ pub(crate) fn copy_dir_bounded(
 impl Shell {
     /// Copies a file or folder inside the project.
     pub fn copy_path(&self, from: String, to: String) -> CmdResult<()> {
+        self.copy_path_os(Path::new(&from), Path::new(&to))
+    }
+
+    /// [`Shell::copy_path`] for exact OS paths.
+    pub fn copy_path_os(&self, from: &Path, to: &Path) -> CmdResult<()> {
         let p = project(self)?;
-        let (src, dest) = (p.root.join(safe_rel(&from)?), p.root.join(safe_rel(&to)?));
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        let (src, dest) = (
+            p.root.join(safe_project_rel_os(&p.root, from)?),
+            p.root.join(safe_project_rel_os(&p.root, to)?),
+        );
+        let (from, to) = (
+            lemmata_env::fs::display_escaped(from),
+            lemmata_env::fs::display_escaped(to),
+        );
         if src.symlink_metadata().is_err() {
             return Err(format!("{from} does not exist."));
         }
@@ -485,23 +639,41 @@ const MAX_BINARY: u64 = 64 * 1024 * 1024;
 impl Shell {
     /// A project file's bytes, for the image and PDF viewers.
     pub fn read_binary(&self, path: String) -> CmdResult<Vec<u8>> {
+        self.read_binary_path(Path::new(&path))
+    }
+
+    /// [`Shell::read_binary`] for an exact OS path.
+    pub fn read_binary_path(&self, path: &Path) -> CmdResult<Vec<u8>> {
         let p = project(self)?;
-        let full = p.root.join(safe_rel(&path)?);
-        let size = std::fs::metadata(&full)
-            .map_err(|e| format!("Could not open {path}: {e}"))?
-            .len();
-        if size > MAX_BINARY {
-            return Err(format!("{path} is too large to preview."));
+        let rel = safe_project_rel_os(&p.root, path)?;
+        let shown = lemmata_env::fs::display_escaped(path);
+        match lemmata_env::fs::read_project_bytes(&p.root, p.trusted, &rel, MAX_BINARY) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(format!("{shown} is too large to preview."))
+            }
+            Err(e) => Err(format!("Could not open {shown}: {e}")),
         }
-        lemmata_env::fs::read(&full).map_err(|e| format!("Could not open {path}: {e}"))
     }
 
     /// Moves a file or folder to the system trash, so it can be recovered.
     pub fn trash_path(&self, path: String) -> CmdResult<()> {
+        self.trash_path_os(Path::new(&path))
+    }
+
+    /// [`Shell::trash_path`] for an exact OS path.
+    pub fn trash_path_os(&self, path: &Path) -> CmdResult<()> {
         let p = project(self)?;
-        let full = p.root.join(safe_rel(&path)?);
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        let full = p.root.join(safe_project_rel_os(&p.root, path)?);
         check_trash_target(&p.root, p.trusted, &full)?;
-        trash::delete(&full).map_err(|e| format!("Could not move {path} to the trash: {e}"))?;
+        trash::delete(&full).map_err(|e| {
+            format!(
+                "Could not move {} to the trash: {e}",
+                lemmata_env::fs::display_escaped(path)
+            )
+        })?;
         self.latin1.lock_safe().retain(|k| !k.starts_with(&full));
         Ok(())
     }
@@ -509,7 +681,11 @@ impl Shell {
 
 #[derive(Serialize)]
 pub struct Reference {
+    /// The file as a lossy string, for the UI. Use [`Reference::file_path`] to act on it.
     pub file: String,
+    /// The exact file the reference was found in.
+    #[serde(skip)]
+    pub file_path: lemmata_project::RelPath,
     pub line: u32,
     pub text: String,
 }
@@ -572,12 +748,11 @@ fn bib_list_regex() -> &'static Regex {
     &RE
 }
 
-fn rewrite_target(item: &str, from: &str, to: &str) -> Option<String> {
+fn rewrite_target(item: &str, from: &str, to: &str, names: &[String]) -> Option<String> {
     let (dot, clean) = match item.strip_prefix("./") {
         Some(rest) => ("./", rest),
         None => ("", item),
     };
-    let names = reference_names(from);
     let replaced = if clean == from {
         to.to_string()
     } else if names.iter().skip(1).any(|n| n == clean) {
@@ -589,7 +764,7 @@ fn rewrite_target(item: &str, from: &str, to: &str) -> Option<String> {
     Some(format!("{dot}{replaced}"))
 }
 
-fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
+fn matches_reference_line(line: &str, re: &Regex, from: &str, names: &[String]) -> bool {
     if re.is_match(line) {
         return true;
     }
@@ -602,7 +777,7 @@ fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
         } else {
             format!("{dir}/{file}")
         };
-        if rewrite_target(&joined, from, from).is_some() {
+        if rewrite_target(&joined, from, from, names).is_some() {
             return true;
         }
     }
@@ -610,7 +785,7 @@ fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
     for c in bib.captures_iter(line) {
         if c[2]
             .split(',')
-            .any(|part| rewrite_target(part.trim(), from, from).is_some())
+            .any(|part| rewrite_target(part.trim(), from, from, names).is_some())
         {
             return true;
         }
@@ -621,11 +796,21 @@ fn matches_reference_line(line: &str, re: &Regex, from: &str) -> bool {
 impl Shell {
     /// Lines that refer to `path` by name, so a rename can offer to update them.
     pub fn find_references(&self, path: String) -> CmdResult<Vec<Reference>> {
+        self.find_references_path(Path::new(&path))
+    }
+
+    /// [`Shell::find_references`] for an exact OS path. A reference is written in the source
+    /// as text, so a name that isn't UTF-8 can't be one, and is refused with a clear error.
+    pub fn find_references_path(&self, path: &Path) -> CmdResult<Vec<Reference>> {
         let p = project(self)?;
-        let re = reference_regex(&path);
+        let exact = path
+            .to_str()
+            .ok_or_else(|| lemmata_env::fs::non_utf8_error(path))?;
+        let re = reference_regex(exact);
+        let names = reference_names(exact);
         let mut out = Vec::new();
-        for rel in text_files(&p) {
-            let abs = p.root.join(&rel);
+        for rel in text_files_exact(&p) {
+            let abs = rel.join(&p.root);
             if !lemmata_env::fs::may_read(&p.root, p.trusted, &abs) {
                 continue;
             }
@@ -633,9 +818,10 @@ impl Shell {
                 continue;
             };
             for (i, line) in text.lines().enumerate() {
-                if matches_reference_line(line, &re, &path) {
+                if matches_reference_line(line, &re, exact, &names) {
                     out.push(Reference {
-                        file: rel.clone(),
+                        file: rel.display().into_owned(),
+                        file_path: rel.clone(),
                         line: i as u32 + 1,
                         text: line.trim().to_string(),
                     });
@@ -647,7 +833,24 @@ impl Shell {
 }
 
 pub fn rewrite_references(text: &str, from: &str, to: &str) -> String {
-    let re = reference_regex(from);
+    rewrite_references_with(
+        text,
+        from,
+        to,
+        &reference_regex(from),
+        &reference_names(from),
+    )
+}
+
+/// [`rewrite_references`] with the `from` regex and names already compiled, for a caller that
+/// rewrites many files for one rename.
+fn rewrite_references_with(
+    text: &str,
+    from: &str,
+    to: &str,
+    re: &Regex,
+    names: &[String],
+) -> String {
     let step1 = re.replace_all(text, |c: &regex::Captures| {
         // Keep the reader's style: with or without the extension.
         let new = if c[3] == *from {
@@ -679,7 +882,7 @@ pub fn rewrite_references(text: &str, from: &str, to: &str) -> String {
         } else {
             format!("{dir}/{file}")
         };
-        if let Some(updated) = rewrite_target(&joined, from, to) {
+        if let Some(updated) = rewrite_target(&joined, from, to, names) {
             let (new_dir, new_file) = match updated.rsplit_once('/') {
                 Some((d, f)) => (
                     if had_slash && !d.is_empty() {
@@ -705,7 +908,7 @@ pub fn rewrite_references(text: &str, from: &str, to: &str) -> String {
                 let lead = &part[..part.len() - part.trim_start().len()];
                 let trail = &part[part.trim_end().len()..];
                 let core = part.trim();
-                if let Some(updated) = rewrite_target(core, from, to) {
+                if let Some(updated) = rewrite_target(core, from, to, names) {
                     changed = true;
                     format!("{lead}{updated}{trail}")
                 } else {
@@ -738,12 +941,12 @@ fn strip_ext(p: &str) -> String {
 fn rename_one(
     state: &Shell,
     p: &lemmata_project::Project,
-    from: &str,
-    to: &str,
+    from: &Path,
+    to: &Path,
     update_references: bool,
 ) -> CmdResult<usize> {
-    let src = p.root.join(safe_rel(from)?);
-    let dst = p.root.join(safe_rel(to)?);
+    let src = p.root.join(safe_project_rel_os(&p.root, from)?);
+    let dst = p.root.join(safe_project_rel_os(&p.root, to)?);
     lemmata_env::fs::may_write(&p.root, p.trusted, &src).map_err(err)?;
     lemmata_env::fs::may_write(&p.root, p.trusted, &dst).map_err(err)?;
     rename_on_disk(&src, &dst, to)?;
@@ -778,16 +981,26 @@ fn rename_one(
         }
     }
     let mut updated = 0;
-    if update_references {
-        for rel in text_files(p) {
-            let path = p.root.join(&rel);
+    // References are text in the source: a non-UTF-8 name can't be written there, so there is
+    // nothing to update. Guessing with its lossy form could rewrite the wrong reference, and
+    // reporting an error here would tell the caller the move failed after it happened.
+    if update_references
+        && let (Some(from_text), Some(to_text)) = (
+            lemmata_project::rel_text(from),
+            lemmata_project::rel_text(to),
+        )
+    {
+        let re = reference_regex(&from_text);
+        let names = reference_names(&from_text);
+        for rel in text_files_exact(p) {
+            let path = rel.join(&p.root);
             if !lemmata_env::fs::may_read(&p.root, p.trusted, &path) {
                 continue;
             }
             let Ok(text) = lemmata_env::fs::read_text(&path) else {
                 continue;
             };
-            let new = rewrite_references(&text, from, to);
+            let new = rewrite_references_with(&text, &from_text, &to_text, &re, &names);
             if new != text && write_all_atomic(p, &[(path, new)], Some(&state.written)).is_ok() {
                 updated += 1;
             }
@@ -797,28 +1010,46 @@ fn rename_one(
 }
 
 /// `path` after `from` was renamed to `to`, if it was `from` or inside it.
-fn path_after_rename(path: &str, from: &str, to: &str) -> Option<String> {
-    let path = path.replace('\\', "/");
-    let path = path.trim_start_matches("./");
-    if path == from {
-        Some(to.to_string())
-    } else {
-        let rest = path.strip_prefix(from)?.strip_prefix('/')?;
-        Some(format!("{to}/{rest}"))
+/// Compared by path components, never through a lossy string, so a rename of a
+/// different file can't repoint a non-UTF-8 main file (F10). The result keeps `/`
+/// separators: it is project-relative text, not an OS path (`W11`).
+fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let path = lemmata_project::RelPath::parse(normalized(path))?;
+    let from = lemmata_project::RelPath::parse(normalized(from))?;
+    let to = lemmata_project::RelPath::parse(normalized(to))?;
+    let rest = path.as_path().strip_prefix(from.as_path()).ok()?;
+    to.join_rel(rest).map(|p| p.to_path_buf())
+}
+
+/// `p` without `.` components, so `./a.tex` and `a.tex` compare equal.
+fn normalized(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
     }
+    out
 }
 
 /// Rewrites the main file and every target's main file that sat at or inside
 /// `from`. True when something changed and the config needs saving.
-fn repoint_config(proj: &mut lemmata_project::Project, from: &str, to: &str) -> bool {
+fn repoint_config(proj: &mut lemmata_project::Project, from: &Path, to: &Path) -> bool {
     let mut changed = false;
-    if let Some(new) = path_after_rename(&proj.main.to_string_lossy(), from, to) {
-        proj.main = PathBuf::from(&new);
-        proj.config.main = Some(new);
+    if let Some(new) = path_after_rename(&proj.main, from, to) {
+        // lemmata.toml is TOML (UTF-8 only): a non-UTF-8 main keeps its old
+        // configured value instead of a lossy one that would name another file.
+        if let Some(text) = lemmata_project::rel_text(&new) {
+            proj.config.main = Some(text);
+        }
+        proj.main = new;
         changed = true;
     }
     for t in &mut proj.config.targets {
-        if let Some(new) = path_after_rename(&t.main, from, to) {
+        if let Some(new) = path_after_rename(Path::new(&t.main), from, to)
+            && let Some(new) = lemmata_project::rel_text(&new)
+        {
             t.main = new;
             changed = true;
         }
@@ -829,10 +1060,13 @@ fn repoint_config(proj: &mut lemmata_project::Project, from: &str, to: &str) -> 
 /// Moves `src` to `dst`, refusing to overwrite. A rename that only changes
 /// the case (Intro.tex -> intro.tex) hits the same file on Windows and macOS,
 /// where the destination "exists", so it goes through a temporary name.
-fn rename_on_disk(src: &Path, dst: &Path, to: &str) -> CmdResult<()> {
+fn rename_on_disk(src: &Path, dst: &Path, to: &Path) -> CmdResult<()> {
     if dst.exists() {
         if !is_same_file(src, dst) {
-            return Err(format!("{to} already exists."));
+            return Err(format!(
+                "{} already exists.",
+                lemmata_env::fs::display_escaped(to)
+            ));
         }
         let name = dst.file_name().map(|n| n.to_string_lossy().into_owned());
         let tmp = dst.with_file_name(format!(".{}.lemmata-rename", name.unwrap_or_default()));
@@ -856,8 +1090,11 @@ fn rename_on_disk(src: &Path, dst: &Path, to: &str) -> CmdResult<()> {
 fn is_same_file(a: &Path, b: &Path) -> bool {
     // Full Unicode case-folding so non-ASCII case-only renames like `Übung.tex` -> `übung.tex`
     // reach the canonical/inode identity check on case-insensitive filesystems (`BUG-132`).
-    if a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
-        return false;
+    // A name that isn't UTF-8 has no exact lowercase form, and comparing lossy text could
+    // equate two different files, so only the identity checks below decide (F10).
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) if a.to_lowercase() == b.to_lowercase() => {}
+        _ => return false,
     }
     let sym_a = std::fs::symlink_metadata(a).ok();
     let sym_b = std::fs::symlink_metadata(b).ok();
@@ -885,15 +1122,30 @@ impl Shell {
         to: String,
         update_references: bool,
     ) -> CmdResult<usize> {
+        self.rename_path_os(Path::new(&from), Path::new(&to), update_references)
+    }
+
+    /// [`Shell::rename_path`] for exact OS paths. Updating references needs both names to be
+    /// UTF-8 (they are written into the source text); the rename itself does not.
+    pub fn rename_path_os(
+        &self,
+        from: &Path,
+        to: &Path,
+        update_references: bool,
+    ) -> CmdResult<usize> {
         let p = project(self)?;
-        rename_one(self, &p, &from, &to, update_references)
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        rename_one(self, &p, from, to, update_references)
     }
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Moved {
-    pub from: String,
-    pub to: String,
+    /// Project-relative, exact. Serialized as text: the JSON boundary refuses a non-UTF-8 name
+    /// rather than writing a look-alike.
+    pub from: PathBuf,
+    pub to: PathBuf,
 }
 
 /// Drops entries that sit inside another entry of the list (moving a folder
@@ -911,12 +1163,47 @@ pub fn top_level(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// [`top_level`] for exact paths: an entry inside another one (or a duplicate) is dropped.
+pub fn top_level_os(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let inside = paths
+            .iter()
+            .any(|o| !o.as_os_str().is_empty() && o != p && p != o && p.starts_with(o));
+        if !inside && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 fn join_rel(folder: &str, name: &str) -> String {
     if folder.is_empty() {
         name.to_string()
     } else {
         format!("{folder}/{name}")
     }
+}
+
+/// [`join_rel`] for exact paths: always `/`, never the platform separator. The shell's
+/// exact-path API takes the `RelPath` form, and on Windows `Path::join` would write `\`,
+/// which `inside_rel_os` refuses (a move into a folder would fail there).
+fn join_rel_os(folder: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut out = std::ffi::OsString::new();
+    for part in folder
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .chain(std::iter::once(name))
+    {
+        if !out.is_empty() {
+            out.push("/");
+        }
+        out.push(part);
+    }
+    PathBuf::from(out)
 }
 
 impl Shell {
@@ -929,11 +1216,42 @@ impl Shell {
         update_references: bool,
     ) -> CmdResult<Vec<Moved>> {
         let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         let plan = plan_moves(&p.root, &paths, &folder)?;
         let mut done = Vec::new();
         for m in plan {
-            match rename_one(self, &p, &m.from, &m.to, update_references) {
+            match rename_one(
+                self,
+                &p,
+                Path::new(&m.from),
+                Path::new(&m.to),
+                update_references,
+            ) {
                 Ok(_) => done.push(m),
+                // The moves already made stand, so the app follows them; it tells the rest.
+                Err(e) if done.is_empty() => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// [`Shell::move_paths`] for exact paths, returning the moves that happened.
+    pub fn move_paths_os(
+        &self,
+        paths: &[PathBuf],
+        folder: &Path,
+        update_references: bool,
+    ) -> CmdResult<Vec<(PathBuf, PathBuf)>> {
+        let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        let plan = plan_moves_os(&p.root, paths, folder)?;
+        let mut done = Vec::new();
+        for (from, to) in plan {
+            match rename_one(self, &p, &from, &to, update_references) {
+                Ok(_) => done.push((from, to)),
                 // The moves already made stand, so the app follows them; it tells the rest.
                 Err(e) if done.is_empty() => return Err(e),
                 Err(_) => break,
@@ -946,11 +1264,11 @@ impl Shell {
 /// What moving `paths` into `folder` would do, or why it can't be done.
 pub fn plan_moves(root: &Path, paths: &[String], folder: &str) -> CmdResult<Vec<Moved>> {
     if !folder.is_empty() {
-        safe_rel(folder)?;
+        safe_project_rel(root, folder)?;
     }
     let mut plan: Vec<Moved> = Vec::new();
     for from in top_level(paths) {
-        safe_rel(&from)?;
+        safe_project_rel(root, &from)?;
         let name = from.rsplit('/').next().unwrap_or(&from).to_string();
         let to = join_rel(folder, &name);
         if to == from {
@@ -959,10 +1277,48 @@ pub fn plan_moves(root: &Path, paths: &[String], folder: &str) -> CmdResult<Vec<
         if folder == from || folder.starts_with(&format!("{from}/")) {
             return Err(format!("{from} can't be moved into itself."));
         }
-        if root.join(&to).exists() || plan.iter().any(|m| m.to == to) {
+        if root.join(&to).exists() || plan.iter().any(|m| m.to == Path::new(&to)) {
             return Err(format!("{to} already exists."));
         }
-        plan.push(Moved { from, to });
+        plan.push(Moved {
+            from: from.into(),
+            to: to.into(),
+        });
+    }
+    Ok(plan)
+}
+
+/// [`plan_moves`] for exact paths: what moving `paths` into `folder` would do, as
+/// `(from, to)` pairs.
+pub fn plan_moves_os(
+    root: &Path,
+    paths: &[PathBuf],
+    folder: &Path,
+) -> CmdResult<Vec<(PathBuf, PathBuf)>> {
+    if !folder.as_os_str().is_empty() {
+        safe_project_rel_os(root, folder)?;
+    }
+    let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for from in top_level_os(paths) {
+        safe_project_rel_os(root, &from)?;
+        let name = from.file_name().unwrap_or_default();
+        let to = join_rel_os(folder, name);
+        if to == from {
+            continue;
+        }
+        if folder == from || folder.starts_with(&from) {
+            return Err(format!(
+                "{} can't be moved into itself.",
+                lemmata_env::fs::display_escaped(&from)
+            ));
+        }
+        if root.join(&to).exists() || plan.iter().any(|(_, t)| t == &to) {
+            return Err(format!(
+                "{} already exists.",
+                lemmata_env::fs::display_escaped(&to)
+            ));
+        }
+        plan.push((from, to));
     }
     Ok(plan)
 }
@@ -974,7 +1330,20 @@ const MANIFEST: &str = "manifest.json";
 pub struct TrashBatch {
     /// Milliseconds since the epoch; also the folder name.
     pub id: String,
+    /// The trashed paths, exactly as persisted: a UTF-8 path is itself, a non-UTF-8 one is
+    /// its sentinel encoding (see `lemmata_project::decode_path_key`). Read them with
+    /// [`TrashBatch::exact_paths`].
     pub paths: Vec<String>,
+}
+
+impl TrashBatch {
+    /// The paths as real paths: old manifests (plain UTF-8 strings) decode unchanged.
+    pub fn exact_paths(&self) -> Vec<PathBuf> {
+        self.paths
+            .iter()
+            .map(|p| lemmata_project::decode_path_key(p))
+            .collect()
+    }
 }
 
 /// Verifies that the parent directory of `full` does not escape `root` via a symlink when
@@ -1008,10 +1377,18 @@ impl Shell {
     /// Moves files and folders into `.lemmata/trash/<id>/`, keeping their
     /// project-relative paths, so "Undo" can put them back exactly.
     pub fn trash_paths(&self, paths: Vec<String>) -> CmdResult<TrashBatch> {
+        let exact: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        self.trash_paths_os(&exact)
+    }
+
+    /// [`Shell::trash_paths`] for exact OS paths; the manifest keeps them losslessly.
+    pub fn trash_paths_os(&self, paths: &[PathBuf]) -> CmdResult<TrashBatch> {
         let p = project(self)?;
-        let batch = trash_into_with(&p.root, p.trusted, &paths)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        let batch = trash_into_with_os(&p.root, p.trusted, paths)?;
         let mut latin1 = self.latin1.lock_safe();
-        for rel in &batch.paths {
+        for rel in batch.exact_paths() {
             let full = p.root.join(rel);
             latin1.retain(|k| !k.starts_with(&full));
         }
@@ -1020,10 +1397,16 @@ impl Shell {
 }
 
 pub fn trash_into(root: &Path, paths: &[String]) -> CmdResult<TrashBatch> {
-    trash_into_with(root, false, paths)
+    let exact: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    trash_into_os(root, &exact)
 }
 
-fn trash_into_with(root: &Path, trusted: bool, paths: &[String]) -> CmdResult<TrashBatch> {
+/// [`trash_into`] for exact OS paths; the manifest stores them losslessly.
+pub fn trash_into_os(root: &Path, paths: &[PathBuf]) -> CmdResult<TrashBatch> {
+    trash_into_with_os(root, false, paths)
+}
+
+fn trash_into_with_os(root: &Path, trusted: bool, paths: &[PathBuf]) -> CmdResult<TrashBatch> {
     let trash_dir = check_trash_dir(root)?;
     let mut millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1038,14 +1421,17 @@ fn trash_into_with(root: &Path, trusted: bool, paths: &[String]) -> CmdResult<Tr
     }
     let id = millis.to_string();
     let batch = trash_dir.join(&id);
-    let paths = top_level(paths);
+    let paths = top_level_os(paths);
     for rel in &paths {
-        let safe = safe_rel(rel)?;
+        let safe = safe_project_rel_os(root, rel)?;
         let full = root.join(safe);
         check_trash_target(root, trusted, &full)?;
         // A link counts, even one pointing nowhere.
         if std::fs::symlink_metadata(&full).is_err() {
-            return Err(format!("{rel} no longer exists."));
+            return Err(format!(
+                "{} no longer exists.",
+                lemmata_env::fs::display_escaped(rel)
+            ));
         }
     }
     let pairs: Vec<(PathBuf, PathBuf)> = paths
@@ -1053,7 +1439,13 @@ fn trash_into_with(root: &Path, trusted: bool, paths: &[String]) -> CmdResult<Tr
         .map(|rel| (root.join(rel), batch.join(rel)))
         .collect();
     move_all(&pairs, "to the trash").inspect_err(|_| prune_empty(&batch))?;
-    let result = TrashBatch { id, paths };
+    let result = TrashBatch {
+        id,
+        paths: paths
+            .iter()
+            .map(|p| lemmata_project::encode_path_key(p))
+            .collect(),
+    };
     let manifest = serde_json::to_vec(&result).map_err(err).and_then(|bytes| {
         lemmata_env::fs::write_atomic(&batch.join(MANIFEST), &bytes).map_err(err)
     });
@@ -1105,11 +1497,32 @@ impl Shell {
     /// Puts a trashed batch back where it came from. Nothing is restored if any
     /// of the original paths is taken again.
     pub fn restore_trash(&self, id: String) -> CmdResult<Vec<String>> {
-        restore_from(&project(self)?.root, &id)
+        let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        restore_from(&p.root, &id)
+    }
+
+    /// [`Shell::restore_trash`] with exact paths.
+    pub fn restore_trash_paths(&self, id: String) -> CmdResult<Vec<PathBuf>> {
+        let p = project(self)?;
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        restore_from_exact(&p.root, &id)
     }
 }
 
 pub fn restore_from(root: &Path, id: &str) -> CmdResult<Vec<String>> {
+    let exact = restore_from_exact(root, id)?;
+    Ok(exact
+        .iter()
+        .map(|p| lemmata_project::encode_path_key(p))
+        .collect())
+}
+
+/// [`restore_from`] returning exact paths: the manifest's sentinel-encoded names decode
+/// back to the bytes they were written with.
+pub fn restore_from_exact(root: &Path, id: &str) -> CmdResult<Vec<PathBuf>> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
         return Err("Unknown trash entry.".into());
     }
@@ -1120,23 +1533,26 @@ pub fn restore_from(root: &Path, id: &str) -> CmdResult<Vec<String>> {
             .map_err(|_| "That deletion can't be undone anymore.")?,
     )
     .map_err(err)?;
-    for rel in &manifest.paths {
-        safe_rel(rel)?;
+    let exact = manifest.exact_paths();
+    for rel in &exact {
+        safe_project_rel_os(root, rel)?;
         let dest = root.join(rel);
         lemmata_env::fs::may_write(root, false, &dest).map_err(err)?;
         if dest.exists() {
-            return Err(format!("{rel} exists again, so it can't be restored."));
+            return Err(format!(
+                "{} exists again, so it can't be restored.",
+                lemmata_env::fs::display_escaped(rel)
+            ));
         }
     }
     // All or nothing, so a failed restore can be tried again.
-    let pairs: Vec<(PathBuf, PathBuf)> = manifest
-        .paths
+    let pairs: Vec<(PathBuf, PathBuf)> = exact
         .iter()
         .map(|rel| (batch.join(rel), root.join(rel)))
         .collect();
     move_all(&pairs, "back")?;
     let _ = std::fs::remove_dir_all(&batch);
-    Ok(manifest.paths)
+    Ok(exact)
 }
 
 impl Shell {
@@ -1162,7 +1578,10 @@ pub fn batches_in(root: &Path) -> Vec<TrashBatch> {
 impl Shell {
     /// Deletes trash batches older than `days`. Called when a project opens.
     pub fn purge_trash(&self, days: u64) -> CmdResult<usize> {
-        Ok(purge_in(&project(self)?.root, days, now_ms()))
+        let p = project(self)?;
+        // Restoring or emptying the trash changes what a project lists (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        Ok(purge_in(&p.root, days, now_ms()))
     }
 }
 
@@ -1198,58 +1617,75 @@ pub fn purge_in(root: &Path, days: u64, now: u128) -> usize {
 }
 
 impl Shell {
-    /// Files nothing in the project refers to by name: images, `.tex` parts,
-    /// bibliographies and packages left behind. The main file never counts.
-    pub fn unused_files(&self) -> CmdResult<Vec<String>> {
+    /// [`Shell::unused_files`] exactly: a non-UTF-8 name is listed too (and kept by its exact
+    /// bytes), never dropped or collapsed onto a look-alike.
+    pub fn unused_files_exact(&self) -> CmdResult<Vec<lemmata_project::RelPath>> {
         let p = project(self)?;
-        let sources: Vec<String> = text_files(&p)
+        let tree = lemmata_project::tree_all_with_trust(&p.root, &p.config.outdir, p.trusted);
+        let sources: Vec<String> = text_files_in_exact(&tree)
             .iter()
             .filter_map(|rel| {
-                let abs = p.root.join(rel);
+                let abs = rel.join(&p.root);
                 lemmata_env::fs::may_read(&p.root, p.trusted, &abs)
                     .then(|| lemmata_env::fs::read_text(&abs).ok())
                     .flatten()
             })
             .collect();
-        let main = p.main.to_string_lossy().replace('\\', "/");
-        let mut unused = unused_in(&all_files(&p), &sources, &main);
+        let main = p.main.strip_prefix(&p.root).unwrap_or(&p.main);
+        let main = main.to_string_lossy().replace('\\', "/");
+        let mut unused = unused_in_exact(&all_files_exact(&tree), &sources, &main);
         // The main files of the other build targets are not referred to by name, and still used.
         unused.retain(|f| {
-            !p.config
-                .targets
-                .iter()
-                .any(|t| t.main.replace('\\', "/") == *f)
+            !p.config.targets.iter().any(|t| {
+                lemmata_project::RelPath::parse(t.main.replace('\\', "/"))
+                    .is_some_and(|m| m.eq_path(f.as_path()))
+            })
         });
         Ok(unused)
     }
 }
 
-const CANDIDATE_EXTS: &[&str] = &[
-    "tex", "bib", "sty", "cls", "png", "jpg", "jpeg", "pdf", "eps", "svg", "tikz",
-];
-
-fn all_files(project: &lemmata_project::Project) -> Vec<String> {
-    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
+/// Text files of `entries` exactly, including non-UTF-8 names.
+fn text_files_in_exact(entries: &[lemmata_project::Entry]) -> Vec<lemmata_project::RelPath> {
+    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<lemmata_project::RelPath>) {
         for e in entries {
             if e.is_dir {
                 walk(&e.children, out);
-            } else {
-                out.push(e.path.clone());
+            } else if is_text_name(e.name_exact())
+                && let Some(rel) = e.path_exact()
+            {
+                out.push(rel);
             }
         }
     }
     let mut out = Vec::new();
-    walk(
-        &lemmata_project::tree_with_trust(&project.root, &project.config.outdir, project.trusted),
-        &mut out,
-    );
+    walk(entries, &mut out);
     out
 }
 
-/// A file counts as used when a `{...}` argument in some source names it,
-/// by path or by bare name (which also covers `\graphicspath`), with or
-/// without the extension.
-pub fn unused_in(files: &[String], sources: &[String], main: &str) -> Vec<String> {
+/// Every file of `entries` exactly.
+fn all_files_exact(entries: &[lemmata_project::Entry]) -> Vec<lemmata_project::RelPath> {
+    fn walk(entries: &[lemmata_project::Entry], out: &mut Vec<lemmata_project::RelPath>) {
+        for e in entries {
+            if e.is_dir {
+                walk(&e.children, out);
+            } else if let Some(rel) = e.path_exact() {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(entries, &mut out);
+    out
+}
+
+/// [`unused_in`] exactly: `files` keeps its bytes; matching against the source text uses the
+/// displayed name, which can only over-keep (a file whose name looks referenced is never listed).
+pub fn unused_in_exact(
+    files: &[lemmata_project::RelPath],
+    sources: &[String],
+    main: &str,
+) -> Vec<lemmata_project::RelPath> {
     let base_of = |name: &str| -> String {
         let name = name.trim().trim_start_matches("./");
         let stem = strip_ext(name);
@@ -1270,17 +1706,20 @@ pub fn unused_in(files: &[String], sources: &[String], main: &str) -> Vec<String
     }
     files
         .iter()
-        .filter(|f| *f != main)
+        .filter(|f| f.display() != main)
         .filter(|f| {
-            Path::new(f)
-                .extension()
+            f.extension()
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| CANDIDATE_EXTS.contains(&x.to_ascii_lowercase().as_str()))
         })
-        .filter(|f| !names.contains(&base_of(f)))
+        .filter(|f| !names.contains(&base_of(&f.display())))
         .cloned()
         .collect()
 }
+
+const CANDIDATE_EXTS: &[&str] = &[
+    "tex", "bib", "sty", "cls", "png", "jpg", "jpeg", "pdf", "eps", "svg", "tikz",
+];
 
 /// Hashes of the files the app itself last wrote, so the watcher can tell
 /// its own saves from edits made elsewhere.
@@ -1304,31 +1743,53 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
     /// Project-relative paths that exist and differ from what the app wrote.
-    pub changed: Vec<String>,
+    pub changed: Vec<PathBuf>,
     /// Paths that no longer exist (a deleted folder is reported once, as itself).
-    pub removed: Vec<String>,
+    pub removed: Vec<PathBuf>,
+    /// The repository's index, HEAD or branches changed (a commit or checkout in a terminal).
+    pub git: bool,
+    /// Shared review comments (`.lemmata/comments/`) changed, e.g. after a pull.
+    pub comments: bool,
 }
 
 /// Sorts raw event paths into `changed` and `removed`: hidden files and
 /// folders (`.git`), `node_modules` and the build folder are ignored, and so
 /// are files whose content is exactly what the app last wrote.
 pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf]) -> Changes {
-    let outdir = outdir.trim_start_matches("./").trim_end_matches('/');
+    use std::path::Component;
+    let outdir = Path::new(outdir.trim_start_matches("./").trim_end_matches('/'));
     let mut out = Changes::default();
     for abs in paths {
         let Ok(rel) = abs.strip_prefix(root) else {
             continue;
         };
-        let p = rel.to_string_lossy().replace('\\', "/");
-        if p.is_empty()
-            || p.split('/')
-                .any(|seg| seg.starts_with('.') || seg == "node_modules")
-            || (!outdir.is_empty() && (p == outdir || p.starts_with(&format!("{outdir}/"))))
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // Inside hidden folders, only what changes git status or the shared comments counts.
+        if [".git/index", ".git/HEAD", ".git/MERGE_HEAD"]
+            .iter()
+            .any(|p| rel == Path::new(p))
+            || (rel.starts_with(".git/refs") && rel.extension().is_none_or(|e| e != "lock"))
         {
+            out.git = true;
+            continue;
+        }
+        if rel.starts_with(".lemmata/comments") {
+            out.comments = true;
+            continue;
+        }
+        let hidden = rel.components().any(|c| match c {
+            Component::Normal(n) => {
+                n.as_encoded_bytes().first() == Some(&b'.') || n == "node_modules"
+            }
+            _ => true,
+        });
+        if hidden || (!outdir.as_os_str().is_empty() && rel.starts_with(outdir)) {
             continue;
         }
         if !abs.exists() {
-            out.removed.push(p);
+            out.removed.push(rel.to_path_buf());
             continue;
         }
         if abs.is_file()
@@ -1337,7 +1798,7 @@ pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf])
         {
             continue;
         }
-        out.changed.push(p);
+        out.changed.push(rel.to_path_buf());
     }
     out.changed.sort();
     out.changed.dedup();
@@ -1346,7 +1807,7 @@ pub fn classify(root: &Path, outdir: &str, written: &Written, paths: &[PathBuf])
     // Files inside a removed folder add nothing to "the folder is gone".
     let folders = out.removed.clone();
     out.removed
-        .retain(|p| !folders.iter().any(|f| p.starts_with(&format!("{f}/"))));
+        .retain(|p| !folders.iter().any(|f| f != p && p.starts_with(f)));
     out
 }
 
@@ -1432,13 +1893,18 @@ pub fn watch(
         std::time::Duration::from_millis(400),
         move |res: DebounceEventResult| {
             let Ok(events) = res else { return };
+            // Any change may alter the tree: drop its cached walk before the debounce filter
+            // decides what to report (`F6`).
+            lemmata_project::invalidate_tree(&root);
             let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
             let mut changes = classify(&root, &outdir, &written, &paths);
             drop_unchanged(&root, &mut seen, &mut changes);
-            if !changes.changed.is_empty() || !changes.removed.is_empty() {
+            if changes != Changes::default() {
                 sink(crate::Event::FilesChanged {
                     changed: changes.changed,
                     removed: changes.removed,
+                    git: changes.git,
+                    comments: changes.comments,
                 });
             }
         },
@@ -1460,6 +1926,18 @@ mod tests {
         assert_eq!(super::strip_ext("noext"), "noext");
     }
 
+    /// `Path::join` writes `\` on Windows, and `inside_rel_os` refuses it: the exact-path
+    /// move target must keep `/` on every OS or moving into a folder fails there.
+    #[test]
+    fn a_move_target_is_built_with_forward_slashes() {
+        let name = std::ffi::OsStr::new("a.tex");
+        let to = super::join_rel_os(Path::new("chapters/sub"), name);
+        assert_eq!(to, Path::new("chapters/sub/a.tex"));
+        assert!(!to.to_string_lossy().contains('\\'), "{to:?}");
+        assert!(lemmata_env::fs::inside_rel_os(&to).is_some());
+        assert_eq!(super::join_rel_os(Path::new(""), name), Path::new("a.tex"));
+    }
+
     #[test]
     fn content_hash_matches_the_frontend() {
         // The same vectors are checked in src/lib/contentHash.test.ts.
@@ -1477,7 +1955,7 @@ mod tests {
 
     #[test]
     fn deletes_in_the_same_millisecond_keep_their_own_batches() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "a");
         touch(d.path(), "b.tex", "b");
         let ids: std::collections::HashSet<String> = ["a.tex", "b.tex"]
@@ -1490,7 +1968,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_nowhere_can_be_deleted_and_a_linked_folder_does_not_stop_a_copy() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "f/a.tex", "a");
         touch(d.path(), "shared/x.png", "x");
         std::os::unix::fs::symlink("../shared", d.path().join("f/figs")).unwrap();
@@ -1553,7 +2031,7 @@ mod tests {
 
     #[test]
     fn plans_moves_and_refuses_clashes_and_cycles() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "");
         touch(d.path(), "chapters/a.tex", "");
         touch(d.path(), "chapters/b.tex", "");
@@ -1586,7 +2064,7 @@ mod tests {
 
     #[test]
     fn trash_and_restore_round_trip() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "chapters/one.tex", "one");
         touch(d.path(), "chapters/two.tex", "two");
         touch(d.path(), "refs.bib", "bib");
@@ -1608,9 +2086,34 @@ mod tests {
         assert!(!d.path().join(TRASH_DIR).join(&batch.id).exists());
     }
 
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_file_is_trashed_and_restored_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let name = OsStr::from_bytes(b"bad\xff.tex");
+        std::fs::create_dir(d.path().join("ch")).unwrap();
+        std::fs::write(d.path().join("ch").join(name), "x").unwrap();
+        let rel = PathBuf::from("ch").join(name);
+        let batch = trash_into_os(d.path(), std::slice::from_ref(&rel)).unwrap();
+        assert!(!d.path().join(&rel).exists());
+        assert!(
+            batch.paths[0].starts_with('\0'),
+            "a non-UTF-8 name is persisted losslessly: {:?}",
+            batch.paths
+        );
+        assert_eq!(batch.exact_paths(), vec![rel.clone()]);
+        assert_eq!(batches_in(d.path()).len(), 1);
+        let back = restore_from_exact(d.path(), &batch.id).unwrap();
+        assert_eq!(back, vec![rel.clone()]);
+        assert_eq!(std::fs::read(d.path().join(&rel)).unwrap(), b"x");
+    }
+
     #[test]
     fn restore_refuses_when_the_path_is_taken_again() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "old");
         let batch = trash_into(d.path(), &["a.tex".to_string()]).unwrap();
         touch(d.path(), "a.tex", "new");
@@ -1624,7 +2127,7 @@ mod tests {
 
     #[test]
     fn purge_removes_only_old_batches() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let day = 24 * 60 * 60 * 1000u128;
         let now = 100 * day;
         for id in [now - 8 * day, now - day] {
@@ -1641,7 +2144,7 @@ mod tests {
 
     #[test]
     fn unused_files_ignores_referenced_ones() {
-        let files: Vec<String> = [
+        let files: Vec<lemmata_project::RelPath> = [
             "main.tex",
             "chapters/a.tex",
             "chapters/b.tex",
@@ -1651,14 +2154,15 @@ mod tests {
             "notes.txt",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| lemmata_project::RelPath::parse(s).unwrap())
         .collect();
         let sources =
             vec!["\\input{chapters/a}\\includegraphics{x}\\addbibresource{refs.bib}".to_string()];
-        assert_eq!(
-            unused_in(&files, &sources, "main.tex"),
-            ["chapters/b.tex", "figs/old.png"]
-        );
+        let unused: Vec<String> = unused_in_exact(&files, &sources, "main.tex")
+            .iter()
+            .map(|p| p.as_path().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(unused, ["chapters/b.tex", "figs/old.png"]);
     }
 
     #[test]
@@ -1685,6 +2189,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(search_in("a.b axb xa.b", &re)[0].ranges, vec![(0, 3)]);
+    }
+
+    /// A broad pattern on a long line is bounded by the cap: ranges stop at it, and the
+    /// offsets stay character offsets, not byte ones.
+    #[test]
+    fn capped_search_bounds_ranges_on_a_long_line() {
+        let re = regex::Regex::new("ä").unwrap();
+        let line = "ä".repeat(50_000);
+        let (m, truncated) = search_in_capped(&line, &re, 10);
+        assert!(truncated);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].ranges.len(), 10);
+        assert_eq!(m[0].ranges[9], (9, 10));
+        // Uncapped, every match is found and the offsets are still characters.
+        let all = search_in(&line, &re);
+        assert_eq!(all[0].ranges.len(), 50_000);
+        assert_eq!(all[0].ranges[49_999], (49_999, 50_000));
+        // The cap stops after that many matching lines.
+        let (m, truncated) = search_in_capped("x\nx\nx", &regex::Regex::new("x").unwrap(), 2);
+        assert_eq!(m.len(), 2);
+        assert!(truncated);
     }
 
     #[test]
@@ -1724,7 +2249,7 @@ mod tests {
 
     #[test]
     fn copies_folders_recursively() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("a/b")).unwrap();
         std::fs::write(d.path().join("a/b/x.tex"), "x").unwrap();
         copy_dir(&d.path().join("a"), &d.path().join("copy")).unwrap();
@@ -1740,7 +2265,7 @@ mod tests {
 
     #[test]
     fn ignores_our_own_writes_but_not_other_edits() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let f = root.join("main.tex");
         std::fs::write(&f, "ours").unwrap();
@@ -1753,30 +2278,37 @@ mod tests {
         // Someone else edits it.
         std::fs::write(&f, "theirs").unwrap();
         let c = classify(&root, ".lemmata/build", &w, &[f]);
-        assert_eq!(c.changed, ["main.tex"]);
+        assert_eq!(c.changed, [PathBuf::from("main.tex")]);
         assert!(c.removed.is_empty());
     }
 
     #[test]
     fn reading_a_file_or_folder_is_not_a_change() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("ch")).unwrap();
         std::fs::write(root.join("main.tex"), "a").unwrap();
         let mut seen = std::collections::HashMap::new();
         let mut run = |changed: &[&str], removed: &[&str]| {
             let mut c = Changes {
-                changed: changed.iter().map(|s| s.to_string()).collect(),
-                removed: removed.iter().map(|s| s.to_string()).collect(),
+                changed: changed.iter().map(PathBuf::from).collect(),
+                removed: removed.iter().map(PathBuf::from).collect(),
+                ..Changes::default()
             };
             drop_unchanged(&root, &mut seen, &mut c);
             c.changed
         };
         // The first sight of each is reported, opening them again is not.
-        assert_eq!(run(&["ch", "main.tex"], &[]), ["ch", "main.tex"]);
+        assert_eq!(
+            run(&["ch", "main.tex"], &[]),
+            ["ch", "main.tex"].map(PathBuf::from)
+        );
         assert!(run(&["ch", "main.tex"], &[]).is_empty());
         std::fs::write(root.join("main.tex"), "b").unwrap();
-        assert_eq!(run(&["ch", "main.tex"], &[]), ["main.tex"]);
+        assert_eq!(
+            run(&["ch", "main.tex"], &[]),
+            ["main.tex"].map(PathBuf::from)
+        );
         // Another same-length write within the same timestamp tick, as on CI's disks.
         let when = std::fs::metadata(root.join("main.tex"))
             .unwrap()
@@ -1789,26 +2321,26 @@ mod tests {
             .unwrap()
             .set_modified(when)
             .unwrap();
-        assert_eq!(run(&["main.tex"], &[]), ["main.tex"]);
+        assert_eq!(run(&["main.tex"], &[]), ["main.tex"].map(PathBuf::from));
         assert!(run(&["main.tex"], &[]).is_empty());
         // A folder deleted and made again counts as new.
         assert!(run(&[], &["ch"]).is_empty());
-        assert_eq!(run(&["ch"], &[]), ["ch"]);
+        assert_eq!(run(&["ch"], &[]), ["ch"].map(PathBuf::from));
     }
 
     #[test]
     fn reports_a_deleted_folder_once() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let gone = [root.join("chapters"), root.join("chapters/a.tex")];
         let c = classify(&root, ".lemmata/build", &written(), &gone);
-        assert_eq!(c.removed, ["chapters"]);
+        assert_eq!(c.removed, [PathBuf::from("chapters")]);
         assert!(c.changed.is_empty());
     }
 
     #[test]
     fn skips_hidden_temp_files_and_the_build_folder_by_whole_segment() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         for rel in [
             ".main.tex.lemmata-tmp",
@@ -1831,17 +2363,48 @@ mod tests {
         .collect();
         let c = classify(&root, "build", &written(), &all);
         // "build2" is not the build folder, even though its name starts with it.
-        assert_eq!(c.changed, ["build2/x.tex"]);
+        assert_eq!(c.changed, [PathBuf::from("build2/x.tex")]);
         // An empty output folder name must not hide everything.
         assert_eq!(
             classify(&root, "", &written(), &all[3..]).changed,
-            ["build2/x.tex"]
+            [PathBuf::from("build2/x.tex")]
         );
     }
 
     #[test]
+    fn git_state_and_shared_comments_are_flagged_not_listed() {
+        let d = crate::test_support::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let at = |rels: &[&str]| -> Vec<PathBuf> { rels.iter().map(|r| root.join(r)).collect() };
+        let c = classify(
+            &root,
+            "build",
+            &written(),
+            &at(&[".git/index", ".git/objects/ab/cd"]),
+        );
+        assert!(c.git && !c.comments);
+        assert!(c.changed.is_empty() && c.removed.is_empty());
+        let c = classify(&root, "build", &written(), &at(&[".git/refs/heads/main"]));
+        assert!(c.git);
+        let c = classify(
+            &root,
+            "build",
+            &written(),
+            &at(&[".git/objects/ab/cd", ".git/index.lock"]),
+        );
+        assert!(!c.git, "objects and lock files are not status changes");
+        let c = classify(
+            &root,
+            "build",
+            &written(),
+            &at(&[".lemmata/comments/t1.json"]),
+        );
+        assert!(c.comments && !c.git && c.changed.is_empty());
+    }
+
+    #[test]
     fn ignores_git_node_modules_and_the_build_folder_without_touching_disk() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         // None of these exist: a deleted file would otherwise count as removed.
         let all: Vec<PathBuf> = [
@@ -1856,7 +2419,7 @@ mod tests {
         .collect();
         let c = classify(&root, "./out/", &written(), &all);
         assert!(c.changed.is_empty());
-        assert_eq!(c.removed, ["src/main.tex"]);
+        assert_eq!(c.removed, [PathBuf::from("src/main.tex")]);
     }
 
     fn mk_project(root: &Path) -> lemmata_project::Project {
@@ -1882,24 +2445,32 @@ mod tests {
 
     #[test]
     fn renaming_a_folder_repoints_main_and_targets() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let mut p = mk_project(d.path());
-        assert!(repoint_config(&mut p, "ch", "text"));
+        assert!(repoint_config(&mut p, Path::new("ch"), Path::new("text")));
         assert_eq!(p.main, Path::new("text/main.tex"));
         assert_eq!(p.config.main.as_deref(), Some("text/main.tex"));
         assert_eq!(p.config.targets[0].main, "text/other.tex");
         // "chapters" merely starts with "ch": not inside it.
         assert_eq!(p.config.targets[1].main, "chapters/x.tex");
-        assert!(!repoint_config(&mut p, "figs", "pics"));
+        assert!(!repoint_config(
+            &mut p,
+            Path::new("figs"),
+            Path::new("pics")
+        ));
         // Renaming the main file itself works too.
-        assert!(repoint_config(&mut p, "text/main.tex", "text/paper.tex"));
+        assert!(repoint_config(
+            &mut p,
+            Path::new("text/main.tex"),
+            Path::new("text/paper.tex")
+        ));
         assert_eq!(p.config.main.as_deref(), Some("text/paper.tex"));
     }
 
     /// A save started for one project lands there even after another project opened.
     #[test]
     fn a_save_lands_in_its_own_project() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let (a, b) = (d.path().join("a"), d.path().join("b"));
         touch(&a, "main.tex", "\\documentclass{article}");
         touch(&b, "main.tex", "\\documentclass{article}");
@@ -1929,7 +2500,7 @@ mod tests {
     #[test]
     fn a_move_stands_when_a_reference_cant_be_updated() {
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let r = d.path().join("p");
         touch(&r, "main.tex", "\\documentclass{article}\\input{sub/chap}");
         touch(&r, "intro.tex", "x");
@@ -1961,12 +2532,165 @@ mod tests {
         );
     }
 
+    /// M1: a non-UTF-8 name can't be written in the source, so a move that asks for reference
+    /// updating must still be reported as done and return the exact paths: the file moved.
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moving_a_non_utf8_name_reports_the_move() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let r = d.path().join("p");
+        std::fs::create_dir_all(&r).unwrap();
+        let r = lemmata_project::canonical(&r).unwrap();
+        touch(&r, "main.tex", "\\documentclass{article}");
+        let name = OsStr::from_bytes(b"bad\xff.tex");
+        std::fs::write(r.join(name), "original").unwrap();
+        std::fs::create_dir(r.join("ch")).unwrap();
+        let dirs = crate::Dirs {
+            resources: d.path().into(),
+            data: d.path().into(),
+            cache: d.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, r.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let moved = shell
+            .move_paths_os(&[PathBuf::from(name)], Path::new("ch"), true)
+            .unwrap();
+        assert_eq!(
+            moved,
+            [(PathBuf::from(name), Path::new("ch").join(name))],
+            "the exact paths, so the app follows the move"
+        );
+        assert!(!r.join(name).exists());
+        assert_eq!(std::fs::read(r.join("ch").join(name)).unwrap(), b"original");
+    }
+
+    /// F10: a file whose name isn't UTF-8 can only reach the UI in lossy form. Every
+    /// operation on that form must refuse instead of touching another file.
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_name_is_never_acted_on_through_its_lossy_form() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let r = d.path().join("p");
+        std::fs::create_dir_all(&r).unwrap();
+        let r = lemmata_project::canonical(&r).unwrap();
+        touch(&r, "main.tex", "\\documentclass{article}");
+        touch(&r, "notes.tex", "notes");
+        let bad = r.join(OsStr::from_bytes(b"bad\xff.tex"));
+        std::fs::write(&bad, "original").unwrap();
+        // What the tree or a dialog could show: the invalid byte becomes U+FFFD.
+        let lossy = "bad\u{FFFD}.tex";
+        assert!(!r.join(lossy).exists());
+
+        let dirs = crate::Dirs {
+            resources: d.path().into(),
+            data: d.path().into(),
+            cache: d.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, r.to_string_lossy().into_owned(), false)
+            .unwrap();
+
+        let refuses = |e: String| {
+            assert!(e.contains("isn't valid UTF-8"), "{e}");
+            assert!(e.contains("bad\\xff.tex"), "it names the real file: {e}");
+        };
+
+        // Write through the mangled name: refused, nothing created, real file unchanged.
+        refuses(
+            shell
+                .write_text(&r, lossy.into(), "hijacked".into(), None)
+                .unwrap_err(),
+        );
+        assert!(!r.join(lossy).exists());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"original");
+
+        // Rename: refused, nothing moved.
+        refuses(
+            shell
+                .rename_path(lossy.into(), "renamed.tex".into(), false)
+                .unwrap_err(),
+        );
+        assert!(bad.exists() && !r.join("renamed.tex").exists());
+
+        // Trash, move plans and reads: refused, file still there.
+        refuses(shell.trash_paths(vec![lossy.into()]).unwrap_err());
+        refuses(plan_moves(&r, &[lossy.into()], "").unwrap_err());
+        refuses(shell.read_text(lossy.into()).unwrap_err());
+        assert!(bad.exists());
+
+        // Even when a file with the lossy name exists, both names are ambiguous and
+        // neither is touched.
+        std::fs::write(r.join(lossy), "look-alike").unwrap();
+        refuses(
+            shell
+                .write_text(&r, lossy.into(), "hijacked".into(), None)
+                .unwrap_err(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join(lossy)).unwrap(),
+            "look-alike"
+        );
+        assert_eq!(std::fs::read(&bad).unwrap(), b"original");
+
+        // Everything else keeps working: edit, rename, trash and restore.
+        shell
+            .write_text(&r, "notes.tex".into(), "edited".into(), None)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.join("notes.tex")).unwrap(),
+            "edited"
+        );
+        shell
+            .rename_path("notes.tex".into(), "notes-2.tex".into(), false)
+            .unwrap();
+        assert!(r.join("notes-2.tex").exists());
+        let batch = shell.trash_paths(vec!["notes-2.tex".into()]).unwrap();
+        shell.restore_trash(batch.id).unwrap();
+        assert!(r.join("notes-2.tex").exists());
+    }
+
+    /// The watcher must not publish a lossy path the app would then reload or save.
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watcher_lists_non_utf8_names_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = crate::test_support::tempdir().unwrap();
+        let f = d.path().join(OsStr::from_bytes(b"bad\xff.tex"));
+        std::fs::write(&f, "x").unwrap();
+        let written: Written = Default::default();
+        // Shown escaped for a label, but kept as the exact bytes for the app to address.
+        let c = classify(d.path(), "", &written, &[f]);
+        assert_eq!(
+            c.changed,
+            [PathBuf::from(OsStr::from_bytes(b"bad\xff.tex"))]
+        );
+        assert!(c.removed.is_empty());
+    }
+
     #[test]
     fn case_only_rename_works_and_other_clashes_are_refused() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let r = d.path();
         touch(r, "Intro.tex", "intro");
-        rename_on_disk(&r.join("Intro.tex"), &r.join("intro.tex"), "intro.tex").unwrap();
+        rename_on_disk(
+            &r.join("Intro.tex"),
+            &r.join("intro.tex"),
+            Path::new("intro.tex"),
+        )
+        .unwrap();
         let names: Vec<_> = std::fs::read_dir(r)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1980,16 +2704,18 @@ mod tests {
         // A different file that exists is never overwritten.
         touch(r, "a.tex", "a");
         touch(r, "b.tex", "b");
-        let e = rename_on_disk(&r.join("a.tex"), &r.join("b.tex"), "b.tex").unwrap_err();
+        let e = rename_on_disk(&r.join("a.tex"), &r.join("b.tex"), Path::new("b.tex")).unwrap_err();
         assert_eq!(e, "b.tex already exists.");
         // On a case-sensitive file system these are two files, so also a clash.
         touch(r, "X.tex", "1");
         if r.join("x.tex").exists() {
             // Case-insensitive: that is the same file, so no clash.
-            assert!(rename_on_disk(&r.join("X.tex"), &r.join("x.tex"), "x.tex").is_ok());
+            assert!(rename_on_disk(&r.join("X.tex"), &r.join("x.tex"), Path::new("x.tex")).is_ok());
         } else {
             touch(r, "x.tex", "2");
-            assert!(rename_on_disk(&r.join("X.tex"), &r.join("x.tex"), "x.tex").is_err());
+            assert!(
+                rename_on_disk(&r.join("X.tex"), &r.join("x.tex"), Path::new("x.tex")).is_err()
+            );
         }
     }
 
@@ -2018,7 +2744,7 @@ mod tests {
 
     #[test]
     fn replace_writes_nothing_when_one_target_cannot_be_read() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "cat\n");
         let targets = vec![target("a.tex", &[1]), target("missing.tex", &[1])];
         assert!(
@@ -2040,7 +2766,7 @@ mod tests {
 
     #[test]
     fn replace_skips_lines_that_no_longer_match() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         touch(d.path(), "a.tex", "cat\nbird\ncat\n");
         // Line 2 changed since the search, and line 9 is gone.
         let targets = vec![target("a.tex", &[1, 2, 9])];
@@ -2064,7 +2790,7 @@ mod tests {
 
     #[test]
     fn a_failed_trash_move_puts_the_earlier_ones_back() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let r = d.path();
         touch(r, "a.tex", "a");
         touch(r, "c.tex", "c");
@@ -2083,8 +2809,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn purge_in_ignores_symlinked_trash_directory() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let victim = outside.path().join("1000");
         std::fs::create_dir_all(&victim).unwrap();
         std::fs::write(victim.join("important.txt"), "keep").unwrap();
@@ -2097,8 +2823,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn trash_into_and_trash_path_refuse_symlink_escapes() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = proj.path();
         touch(root, "main.tex", "\\documentclass{article}\n");
         let external_file = outside.path().join("important.txt");
@@ -2118,7 +2844,7 @@ mod tests {
         assert!(external_file.is_file());
 
         // 3. Shell::trash_path must also refuse linked_dir/important.txt when untrusted.
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
                 resources: data.path().into(),
@@ -2163,7 +2889,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn is_same_file_handles_unicode_case_fold_and_distinct_files() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let upper = d.path().join("Übung.tex");
         let lower = d.path().join("übung.tex");
         let other = d.path().join("other.tex");
@@ -2203,13 +2929,15 @@ mod tests {
         assert!(matches_reference_line(
             r"\import{chapters/}{a}",
             &re,
-            "chapters/a.tex"
+            "chapters/a.tex",
+            &reference_names("chapters/a.tex")
         ));
         let re_bib = reference_regex("refs.bib");
         assert!(matches_reference_line(
             r"\bibliography{other, refs}",
             &re_bib,
-            "refs.bib"
+            "refs.bib",
+            &reference_names("refs.bib")
         ));
     }
 }

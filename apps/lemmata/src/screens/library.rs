@@ -122,16 +122,33 @@ pub struct State {
     pub toast: Option<(String, Instant)>,
     /// Page 1 of each project's PDF, when there is one; None once asked and missing.
     pub thumbs: HashMap<String, Option<egui::TextureHandle>>,
+    /// Which thumbnails were drawn last: the least recent are dropped first (each is a GPU texture).
+    thumbs_order: std::collections::VecDeque<String>,
     /// Thumbnails being decoded, and the decoded ones waiting for the next frame.
     pending: std::collections::HashSet<String>,
     decoded: Decoded,
 }
 
+/// Uploaded page textures kept at once: the library can list 200 projects.
+const MAX_THUMBS: usize = 60;
+
 impl State {
     /// Drops cached thumbnails and clears in-flight markers so fresh previews load next time.
     pub fn clear_thumbs(&mut self) {
         self.thumbs.clear();
+        self.thumbs_order.clear();
         self.pending.clear();
+    }
+
+    /// Marks a thumbnail as just used, dropping the oldest ones past the cap.
+    fn touch_thumb(&mut self, path: &str) {
+        self.thumbs_order.retain(|p| p != path);
+        self.thumbs_order.push_back(path.to_owned());
+        while self.thumbs_order.len() > MAX_THUMBS {
+            if let Some(old) = self.thumbs_order.pop_front() {
+                self.thumbs.remove(&old);
+            }
+        }
     }
 
     /// Whether any floating library toast (undo delete, template saved, bulk import) is visible.
@@ -364,7 +381,8 @@ pub fn show(ui: &mut Ui, p: &Palette, st: &mut State, c: &mut Ctx) -> Option<Act
                 ui.ctx()
                     .load_texture(format!("thumb:{path}"), i, egui::TextureOptions::LINEAR)
             });
-            st.thumbs.insert(path, tex);
+            st.thumbs.insert(path.clone(), tex);
+            st.touch_thumb(&path);
         }
     }
     let full = ui.max_rect();
@@ -657,7 +675,7 @@ fn rail_ui(ui: &mut Ui, p: &Palette, st: &mut State, c: &mut Ctx, action: &mut O
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("Organize projects into folders")
+                        egui::RichText::new("Group projects into folders with +")
                             .size(11.5)
                             .color(p.faint),
                     );
@@ -1212,8 +1230,8 @@ fn more_button(
             .max_rect(rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    // .acts: faint until the row is hovered.
-    child.set_opacity(if row_hovered { 1.0 } else { 0.45 });
+    // Card buttons sit on thumbnails and stay fully opaque; list rows stay quieter until hovered.
+    child.set_opacity(if row_hovered || !ghost { 1.0 } else { 0.8 });
     let b = Button::icon(icons::ELLIPSIS, label)
         .size(Size::Sm)
         .kind(if ghost { Kind::Ghost } else { Kind::Default })
@@ -1509,8 +1527,9 @@ fn folder_name(groups: &Groups, path: &str) -> Option<String> {
 /// The thumbnail if it is ready. Decoding takes a few ms per project, so it runs off the UI
 /// thread and the library shows at once, the pages filling in a frame later.
 fn thumb(ui: &Ui, st: &mut State, c: &Ctx, path: &str) -> Option<egui::TextureHandle> {
-    if let Some(t) = st.thumbs.get(path) {
-        return t.clone();
+    if st.thumbs.contains_key(path) {
+        st.touch_thumb(path);
+        return st.thumbs.get(path).cloned().flatten();
     }
     if !st.pending.insert(path.to_owned()) {
         return None;
@@ -1720,6 +1739,14 @@ fn grid(
                             );
                             y += 12.0;
                         }
+                        // Not a broken preview: there is no PDF to show yet.
+                        painter.text(
+                            pos2(page.center().x, y + 14.0),
+                            egui::Align2::CENTER_TOP,
+                            "Open it to see a preview",
+                            FontId::proportional(11.5),
+                            p.muted,
+                        );
                     }
                 }
             },
@@ -2482,19 +2509,31 @@ mod snapshots {
             library_view: view.into(),
             ..Settings::default()
         };
-        let mut st = State::default();
+        // As in use: built projects show their first page, one never built shows the fallback.
+        let built = testing::built_thumbnails(&recents);
+        let want = built.len();
+        let st = std::sync::Arc::new(std::sync::Mutex::new(State::default()));
+        let shared = st.clone();
         let mut h = testing::harness(p, move |ui| {
+            let built = built.clone();
             let mut c = Ctx {
                 recents: &recents,
                 groups: &mut groups,
                 settings: &mut settings,
                 error: None,
                 no_main_in: None,
-                thumbnail: std::sync::Arc::new(|_| None),
+                thumbnail: std::sync::Arc::new(move |path| built.get(path).cloned()),
                 now_ms: now,
             };
-            show(ui, &p, &mut st, &mut c);
+            show(ui, &p, &mut shared.lock().unwrap(), &mut c);
         });
+        let start = std::time::Instant::now();
+        while st.lock().unwrap().thumbs.values().flatten().count() < want
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.step();
+        }
         h.run();
         h.try_snapshot(name)
     }

@@ -759,16 +759,24 @@ pub struct Folds(pub Vec<(usize, usize)>);
 impl Folds {
     /// Moves the folds with the text (`d` as it is after the changes). A fold whose range
     /// collapsed, or whose ends are no longer at line ends (its last line was joined to the next
-    /// heading), opens.
-    pub fn map(&mut self, journal: &[super::buffer::ChangeSet], d: &Doc) {
+    /// heading), opens. Returns whether any fold moved or opened, so line heights can take the
+    /// incremental path when an edit left the folds alone (`E-11`).
+    pub fn map(&mut self, journal: &[super::buffer::ChangeSet], d: &Doc) -> bool {
+        let mut changed = false;
         for f in &mut self.0 {
-            *f = (
+            let mapped = (
                 Doc::map_through(journal, f.0, 1),
                 Doc::map_through(journal, f.1, -1),
             );
+            if *f != mapped {
+                changed = true;
+                *f = mapped;
+            }
         }
         let at_end = |p: usize| p <= d.len() && d.line_end(d.line_of(p)) == p;
+        let before = self.0.len();
         self.0.retain(|f| f.1 > f.0 && at_end(f.0) && at_end(f.1));
+        changed || self.0.len() != before
     }
 
     /// Folds the block starting on line `n`; false when it can't fold or already is.
@@ -809,7 +817,9 @@ impl Folds {
     /// The fold starting at the end of line `n`.
     pub fn starting(&self, d: &Doc, n: usize) -> Option<(usize, usize)> {
         let at = d.line_end(n);
-        self.0.iter().copied().find(|f| f.0 == at)
+        // `self.0` is sorted by start (every mutation sorts or preserves order).
+        let i = self.0.partition_point(|f| f.0 < at);
+        self.0.get(i).copied().filter(|f| f.0 == at)
     }
 
     /// Opens every fold that hides `pos`, so a cursor put there (a search hit, go to line) shows.

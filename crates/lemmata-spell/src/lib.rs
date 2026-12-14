@@ -262,9 +262,21 @@ pub fn normalize_language(code: &str) -> Option<String> {
 /// `%!TEX lang=fr`, `% !TeX language = en-GB`).
 pub fn magic_language(source: &str) -> Option<String> {
     for line in source.split('\n').take(30) {
-        let rest = line.trim_start().strip_prefix('%')?.trim_start();
-        let rest = rest.strip_prefix('!')?;
-        if rest.len() < 3 || !rest[..3].eq_ignore_ascii_case("tex") {
+        // Non-magic lines are common (the magic comment may sit after
+        // `\documentclass`), so skip them instead of aborting the scan.
+        let Some(rest) = line.trim_start().strip_prefix('%') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('!') else {
+            continue;
+        };
+        // `get(..3)` is a byte range: it is `None` when byte 3 is not a char
+        // boundary (`%!xyü`) or the line is too short, so no panic.
+        let Some(prefix) = rest.get(..3) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case("tex") {
             continue;
         }
         let rest = &rest[3..];
@@ -735,6 +747,22 @@ mod tests {
         );
         assert_eq!(magic_language("%!TEX lang=fr").as_deref(), Some("fr"));
         assert_eq!(magic_language("\\documentclass{article}"), None);
+        // A non-magic line before the magic comment must not abort the scan.
+        assert_eq!(
+            magic_language("\\documentclass{article}\n% !TeX spellcheck = de_DE").as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            magic_language("text\n% !TeX lang=fr\nmore").as_deref(),
+            Some("fr")
+        );
+        // A `%!` line whose 4th byte is inside a multi-byte char must not panic.
+        assert_eq!(magic_language("%!xyü"), None);
+        assert_eq!(magic_language("%!TeXü"), None);
+        assert_eq!(
+            magic_language("% !TeX spellcheck = de_DE\n%!xyü").as_deref(),
+            Some("de")
+        );
     }
 
     #[test]

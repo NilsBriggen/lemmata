@@ -80,6 +80,8 @@ pub struct Settings {
     pub font_family: String,
     pub line_height: f64,
     pub check_for_updates: bool,
+    /// Also offer beta releases (GitHub pre-releases from the beta branch) as updates.
+    pub beta_updates: bool,
     /// A TeX bin folder chosen during onboarding.
     pub tex_dir: Option<String>,
     pub pdf_dark: bool,
@@ -129,6 +131,10 @@ pub struct Settings {
     /// app says so instead of losing the user's choices without a word.
     #[serde(skip)]
     pub damaged: bool,
+    /// settings.json exists but could not be read at all (permissions, a lock, a damaged
+    /// device): saving would replace it with defaults, so it is left alone until it reads.
+    #[serde(skip)]
+    pub keep_file: bool,
     /// Transitions and smooth scrolls happen at once.
     pub reduce_motion: bool,
     pub line_numbers: bool,
@@ -169,6 +175,7 @@ impl Default for Settings {
             font_family: "plex".into(),
             line_height: 1.65,
             check_for_updates: true,
+            beta_updates: false,
             tex_dir: None,
             pdf_dark: false,
             layout: "split".into(),
@@ -194,6 +201,7 @@ impl Default for Settings {
             keybindings: Default::default(),
             zotero_links: Default::default(),
             damaged: false,
+            keep_file: false,
             reduce_motion: false,
             line_numbers: true,
             ui_zoom: 1.0,
@@ -206,7 +214,7 @@ impl Default for Settings {
 fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
     let defaults = default_settings();
     let kind = |v: &Value| std::mem::discriminant(v);
-    saved
+    let shaped: Map<String, Value> = saved
         .iter()
         .filter_map(|(k, v)| {
             let matches_kind = match defaults.get(k) {
@@ -245,13 +253,25 @@ fn valid_settings(saved: &Map<String, Value>) -> Map<String, Value> {
             } else {
                 v.clone()
             };
-            // The right kind of value can still be the wrong shape inside (a snippet without its
-            // description): that key goes, not all of them.
+            Some((k.clone(), candidate))
+        })
+        .collect();
+    // The right kind of value can still be the wrong shape inside (a snippet without its
+    // description). One parse of everything salvaged is enough in the common case; only a
+    // damaged file pays for finding the bad keys one by one.
+    let mut merged = defaults.clone();
+    for (k, v) in &shaped {
+        merged.insert(k.clone(), v.clone());
+    }
+    if serde_json::from_value::<Settings>(Value::Object(merged)).is_ok() {
+        return shaped;
+    }
+    shaped
+        .into_iter()
+        .filter(|(k, v)| {
             let mut one = defaults.clone();
-            one.insert(k.clone(), candidate.clone());
-            serde_json::from_value::<Settings>(Value::Object(one))
-                .is_ok()
-                .then(|| (k.clone(), candidate))
+            one.insert(k.clone(), v.clone());
+            serde_json::from_value::<Settings>(Value::Object(one)).is_ok()
         })
         .collect()
 }
@@ -273,7 +293,13 @@ pub(crate) fn backup_unreadable(path: &Path) {
 impl Settings {
     pub fn load(dirs: &Dirs) -> Self {
         let path = dirs.config.join("settings.json");
-        let saved = read_json(&path)
+        let read = read_json_checked(&path);
+        // A file that exists but can't be read is not an empty file: saving over it would
+        // replace trust lists, keybindings and Zotero links with defaults.
+        let unreadable = read.is_err();
+        let saved = read
+            .ok()
+            .flatten()
             .and_then(|v| v.get("settings").cloned())
             .and_then(|v| v.as_object().cloned());
         // A value of the wrong shape is dropped alone, but the file is kept as it was.
@@ -283,11 +309,13 @@ impl Settings {
             s.keys()
                 .any(|k| defaults.contains_key(k) && !valid.contains_key(k))
         });
-        let damaged = (saved.is_none() || bad_value)
-            && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0)
-            && std::fs::copy(&path, path.with_extension("json.bak")).is_ok();
+        let damaged = unreadable
+            || ((saved.is_none() || bad_value)
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0)
+                && std::fs::copy(&path, path.with_extension("json.bak")).is_ok());
         Self {
             damaged,
+            keep_file: unreadable,
             ..Self::from_saved(&saved.unwrap_or_default())
         }
     }
@@ -313,32 +341,52 @@ impl Settings {
         // Before 3.2 only projects allowed shell escape counted as trusted; they still are.
         if let Some(Value::Array(old)) = saved.get("shellEscapeProjects") {
             for root in old.iter().filter_map(Value::as_str) {
-                let key = trust_key(root);
-                settings.set_trust(&key, Some(true));
+                settings.set_trust(root, Some(true));
             }
+        }
+        // Trust keys written before the shared codec used `\0hex:`; re-encode them so the
+        // exact-path lookups below see them (a JSON key is text either way).
+        for list in [
+            &mut settings.trusted_projects,
+            &mut settings.restricted_projects,
+        ] {
+            for k in list.iter_mut() {
+                *k = migrate_key(k);
+            }
+            list.dedup();
+        }
+        let links = std::mem::take(&mut settings.zotero_links);
+        for (k, v) in links {
+            settings.zotero_links.insert(migrate_key(&k), v);
         }
         crate::shortcuts::choose(&settings.keybindings);
         settings
     }
 
-    pub fn save(&self, dirs: &Dirs) {
+    pub fn save(&self, dirs: &Dirs) -> std::io::Result<()> {
+        if self.keep_file {
+            // The old file could not be read: leave it for the next run that can.
+            return Err(std::io::Error::other(
+                "settings.json could not be read, so it was left as it is",
+            ));
+        }
         crate::shortcuts::choose(&self.keybindings);
         write_json(
             &dirs.config.join("settings.json"),
             &serde_json::json!({ "settings": self }),
-        );
+        )
     }
 
     /// Whether the user trusts the project in `root`: None when they haven't been asked.
-    pub fn trust_of(&self, root: &str) -> Option<bool> {
-        let key = trust_key(root);
-        if self.trusted_projects.iter().any(|r| r == root || r == &key) {
+    pub fn trust_of(&self, root: impl AsRef<Path>) -> Option<bool> {
+        let key = trust_key(root.as_ref());
+        let listed = |list: &[String]| {
+            list.iter()
+                .any(|r| r == &key || trust_key(Path::new(r)) == key)
+        };
+        if listed(&self.trusted_projects) {
             Some(true)
-        } else if self
-            .restricted_projects
-            .iter()
-            .any(|r| r == root || r == &key)
-        {
+        } else if listed(&self.restricted_projects) {
             Some(false)
         } else {
             None
@@ -346,12 +394,11 @@ impl Settings {
     }
 
     /// Records the answer for `root`; None forgets it (the project was trashed or forgotten).
-    pub fn set_trust(&mut self, root: &str, trusted: Option<bool>) {
-        let key = trust_key(root);
-        self.trusted_projects
-            .retain(|r| r != root && r != &key && trust_key(r) != key);
-        self.restricted_projects
-            .retain(|r| r != root && r != &key && trust_key(r) != key);
+    pub fn set_trust(&mut self, root: impl AsRef<Path>, trusted: Option<bool>) {
+        let key = trust_key(root.as_ref());
+        let stale = |r: &String| r == &key || trust_key(Path::new(r)) == key;
+        self.trusted_projects.retain(|r| !stale(r));
+        self.restricted_projects.retain(|r| !stale(r));
         match trusted {
             Some(true) => self.trusted_projects.push(key),
             Some(false) => self.restricted_projects.push(key),
@@ -371,41 +418,36 @@ impl Settings {
     /// Returns the machine-local Zotero collection linked to `root`, matching through
     /// canonicalized project paths (`trust_key`) so symlinked folders stay linked (`OV-1`).
     #[allow(dead_code)]
-    pub fn zotero_link(&self, root: &str) -> Option<&ZoteroLink> {
+    pub fn zotero_link(&self, root: impl AsRef<Path>) -> Option<&ZoteroLink> {
+        let root = root.as_ref();
         let key = trust_key(root);
-        self.zotero_links
-            .get(&key)
-            .or_else(|| self.zotero_links.get(root))
-            .or_else(|| {
-                self.zotero_links
-                    .iter()
-                    .find(|(k, _)| trust_key(k) == key)
-                    .map(|(_, v)| v)
-            })
+        self.zotero_links.get(&key).or_else(|| {
+            self.zotero_links
+                .iter()
+                .find(|(k, _)| trust_key(Path::new(k)) == key)
+                .map(|(_, v)| v)
+        })
     }
 
     /// Associates a machine-local Zotero collection link with `root` under its canonical
     /// `trust_key`, removing any older non-canonical alias for the same folder (`OV-1`).
     #[allow(dead_code)]
-    pub fn set_zotero_link(&mut self, root: &str, link: ZoteroLink) {
-        let key = trust_key(root);
+    pub fn set_zotero_link(&mut self, root: impl AsRef<Path>, link: ZoteroLink) {
+        let key = trust_key(root.as_ref());
         self.zotero_links
-            .retain(|k, _| k != root && k != &key && trust_key(k) != key);
+            .retain(|k, _| k != &key && trust_key(Path::new(k)) != key);
         self.zotero_links.insert(key, link);
     }
 
     /// Removes any machine-local Zotero collection link associated with `root` (`OV-1`).
     #[allow(dead_code)]
-    pub fn remove_zotero_link(&mut self, root: &str) -> Option<ZoteroLink> {
-        let key = trust_key(root);
+    pub fn remove_zotero_link(&mut self, root: impl AsRef<Path>) -> Option<ZoteroLink> {
+        let key = trust_key(root.as_ref());
         let mut removed = self.zotero_links.remove(&key);
-        if removed.is_none() {
-            removed = self.zotero_links.remove(root);
-        }
         let aliases: Vec<String> = self
             .zotero_links
             .keys()
-            .filter(|k| trust_key(k) == key)
+            .filter(|k| trust_key(Path::new(k)) == key)
             .cloned()
             .collect();
         for alias in aliases {
@@ -419,13 +461,43 @@ impl Settings {
 }
 
 /// The key a project's trust answer is stored under: its canonical folder, found through the
-/// parent when the folder itself is already gone (trashed).
-pub fn trust_key(path: &str) -> String {
-    let p = Path::new(path);
+/// parent when the folder itself is already gone (trashed), encoded for JSON exactly.
+pub fn trust_key(path: &Path) -> String {
     let canonical = |p: &Path| lemmata_project::canonical(p).ok();
-    canonical(p)
-        .or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?)))
-        .map_or_else(|| path.to_owned(), |c| c.to_string_lossy().into_owned())
+    match canonical(path).or_else(|| Some(canonical(path.parent()?)?.join(path.file_name()?))) {
+        // A JSON key is text: the shared codec keeps a UTF-8 path as itself and encodes the
+        // exact bytes of anything else, so two projects can never share a lossy key and one
+        // be trusted in place of the other (F10).
+        Some(c) => lemmata_project::encode_path_key(&c),
+        None => lemmata_project::encode_path_key(path),
+    }
+}
+
+/// A trust key written before the shared codec: NUL, `hex:` and the encoded bytes in hex.
+fn decode_legacy_key(key: &str) -> Option<PathBuf> {
+    let hex = key.strip_prefix("\u{0}hex:")?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// Re-encodes an old `\0hex:` trust key with the shared codec; anything else is unchanged.
+fn migrate_key(key: &str) -> String {
+    decode_legacy_key(key).map_or_else(|| key.to_owned(), |p| lemmata_project::encode_path_key(&p))
 }
 
 /// Settings saved by hand or by older versions may hold anything.
@@ -484,7 +556,8 @@ impl Recents {
     }
 
     pub fn save(&self, dirs: &Dirs) {
-        write_json(
+        // A list that can't be remembered is not worth an error: it is rebuilt as projects open.
+        let _ = write_json(
             &dirs.config.join("recent.json"),
             &serde_json::to_value(&self.0).unwrap(),
         );
@@ -579,7 +652,8 @@ impl Groups {
     }
 
     pub fn save(&self, dirs: &Dirs) {
-        write_json(
+        // A folder list that can't be remembered is not worth an error.
+        let _ = write_json(
             &dirs.config.join("groups.json"),
             &serde_json::to_value(self).unwrap(),
         );
@@ -709,17 +783,26 @@ fn new_id() -> String {
     format!("{:08x}", h.finish() as u32)
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&lemmata_env::fs::read(path).ok()?).ok()
+/// Reads a JSON file, keeping apart "no file yet" (fine) from "there is one, but it can't be read"
+/// (which must never be treated as empty and overwritten).
+fn read_json_checked(path: &Path) -> std::io::Result<Option<Value>> {
+    match lemmata_env::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
-/// Written whole to a temporary file and renamed, so a crash never leaves half a file. Failing to
-/// remember is harmless, so errors are ignored.
-fn write_json(path: &Path, v: &Value) {
+fn read_json(path: &Path) -> Option<Value> {
+    read_json_checked(path).ok().flatten()
+}
+
+/// Written whole to a temporary file and renamed, so a crash never leaves half a file.
+fn write_json(path: &Path, v: &Value) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let _ = lemmata_env::fs::write_atomic(path, &serde_json::to_vec_pretty(v).unwrap());
+    lemmata_env::fs::write_atomic(path, &serde_json::to_vec_pretty(v).unwrap()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -728,7 +811,7 @@ mod tests {
 
     #[test]
     fn unreadable_settings_are_kept_and_said() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().into(),
             data: tmp.path().into(),
@@ -750,6 +833,39 @@ mod tests {
     }
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_settings_file_is_neither_defaulted_nor_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        let dirs = Dirs {
+            config: tmp.path().into(),
+            data: tmp.path().into(),
+            cache: tmp.path().into(),
+        };
+        let file = tmp.path().join("settings.json");
+        let original = r#"{"settings":{"layout":"pdf","trustedProjects":["/p"]}}"#;
+        std::fs::write(&file, original).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Running as root: permissions don't keep it from being read.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+        let s = Settings::load(&dirs);
+        assert!(
+            s.damaged,
+            "an unreadable file must be said, not silently defaulted"
+        );
+        assert!(s.keep_file);
+        assert!(s.save(&dirs).is_err(), "saving over it would lose it");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        // Once it reads again, a save replaces it as usual.
+        assert!(Settings::load(&dirs).save(&dirs).is_ok());
+        assert_eq!(Settings::load(&dirs).layout, "pdf");
+    }
+
     #[test]
     fn keeps_settings_of_the_right_type_and_drops_the_rest() {
         let saved = json!({ "fontSize": 15, "theme": 3, "snippets": "x", "texDir": null, "layout": "pdf", "unknown": 1, "trustedProjects": ["/p"] });
@@ -765,7 +881,7 @@ mod tests {
 
     #[test]
     fn one_badly_shaped_value_costs_only_itself_and_keeps_a_backup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().into(),
             data: tmp.path().into(),
@@ -784,7 +900,7 @@ mod tests {
 
     #[test]
     fn unreadable_folder_and_recent_lists_are_kept_as_a_backup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().into(),
             data: tmp.path().into(),
@@ -816,15 +932,38 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_trust_answer_is_found_through_a_linked_folder_even_after_the_project_is_gone() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let real = tmp.path().join("real");
         std::fs::create_dir_all(real.join("proj")).unwrap();
         std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
         let via_link = tmp.path().join("link/proj").to_string_lossy().into_owned();
-        let key = trust_key(&via_link);
+        let key = trust_key(Path::new(&via_link));
         assert!(key.ends_with("real/proj"), "{key}");
         std::fs::remove_dir_all(real.join("proj")).unwrap();
-        assert_eq!(trust_key(&via_link), key);
+        assert_eq!(trust_key(Path::new(&via_link)), key);
+    }
+
+    /// Two folders whose names differ only in invalid bytes have the same lossy
+    /// text: their trust keys must still differ, or one gets trusted as the other.
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_projects_get_distinct_trust_keys() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        for (real, link) in [(b"a\xff".as_slice(), "one"), (b"a\xfe".as_slice(), "two")] {
+            let dir = tmp.path().join(OsStr::from_bytes(real));
+            std::fs::create_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(&dir, tmp.path().join(link)).unwrap();
+        }
+        let one = trust_key(&tmp.path().join("one"));
+        let two = trust_key(&tmp.path().join("two"));
+        assert!(
+            one.starts_with('\u{0}') && two.starts_with('\u{0}'),
+            "{one} {two}"
+        );
+        assert_ne!(one, two);
     }
 
     #[test]
@@ -841,12 +980,41 @@ mod tests {
         assert_eq!(s.trust_of("/p"), None);
     }
 
+    /// A trust key written by an older version (`\0hex:` + bytes) is re-encoded with the shared
+    /// codec when settings load, so the exact-path lookup still finds the project.
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hex_trust_keys_still_match_after_load() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = crate::testing::tempdir().unwrap();
+        // Under the canonical temp root, so the key is the path itself, not a resolved alias.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let p = root.join(OsStr::from_bytes(b"proj\xff"));
+        let hex: String = p
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let saved = json!({ "trustedProjects": [format!("\u{0}hex:{hex}")] });
+        let mut s = Settings::from_saved(saved.as_object().unwrap());
+        assert_eq!(
+            s.trusted_projects,
+            vec![lemmata_project::encode_path_key(&p)]
+        );
+        assert_eq!(s.trust_of(&p), Some(true));
+        // Re-saving keeps the one migrated key, not the legacy alias.
+        s.set_trust(&p, Some(true));
+        assert_eq!(s.trusted_projects.len(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn set_trust_revokes_non_canonical_symlink_entries() {
         // BUG-032: trusting via `/link/proj` (stored uncanonicalized) then restricting via
         // `/real/proj` must remove the symlink alias so reopening via `/link/proj` stays restricted.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let real_parent = tmp.path().join("real");
         let real_proj = real_parent.join("proj");
         std::fs::create_dir_all(&real_proj).unwrap();
@@ -896,7 +1064,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_in_the_plugin_store_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: dir.path().into(),
             data: dir.path().into(),
@@ -906,7 +1074,7 @@ mod tests {
             layout: "pdf".into(),
             ..Settings::default()
         };
-        s.save(&dirs);
+        s.save(&dirs).unwrap();
         let raw = read_json(&dir.path().join("settings.json")).unwrap();
         assert_eq!(raw["settings"]["layout"], "pdf");
         assert_eq!(Settings::load(&dirs), s);
@@ -1086,7 +1254,7 @@ mod tests {
 
     #[test]
     fn zotero_links_serde_round_trip_and_salvage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let proj = dir.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let proj_str = proj.to_string_lossy().into_owned();
@@ -1108,9 +1276,12 @@ mod tests {
         s.set_zotero_link(&proj_str, link.clone());
         assert_eq!(s.zotero_link(&proj_str), Some(&link));
         // Stored under canonical trust_key.
-        assert!(s.zotero_links.contains_key(&trust_key(&proj_str)));
+        assert!(
+            s.zotero_links
+                .contains_key(&trust_key(Path::new(&proj_str)))
+        );
 
-        s.save(&dirs);
+        s.save(&dirs).unwrap();
         let reloaded = Settings::load(&dirs);
         assert!(!reloaded.damaged);
         assert_eq!(reloaded.zotero_link(&proj_str), Some(&link));
@@ -1157,7 +1328,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn zotero_links_follow_canonical_project_path_across_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testing::tempdir().unwrap();
         let real_parent = dir.path().join("real");
         let real_proj = real_parent.join("proj");
         std::fs::create_dir_all(&real_proj).unwrap();

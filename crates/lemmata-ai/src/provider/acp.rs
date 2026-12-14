@@ -5,6 +5,7 @@
 //! (`fs/read_text_file`, `fs/write_text_file`, `session/request_permission`) routed directly
 //! through Lemmata's live buffers and attaches Lemmata's loopback HTTP MCP server on `session/new`.
 
+use super::harness;
 use super::{build_system_prompt, format_attachments_text};
 use crate::config::ComposerMode;
 use crate::tools::ToolBridge;
@@ -14,6 +15,7 @@ use crate::types::{
 };
 use crate::{Error, Result};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -42,11 +44,14 @@ pub async fn run_acp_turn(
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = lemmata_env::proc::retry_executable_busy(|| cmd.spawn())
         .map_err(|e| Error::Harness(format!("Could not start ACP harness `{bin}`: {e}")))?;
+    // Kills the isolated process group (or job object) on any early `?` return.
+    let mut tree = harness::attach_tree_guard(&child);
+    let stderr_task = child.stderr.take().map(harness::drain_stderr);
 
     let mut stdin = child
         .stdin
@@ -172,9 +177,15 @@ pub async fn run_acp_turn(
         next_id,
     )
     .await;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    prompt_res.map(|_| ())
+    harness::stop(&mut child, tree.as_mut()).await;
+    let tail = harness::stderr_tail(stderr_task).await;
+    match prompt_res {
+        Ok(_) => Ok(()),
+        Err(Error::Harness(msg)) if !tail.is_empty() => {
+            Err(Error::Harness(format!("{msg} (harness stderr: {tail})")))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn send_rpc(stdin: &mut tokio::process::ChildStdin, msg: Value) -> Result<()> {
@@ -196,12 +207,12 @@ async fn read_until_id(
 ) -> Result<Value> {
     loop {
         tokio::select! {
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
+            res = cancel.changed() => {
+                if harness::cancel_requested(res, cancel) {
                     return Err(Error::Cancelled);
                 }
             }
-            line = lines.next_line() => {
+            line = harness::next_line(lines) => {
                 let Some(raw) = line? else {
                     return Err(Error::Harness("ACP harness closed stdout unexpectedly".into()));
                 };
@@ -307,7 +318,18 @@ async fn handle_acp_incoming(
         "fs/read_text_file" => {
             if let Some(req_id) = id {
                 let raw_path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let rel = to_rel_path(&req.project_root, raw_path);
+                let Some(rel) = to_rel_path(&req.project_root, raw_path) else {
+                    send_rpc(
+                        stdin,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32001, "message": "Path is outside the project." }
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                };
                 let out = bridge.execute("read_file", json!({ "path": rel })).await;
                 if out.is_error {
                     send_rpc(
@@ -347,7 +369,18 @@ async fn handle_acp_incoming(
                 } else {
                     let raw_path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
                     let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let rel = to_rel_path(&req.project_root, raw_path);
+                    let Some(rel) = to_rel_path(&req.project_root, raw_path) else {
+                        send_rpc(
+                            stdin,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32001, "message": "Path is outside the project." }
+                            }),
+                        )
+                        .await?;
+                        return Ok(());
+                    };
                     if crate::tools::is_sensitive_write_path(&rel) {
                         let decision = bridge
                             .request_approval(ApprovalRequest {
@@ -436,16 +469,164 @@ async fn handle_acp_incoming(
                 .await?;
             }
         }
-        _ => {}
+        other => {
+            // A request with an id must be answered, or the harness waits forever.
+            if let Some(req_id) = id {
+                send_rpc(
+                    stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": format!("Method not found: {other}") }
+                    }),
+                )
+                .await?;
+            }
+        }
     }
     Ok(())
 }
 
-fn to_rel_path(project_root: &std::path::Path, raw: &str) -> String {
-    let p = std::path::Path::new(raw);
-    if let Ok(stripped) = p.strip_prefix(project_root) {
-        stripped.to_string_lossy().replace('\\', "/")
+/// Splits a harness path as text: `(root, absolute, segments)`. The root is a drive (`C:`)
+/// or a UNC share (`//server/share`); `absolute` says the path starts at one. `/` and `\`
+/// both separate on every OS, and the `\\?\` verbatim prefix `canonicalize` adds is dropped,
+/// so the Windows forms can be tested anywhere.
+fn split_harness_path(raw: &str) -> (Option<String>, bool, Vec<String>) {
+    let mut s = raw.replace('\\', "/");
+    let mut forced_absolute = false;
+    if let Some(rest) = s.strip_prefix("//?/") {
+        forced_absolute = true;
+        s = match rest.strip_prefix("UNC/") {
+            Some(unc) => format!("//{unc}"),
+            None => rest.to_string(),
+        };
+    } else if let Some(rest) = s.strip_prefix("//./") {
+        forced_absolute = true;
+        s = rest.to_string();
+    }
+    let mut root = None;
+    let mut absolute = forced_absolute || s.starts_with('/');
+    if s.starts_with("//") {
+        // `//server/share` is one root, like `C:`.
+        let mut parts = s[2..].splitn(3, '/');
+        let (server, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if !server.is_empty() && !share.is_empty() {
+            root = Some(format!("//{server}/{share}"));
+            s = parts.next().unwrap_or("").to_string();
+            absolute = true;
+        }
+    } else if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        root = Some(s[..2].to_string());
+        absolute = s[2..].starts_with('/');
+        s = s[2..].to_string();
+    }
+    let segments = s
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_string)
+        .collect();
+    (root, absolute, segments)
+}
+
+/// Maps a path from the harness to a plain project-relative one, rejecting anything that
+/// escapes the project root (the read/write callbacks run without approval).
+fn to_rel_path(project_root: &Path, raw: &str) -> Option<String> {
+    let (root_prefix, _, root_segments) = split_harness_path(&project_root.to_string_lossy());
+    let (raw_prefix, raw_absolute, raw_segments) = split_harness_path(raw);
+    // A drive with no root (`C:foo`) names something under that drive's current directory:
+    // there is no root to check it against, so refuse it.
+    if raw_prefix.is_some() && !raw_absolute {
+        return None;
+    }
+    let rel: &[String] = if raw_absolute {
+        match (&root_prefix, &raw_prefix) {
+            // The same drive or share (case doesn't matter on Windows, and the prefix is only
+            // stripped, never used to reach a file), or a rooted path without a drive, which
+            // Windows reads as the current drive.
+            (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => return None,
+            (None, Some(_)) => return None,
+            _ => {}
+        }
+        let n = root_segments.len();
+        let inside_root = raw_segments.len() >= n
+            && raw_segments[..n]
+                .iter()
+                .zip(&root_segments)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !inside_root {
+            return None;
+        }
+        &raw_segments[n..]
     } else {
-        raw.replace('\\', "/")
+        &raw_segments
+    };
+    if rel.iter().any(|seg| seg == "..") {
+        return None;
+    }
+    let normalized = rel.join("/");
+    lemmata_env::fs::inside_rel(&normalized)?;
+    Some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_rel_path;
+    use std::path::Path;
+
+    #[test]
+    fn harness_paths_must_stay_inside_the_project() {
+        let root = Path::new("/home/user/thesis");
+        assert_eq!(
+            to_rel_path(root, "/home/user/thesis/chapters/a.tex").as_deref(),
+            Some("chapters/a.tex")
+        );
+        assert_eq!(to_rel_path(root, "./main.tex").as_deref(), Some("main.tex"));
+        assert_eq!(
+            to_rel_path(root, "figures/plot.pdf").as_deref(),
+            Some("figures/plot.pdf")
+        );
+        assert_eq!(to_rel_path(root, "/etc/passwd"), None);
+        assert_eq!(to_rel_path(root, "../outside.tex"), None);
+        assert_eq!(to_rel_path(root, "a/../../outside.tex"), None);
+        assert_eq!(to_rel_path(root, ""), None);
+    }
+
+    /// The Windows forms: `\` separators, any case, a drive and the `\\?\` verbatim prefix
+    /// `canonicalize` adds. Pure text, so this runs on every OS.
+    #[test]
+    fn windows_harness_paths_stay_inside_the_project() {
+        let root = Path::new(r"C:\Users\user\thesis");
+        for raw in [
+            r"C:\Users\user\thesis\chapters\a.tex",
+            r"c:\users\USER\thesis\chapters\a.tex",
+            r"\\?\C:\Users\user\thesis\chapters\a.tex",
+            r"C:/Users/user/thesis/chapters/a.tex",
+            r"\Users\user\thesis\chapters\a.tex",
+        ] {
+            assert_eq!(
+                to_rel_path(root, raw).as_deref(),
+                Some("chapters/a.tex"),
+                "{raw}"
+            );
+        }
+        for raw in [
+            r"C:\Users\user\other\a.tex",
+            r"D:\Users\user\thesis\a.tex",
+            r"\\?\C:\Windows\system32\drivers\etc\hosts",
+            r"\\?\Volume{4c1b02c1-d990-11dc-8801-0019d11a795f}\a.tex",
+            r"C:chapters\a.tex", // drive-relative: no root to check
+        ] {
+            assert_eq!(to_rel_path(root, raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_verbatim_unc_root_matches_its_plain_form() {
+        let root = Path::new(r"\\server\share\thesis");
+        assert_eq!(
+            to_rel_path(root, r"\\?\UNC\server\share\thesis\a.tex").as_deref(),
+            Some("a.tex")
+        );
+        assert_eq!(to_rel_path(root, r"\\server\share\other\a.tex"), None);
     }
 }

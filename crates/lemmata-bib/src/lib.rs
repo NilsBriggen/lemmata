@@ -123,14 +123,17 @@ fn all_files(entries: &[lemmata_project::Entry], ext: &str) -> Vec<String> {
 }
 
 static CITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\([A-Za-z]*[Cc]ite[A-Za-z]*)\*?(?:\s*\[[^\]]*\]){0,2}\s*\{([^{}]*)\}").unwrap()
+    Regex::new(
+        r"\\([A-Za-z]*[Cc]ite[A-Za-z]*)\*?(?:\s*\([^()]*\)){0,2}(?:\s*\[[^\]]*\]){0,2}\s*\{([^{}]*)\}",
+    )
+    .unwrap()
 });
 /// The next argument of `\parencites[pre]{a}[post]{b}{c}`, after the first.
 static MORE_KEYS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:\[[^\]]*\]\s*){0,2}\{([^{}]*)\}").unwrap());
 
 /// Every citation key the project's .tex files use, in first-use order. Comments and verbatim
-/// blocks/commands are ignored.
+/// blocks/commands are ignored. `*` (from `\nocite{*}`) stands for every entry.
 pub fn cited_keys(project: &lemmata_project::Project) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut add = |group: &str| {
@@ -138,7 +141,7 @@ pub fn cited_keys(project: &lemmata_project::Project) -> Vec<String> {
             .replace('%', "")
             .split(',')
             .map(str::trim)
-            .filter(|k| !k.is_empty() && *k != "*" && !k.starts_with('#'))
+            .filter(|k| !k.is_empty() && !k.starts_with('#'))
         {
             if !keys.iter().any(|x| x == k) {
                 keys.push(k.to_string());
@@ -1125,7 +1128,8 @@ mod tests {
         )
         .unwrap();
         let p = lemmata_project::Project::open(d.path()).unwrap();
-        assert_eq!(cited_keys(&p), ["a", "b", "c"]);
+        // `*` (from `\\nocite{*}`) stands for every entry.
+        assert_eq!(cited_keys(&p), ["a", "b", "c", "*"]);
         std::fs::write(
             d.path().join("main.tex"),
             "\\setcitestyle{authoryear,round}\nup 50\\% \\cite{x}\n\\cite{a,\n b} \\parencites[p.~1]{c}[2]{d}{e}\n\\Textcite{f}\n% \\cite{hidden}\n\\cite{ unfinished\n\\section{Intro}\n",

@@ -144,6 +144,7 @@ pub struct Library {
 /// When `!trusted`, files that escape `root` (including external symlinks) are skipped.
 pub fn library(root: &Path, trusted: bool, files: &[String], cited: &[String]) -> Library {
     let cited_set: HashSet<&str> = cited.iter().map(String::as_str).collect();
+    let all_cited = cited_set.contains("*");
     let mut entries = Vec::new();
     let mut kept_files = Vec::new();
     for file in files {
@@ -167,7 +168,7 @@ pub fn library(root: &Path, trusted: bool, files: &[String], cited: &[String]) -
                 })
                 .unwrap_or_default();
             entries.push(ManagedEntry {
-                cited: cited_set.contains(span.key.as_str()),
+                cited: all_cited || cited_set.contains(span.key.as_str()),
                 doi: fields.get("doi").cloned().unwrap_or_default(),
                 line: span.line,
                 fields,
@@ -178,7 +179,7 @@ pub fn library(root: &Path, trusted: bool, files: &[String], cited: &[String]) -
     let known: HashSet<&str> = entries.iter().map(|e| e.entry.key.as_str()).collect();
     let missing = cited
         .iter()
-        .filter(|k| !known.contains(k.as_str()))
+        .filter(|k| *k != "*" && !known.contains(k.as_str()))
         .cloned()
         .collect();
     let duplicates = duplicates(&entries);
@@ -927,6 +928,16 @@ mod tests {
         assert_eq!(kinds, [("key", vec![1, 3]), ("doi", vec![0, 2])]);
         assert!(lib.entries[0].cited && !lib.entries[1].cited);
         assert_eq!(lib.entries[3].line, 2);
+    }
+
+    #[test]
+    fn nocite_star_cites_every_entry() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("r.bib"), BIB).unwrap();
+        let cited = vec!["*".to_string()];
+        let lib = library(d.path(), false, &["r.bib".to_string()], &cited);
+        assert!(lib.entries.iter().all(|e| e.cited));
+        assert!(lib.missing.is_empty(), "{:?}", lib.missing);
     }
 
     #[test]

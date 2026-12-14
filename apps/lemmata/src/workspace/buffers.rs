@@ -2,6 +2,7 @@
 //! autosave deadlines, conflicts with other programs and failed saves. The editors hold the text;
 //! this keeps the rules that keep edits safe, so they can be tested without a UI.
 
+use crate::paths::FileKey;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,12 @@ pub enum OutsideChange {
 #[derive(Default)]
 pub struct Buffers {
     /// What the disk holds, as far as the app knows: last read or written.
-    pub last_saved: HashMap<String, String>,
-    pub dirty: HashSet<String>,
+    pub last_saved: HashMap<FileKey, String>,
+    pub dirty: HashSet<FileKey>,
     /// Changed by another program while they had unsaved edits here: the user decides.
-    pub conflicts: Vec<String>,
-    pub failed: Vec<String>,
-    deadlines: HashMap<String, Instant>,
+    pub conflicts: Vec<FileKey>,
+    pub failed: Vec<FileKey>,
+    deadlines: HashMap<FileKey, Instant>,
     /// Current autosave delay (ms; 0 = manual save only), kept in sync with app `Settings` so
     /// async `Workspace::job` callbacks that mutate a buffer without `&Settings` still schedule
     /// autosaves accurately (BUG-024 / BUG-075).
@@ -42,8 +43,8 @@ pub struct Buffers {
 
 impl Buffers {
     /// Paths with edits not on disk yet, sorted.
-    pub fn unsaved(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.dirty.iter().cloned().collect();
+    pub fn unsaved(&self) -> Vec<FileKey> {
+        let mut v: Vec<FileKey> = self.dirty.iter().cloned().collect();
         v.sort();
         v
     }
@@ -72,8 +73,8 @@ impl Buffers {
     }
 
     /// Files whose autosave delay has passed; their deadlines are cleared.
-    pub fn due(&mut self, now: Instant) -> Vec<String> {
-        let mut due: Vec<String> = self
+    pub fn due(&mut self, now: Instant) -> Vec<FileKey> {
+        let mut due: Vec<FileKey> = self
             .deadlines
             .iter()
             .filter(|(_, t)| **t <= now)
@@ -190,22 +191,15 @@ impl Buffers {
         OutsideChange::Reload
     }
 
-    /// A file or folder moved: unsaved marks, saved baselines and conflicts follow.
-    pub fn rename(&mut self, from: &str, to: &str) {
+    /// A file or folder moved: unsaved marks, saved baselines and conflicts follow, by exact
+    /// key (a non-UTF-8 folder's children too).
+    pub fn rename(&mut self, from: &FileKey, to: &FileKey) {
         if from == to {
             return;
         }
-        let inside = |p: &str| p == from || p.starts_with(&format!("{from}/"));
-        let overwrites = |p: &str| p == to || p.starts_with(&format!("{to}/"));
-        let moved = |p: &str| {
-            if p == from {
-                to.to_owned()
-            } else if inside(p) {
-                format!("{to}{}", &p[from.len()..])
-            } else {
-                p.to_owned()
-            }
-        };
+        let inside = |p: &FileKey| p.starts_with(from);
+        let overwrites = |p: &FileKey| p.starts_with(to);
+        let moved = |p: &FileKey| p.remap(from, to);
         let mut next_saved = HashMap::with_capacity(self.last_saved.len());
         let mut renamed_saved = Vec::new();
         for (p, t) in self.last_saved.drain() {
@@ -233,9 +227,9 @@ impl Buffers {
             .dirty
             .iter()
             .filter(|p| inside(p) || !overwrites(p))
-            .map(|p| moved(p))
+            .map(moved)
             .collect();
-        let dedup_moved = |list: &[String]| {
+        let dedup_moved = |list: &[FileKey]| {
             let mut seen = HashSet::with_capacity(list.len());
             let mut out = Vec::with_capacity(list.len());
             for p in list {
@@ -393,7 +387,7 @@ mod tests {
         b.loaded("ch/a.tex", "a");
         b.edit("ch/a.tex", t, 600);
         b.conflict("ch/a.tex");
-        b.rename("ch", "chapters");
+        b.rename(&"ch".into(), &"chapters".into());
         assert!(b.is_dirty("chapters/a.tex"));
         assert_eq!(b.conflicts, vec!["chapters/a.tex"]);
         assert!(!b.last_saved.contains_key("ch/a.tex"));
@@ -413,7 +407,7 @@ mod tests {
         let mut b = Buffers::default();
         b.loaded("ch/a.tex", "a");
         b.edit("ch/a.tex", t, 600);
-        b.rename("ch", "chapters");
+        b.rename(&"ch".into(), &"chapters".into());
         assert_eq!(b.due(ms(t, 700)), vec!["chapters/a.tex"]);
     }
 
@@ -431,7 +425,7 @@ mod tests {
         b.loaded("a.tex", "original");
         b.loaded("other.tex", "keep");
         b.edit("a.tex", t, 600);
-        b.rename("a.tex", "b.tex");
+        b.rename(&"a.tex".into(), &"b.tex".into());
         assert!(!b.last_saved.contains_key("a.tex"));
         assert_eq!(
             b.last_saved.get("b.tex").map(String::as_str),
@@ -448,7 +442,7 @@ mod tests {
         b.loaded("ch2/stay.tex", "untouched");
         b.edit("ch/one.tex", t, 600);
         b.edit("ch/sub/two.tex", t, 600);
-        b.rename("ch", "chapters");
+        b.rename(&"ch".into(), &"chapters".into());
         assert!(!b.last_saved.contains_key("ch/one.tex"));
         assert!(!b.last_saved.contains_key("ch/sub/two.tex"));
         assert_eq!(
@@ -474,7 +468,7 @@ mod tests {
         let t = Instant::now();
         let mut b = Buffers::default();
         b.loaded("same.tex", "unchanged");
-        b.rename("same.tex", "same.tex");
+        b.rename(&"same.tex".into(), &"same.tex".into());
         assert_eq!(
             b.last_saved.get("same.tex").map(String::as_str),
             Some("unchanged"),
@@ -485,7 +479,7 @@ mod tests {
         b.loaded("src.tex", "from-src");
         b.loaded("dst.tex", "old-dst");
         b.edit("src.tex", t, 600);
-        b.rename("src.tex", "dst.tex");
+        b.rename(&"src.tex".into(), &"dst.tex".into());
         assert_eq!(
             b.begin_write("dst.tex"),
             Some(Some(content_hash("from-src")))
@@ -500,7 +494,7 @@ mod tests {
         c.conflict("target.tex");
         c.failed.push("fresh.tex".into());
         c.failed.push("target.tex".into());
-        c.rename("fresh.tex", "target.tex");
+        c.rename(&"fresh.tex".into(), &"target.tex".into());
         assert!(!c.last_saved.contains_key("target.tex"));
         assert_eq!(c.conflicts, vec!["target.tex"]);
         assert_eq!(c.failed, vec!["target.tex"]);
@@ -523,7 +517,7 @@ mod tests {
         b.conflict("keep.tex");
         b.failed.push("keep.tex".into());
 
-        b.rename("clean.tex", "target.tex");
+        b.rename(&"clean.tex".into(), &"target.tex".into());
         assert!(!b.is_dirty("target.tex"));
         assert_eq!(b.conflicts, vec!["keep.tex"]);
         assert_eq!(b.failed, vec!["keep.tex"]);
@@ -542,7 +536,7 @@ mod tests {
         f.conflict("dst_dir/stale.tex");
         f.failed.push("dst_dir/stale.tex".into());
 
-        f.rename("src_dir", "dst_dir");
+        f.rename(&"src_dir".into(), &"dst_dir".into());
         assert!(f.is_dirty("dst_dir/a.tex"));
         assert!(!f.is_dirty("dst_dir/stale.tex"));
         assert!(f.conflicts.is_empty());

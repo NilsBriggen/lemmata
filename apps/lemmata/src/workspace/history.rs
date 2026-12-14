@@ -299,17 +299,17 @@ impl Workspace {
             },
             |ws, b, r| match r {
                 Ok(on) => {
-                    ws.history.ready = true;
-                    ws.history.on = on;
-                    if on && ws.history.edited && ws.history.last.is_none() {
+                    ws.panels.history.ready = true;
+                    ws.panels.history.on = on;
+                    if on && ws.panels.history.edited && ws.panels.history.last.is_none() {
                         ws.take_snapshot(b, "Automatic snapshot".into());
                     } else {
                         ws.load_history(b);
                     }
                 }
                 Err(e) => {
-                    ws.history.ready = true;
-                    ws.history.on = false;
+                    ws.panels.history.ready = true;
+                    ws.panels.history.on = false;
                     ws.notice(format!("History is off for this project: {e}"), Tone::Info);
                 }
             },
@@ -317,7 +317,7 @@ impl Workspace {
     }
 
     pub fn load_history(&mut self, backend: &Backend) {
-        let limit = self.history.limit;
+        let limit = self.panels.history.limit;
         Self::job(
             backend,
             move |shell| {
@@ -331,17 +331,17 @@ impl Workspace {
             },
             |ws, _, r| match r {
                 Ok((s, list)) => {
-                    ws.history.status = Some(s);
-                    ws.history.snapshots = list;
+                    ws.panels.history.status = Some(s);
+                    ws.panels.history.snapshots = list;
                 }
-                Err(e) => ws.history.error = Some(e),
+                Err(e) => ws.panels.history.error = Some(e),
             },
         );
     }
 
     pub fn take_snapshot(&mut self, backend: &Backend, label: String) {
-        self.history.last = Some(Instant::now());
-        self.history.edited = false;
+        self.panels.history.last = Some(Instant::now());
+        self.panels.history.edited = false;
         let manual = label != "Automatic snapshot";
         let name = label.clone();
         Self::job(
@@ -357,7 +357,7 @@ impl Workspace {
                 Ok(None) => {}
                 Err(e) => {
                     // The next timer tick tries again.
-                    ws.history.edited = true;
+                    ws.panels.history.edited = true;
                     ws.notice(format!("Couldn't save a snapshot: {e}"), Tone::Error);
                 }
             }
@@ -367,17 +367,19 @@ impl Workspace {
 
     /// After a save: the first of a session takes a snapshot, later ones every ten minutes.
     pub fn snapshot_after_save(&mut self, backend: &Backend) {
-        self.history.edited = true;
-        if self.history.ready && self.history.on && self.history.last.is_none() {
+        self.panels.history.edited = true;
+        if self.panels.history.ready && self.panels.history.on && self.panels.history.last.is_none()
+        {
             self.take_snapshot(backend, "Automatic snapshot".into());
         }
     }
 
     pub fn snapshot_timer(&mut self, backend: &Backend) {
-        if self.history.ready
-            && self.history.on
-            && self.history.edited
+        if self.panels.history.ready
+            && self.panels.history.on
+            && self.panels.history.edited
             && self
+                .panels
                 .history
                 .last
                 .is_some_and(|t| t.elapsed() > AUTO_SNAPSHOT)
@@ -388,14 +390,14 @@ impl Workspace {
 
     /// Ctrl+Shift+S's dialog: "Save a snapshot".
     pub fn snapshot_dialog(&mut self, ctx: &egui::Context, p: &Palette, backend: &Backend) {
-        let Some(mut label) = self.history.label.clone() else {
-            self.history.label_focused = false;
+        let Some(mut label) = self.panels.history.label.clone() else {
+            self.panels.history.label_focused = false;
             return;
         };
         let mut enter = false;
         let mut save = false;
         let mut cancel = false;
-        let need_focus = !self.history.label_focused;
+        let need_focus = !self.panels.history.label_focused;
         let r = widgets::modal_with(
             ctx,
             p,
@@ -427,14 +429,14 @@ impl Workspace {
             }),
         );
         if need_focus {
-            self.history.label_focused = true;
+            self.panels.history.label_focused = true;
         }
         if r.closed || cancel {
-            self.history.label = None;
-            self.history.label_focused = false;
+            self.panels.history.label = None;
+            self.panels.history.label_focused = false;
         } else if save || enter {
-            self.history.label = None;
-            self.history.label_focused = false;
+            self.panels.history.label = None;
+            self.panels.history.label_focused = false;
             let l = label.trim();
             self.take_snapshot(
                 backend,
@@ -445,7 +447,7 @@ impl Workspace {
                 },
             );
         } else {
-            self.history.label = Some(label);
+            self.panels.history.label = Some(label);
         }
     }
 
@@ -461,8 +463,8 @@ impl Workspace {
             Text(Result<String, String>),
             Viewer,
         }
-        let is_editor = self.editors.contains_key(path);
-        let is_viewer = self.viewers.contains_key(path);
+        let is_editor = self.tabs.editors.contains_key(path);
+        let is_viewer = self.tabs.viewers.contains_key(path);
         if !is_editor && !is_viewer {
             return;
         }
@@ -483,20 +485,24 @@ impl Workspace {
                 let path = path.to_owned();
                 move |ws, b, res| match res {
                     ReloadDisk::Missing => {
-                        if ws.editors.contains_key(&path) && ws.buffers.is_dirty(&path) {
-                            ws.reloading.remove(&path);
-                            ws.buffers.conflict(&path);
-                            ws.deleted_conflicts.insert(path.clone());
+                        if ws.tabs.editors.contains_key(&path) && ws.saves.buffers.is_dirty(&path) {
+                            ws.saves.reloading.remove(&path);
+                            ws.saves.buffers.conflict(&path);
+                            ws.deleted_conflicts.insert(path.clone().into());
                             ws.conflict_deferred.remove(&path);
-                        } else if ws.editors.contains_key(&path) || ws.viewers.contains_key(&path) {
-                            ws.reloading.remove(&path);
+                        } else if ws.tabs.editors.contains_key(&path)
+                            || ws.tabs.viewers.contains_key(&path)
+                        {
+                            ws.saves.reloading.remove(&path);
                             ws.deleted_conflicts.remove(&path);
                             ws.drop_tab(b, &path);
                         }
                     }
-                    ReloadDisk::Text(text) => ws.on_disk_text(b, path, text),
+                    ReloadDisk::Text(text) => {
+                        ws.on_disk_text(b, crate::paths::FileKey::from(path.as_str()), text)
+                    }
                     ReloadDisk::Viewer => {
-                        if ws.viewers.contains_key(&path) {
+                        if ws.tabs.viewers.contains_key(&path) {
                             ws.read_viewer(b, &path);
                         }
                     }
@@ -515,9 +521,9 @@ impl Workspace {
         let rect = ui.max_rect();
         ui.painter()
             .rect_filled(rect, CornerRadius::same(theme::R_LG - 1), p.surface);
-        if self.history.diff.is_some() {
+        if self.panels.history.diff.is_some() {
             self.history_diff(ui, p, backend, settings);
-        } else if self.history.review.is_some() {
+        } else if self.panels.history.review.is_some() {
             self.history_review(ui, p, backend, settings);
         }
     }
@@ -532,7 +538,7 @@ impl Workspace {
         let mut settings_changed = false;
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.app);
-        let can_snap = matches!(self.history.status, Some(HistoryStatus::On));
+        let can_snap = matches!(self.panels.history.status, Some(HistoryStatus::On));
         let mut snap = false;
         let rest = super::panels::side_head(ui, p, "History", |ui| {
             if can_snap {
@@ -553,11 +559,11 @@ impl Workspace {
             }
         });
         if snap {
-            self.history.label = Some(String::new());
+            self.panels.history.label = Some(String::new());
         }
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest));
         let ui = &mut c;
-        if let Some(e) = self.history.error.clone() {
+        if let Some(e) = self.panels.history.error.clone() {
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
@@ -566,10 +572,10 @@ impl Workspace {
                     );
                 });
         }
-        if let Some(fail) = self.history.diff_error.clone() {
+        if let Some(fail) = self.panels.history.diff_error.clone() {
             let mut retry: Option<lemmata_history::DiffMode> = None;
             let mut dismiss = false;
-            let busy_now = self.history.busy.is_some();
+            let busy_now = self.panels.history.busy.is_some();
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -639,7 +645,7 @@ impl Workspace {
                         });
                 });
             if dismiss {
-                self.history.diff_error = None;
+                self.panels.history.diff_error = None;
             } else if let Some(mode) = retry {
                 self.retry_latexdiff(
                     backend,
@@ -671,7 +677,7 @@ impl Workspace {
         let muted = |ui: &mut Ui, t: &str| {
             ui.add(egui::Label::new(egui::RichText::new(t).size(12.5).color(p.muted)).wrap());
         };
-        match self.history.status.clone() {
+        match self.panels.history.status.clone() {
             None => {}
             Some(HistoryStatus::NotARepo) => {
                 let mut enable = false;
@@ -698,7 +704,7 @@ impl Workspace {
                         |s| s.history_enable(),
                         |ws, b, r| match r {
                             Ok(()) => ws.load_history(b),
-                            Err(e) => ws.history.error = Some(e),
+                            Err(e) => ws.panels.history.error = Some(e),
                         },
                     );
                 }
@@ -731,7 +737,7 @@ impl Workspace {
     }
 
     fn base_snapshot(&self) -> Option<Snapshot> {
-        let h = &self.history;
+        let h = &self.panels.history;
         if h.since.is_empty() {
             h.snapshots
                 .iter()
@@ -750,8 +756,9 @@ impl Workspace {
         settings: &mut crate::store::Settings,
     ) -> bool {
         let mut settings_changed = false;
-        let busy = self.history.busy;
+        let busy = self.panels.history.busy;
         let last_reviewed = self
+            .panels
             .history
             .snapshots
             .iter()
@@ -781,7 +788,7 @@ impl Workspace {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        let sel_idx = match self.history.source {
+                        let sel_idx = match self.panels.history.source {
                             HistorySource::Snapshots => 0,
                             HistorySource::Git => 1,
                         };
@@ -800,14 +807,14 @@ impl Workspace {
                             } else {
                                 HistorySource::Snapshots
                             };
-                            if self.history.source != next {
-                                self.history.source = next;
+                            if self.panels.history.source != next {
+                                self.panels.history.source = next;
                                 if next == HistorySource::Git {
                                     switched_to_git = true;
                                 }
                             }
                         }
-                        if self.history.source == HistorySource::Snapshots {
+                        if self.panels.history.source == HistorySource::Snapshots {
                             ui.label(
                                 egui::RichText::new("Review changes since")
                                     .size(11.5)
@@ -823,7 +830,7 @@ impl Workspace {
                                 None => "Choose a snapshot…".into(),
                             };
                             let mut opts: Vec<(String, String)> = vec![(String::new(), first)];
-                            opts.extend(self.history.snapshots.iter().map(|s| {
+                            opts.extend(self.panels.history.snapshots.iter().map(|s| {
                                 (
                                     s.id.clone(),
                                     format!("{} · {}", s.label, crate::when::medium_secs(s.time)),
@@ -837,7 +844,7 @@ impl Workspace {
                                     ui,
                                     p,
                                     "Review changes since",
-                                    &mut self.history.since,
+                                    &mut self.panels.history.since,
                                     &o,
                                 )
                             });
@@ -848,6 +855,7 @@ impl Workspace {
                                 } else {
                                     "Review changes"
                                 })
+                                .kind(Kind::Primary)
                                 .size(Size::Sm)
                                 .enabled(base.is_some() && busy.is_none())
                                 .show(ui, p)
@@ -882,7 +890,7 @@ impl Workspace {
                                     .icon_size(13.0)
                                     .kind(Kind::Ghost)
                                     .size(Size::Sm)
-                                    .enabled(busy.is_none() && !self.history.snapshots.is_empty())
+                                    .enabled(busy.is_none() && !self.panels.history.snapshots.is_empty())
                                     .show(ui, p)
                                     .on_hover_text(
                                         "Takes a snapshot called Reviewed, where the next review starts.",
@@ -903,13 +911,13 @@ impl Workspace {
                                 )
                                 .wrap(),
                             );
-                        } else if self.history.git_loading {
+                        } else if self.panels.history.git_loading {
                             ui.label(
                                 egui::RichText::new("Loading Git commits…")
                                     .size(12.0)
                                     .color(p.muted),
                             );
-                        } else if let Some(err) = self.history.git_error.clone() {
+                        } else if let Some(err) = self.panels.history.git_error.clone() {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(err).size(12.0).color(p.error),
@@ -924,7 +932,7 @@ impl Workspace {
                             {
                                 reload_git = true;
                             }
-                        } else if self.history.git_commits.is_empty() {
+                        } else if self.panels.history.git_commits.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     egui::RichText::new("No Git commits in this project yet.")
@@ -947,7 +955,7 @@ impl Workspace {
                                     .color(p.muted),
                             );
                             let opts: Vec<(String, String)> = self
-                                .history
+                                .panels.history
                                 .git_commits
                                 .iter()
                                 .map(|c| (c.hash.clone(), format!("{} · {}", c.hash, c.subject)))
@@ -960,15 +968,15 @@ impl Workspace {
                                     ui,
                                     p,
                                     "Diff against Git commit",
-                                    &mut self.history.git_rev,
+                                    &mut self.panels.history.git_rev,
                                     &o,
                                 )
                             });
                             let selected_commit = self
-                                .history
+                                .panels.history
                                 .git_commits
                                 .iter()
-                                .find(|c| c.hash == self.history.git_rev)
+                                .find(|c| c.hash == self.panels.history.git_rev)
                                 .cloned();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -1045,8 +1053,8 @@ impl Workspace {
             _ => {}
         }
 
-        if self.history.source == HistorySource::Git {
-            let commits = self.history.git_commits.clone();
+        if self.panels.history.source == HistorySource::Git {
+            let commits = self.panels.history.git_commits.clone();
             let mut commit_diff: Option<(String, String)> = None;
             egui::ScrollArea::vertical()
                 .id_salt("history-git")
@@ -1063,7 +1071,7 @@ impl Workspace {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
                             for c in &commits {
-                                let selected = self.history.git_rev == c.hash;
+                                let selected = self.panels.history.git_rev == c.hash;
                                 egui::Frame::new()
                                     .fill(if selected { p.rail_active } else { p.surface })
                                     .stroke(Stroke::new(
@@ -1108,7 +1116,7 @@ impl Workspace {
                                             .show(ui, p)
                                             .clicked()
                                         {
-                                            self.history.git_rev = c.hash.clone();
+                                            self.panels.history.git_rev = c.hash.clone();
                                             commit_diff = Some((
                                                 c.hash.clone(),
                                                 format!("{} ({})", c.hash, c.subject),
@@ -1130,7 +1138,7 @@ impl Workspace {
             return settings_changed;
         }
 
-        if self.history.snapshots.is_empty() {
+        if self.panels.history.snapshots.is_empty() {
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -1156,7 +1164,7 @@ impl Workspace {
             return settings_changed;
         }
 
-        let snapshots = self.history.snapshots.clone();
+        let snapshots = self.panels.history.snapshots.clone();
         let mut show_diff = None;
         egui::ScrollArea::vertical()
             .id_salt("history")
@@ -1174,7 +1182,7 @@ impl Workspace {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         let total_snaps = snapshots.len();
                         for (idx, s) in snapshots.iter().enumerate() {
-                            let open = self.history.open.as_deref() == Some(s.id.as_str());
+                            let open = self.panels.history.open.as_deref() == Some(s.id.as_str());
                             let w = ui.available_width();
                             let (r, resp) =
                                 ui.allocate_exact_size(vec2(w, 48.0), egui::Sense::click());
@@ -1221,7 +1229,7 @@ impl Workspace {
 
                             let text_x = r.left() + 26.0;
                             let editing =
-                                self.history.editing.as_ref().filter(|e| e.0 == s.id).cloned();
+                                self.panels.history.editing.as_ref().filter(|e| e.0 == s.id).cloned();
                             if let Some((_, mut text)) = editing {
                                 let mut c = ui.new_child(egui::UiBuilder::new().max_rect(
                                     Rect::from_min_size(
@@ -1237,13 +1245,13 @@ impl Workspace {
                                 c.ctx().accesskit_node_builder(t.id, |n| {
                                     n.set_label("Snapshot name")
                                 });
-                                if !self.history.editing_focused {
+                                if !self.panels.history.editing_focused {
                                     t.request_focus();
-                                    self.history.editing_focused = true;
+                                    self.panels.history.editing_focused = true;
                                 }
                                 if t.lost_focus() {
-                                    self.history.editing = None;
-                                    self.history.editing_focused = false;
+                                    self.panels.history.editing = None;
+                                    self.panels.history.editing_focused = false;
                                     let (id, l) = (s.id.clone(), text.trim().to_owned());
                                     if !l.is_empty()
                                         && !c.input(|i| i.key_pressed(egui::Key::Escape))
@@ -1253,12 +1261,12 @@ impl Workspace {
                                             move |sh| sh.history_relabel(id, l),
                                             |ws, b, r| match r {
                                                 Ok(()) => ws.load_history(b),
-                                                Err(e) => ws.history.error = Some(e),
+                                                Err(e) => ws.panels.history.error = Some(e),
                                             },
                                         );
                                     }
                                 } else {
-                                    self.history.editing = Some((s.id.clone(), text));
+                                    self.panels.history.editing = Some((s.id.clone(), text));
                                 }
                             } else {
                                 let mut job = egui::text::LayoutJob::simple_singleline(
@@ -1288,9 +1296,9 @@ impl Workspace {
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                self.history.open = if open { None } else { Some(s.id.clone()) };
-                                self.history.compare = None;
-                                self.history.confirm_all = None;
+                                self.panels.history.open = if open { None } else { Some(s.id.clone()) };
+                                self.panels.history.compare = None;
+                                self.panels.history.confirm_all = None;
                             }
                             if !open {
                                 continue;
@@ -1316,11 +1324,11 @@ impl Workspace {
                                             .show(ui, p)
                                             .clicked()
                                         {
-                                            self.history.editing =
+                                            self.panels.history.editing =
                                                 Some((s.id.clone(), s.label.clone()));
-                                            self.history.editing_focused = false;
+                                            self.panels.history.editing_focused = false;
                                         }
-                                        if self.history.confirm_all.as_deref() == Some(s.id.as_str())
+                                        if self.panels.history.confirm_all.as_deref() == Some(s.id.as_str())
                                         {
                                             ui.add(
                                                 egui::Label::new(
@@ -1337,7 +1345,7 @@ impl Workspace {
                                                 .show(ui, p)
                                                 .clicked()
                                             {
-                                                self.history.confirm_all = None;
+                                                self.panels.history.confirm_all = None;
                                             }
                                             if Button::new("Restore")
                                                 .kind(Kind::Primary)
@@ -1355,7 +1363,7 @@ impl Workspace {
                                             .show(ui, p)
                                             .clicked()
                                         {
-                                            self.history.confirm_all = Some(s.id.clone());
+                                            self.panels.history.confirm_all = Some(s.id.clone());
                                         }
                                         if Button::new("Diff PDF from here")
                                             .with_icon(icons::FILE_TEXT)
@@ -1399,16 +1407,16 @@ impl Workspace {
                                         .iter()
                                         .map(|(a, b)| (a.as_str(), b.as_str()))
                                         .collect();
-                                    let mut cur = self.history.compare.clone().unwrap_or_default();
+                                    let mut cur = self.panels.history.compare.clone().unwrap_or_default();
                                     let cw = ui.available_width();
                                     ui.allocate_ui(vec2(cw, 28.0), |ui| {
                                         if widgets::select(ui, p, "Compare with", &mut cur, &o) {
                                             compare_changed = true;
                                         }
                                     });
-                                    self.history.compare = (!cur.is_empty()).then_some(cur);
-                                    let files = if self.history.compare.is_some() {
-                                        self.history.compared.clone()
+                                    self.panels.history.compare = (!cur.is_empty()).then_some(cur);
+                                    let files = if self.panels.history.compare.is_some() {
+                                        self.panels.history.compared.clone()
                                     } else {
                                         s.changes.clone()
                                     };
@@ -1459,8 +1467,8 @@ impl Workspace {
                                     }
                                 });
                             if compare_changed {
-                                self.history.compared.clear();
-                                if let Some(other) = self.history.compare.clone() {
+                                self.panels.history.compared.clear();
+                                if let Some(other) = self.panels.history.compare.clone() {
                                     let a = s.id.clone();
                                     Self::job(
                                         backend,
@@ -1470,26 +1478,26 @@ impl Workspace {
                                         },
                                         |ws, _, r| match r {
                                             Ok((a, b, c))
-                                                if ws.history.open.as_deref() == Some(&a)
-                                                    && ws.history.compare.as_deref() == Some(&b) =>
+                                                if ws.panels.history.open.as_deref() == Some(&a)
+                                                    && ws.panels.history.compare.as_deref() == Some(&b) =>
                                             {
-                                                ws.history.compared = c
+                                                ws.panels.history.compared = c
                                             }
                                             Ok(_) => {}
-                                            Err(e) => ws.history.error = Some(e),
+                                            Err(e) => ws.panels.history.error = Some(e),
                                         },
                                     );
                                 }
                             }
                         }
-                        if snapshots.len() >= self.history.limit
+                        if snapshots.len() >= self.panels.history.limit
                             && Button::new("Show older snapshots")
                                 .kind(Kind::Ghost)
                                 .size(Size::Sm)
                                 .show(ui, p)
                                 .clicked()
                         {
-                            self.history.limit += PAGE;
+                            self.panels.history.limit += PAGE;
                             self.load_history(backend);
                         }
                     });
@@ -1508,9 +1516,9 @@ impl Workspace {
                 settings.layout = "split".into();
                 settings_changed = true;
             }
-            let other = self.history.compare.clone();
+            let other = self.panels.history.compare.clone();
             let open_now = if other.is_none() {
-                self.editors.get(&path).map(|e| e.doc.text())
+                self.tabs.editors.get(&path).map(|e| e.doc.text())
             } else {
                 None
             };
@@ -1535,12 +1543,12 @@ impl Workspace {
                 },
                 |ws, _, (d, removes)| {
                     ws.build.raw_log_open = false;
-                    ws.history.review = None;
-                    ws.history.diff = Some(d);
-                    ws.history.restore_removes = removes;
-                    ws.history.diff_cache = None;
-                    ws.history.diff_editor_version = None;
-                    ws.history.confirm_restore = false;
+                    ws.panels.history.review = None;
+                    ws.panels.history.diff = Some(d);
+                    ws.panels.history.restore_removes = removes;
+                    ws.panels.history.diff_cache = None;
+                    ws.panels.history.diff_editor_version = None;
+                    ws.panels.history.confirm_restore = false;
                 },
             );
         }
@@ -1556,6 +1564,7 @@ impl Workspace {
         settings: &mut crate::store::Settings,
     ) {
         let Some((id, path, other)) = self
+            .panels
             .history
             .diff
             .as_ref()
@@ -1586,21 +1595,21 @@ impl Workspace {
                     .truncate(),
                 )
                 .on_hover_text(&path);
-                if self.history.confirm_restore {
-                    let ask = if self.history.restore_removes {
+                if self.panels.history.confirm_restore {
+                    let ask = if self.panels.history.restore_removes {
                         "This file didn't exist then, so restoring removes it. The current version is kept as a snapshot."
                     } else {
                         "Replace the current file? The current version is kept as a snapshot."
                     };
                     ui.label(egui::RichText::new(ask).size(12.0).color(p.ink));
                     if Button::new("Cancel").size(Size::Sm).show(ui, p).clicked() {
-                        self.history.confirm_restore = false;
+                        self.panels.history.confirm_restore = false;
                     }
                     if Button::new("Restore").kind(Kind::Primary).size(Size::Sm).show(ui, p).clicked() {
                         restore = true;
                     }
                 } else if Button::new("Restore this version").size(Size::Sm).show(ui, p).clicked() {
-                    self.history.confirm_restore = true;
+                    self.panels.history.confirm_restore = true;
                 }
             });
         });
@@ -1626,9 +1635,9 @@ impl Workspace {
                 );
             });
         if back {
-            self.history.diff = None;
-            self.history.diff_cache = None;
-            self.history.diff_editor_version = None;
+            self.panels.history.diff = None;
+            self.panels.history.diff_cache = None;
+            self.panels.history.diff_editor_version = None;
             return;
         }
         if restore {
@@ -1640,13 +1649,13 @@ impl Workspace {
                     |ws, b, r| match r {
                         Ok(path) => {
                             ws.reload(b, &path);
-                            ws.history.diff = None;
-                            ws.history.diff_cache = None;
-                            ws.history.diff_editor_version = None;
-                            ws.history.confirm_restore = false;
+                            ws.panels.history.diff = None;
+                            ws.panels.history.diff_cache = None;
+                            ws.panels.history.diff_editor_version = None;
+                            ws.panels.history.confirm_restore = false;
                             ws.load_history(b);
                         }
-                        Err(e) => ws.history.error = Some(e),
+                        Err(e) => ws.panels.history.error = Some(e),
                     },
                 );
             });
@@ -1673,15 +1682,15 @@ impl Workspace {
         }
         // Keep the diff live against open-editor edits when comparing to the current version.
         if other.is_none()
-            && let Some(ed) = self.editors.get(&path)
-            && self.history.diff_editor_version != Some(ed.doc.version)
+            && let Some(ed) = self.tabs.editors.get(&path)
+            && self.panels.history.diff_editor_version != Some(ed.doc.version)
         {
-            if let Some((_, _, _, _, now)) = &mut self.history.diff {
+            if let Some((_, _, _, _, now)) = &mut self.panels.history.diff {
                 *now = ed.doc.text();
             }
-            self.history.diff_editor_version = Some(ed.doc.version);
+            self.panels.history.diff_editor_version = Some(ed.doc.version);
         }
-        let rows = self.history.diff_rows_cached();
+        let rows = self.panels.history.diff_rows_cached();
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest));
         egui::ScrollArea::vertical()
             .id_salt("history-diff")
@@ -1743,13 +1752,14 @@ impl Workspace {
         let Some(base) = self.base_snapshot() else {
             return;
         };
-        self.history.error = None;
-        self.history.busy = Some("review");
-        let snapshots = self.history.snapshots.clone();
+        self.panels.history.error = None;
+        self.panels.history.busy = Some("review");
+        let snapshots = self.panels.history.snapshots.clone();
         let texts: Vec<(String, String)> = self
+            .tabs
             .editors
             .iter()
-            .map(|(p, e)| (p.clone(), e.doc.text()))
+            .map(|(p, e)| (p.as_str().to_owned(), e.doc.text()))
             .collect();
         let root = self.info.root.clone();
         self.after_saving(backend, settings, move |_, b| {
@@ -1767,6 +1777,8 @@ impl Workspace {
                         .iter()
                         .flat_map(|s| s.changes.iter().map(|c| c.path.clone()))
                         .filter(|p| hunks::is_text_path(p))
+                        // Snapshot metadata is project-supplied: never join it past the root.
+                        .filter(|p| lemmata_env::fs::inside_rel(p).is_some())
                         .collect();
                     paths.sort();
                     paths.dedup();
@@ -1793,16 +1805,16 @@ impl Workspace {
                     Ok::<_, String>((base, list, files))
                 },
                 |ws, _, r| {
-                    ws.history.busy = None;
+                    ws.panels.history.busy = None;
                     match r {
                         Ok((base, list, files)) => {
                             ws.build.raw_log_open = false;
-                            ws.history.diff = None;
-                            ws.history.snapshots = list;
-                            ws.history.accepted.clear();
-                            ws.history.review = Some((base, files));
+                            ws.panels.history.diff = None;
+                            ws.panels.history.snapshots = list;
+                            ws.panels.history.accepted.clear();
+                            ws.panels.history.review = Some((base, files));
                         }
-                        Err(e) => ws.history.error = Some(e),
+                        Err(e) => ws.panels.history.error = Some(e),
                     }
                 },
             );
@@ -1810,31 +1822,31 @@ impl Workspace {
     }
     fn load_history_git(&mut self, backend: &Backend) {
         if !self.trusted {
-            self.history.git_commits.clear();
-            self.history.git_loading = false;
-            self.history.git_error = None;
+            self.panels.history.git_commits.clear();
+            self.panels.history.git_loading = false;
+            self.panels.history.git_error = None;
             return;
         }
-        self.history.git_loading = true;
-        self.history.git_error = None;
+        self.panels.history.git_loading = true;
+        self.panels.history.git_error = None;
         Self::job_async(
             backend,
             |s| async move { s.git_log().await },
             |ws, _, r| {
-                ws.history.git_loading = false;
+                ws.panels.history.git_loading = false;
                 match r {
                     Ok(commits) => {
-                        if ws.history.git_rev.is_empty()
-                            || !commits.iter().any(|c| c.hash == ws.history.git_rev)
+                        if ws.panels.history.git_rev.is_empty()
+                            || !commits.iter().any(|c| c.hash == ws.panels.history.git_rev)
                         {
-                            ws.history.git_rev =
+                            ws.panels.history.git_rev =
                                 commits.first().map(|c| c.hash.clone()).unwrap_or_default();
                         }
-                        ws.history.git_commits = commits;
+                        ws.panels.history.git_commits = commits;
                     }
                     Err(e) => {
-                        ws.history.git_commits.clear();
-                        ws.history.git_error = Some(e);
+                        ws.panels.history.git_commits.clear();
+                        ws.panels.history.git_error = Some(e);
                     }
                 }
             },
@@ -1861,19 +1873,19 @@ impl Workspace {
         label: String,
         mode: lemmata_history::DiffMode,
     ) {
-        self.history.error = None;
-        self.history.diff_error = None;
-        self.history.busy = Some("pdf");
+        self.panels.history.error = None;
+        self.panels.history.diff_error = None;
+        self.panels.history.busy = Some("pdf");
         let id_job = id.clone();
         Self::job(
             backend,
             move |sh| sh.latexdiff_snapshot(id_job, mode),
             move |ws, b, r| {
-                ws.history.busy = None;
+                ws.panels.history.busy = None;
                 match r {
                     Ok(res) => {
-                        ws.history.diff_error = None;
-                        ws.history.pdf = Some((id, res.pdf_rel.clone()));
+                        ws.panels.history.diff_error = None;
+                        ws.panels.history.pdf = Some((id, res.pdf_rel.clone()));
                         ws.open_diff_viewer(
                             b,
                             &res.pdf_rel,
@@ -1894,13 +1906,13 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        ws.history.diff_error = Some(DiffFailure {
+                        ws.panels.history.diff_error = Some(DiffFailure {
                             message: e.clone(),
                             git_rev: None,
                             snapshot_id: Some(id.clone()),
                             label: label.clone(),
                         });
-                        if ws.side_panel != super::panels::SidePanel::History {
+                        if ws.panels.side_panel != super::panels::SidePanel::History {
                             ws.push_notice(
                                 super::Notice::new(format!("Diff PDF failed: {e}"), Tone::Error)
                                     .action(super::NoticeAction::RetryDiff {
@@ -1932,20 +1944,20 @@ impl Workspace {
         label: String,
         mode: lemmata_history::DiffMode,
     ) {
-        let from_git_panel = self.side_panel == super::panels::SidePanel::Git;
-        self.history.error = None;
-        self.history.diff_error = None;
-        self.history.busy = Some("pdf");
+        let from_git_panel = self.panels.side_panel == super::panels::SidePanel::Git;
+        self.panels.history.error = None;
+        self.panels.history.diff_error = None;
+        self.panels.history.busy = Some("pdf");
         self.after_saving(backend, settings, move |_ws, b| {
             let rev_job = rev.clone();
             Self::job(
                 b,
                 move |sh| sh.latexdiff_git(rev_job, mode),
                 move |ws, b, r| {
-                    ws.history.busy = None;
+                    ws.panels.history.busy = None;
                     match r {
                         Ok(res) => {
-                            ws.history.diff_error = None;
+                            ws.panels.history.diff_error = None;
                             ws.open_diff_viewer(
                                 b,
                                 &res.pdf_rel,
@@ -1966,13 +1978,14 @@ impl Workspace {
                             }
                         }
                         Err(e) => {
-                            ws.history.diff_error = Some(DiffFailure {
+                            ws.panels.history.diff_error = Some(DiffFailure {
                                 message: e.clone(),
                                 git_rev: Some(rev.clone()),
                                 snapshot_id: None,
                                 label: label.clone(),
                             });
-                            if from_git_panel || ws.side_panel != super::panels::SidePanel::History
+                            if from_git_panel
+                                || ws.panels.side_panel != super::panels::SidePanel::History
                             {
                                 ws.push_notice(
                                     super::Notice::new(
@@ -2020,9 +2033,9 @@ impl Workspace {
     }
 
     fn mark_reviewed(&mut self, backend: &Backend, settings: &crate::store::Settings) {
-        self.history.error = None;
-        self.history.busy = Some("mark");
-        let latest = self.history.snapshots.first().cloned();
+        self.panels.history.error = None;
+        self.panels.history.busy = Some("mark");
+        let latest = self.panels.history.snapshots.first().cloned();
         self.after_saving(backend, settings, move |_, b| {
             Self::job(
                 b,
@@ -2042,11 +2055,11 @@ impl Workspace {
                     Ok::<_, String>(())
                 },
                 |ws, b, r| {
-                    ws.history.busy = None;
-                    ws.history.since.clear();
-                    ws.history.review = None;
+                    ws.panels.history.busy = None;
+                    ws.panels.history.since.clear();
+                    ws.panels.history.review = None;
                     if let Err(e) = r {
-                        ws.history.error = Some(e);
+                        ws.panels.history.error = Some(e);
                     }
                     ws.load_history(b);
                 },
@@ -2066,12 +2079,13 @@ impl Workspace {
             move |sh| sh.history_restore_all(id),
             |ws, b, r| match r {
                 Ok(_) => {
-                    ws.history.confirm_all = None;
+                    ws.panels.history.confirm_all = None;
                     let open: Vec<String> = ws
+                        .tabs
                         .editors
                         .keys()
-                        .chain(ws.viewers.keys())
-                        .cloned()
+                        .chain(ws.tabs.viewers.keys())
+                        .map(|p| p.as_str().to_owned())
                         .collect();
                     for p in open {
                         ws.reload(b, &p);
@@ -2080,7 +2094,7 @@ impl Workspace {
                     ws.load_history(b);
                     ws.build_soon(false, false);
                 }
-                Err(e) => ws.history.error = Some(e),
+                Err(e) => ws.panels.history.error = Some(e),
             },
         );
     }
@@ -2093,10 +2107,10 @@ impl Workspace {
         backend: &Backend,
         settings: &crate::store::Settings,
     ) {
-        let Some((base, files)) = self.history.review.take() else {
+        let Some((base, files)) = self.panels.history.review.take() else {
             return;
         };
-        let accepted = self.history.accepted.clone();
+        let accepted = self.panels.history.accepted.clone();
         let pending = |f: &ReviewFile| -> Vec<hunks::Hunk> {
             f.hunks
                 .iter()
@@ -2107,7 +2121,7 @@ impl Workspace {
         let shown: Vec<usize> = (0..files.len())
             .filter(|&i| !pending(&files[i]).is_empty())
             .collect();
-        let busy = self.history.busy;
+        let busy = self.panels.history.busy;
         let mut back = false;
         let mut accept: Vec<(String, Vec<hunks::Hunk>)> = Vec::new();
         let mut reject: Vec<(String, Vec<hunks::Hunk>)> = Vec::new();
@@ -2116,8 +2130,9 @@ impl Workspace {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                // Row 1: where you are. Row 2: what you can do.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if Button::new("Back")
                         .with_icon(icons::ARROW_LEFT)
                         .icon_size(14.0)
@@ -2128,15 +2143,22 @@ impl Workspace {
                     {
                         back = true;
                     }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Changes since {} · {}",
-                            base.label,
-                            crate::when::medium_secs(base.time)
-                        ))
-                        .font(FontId::monospace(12.0))
-                        .color(p.muted),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Changes since {} · {}",
+                                base.label,
+                                crate::when::medium_secs(base.time)
+                            ))
+                            .font(FontId::new(13.0, theme::font::sans_600()))
+                            .color(p.ink),
+                        )
+                        .truncate(),
                     );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if Button::new("Accept all")
                         .kind(Kind::Ghost)
                         .size(Size::Sm)
@@ -2152,6 +2174,7 @@ impl Workspace {
                     }
                     if Button::new("Reject all")
                         .kind(Kind::Ghost)
+                        .ink(p.error)
                         .size(Size::Sm)
                         .enabled(!shown.is_empty() && busy.is_none())
                         .show(ui, p)
@@ -2181,7 +2204,7 @@ impl Workspace {
             Stroke::new(1.0, p.border),
         );
         egui::Frame::NONE.inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-            ui.label(egui::RichText::new("Accept keeps the current text. Reject puts the snapshot's text back for that change only; undo it with Ctrl+Z in the file.").size(11.0).color(p.muted));
+            ui.label(egui::RichText::new("Accept keeps the new text. Reject brings back the old text. Ctrl+Z in the file undoes either.").size(12.0).color(p.muted));
         });
         egui::ScrollArea::vertical()
             .id_salt("history-review")
@@ -2222,28 +2245,31 @@ impl Workspace {
                                     .size(11.0)
                                     .color(p.muted),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if Button::new("Reject all")
-                                            .kind(Kind::Ghost)
-                                            .size(Size::Sm)
-                                            .enabled(busy.is_none())
-                                            .show(ui, p)
-                                            .clicked()
-                                        {
-                                            reject.push((f.path.clone(), pend.clone()));
-                                        }
-                                        if Button::new("Accept all")
-                                            .kind(Kind::Ghost)
-                                            .size(Size::Sm)
-                                            .show(ui, p)
-                                            .clicked()
-                                        {
-                                            accept.push((f.path.clone(), f.hunks.clone()));
-                                        }
-                                    },
-                                );
+                                // With one file the header's Accept all / Reject all are the same.
+                                if shown.len() > 1 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if Button::new("Reject file")
+                                                .kind(Kind::Ghost)
+                                                .size(Size::Sm)
+                                                .enabled(busy.is_none())
+                                                .show(ui, p)
+                                                .clicked()
+                                            {
+                                                reject.push((f.path.clone(), pend.clone()));
+                                            }
+                                            if Button::new("Accept file")
+                                                .kind(Kind::Ghost)
+                                                .size(Size::Sm)
+                                                .show(ui, p)
+                                                .clicked()
+                                            {
+                                                accept.push((f.path.clone(), f.hunks.clone()));
+                                            }
+                                        },
+                                    );
+                                }
                             });
                         });
                     for h in &pend {
@@ -2267,6 +2293,7 @@ impl Workspace {
                                         |ui| {
                                             if Button::new("Reject")
                                                 .kind(Kind::Ghost)
+                                                .ink(p.error)
                                                 .size(Size::Sm)
                                                 .enabled(busy.is_none())
                                                 .show(ui, p)
@@ -2275,7 +2302,7 @@ impl Workspace {
                                                 reject.push((f.path.clone(), vec![h.clone()]));
                                             }
                                             if Button::new("Accept")
-                                                .kind(Kind::Ghost)
+                                                .kind(Kind::Default)
                                                 .size(Size::Sm)
                                                 .show(ui, p)
                                                 .clicked()
@@ -2285,7 +2312,10 @@ impl Workspace {
                                         },
                                     );
                                 });
-                                for (text, color) in [(&h.old_text, p.error), (&h.new_text, p.ok)] {
+                                let (pre, suf) = changed_span(&h.old_text, &h.new_text);
+                                for (text, color, mark) in
+                                    [(&h.old_text, p.error, "−"), (&h.new_text, p.ok, "+")]
+                                {
                                     if text.is_empty() {
                                         continue;
                                     }
@@ -2306,14 +2336,52 @@ impl Workspace {
                                         .inner_margin(Margin::symmetric(8, 3))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(shown_text)
-                                                        .font(FontId::monospace(12.0))
-                                                        .color(p.ink),
-                                                )
-                                                .wrap(),
+                                            // −/+ so the diff doesn't rely on colour; the changed words get a stronger tint.
+                                            let font = FontId::monospace(12.0);
+                                            let fmt = |bg| egui::TextFormat {
+                                                font_id: font.clone(),
+                                                color: p.ink,
+                                                background: bg,
+                                                ..Default::default()
+                                            };
+                                            let mut job = egui::text::LayoutJob::default();
+                                            job.append(
+                                                &format!("{mark} "),
+                                                0.0,
+                                                egui::TextFormat {
+                                                    color,
+                                                    ..fmt(egui::Color32::TRANSPARENT)
+                                                },
                                             );
+                                            let end = text.len().saturating_sub(suf);
+                                            if shown_text.len() == text.trim_end_matches('\n').len()
+                                                && pre <= end
+                                                && end <= shown_text.len()
+                                            {
+                                                job.append(
+                                                    &shown_text[..pre],
+                                                    0.0,
+                                                    fmt(egui::Color32::TRANSPARENT),
+                                                );
+                                                job.append(
+                                                    &shown_text[pre..end],
+                                                    0.0,
+                                                    fmt(Palette::mix(color, 30.0)),
+                                                );
+                                                job.append(
+                                                    &shown_text[end..],
+                                                    0.0,
+                                                    fmt(egui::Color32::TRANSPARENT),
+                                                );
+                                            } else {
+                                                job.append(
+                                                    &shown_text,
+                                                    0.0,
+                                                    fmt(egui::Color32::TRANSPARENT),
+                                                );
+                                            }
+                                            job.wrap.max_width = ui.available_width();
+                                            ui.label(job);
                                         });
                                     ui.add_space(2.0);
                                 }
@@ -2328,13 +2396,16 @@ impl Workspace {
             });
         for (path, hs) in accept {
             for h in hs {
-                self.history.accepted.insert(format!("{path}\0{}", h.key));
+                self.panels
+                    .history
+                    .accepted
+                    .insert(format!("{path}\0{}", h.key));
             }
         }
         if back {
             return;
         }
-        self.history.review = Some((base, files));
+        self.panels.history.review = Some((base, files));
         for (path, hs) in reject {
             self.reject_review_hunks(backend, settings, &path, &hs);
         }
@@ -2353,6 +2424,7 @@ impl Workspace {
         hs: &[hunks::Hunk],
     ) {
         let Some(old) = self
+            .panels
             .history
             .review
             .as_ref()
@@ -2365,17 +2437,20 @@ impl Workspace {
         if keys.is_empty() {
             return;
         }
-        if self.editors.contains_key(path) {
+        if self.tabs.editors.contains_key(path) {
             self.reject_in_open_editor(backend, settings, path, &old, &keys);
             return;
         }
-        self.history.unopened_ops.push_back(UnopenedOp::Reject {
-            path: path.to_owned(),
-            old,
-            keys,
-            auto_compile: settings.auto_compile,
-            autosave_ms: settings.autosave_ms,
-        });
+        self.panels
+            .history
+            .unopened_ops
+            .push_back(UnopenedOp::Reject {
+                path: path.to_owned(),
+                old,
+                keys,
+                auto_compile: settings.auto_compile,
+                autosave_ms: settings.autosave_ms,
+            });
         self.pump_unopened_ops(backend);
     }
 
@@ -2387,7 +2462,7 @@ impl Workspace {
         old: &str,
         keys: &HashSet<String>,
     ) {
-        let Some(now) = self.editors.get(path).map(|e| e.doc.text()) else {
+        let Some(now) = self.tabs.editors.get(path).map(|e| e.doc.text()) else {
             return;
         };
         let fresh: Vec<hunks::Hunk> = hunks::compute(old, &now)
@@ -2400,7 +2475,7 @@ impl Workspace {
         match hunks::try_reject(&now, &fresh) {
             Ok(after) => {
                 self.apply_text(backend, settings, path, &after);
-                if let Some((_, files)) = &mut self.history.review
+                if let Some((_, files)) = &mut self.panels.history.review
                     && let Some(f) = files.iter_mut().find(|f| f.path == path)
                 {
                     f.hunks = hunks::compute(&f.old, &after);
@@ -2414,10 +2489,10 @@ impl Workspace {
     }
 
     fn pump_unopened_ops(&mut self, backend: &Backend) {
-        while !self.history.unopened_in_flight {
-            let Some(op) = self.history.unopened_ops.pop_front() else {
-                if self.history.busy == Some("reject") {
-                    self.history.busy = None;
+        while !self.panels.history.unopened_in_flight {
+            let Some(op) = self.panels.history.unopened_ops.pop_front() else {
+                if self.panels.history.busy == Some("reject") {
+                    self.panels.history.busy = None;
                 }
                 return;
             };
@@ -2429,7 +2504,7 @@ impl Workspace {
                     auto_compile,
                     autosave_ms,
                 } => {
-                    if self.editors.contains_key(&path) {
+                    if self.tabs.editors.contains_key(&path) {
                         let s = crate::store::Settings {
                             auto_compile,
                             autosave_ms,
@@ -2438,8 +2513,8 @@ impl Workspace {
                         self.reject_in_open_editor(backend, &s, &path, &old, &keys);
                         continue;
                     }
-                    self.history.unopened_in_flight = true;
-                    self.history.busy = Some("reject");
+                    self.panels.history.unopened_in_flight = true;
+                    self.panels.history.busy = Some("reject");
                     let root = self.info.root.clone();
                     Self::job(
                         backend,
@@ -2458,10 +2533,10 @@ impl Workspace {
                             Ok::<_, String>((path, after, true))
                         },
                         move |ws, b, r| {
-                            ws.history.unopened_in_flight = false;
+                            ws.panels.history.unopened_in_flight = false;
                             match r {
                                 Ok((path, after, wrote)) => {
-                                    if let Some((_, files)) = &mut ws.history.review
+                                    if let Some((_, files)) = &mut ws.panels.history.review
                                         && let Some(f) = files.iter_mut().find(|f| f.path == path)
                                     {
                                         f.hunks = hunks::compute(&f.old, &after);
@@ -2486,7 +2561,7 @@ impl Workspace {
                     auto_compile,
                     autosave_ms,
                 } => {
-                    if self.editors.contains_key(&path) {
+                    if self.tabs.editors.contains_key(&path) {
                         let s = crate::store::Settings {
                             auto_compile,
                             autosave_ms,
@@ -2495,14 +2570,14 @@ impl Workspace {
                         self.apply_text(backend, &s, &path, &text);
                         continue;
                     }
-                    self.history.unopened_in_flight = true;
-                    self.history.busy = Some("reject");
+                    self.panels.history.unopened_in_flight = true;
+                    self.panels.history.busy = Some("reject");
                     let root = self.info.root.clone();
                     Self::job(
                         backend,
                         move |shell| shell.write_text(&root, path, text, None),
                         move |ws, b, r| {
-                            ws.history.unopened_in_flight = false;
+                            ws.panels.history.unopened_in_flight = false;
                             match r {
                                 Ok(()) => {
                                     ws.refresh_analysis(b);
@@ -2529,21 +2604,24 @@ impl Workspace {
         path: &str,
         text: &str,
     ) {
-        match self.editors.get_mut(path) {
+        match self.tabs.editors.get_mut(path) {
             Some(ed) => {
                 ed.doc.replace_all(text);
                 ed.doc.break_group();
                 ed.mark_reported();
-                self.buffers.edit(path, Instant::now(), 0);
+                self.saves.buffers.edit(path, Instant::now(), 0);
                 self.write(backend, path, settings);
             }
             None => {
-                self.history.unopened_ops.push_back(UnopenedOp::Write {
-                    path: path.to_owned(),
-                    text: text.to_owned(),
-                    auto_compile: settings.auto_compile,
-                    autosave_ms: settings.autosave_ms,
-                });
+                self.panels
+                    .history
+                    .unopened_ops
+                    .push_back(UnopenedOp::Write {
+                        path: path.to_owned(),
+                        text: text.to_owned(),
+                        auto_compile: settings.auto_compile,
+                        autosave_ms: settings.autosave_ms,
+                    });
                 self.pump_unopened_ops(backend);
             }
         }
@@ -2595,7 +2673,7 @@ mod tests {
     fn rapid_unopened_hunk_rejects_serialize_without_losing_either_change() {
         // BUG-079: two back-to-back hunk rejections on an unopened file must serialize so the
         // second reads the disk text written by the first instead of clobbering it.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         let old = "one\ntwo\nthree\nfour\nfive\n";
@@ -2621,7 +2699,7 @@ mod tests {
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
         let settings = crate::store::Settings::default();
-        assert!(!ws.editors.contains_key("chap.tex"));
+        assert!(!ws.tabs.editors.contains_key("chap.tex"));
 
         let hs = hunks::compute(old, now);
         assert_eq!(hs.len(), 2);
@@ -2631,7 +2709,7 @@ mod tests {
             time: 0,
             changes: Vec::new(),
         };
-        ws.history.review = Some((
+        ws.panels.history.review = Some((
             snap,
             vec![ReviewFile {
                 path: "chap.tex".into(),
@@ -2643,12 +2721,12 @@ mod tests {
         // Fire both rejections synchronously before draining any backend message.
         ws.reject_review_hunks(&backend, &settings, "chap.tex", &hs[..1]);
         ws.reject_review_hunks(&backend, &settings, "chap.tex", &hs[1..]);
-        assert_eq!(ws.history.busy, Some("reject"));
-        assert!(ws.history.unopened_in_flight);
-        assert_eq!(ws.history.unopened_ops.len(), 1);
+        assert_eq!(ws.panels.history.busy, Some("reject"));
+        assert!(ws.panels.history.unopened_in_flight);
+        assert_eq!(ws.panels.history.unopened_ops.len(), 1);
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ws.history.unopened_in_flight || !ws.history.unopened_ops.is_empty() {
+        while ws.panels.history.unopened_in_flight || !ws.panels.history.unopened_ops.is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "timed out draining unopened rejects"
@@ -2659,17 +2737,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        assert_eq!(ws.history.busy, None);
+        assert_eq!(ws.panels.history.busy, None);
         assert_eq!(std::fs::read_to_string(proj.join("chap.tex")).unwrap(), old);
         assert!(
-            ws.history.review.as_ref().unwrap().1[0].hunks.is_empty(),
+            ws.panels.history.review.as_ref().unwrap().1[0]
+                .hunks
+                .is_empty(),
             "both hunks should be cleared from the review model"
         );
     }
 
     #[test]
     fn ensure_history_does_not_create_shadow_store_in_untrusted_git_repo() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("cloned-repo");
         std::fs::create_dir_all(proj.join(".git")).unwrap();
         std::fs::write(
@@ -2693,7 +2773,7 @@ mod tests {
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, false);
         let settings = crate::store::Settings::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !ws.history.ready || ws.history.status.is_none() {
+        while !ws.panels.history.ready || ws.panels.history.status.is_none() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for ensure_history"
@@ -2704,16 +2784,16 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            !ws.history.on,
+            !ws.panels.history.on,
             "history must stay off for an untrusted git repo"
         );
         assert!(
             matches!(
-                ws.history.status,
+                ws.panels.history.status,
                 Some(HistoryStatus::UntrustedRepo) | Some(HistoryStatus::NoGit { .. })
             ),
             "unexpected status: {:?}",
-            ws.history.status
+            ws.panels.history.status
         );
         assert!(
             !proj.join(lemmata_history::STORE).exists(),
@@ -2726,7 +2806,7 @@ mod tests {
         // BUG-077: `reload` on a file removed from disk must keep a dirty editor open as a
         // deleted-file conflict rather than silently calling `drop_tab`, while still dropping
         // clean editors.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2753,18 +2833,18 @@ mod tests {
 
         let mut dirty_ed = crate::workspace::Editor::new("unsaved edits", true);
         dirty_ed.path = "dirty.tex".into();
-        ws.buffers.loaded("dirty.tex", "disk");
-        ws.buffers.edit("dirty.tex", Instant::now(), 1000);
-        ws.editors.insert("dirty.tex".into(), dirty_ed);
-        ws.tabs.push("dirty.tex".into());
-        ws.reloading.insert("dirty.tex".into());
+        ws.saves.buffers.loaded("dirty.tex", "disk");
+        ws.saves.buffers.edit("dirty.tex", Instant::now(), 1000);
+        ws.tabs.editors.insert("dirty.tex".into(), dirty_ed);
+        ws.tabs.list.push("dirty.tex".into());
+        ws.saves.reloading.insert("dirty.tex".into());
         ws.conflict_deferred.insert("dirty.tex".into());
 
         let mut clean_ed = crate::workspace::Editor::new("disk", true);
         clean_ed.path = "clean.tex".into();
-        ws.buffers.loaded("clean.tex", "disk");
-        ws.editors.insert("clean.tex".into(), clean_ed);
-        ws.tabs.push("clean.tex".into());
+        ws.saves.buffers.loaded("clean.tex", "disk");
+        ws.tabs.editors.insert("clean.tex".into(), clean_ed);
+        ws.tabs.list.push("clean.tex".into());
 
         std::fs::remove_file(proj.join("dirty.tex")).unwrap();
         std::fs::remove_file(proj.join("clean.tex")).unwrap();
@@ -2773,7 +2853,9 @@ mod tests {
         ws.reload(&backend, "clean.tex");
         let settings = crate::store::Settings::default();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !ws.deleted_conflicts.contains("dirty.tex") || ws.editors.contains_key("clean.tex") {
+        while !ws.deleted_conflicts.contains("dirty.tex")
+            || ws.tabs.editors.contains_key("clean.tex")
+        {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for off-thread reload"
@@ -2784,25 +2866,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        assert!(ws.editors.contains_key("dirty.tex"));
-        assert!(ws.tabs.iter().any(|t| t == "dirty.tex"));
-        assert_eq!(ws.editors["dirty.tex"].doc.text(), "unsaved edits");
+        assert!(ws.tabs.editors.contains_key("dirty.tex"));
+        assert!(ws.tabs.list.iter().any(|t| t == "dirty.tex"));
+        assert_eq!(ws.tabs.editors["dirty.tex"].doc.text(), "unsaved edits");
         assert!(ws.deleted_conflicts.contains("dirty.tex"));
-        assert!(ws.buffers.conflicts.iter().any(|p| p == "dirty.tex"));
-        assert!(!ws.reloading.contains("dirty.tex"));
+        assert!(ws.saves.buffers.conflicts.iter().any(|p| p == "dirty.tex"));
+        assert!(!ws.saves.reloading.contains("dirty.tex"));
         assert!(!ws.conflict_deferred.contains("dirty.tex"));
 
-        assert!(!ws.editors.contains_key("clean.tex"));
-        assert!(!ws.tabs.iter().any(|t| t == "clean.tex"));
+        assert!(!ws.tabs.editors.contains_key("clean.tex"));
+        assert!(!ws.tabs.list.iter().any(|t| t == "clean.tex"));
         assert!(!ws.deleted_conflicts.contains("clean.tex"));
     }
 
     #[test]
     fn unopened_write_routes_through_editor_when_opened_before_dequeue() {
-        // BUG-079: if a file is opened into `ws.editors` while an `UnopenedOp::Write` is waiting
+        // BUG-079: if a file is opened into `ws.tabs.editors` while an `UnopenedOp::Write` is waiting
         // in the queue, dequeueing must route through `apply_text` on the open editor instead of
         // overwriting disk behind the editor's back with `expected = None`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2828,31 +2910,31 @@ mod tests {
         let settings = crate::store::Settings::default();
 
         // Simulate an earlier unopened op in flight so `apply_text` queues `UnopenedOp::Write`.
-        ws.history.unopened_in_flight = true;
+        ws.panels.history.unopened_in_flight = true;
         ws.apply_text(&backend, &settings, "chap.tex", "restored");
-        assert_eq!(ws.history.unopened_ops.len(), 1);
+        assert_eq!(ws.panels.history.unopened_ops.len(), 1);
 
         // User opens `chap.tex` before the queued write dequeues.
         let mut ed = crate::workspace::Editor::new("original", true);
         ed.path = "chap.tex".into();
-        ws.buffers.loaded("chap.tex", "original");
-        ws.editors.insert("chap.tex".into(), ed);
+        ws.saves.buffers.loaded("chap.tex", "original");
+        ws.tabs.editors.insert("chap.tex".into(), ed);
 
         // Previous op finishes and pumps the queue.
-        ws.history.unopened_in_flight = false;
+        ws.panels.history.unopened_in_flight = false;
         ws.pump_unopened_ops(&backend);
 
-        assert!(!ws.history.unopened_in_flight);
-        assert!(ws.history.unopened_ops.is_empty());
-        assert_eq!(ws.editors["chap.tex"].doc.text(), "restored");
-        assert!(ws.editors.get_mut("chap.tex").unwrap().doc.undo());
-        assert_eq!(ws.editors["chap.tex"].doc.text(), "original");
+        assert!(!ws.panels.history.unopened_in_flight);
+        assert!(ws.panels.history.unopened_ops.is_empty());
+        assert_eq!(ws.tabs.editors["chap.tex"].doc.text(), "restored");
+        assert!(ws.tabs.editors.get_mut("chap.tex").unwrap().doc.undo());
+        assert_eq!(ws.tabs.editors["chap.tex"].doc.text(), "original");
     }
 
     #[test]
     fn ov3_history_source_toggle_and_diff_error_retry_controls() {
         use egui_kittest::kittest::Queryable;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(
@@ -2873,22 +2955,22 @@ mod tests {
             .open_project(project, proj.to_string_lossy().into_owned(), true)
             .unwrap();
         let mut ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
-        ws.history.ready = true;
-        ws.history.on = true;
-        ws.history.status = Some(HistoryStatus::On);
-        ws.history.snapshots = vec![Snapshot {
+        ws.panels.history.ready = true;
+        ws.panels.history.on = true;
+        ws.panels.history.status = Some(HistoryStatus::On);
+        ws.panels.history.snapshots = vec![Snapshot {
             id: "snap1".into(),
             label: "Initial draft".into(),
             time: 1_700_000_000,
             changes: vec![],
         }];
-        ws.history.git_commits = vec![lemmata_git::Commit {
+        ws.panels.history.git_commits = vec![lemmata_git::Commit {
             hash: "deadbee".into(),
             subject: "Add intro".into(),
             author: "Ada".into(),
             date: "1 day ago".into(),
         }];
-        ws.history.diff_error = Some(DiffFailure {
+        ws.panels.history.diff_error = Some(DiffFailure {
             message: "latexdiff failed on complex math".into(),
             git_rev: Some("deadbee".into()),
             snapshot_id: None,
@@ -2920,12 +3002,50 @@ mod tests {
         // Switching the segmented toggle to Git shows Git commits and switches `history.source`.
         h.get_by_label("Git").click();
         h.run_steps(3);
-        assert_eq!(h.state().0.history.source, HistorySource::Git);
+        assert_eq!(h.state().0.panels.history.source, HistorySource::Git);
         assert!(h.query_by_label("Diff PDF from here").is_some());
 
         // Clicking "Retry (safe math)" kicks off the fallback latexdiff run (clears diff_error & sets busy).
         h.get_by_label("Retry (safe math)").click();
         h.run_steps(2);
-        assert!(h.state().0.history.diff_error.is_none());
+        assert!(h.state().0.panels.history.diff_error.is_none());
+    }
+}
+
+/// Byte lengths of the common prefix and suffix of `old` and `new` (on char boundaries, never
+/// overlapping), so only the words in between are marked as changed.
+fn changed_span(old: &str, new: &str) -> (usize, usize) {
+    let pre: usize = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let max_suf = old.len().min(new.len()) - pre;
+    let suf: usize = old
+        .chars()
+        .rev()
+        .zip(new.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .scan(0, |n, l| {
+            *n += l;
+            (*n <= max_suf).then_some(l)
+        })
+        .sum();
+    (pre, suf)
+}
+
+#[cfg(test)]
+mod changed_span_tests {
+    #[test]
+    fn marks_only_the_middle() {
+        assert_eq!(
+            super::changed_span("\\maketitle", "\\maketitle Thanks."),
+            (10, 0)
+        );
+        assert_eq!(super::changed_span("a cat sat", "a dog sat"), (2, 4));
+        assert_eq!(super::changed_span("aa", "aaa"), (2, 0));
+        assert_eq!(super::changed_span("été", "étè"), (3, 0));
     }
 }

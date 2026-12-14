@@ -366,7 +366,7 @@ fn scope_switch(ui: &mut Ui, p: &Palette, project_name: &str, scope: Scope) -> O
     painter.rect_filled(track, CornerRadius::same(9), p.surface_3);
     let btn_w = ((w - 8.0) / 2.0).max(40.0);
     let mut picked = None;
-    for (i, (sc, text)) in [(Scope::App, "Lemmata"), (Scope::Project, project_name)]
+    for (i, (sc, text)) in [(Scope::App, "All projects"), (Scope::Project, project_name)]
         .into_iter()
         .enumerate()
     {
@@ -747,7 +747,7 @@ pub fn show(
                 .max_rect(body_pad)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        egui::ScrollArea::vertical()
+        let body_scroll = egui::ScrollArea::vertical()
             .id_salt((
                 "settings-body",
                 st.scope as u8,
@@ -850,7 +850,7 @@ pub fn show(
                                     );
                                     if !pr.trust_key.is_empty() {
                                         ui.add_space(10.0);
-                                        let mut local_off = s
+                                        let mut local_on = !s
                                             .ai
                                             .disabled_projects
                                             .iter()
@@ -858,13 +858,13 @@ pub fn show(
                                         if setting_switch(
                                             ui,
                                             p,
-                                            "Disable AI on this computer",
-                                            Some("Machine-local override stored in settings.json; does not modify lemmata.toml."),
-                                            &mut local_off,
-                                            "Disable AI on this computer",
+                                            "AI for this project, on this computer only",
+                                            Some("Only affects you. Your collaborators keep their own choice."),
+                                            &mut local_on,
+                                            "AI for this project, on this computer only",
                                             false,
                                         ) {
-                                            s.ai.set_project_disabled(pr.trust_key, local_off);
+                                            s.ai.set_project_disabled(pr.trust_key, !local_on);
                                             if out.is_none() {
                                                 out = Some(Out::Changed);
                                             }
@@ -877,6 +877,7 @@ pub fn show(
                 }
                 ui.add_space(16.0);
             });
+        widgets::scroll_fade(ui, p.surface, &body_scroll);
 
         // Footer (`s-foot`).
         ui.painter().hline(
@@ -915,7 +916,7 @@ pub fn show(
             foot.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Saved in lemmata.toml, so they travel with the project.")
+                        RichText::new("Save writes them to lemmata.toml, so they travel with the project.")
                             .size(12.5)
                             .color(p.faint),
                     )
@@ -1164,12 +1165,18 @@ fn show_app_section(
                 }
             }
             ui.push_id("compile-mode", |ui| {
-                setting_row(ui, p, "Compile", None, false, |ui| {
+                setting_row(
+                    ui,
+                    p,
+                    "Compile",
+                    Some("Every save builds, autosaves included. Only on Ctrl+S builds when you press Ctrl+S or Recompile."),
+                    false,
+                    |ui| {
                     let sel = usize::from(!s.auto_compile);
                     if let Some(i) = widgets::segmented(
                         ui,
                         p,
-                        &[(None, "As I type"), (None, "With Ctrl+S")],
+                        &[(None, "Every save"), (None, "Only on Ctrl+S")],
                         sel,
                         false,
                     ) {
@@ -1229,7 +1236,7 @@ fn show_app_section(
                 ui,
                 p,
                 "Close brackets and $ automatically",
-                None,
+                Some("Typing (, [, { or $ adds the closing one."),
                 &mut s.auto_close,
                 "Close brackets and dollar signs automatically",
                 false,
@@ -2011,10 +2018,10 @@ fn show_app_section(
                                             ui.spacing_mut().item_spacing.x = 8.0;
                                             field_lbl(ui, "API key");
                                             let btn_reserve =
-                                                if key_status.is_some() { 148.0 } else { 84.0 };
+                                                if key_status.is_some() { 180.0 } else { 84.0 };
                                             let w = (ui.available_width() - btn_reserve).max(100.0);
                                             ui.allocate_ui(vec2(w, 32.0), |ui| {
-                                                let r = widgets::password_input(
+                                                let r = widgets::masked_input(
                                                     ui,
                                                     p,
                                                     key_buf,
@@ -2034,10 +2041,7 @@ fn show_app_section(
                                                     store.set(&prof.id, key_buf)
                                             {
                                                 let saved_key = key_buf.trim().to_owned();
-                                                st.ai_status_note = Some(format!(
-                                                    "Saved API key for {} ({where_stored:?}).",
-                                                    prof.name
-                                                ));
+                                                st.ai_status_note = Some(saved_key_note(&prof.name, where_stored));
                                                 key_buf.clear();
                                                 if let Some(m) = st.ai_models.get_mut(&prof.id) {
                                                     m.fetched_sig = None;
@@ -2049,10 +2053,11 @@ fn show_app_section(
                                                 ));
                                             }
                                             if let Some(where_stored) = key_status {
+                                                let (label, warn) = key_storage(where_stored);
                                                 ui.label(
-                                                    RichText::new(format!("{where_stored:?}"))
+                                                    RichText::new(label)
                                                         .size(11.0)
-                                                        .color(p.ok),
+                                                        .color(if warn { p.warn } else { p.ok }),
                                                 );
                                             }
                                         },
@@ -2241,7 +2246,7 @@ fn show_app_section(
                                                 field_lbl(ui, "API key");
                                                 let w = (ui.available_width() - 84.0).max(100.0);
                                                 ui.allocate_ui(vec2(w, 32.0), |ui| {
-                                                    let r = widgets::password_input(
+                                                    let r = widgets::masked_input(
                                                         ui,
                                                         p,
                                                         key_buf,
@@ -2260,10 +2265,7 @@ fn show_app_section(
                                                     && let Ok(where_stored) =
                                                         store.set(&prof.id, key_buf)
                                                 {
-                                                    st.ai_status_note = Some(format!(
-                                                        "Saved API key for {} ({where_stored:?}).",
-                                                        prof.name
-                                                    ));
+                                                    st.ai_status_note = Some(saved_key_note(&prof.name, where_stored));
                                                     key_buf.clear();
                                                 }
                                             },
@@ -2320,6 +2322,17 @@ fn show_app_section(
                 Some("Looks for new Lemmata releases on startup."),
                 &mut s.check_for_updates,
                 "Check for updates automatically",
+                false,
+            );
+            changed |= setting_switch(
+                ui,
+                p,
+                "Beta updates",
+                Some(
+                    "Also offers test versions from the beta branch before they are released. They may have bugs; turning this off later doesn't go back to an older version.",
+                ),
+                &mut s.beta_updates,
+                "Beta updates",
                 false,
             );
             let ver = format!("Lemmata {}", env!("CARGO_PKG_VERSION"));
@@ -2556,9 +2569,40 @@ fn snippets_list_max_height(vh: f32) -> f32 {
     (vh - 250.0).clamp(80.0, (vh * 0.5).max(80.0))
 }
 
+/// Where a saved API key lives, in words short enough for the label beside the field, and
+/// whether to warn: without an OS keychain the key is in memory only, gone after a restart.
+fn key_storage(s: lemmata_ai::SecretStorage) -> (&'static str, bool) {
+    match s {
+        lemmata_ai::SecretStorage::Keyring => ("In OS keychain", false),
+        lemmata_ai::SecretStorage::EnvVar => ("From env variable", false),
+        lemmata_ai::SecretStorage::SessionMemory => ("This session only", true),
+    }
+}
+
+fn saved_key_note(profile: &str, s: lemmata_ai::SecretStorage) -> String {
+    if key_storage(s).1 {
+        format!(
+            "Saved API key for {profile} for this session only: no OS keychain was found, so enter it again after a restart."
+        )
+    } else {
+        format!("Saved API key for {profile}.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_kept_only_for_this_session_says_so() {
+        use lemmata_ai::SecretStorage;
+        let (label, warn) = key_storage(SecretStorage::SessionMemory);
+        assert!(warn && label.contains("session"), "{label}");
+        let note = saved_key_note("Claude", SecretStorage::SessionMemory);
+        assert!(note.contains("restart"), "{note}");
+        assert!(!key_storage(SecretStorage::Keyring).1);
+        assert!(!key_storage(SecretStorage::EnvVar).1);
+    }
 
     #[test]
     fn snippets_max_height_never_panics_on_small_viewports() {
@@ -2624,7 +2668,7 @@ mod tests {
         // WR-8: Language preferences routes `personal.dic` reads and removals through
         // `Backend`/`Shell` using `dirs.data` (isolated from `Dirs::system().data`), serializes
         // removals via `personal_words_busy` + monotonic op-id, and syncs `Shell::spell_words_version`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let dirs = Dirs {
             config: tmp.path().join("config"),
             data: tmp.path().join("custom-data"),

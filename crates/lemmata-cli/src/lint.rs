@@ -118,7 +118,7 @@ mod tests {
     /// A label a macro defines is not reported, unless the build itself found it undefined.
     #[test]
     fn a_label_is_reported_only_when_the_build_found_it_undefined() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(
             d.path().join("main.tex"),
             "\\documentclass{article}\n\\begin{document}\nSee \\ref{sec:intro}.\n\\end{document}\n",

@@ -35,7 +35,9 @@ pub struct Reply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
-    pub file: String,
+    /// The commented file, exact (`FileKey` serializes to its text key: the path itself for
+    /// UTF-8, the NUL sentinel otherwise, so the project JSON stays a UTF-8 boundary).
+    pub file: crate::paths::FileKey,
     /// 1-based line where the quote started when last seen.
     pub line: usize,
     /// The commented text; empty means the whole line.
@@ -76,6 +78,9 @@ fn parse_one_thread(t: &Value) -> Option<(Thread, bool)> {
     ) else {
         return None;
     };
+    // A legacy entry's `file` can be empty, absolute or `..` (an older AI comment tool wrote
+    // it): skip it like any other damaged thread instead of panicking on project open.
+    let file = crate::paths::FileKey::parse(file)?;
     let mut skipped = false;
     let replies = match t.get("replies") {
         None => Vec::new(),
@@ -104,7 +109,7 @@ fn parse_one_thread(t: &Value) -> Option<(Thread, bool)> {
     Some((
         Thread {
             id: id.to_owned(),
-            file: file.to_owned(),
+            file,
             body: body.to_owned(),
             line: t
                 .get("line")
@@ -495,6 +500,64 @@ pub fn locate(text: &str, line: usize, quote: &str) -> Option<(usize, usize, usi
         start += len + 1;
     }
     None
+}
+
+/// [`locate`] over a rope: the same answer without copying the whole text (SH-07), for the
+/// per-keystroke comment marks.
+pub fn locate_rope(rope: &ropey::Rope, line: usize, quote: &str) -> Option<(usize, usize, usize)> {
+    let needle = quote.as_bytes();
+    if !needle.is_empty() {
+        // KMP over the rope's chunks, so a quote spanning lines is found as one string would.
+        let mut fail = vec![0usize; needle.len()];
+        for i in 1..needle.len() {
+            let mut k = fail[i - 1];
+            while k > 0 && needle[i] != needle[k] {
+                k = fail[k - 1];
+            }
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let len = quote.chars().count();
+        let mut best: Option<(usize, usize, usize)> = None;
+        let (mut matched, mut pos) = (0usize, 0usize);
+        for chunk in rope.chunks() {
+            for &b in chunk.as_bytes() {
+                while matched > 0 && b != needle[matched] {
+                    matched = fail[matched - 1];
+                }
+                if b == needle[matched] {
+                    matched += 1;
+                }
+                pos += 1;
+                if matched == needle.len() {
+                    let at = pos - needle.len();
+                    let l = rope.byte_to_line(at) + 1;
+                    let ch = rope.byte_to_char(at);
+                    // The nearest copy to its line, the first on a tie; overlapping copies count.
+                    if best.is_none_or(|(_, _, bl)| l.abs_diff(line) < bl.abs_diff(line)) {
+                        best = Some((ch, ch + len, l));
+                    }
+                    matched = fail[matched - 1];
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    // A quote that's gone falls back to its line, if the file still has it.
+    if line < 1 || line > rope.len_lines() {
+        return None;
+    }
+    let l = rope.line(line - 1);
+    let mut len = l.len_chars();
+    if len > 0 && l.char(len - 1) == '\n' {
+        len -= 1;
+    }
+    let start = rope.line_to_char(line - 1);
+    Some((start, start + len, line))
 }
 
 /// What the panel asks of the workspace.
@@ -1002,13 +1065,29 @@ impl Review {
                                             {
                                                 self.confirm_delete = None;
                                             }
-                                        } else if Button::new("Delete")
-                                            .kind(Kind::Ghost)
-                                            .size(Size::Sm)
-                                            .show(ui, p)
-                                            .clicked()
-                                        {
-                                            self.confirm_delete = Some(t.id.clone());
+                                        } else {
+                                            // Delete sits in a "…" menu, away from Resolve.
+                                            let menu_id = egui::Id::unique(("comment-menu", &t.id));
+                                            let was_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
+                                            let more = Button::icon(icons::ELLIPSIS, "More actions for this comment")
+                                                .size(Size::Sm)
+                                                .kind(Kind::Ghost)
+                                                .on(was_open)
+                                                .show_icon(ui, p)
+                                                .on_hover_text("More actions");
+                                            let mut open = was_open ^ more.clicked();
+                                            if open {
+                                                let items = [MenuItem::new(icons::TRASH, "Delete…").danger()];
+                                                match widgets::drop_menu(ui.ctx(), p, menu_id.with("menu"), more.rect, true, &items) {
+                                                    MenuResult::Clicked(_) => {
+                                                        open = false;
+                                                        self.confirm_delete = Some(t.id.clone());
+                                                    }
+                                                    MenuResult::Closed => open = false,
+                                                    MenuResult::Open => {}
+                                                }
+                                            }
+                                            ui.ctx().data_mut(|d| d.insert_temp(menu_id, open));
                                         }
                                         if Button::new(if t.resolved {
                                             "Reopen"
@@ -1084,6 +1163,25 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_thread_with_an_unusable_file_is_skipped_instead_of_panicking() {
+        for file in ["", "/etc/passwd", "../outside.tex", "a/../../b.tex"] {
+            let json = format!(r#"{{"threads":[{{"id":"a","file":{file:?},"body":"b"}}]}}"#);
+            assert_eq!(
+                parse(&json),
+                Some((vec![], true)),
+                "{file:?} must be a damaged thread, not a crash"
+            );
+        }
+        // A plain thread next to it still loads.
+        let json = r#"{"threads":[{"id":"a","file":null,"body":"b"},
+                                  {"id":"b","file":"main.tex","body":"ok"}]}"#;
+        assert_eq!(
+            parse(json),
+            Some((vec![thread("b", "main.tex", 1, "ok", 0.0)], true))
+        );
+    }
+
+    #[test]
     fn locates_quotes_near_their_line() {
         let text = "intro\nthe result\nmore\nmore\nthe result\nend";
         assert_eq!(locate(text, 4, "the result"), Some((27, 37, 5)));
@@ -1096,6 +1194,41 @@ mod tests {
         // Overlapping copies (they share the middle ä), in chars, not bytes.
         assert_eq!(locate("ää\nä\nä", 2, "ä\nä"), Some((3, 6, 2)));
         assert_eq!(locate("ää\nä\nä", 1, "ä\nä"), Some((1, 4, 1)));
+    }
+
+    #[test]
+    fn rope_locate_agrees_with_text_locate() {
+        let texts = [
+            "intro\nthe result\nmore\nmore\nthe result\nend",
+            "one\ntwo\nthree",
+            "ää\nä\nä",
+            "a\r\nb\r\nquote here\r\nquote here",
+            "no trailing newline\nsecond line",
+            "\n\n\n",
+            "",
+        ];
+        let quotes = [
+            "the result",
+            "vanished",
+            "",
+            "ä\nä",
+            "quote here",
+            "\n",
+            "e",
+            "zz",
+        ];
+        for text in texts {
+            let rope = ropey::Rope::from_str(text);
+            for line in 0..6 {
+                for quote in quotes {
+                    assert_eq!(
+                        locate_rope(&rope, line, quote),
+                        locate(text, line, quote),
+                        "{text:?} line {line} quote {quote:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1166,7 +1299,7 @@ mod tests {
 
     #[test]
     fn save_load_and_delete_per_thread_files_atomically() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path();
 
         let mut t1 = thread("t-1", "main.tex", 10, "Verify bound", 100.0);
@@ -1199,7 +1332,7 @@ mod tests {
     #[test]
     fn migrate_legacy_renames_only_when_skipped_is_false() {
         // Case 1: Clean legacy file (`skipped == false`) -> writes per-thread files AND renames.
-        let tmp_clean = tempfile::tempdir().unwrap();
+        let tmp_clean = crate::testing::tempdir().unwrap();
         let root_clean = tmp_clean.path();
         std::fs::create_dir_all(root_clean.join(".lemmata")).unwrap();
         let t1 = thread("leg-1", "main.tex", 3, "Legacy note", 50.0);
@@ -1228,7 +1361,7 @@ mod tests {
 
         // Case 2: Damaged legacy file (`skipped == true`) -> writes valid per-thread files but
         // MUST NOT rename `.lemmata/comments.json` so damaged entries are preserved.
-        let tmp_dmg = tempfile::tempdir().unwrap();
+        let tmp_dmg = crate::testing::tempdir().unwrap();
         let root_dmg = tmp_dmg.path();
         std::fs::create_dir_all(root_dmg.join(".lemmata")).unwrap();
         std::fs::write(
@@ -1255,7 +1388,7 @@ mod tests {
 
     #[test]
     fn load_merges_legacy_only_for_unseen_ids_and_formats_open_markdown() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join(".lemmata")).unwrap();
 
@@ -1323,7 +1456,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_symlinks_are_rejected_for_comment_read_and_write() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let root = tmp.path().join("proj");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(root.join(".lemmata")).unwrap();
@@ -1435,7 +1568,9 @@ mod tests {
         assert!(h.state().review.replies.contains_key("t2"));
 
         // Deleting t2 removes its reply draft too.
-        h.get_by_label("Delete").click();
+        h.get_by_label("More actions for this comment").click();
+        h.run_steps(2);
+        h.get_by_label("Delete…").click();
         h.run_steps(2);
         h.get_by_label("Delete for good").click();
         h.run_steps(2);

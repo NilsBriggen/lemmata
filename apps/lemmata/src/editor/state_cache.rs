@@ -296,7 +296,9 @@ impl<S: Clone + Default + PartialEq> LineStateCache<S> {
     }
 
     /// Advances without a per-frame cap until line `n`'s start state is exact.
-    /// Intended for tests and non-frame callers (such as completion suppression).
+    /// Intended for tests: production callers must use [`Self::state_at`] so a jump to a far
+    /// line can't stall a frame (`E-14`).
+    #[cfg(test)]
     pub fn state_at_exact(&mut self, n: usize, mut advance: impl FnMut(usize, &mut S)) -> S {
         if self.states.is_empty() {
             self.states.push(S::default());

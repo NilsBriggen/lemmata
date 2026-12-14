@@ -3,7 +3,7 @@
 use crate::{CmdResult, LockSafe, Shell, err, rel_string};
 use lemmata_history::{DiffMode, Error, History, Snapshot};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -187,15 +187,32 @@ impl Shell {
     }
 
     pub fn history_file(&self, id: String, path: String) -> CmdResult<Option<String>> {
-        crate::files::safe_rel(&path)?;
-        let id = snapshot_id(&id)?;
-        with(self, |h| h.file_at(id, &path))
+        self.history_file_path(&id, Path::new(&path))
+    }
+
+    /// [`Shell::history_file`] for an exact project-relative path. The history store keeps paths
+    /// as text, so a non-UTF-8 name is refused rather than looked up lossily.
+    pub fn history_file_path(&self, id: &str, path: &Path) -> CmdResult<Option<String>> {
+        crate::files::safe_project_rel_os(&crate::project(self)?.root, path)?;
+        let exact = path
+            .to_str()
+            .ok_or_else(|| lemmata_env::fs::non_utf8_error(path))?;
+        let id = snapshot_id(id)?;
+        with(self, |h| h.file_at(id, exact))
     }
 
     pub fn history_restore(&self, id: String, path: String) -> CmdResult<()> {
-        crate::files::safe_rel(&path)?;
-        let id = snapshot_id(&id)?;
-        with(self, |h| h.restore_file(id, &path))
+        self.history_restore_path(&id, Path::new(&path))
+    }
+
+    /// [`Shell::history_restore`] for an exact project-relative path.
+    pub fn history_restore_path(&self, id: &str, path: &Path) -> CmdResult<()> {
+        crate::files::safe_project_rel_os(&crate::project(self)?.root, path)?;
+        let exact = path
+            .to_str()
+            .ok_or_else(|| lemmata_env::fs::non_utf8_error(path))?;
+        let id = snapshot_id(id)?;
+        with(self, |h| h.restore_file(id, exact))
     }
 
     pub fn history_restore_all(&self, id: String) -> CmdResult<usize> {
@@ -294,7 +311,7 @@ mod tests {
 
     #[test]
     fn latexdiff_methods_require_trust() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -302,7 +319,7 @@ mod tests {
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -323,12 +340,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn latexdiff_git_and_snapshot_return_diff_result_with_lfs_warnings() {
-        use std::os::unix::fs::PermissionsExt;
-
         if which::which("git").is_err() {
             return;
         }
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         let run_git = |args: &[&str]| {
             let st = Command::new("git")
@@ -369,22 +384,18 @@ mod tests {
         let bin = d.path().join("fakebin");
         std::fs::create_dir(&bin).unwrap();
         let fake_latexdiff = bin.join("latexdiff");
-        std::fs::write(
-            &fake_latexdiff,
+        crate::test_support::write_exe(&(fake_latexdiff),
             "#!/bin/sh\nprintf '%% args: %s\\n\\\\documentclass{article}\\n\\\\begin{document}diff\\\\end{document}\\n' \"$*\"\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake_latexdiff, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let fake_latexmk = bin.join("latexmk");
-        std::fs::write(
-            &fake_latexmk,
+        crate::test_support::write_exe(&(fake_latexmk),
             "#!/bin/sh\nmkdir -p .lemmata/build/latexdiff\nprintf '%%PDF-1.4\\n%%%%EOF\\n' > .lemmata/build/latexdiff/diff.pdf\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake_latexmk, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         *shell.detection.lock_safe() = Some(lemmata_tex::Detection {
             bin_dir: Some(bin),

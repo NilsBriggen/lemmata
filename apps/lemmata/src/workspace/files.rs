@@ -5,12 +5,15 @@
 use super::{Menu, Notice, NoticeAction, Tone, Workspace};
 use crate::backend::Backend;
 use crate::icons;
+use crate::paths::{FileKey, FolderKey};
 use crate::store::Settings;
 use crate::theme::Palette;
 use crate::widgets::{self, Button, Kind, MenuItem, MenuResult, Size};
 use eframe::egui::{self, FontId, Key, Margin, Modifiers, Rect, RichText, Stroke, Ui, vec2};
-use lemmata_project::Entry;
+use lemmata_project::{Entry, RelPath};
 use lemmata_shell::files::{Reference, TrashBatch};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 /// treeModel.ts helpers.
 pub fn parent_of(path: &str) -> &str {
@@ -21,96 +24,106 @@ pub fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub fn join_path(folder: &str, name: &str) -> String {
-    if folder.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{folder}/{name}")
-    }
-}
-
-/// Drops paths inside another listed path (acting on a folder covers its contents) and repeats.
-pub fn top_level(paths: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// [`top_level_keys`]: drops paths inside another listed path (acting on a folder covers its
+/// contents) and repeats, by exact key.
+pub fn top_level_keys(paths: &[FileKey]) -> Vec<FileKey> {
+    let mut out: Vec<FileKey> = Vec::new();
     for p in paths {
-        if !out.contains(p)
-            && !paths
-                .iter()
-                .any(|o| o != p && p.starts_with(&format!("{o}/")))
-        {
+        if !out.contains(p) && !paths.iter().any(|o| o != p && p.starts_with(o)) {
             out.push(p.clone());
         }
     }
     out
 }
 
-/// Can all of `paths` move into `folder`? Not into themselves, their own children, or where they
-/// already are.
-pub fn can_move(paths: &[String], folder: &str) -> bool {
-    let movable: Vec<String> = top_level(paths)
+/// Can all of `paths` move into `folder` (`None` is the project root)? Not into themselves,
+/// their own children, or where they already are.
+pub fn can_move(paths: &[FileKey], folder: FolderKey) -> bool {
+    let movable: Vec<FileKey> = top_level_keys(paths)
         .into_iter()
-        .filter(|p| parent_of(p) != folder)
+        .filter(|p| p.parent() != folder)
         .collect();
     !movable.is_empty()
-        && movable
-            .iter()
-            .all(|p| folder != p && !folder.starts_with(&format!("{p}/")))
+        && movable.iter().all(|p| match &folder {
+            Some(f) => f != p && !f.starts_with(p),
+            None => true,
+        })
 }
 
-/// Files being dragged in the tree: their paths, what the ghost says, and the folder under the
-/// pointer that would take them ("" is the project root).
+/// Files being dragged in the tree: their exact paths, what the ghost says, and the folder
+/// under the pointer that would take them (`None` is the project root).
 pub struct TreeDrag {
-    pub paths: Vec<String>,
+    pub paths: Vec<FileKey>,
     pub name: String,
-    pub target: Option<String>,
+    pub target: Option<FolderKey>,
 }
 
-/// "main copy.tex", "main copy 2.tex", … the first name not taken.
-pub fn copy_name(name: &str, is_dir: bool, taken: &[String]) -> String {
-    let (stem, tail) = match name.rfind('.') {
-        Some(i) if !is_dir && i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
+/// "main copy.tex", "main copy 2.tex", … the first name not taken. The name's bytes are kept:
+/// only the stem and extension are moved around it.
+pub fn copy_name(name: &OsStr, is_dir: bool, taken: &[OsString]) -> OsString {
+    let path = Path::new(name);
+    let (stem, tail) = match (is_dir, path.extension()) {
+        (false, Some(ext)) if path.file_stem().is_some() => {
+            (path.file_stem().unwrap_or(name).to_owned(), {
+                let mut t = OsString::from(".");
+                t.push(ext);
+                t
+            })
+        }
+        _ => (name.to_owned(), OsString::new()),
     };
     (1..1000)
         .map(|i| {
-            format!(
-                "{stem} copy{}{tail}",
-                if i > 1 {
-                    format!(" {i}")
-                } else {
-                    String::new()
-                }
-            )
+            let mut c = stem.clone();
+            c.push(if i > 1 {
+                format!(" copy {i}")
+            } else {
+                " copy".to_owned()
+            });
+            c.push(&tail);
+            c
         })
         .find(|c| !taken.contains(c))
-        .unwrap_or_else(|| format!("{stem} copy {}{tail}", crate::when::now_ms()))
+        .unwrap_or_else(|| {
+            let mut c = stem;
+            c.push(format!(" copy {}", crate::when::now_ms()));
+            c.push(&tail);
+            c
+        })
 }
 
-/// Names directly inside `folder` ("" is the project root).
-fn names_in(entries: &[Entry], folder: &str) -> Vec<String> {
-    if folder.is_empty() {
-        return entries.iter().map(|e| e.name.clone()).collect();
-    }
-    crate::workspace::tree::find(entries, folder)
-        .map(|e| e.children.iter().map(|c| c.name.clone()).collect())
+/// Names directly inside `folder` (`None` is the project root), exactly.
+fn names_in(entries: &[Entry], folder: FolderKey) -> Vec<OsString> {
+    let Some(f) = folder else {
+        return entries.iter().map(|e| e.name_exact().to_owned()).collect();
+    };
+    crate::workspace::tree::find_exact(entries, &f)
+        .map(|e| {
+            e.children
+                .iter()
+                .map(|c| c.name_exact().to_owned())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// Paths from `a` to `b` inclusive, in row order.
-fn range(rows: &[String], a: &str, b: &str) -> Vec<String> {
+fn range(rows: &[FileKey], a: &FileKey, b: &FileKey) -> Vec<FileKey> {
     match (
         rows.iter().position(|r| r == a),
         rows.iter().position(|r| r == b),
     ) {
         (Some(i), Some(j)) => rows[i.min(j)..=i.max(j)].to_vec(),
-        _ => vec![b.to_owned()],
+        _ => vec![b.clone()],
     }
 }
 
-/// Collects every directory path in `entries` (recursively) into `out`.
-pub fn all_dir_paths(entries: &[Entry], out: &mut std::collections::HashSet<String>) {
+/// Collects every directory path in `entries` (recursively) into `out`, by exact key.
+pub fn all_dir_paths(entries: &[Entry], out: &mut std::collections::HashSet<FileKey>) {
     for e in entries.iter().filter(|e| e.is_dir) {
-        out.insert(e.path.clone());
+        if let Some(rel) = e.path_exact() {
+            out.insert(FileKey::from_rel(rel));
+        }
         all_dir_paths(&e.children, out);
     }
 }
@@ -126,12 +139,21 @@ pub fn remap(p: &str, from: &str, to: &str) -> String {
     }
 }
 
+/// [`remap`] for a field holding a `FileKey` text key (or a UTF-8 path): the key is decoded
+/// first, so a non-UTF-8 path is remapped by its exact components.
+fn remap_key_text(p: &str, from: &FileKey, to: &FileKey) -> String {
+    match RelPath::parse(p) {
+        Some(rel) => FileKey::from_rel(rel).remap(from, to).as_str().to_owned(),
+        None => p.to_owned(),
+    }
+}
+
 /// Remaps and deduplicates files whose references were rewritten during a rename (`BUG-080`).
-fn remapped_reload_paths(reload: &[String], from: &str, to: &str) -> Vec<String> {
+fn remapped_reload_paths(reload: &[String], from: &FileKey, to: &FileKey) -> Vec<String> {
     let mut seen = std::collections::HashSet::with_capacity(reload.len());
     let mut out = Vec::with_capacity(reload.len());
     for f in reload {
-        let path = remap(f, from, to);
+        let path = remap_key_text(f, from, to);
         if seen.insert(path.clone()) {
             out.push(path);
         }
@@ -141,11 +163,11 @@ fn remapped_reload_paths(reload: &[String], from: &str, to: &str) -> Vec<String>
 
 #[derive(Default)]
 pub struct TreeSel {
-    pub selected: Vec<String>,
+    pub selected: Vec<FileKey>,
     /// Where Shift extends a range from.
-    pub anchor: Option<String>,
+    pub anchor: Option<FileKey>,
     /// Copied (false) or cut (true) entries waiting for Paste.
-    pub clipboard: Option<(bool, Vec<String>)>,
+    pub clipboard: Option<(bool, Vec<FileKey>)>,
     /// The tree has the keyboard: a click on it, until something else takes the focus.
     pub focused: bool,
     /// Letters typed to jump to a row, and when the last one came.
@@ -156,7 +178,7 @@ pub struct TreeSel {
 }
 
 impl TreeSel {
-    pub fn is_selected(&self, path: &str) -> bool {
+    pub fn is_selected(&self, path: &FileKey) -> bool {
         self.selected.iter().any(|s| s == path)
     }
 }
@@ -164,9 +186,9 @@ impl TreeSel {
 /// How to put a file operation back.
 enum Undo {
     /// Rename these back (to, from), updating references or not.
-    Rename(Vec<(String, String)>, bool),
+    Rename(Vec<(FileKey, FileKey)>, bool),
     /// Move what was made to the trash.
-    Trash(Vec<String>),
+    Trash(Vec<FileKey>),
     /// Restore a trash batch.
     Restore(String),
 }
@@ -174,30 +196,30 @@ enum Undo {
 pub enum FileDialog {
     New {
         dir: bool,
-        folder: String,
+        folder: FolderKey,
         name: String,
         busy: bool,
     },
     Rename {
-        path: String,
+        path: FileKey,
         name: String,
         refs: Vec<Reference>,
         update: bool,
         busy: bool,
     },
     Trash {
-        paths: Vec<String>,
+        paths: Vec<FileKey>,
         refs: Vec<Reference>,
     },
     Move {
-        paths: Vec<String>,
-        folder: String,
+        paths: Vec<FileKey>,
+        folder: FolderKey,
         refs: Vec<Reference>,
         update: bool,
     },
     Unused {
-        files: Option<Vec<String>>,
-        picked: Vec<String>,
+        files: Option<Vec<FileKey>>,
+        picked: Vec<FileKey>,
     },
     Deleted(Option<Vec<TrashBatch>>),
 }
@@ -253,9 +275,23 @@ fn describe(paths: &[String]) -> String {
     }
 }
 
+/// [`describe`] for exact keys: the name as shown (escaped when it isn't UTF-8).
+fn describe_keys(paths: &[FileKey]) -> String {
+    if paths.len() == 1 {
+        paths[0].name().to_string_lossy().into_owned()
+    } else {
+        plural(paths.len(), "item", "items")
+    }
+}
+
+/// The project-relative key of an absolute path under `root`.
+fn key_of_abs(root: &Path, path: &Path) -> Option<FileKey> {
+    RelPath::parse(path.strip_prefix(root).unwrap_or(path)).map(FileKey::from_rel)
+}
+
 impl Workspace {
-    /// The rows of the tree as drawn, top to bottom.
-    pub(super) fn tree_paths(&self, settings: &Settings) -> Vec<String> {
+    /// The rows of the tree as drawn, top to bottom, by exact key.
+    pub(super) fn tree_paths(&self, settings: &Settings) -> Vec<FileKey> {
         let sorted = crate::workspace::tree::sort_entries(
             &self.info.tree,
             &settings.tree_sort,
@@ -263,13 +299,13 @@ impl Workspace {
         );
         crate::workspace::tree::flatten(&sorted, &self.collapsed)
             .into_iter()
-            .map(|(e, _)| e.path.clone())
+            .filter_map(|(e, _)| FileKey::from_entry(e))
             .collect()
     }
 
     /// Click semantics: plain selects one, Ctrl toggles, Shift extends from the anchor.
-    pub(super) fn tree_click(&mut self, path: &str, rows: &[String], mods: Modifiers) {
-        self.tree_cursor = Some(path.to_owned());
+    pub(super) fn tree_click(&mut self, path: &FileKey, rows: &[FileKey], mods: Modifiers) {
+        self.tree_cursor = Some(path.clone());
         self.sel.focused = true;
         let s = &mut self.sel;
         if mods.shift
@@ -280,51 +316,50 @@ impl Workspace {
             if s.is_selected(path) {
                 s.selected.retain(|p| p != path);
             } else {
-                s.selected.push(path.to_owned());
+                s.selected.push(path.clone());
             }
-            s.anchor = Some(path.to_owned());
+            s.anchor = Some(path.clone());
         } else {
-            s.selected = vec![path.to_owned()];
-            s.anchor = Some(path.to_owned());
+            s.selected = vec![path.clone()];
+            s.anchor = Some(path.clone());
         }
     }
 
-    fn tree_select(&mut self, path: &str) {
-        self.sel.selected = vec![path.to_owned()];
-        self.sel.anchor = Some(path.to_owned());
-        self.tree_cursor = Some(path.to_owned());
+    fn tree_select(&mut self, path: &FileKey) {
+        self.sel.selected = vec![path.clone()];
+        self.sel.anchor = Some(path.clone());
+        self.tree_cursor = Some(path.clone());
     }
 
     /// What an action applies to: the selection, or the cursor row, or the given row.
-    pub(super) fn targets(&self, fallback: Option<&str>) -> Vec<String> {
+    pub(super) fn targets(&self, fallback: Option<&FileKey>) -> Vec<FileKey> {
         if let Some(f) = fallback
             && !self.sel.is_selected(f)
         {
-            return vec![f.to_owned()];
+            return vec![f.clone()];
         }
         let picked = if !self.sel.selected.is_empty() {
             self.sel.selected.clone()
-        } else if let Some(c) = self
-            .tree_cursor
-            .clone()
-            .or_else(|| fallback.map(str::to_owned))
-        {
+        } else if let Some(c) = self.tree_cursor.clone().or_else(|| fallback.cloned()) {
             vec![c]
         } else {
             Vec::new()
         };
-        top_level(&picked)
+        top_level_keys(&picked)
     }
 
-    fn folder_of(&self, path: Option<&str>) -> String {
+    /// The folder an action on `path` belongs in: the folder itself, or a file's parent
+    /// (`None` is the project root).
+    fn folder_of(&self, path: Option<&FileKey>) -> FolderKey {
         match path {
-            None => String::new(),
+            None => None,
             Some(p)
-                if crate::workspace::tree::find(&self.info.tree, p).is_some_and(|e| e.is_dir) =>
+                if crate::workspace::tree::find_exact(&self.info.tree, p)
+                    .is_some_and(|e| e.is_dir) =>
             {
-                p.to_owned()
+                Some(p.clone())
             }
-            Some(p) => parent_of(p).to_owned(),
+            Some(p) => p.parent(),
         }
     }
 
@@ -333,109 +368,141 @@ impl Workspace {
     }
 
     /// A file or folder was renamed or moved: its tabs, editors and marks follow (onRenamed).
-    fn renamed(&mut self, backend: &Backend, from: &str, to: &str) {
-        let moved = |p: &str| remap(p, from, to);
+    fn renamed(&mut self, backend: &Backend, from: &FileKey, to: &FileKey) {
+        let moved = |p: &str| remap_key_text(p, from, to);
+        let moved_key = |k: &FileKey| k.remap(from, to);
+        let (from_d, to_d) = (
+            from.rel().display().into_owned(),
+            to.rel().display().into_owned(),
+        );
         // A comment being written is for the file under its new name.
-        if let Some(d) = &mut self.comments.draft {
-            d.0 = moved(&d.0);
+        if let Some(d) = &mut self.panels.comments.draft {
+            d.0 = moved_key(&d.0);
         }
         // Review comments name their file: they move with it.
         if self
+            .panels
             .comments
             .threads
             .iter()
-            .any(|t| moved(&t.file) != t.file)
+            .any(|t| moved_key(&t.file) != t.file)
         {
             let threads = self
+                .panels
                 .comments
                 .threads
                 .iter()
                 .cloned()
                 .map(|mut t| {
-                    t.file = moved(&t.file);
+                    t.file = moved_key(&t.file);
                     t
                 })
                 .collect();
             self.save_comments(backend, threads);
         }
-        for map_keys in [self.editors.keys().cloned().collect::<Vec<_>>()] {
-            for k in map_keys {
-                let n = moved(&k);
-                if n != k
-                    && let Some(mut ed) = self.editors.remove(&k)
-                {
-                    ed.path = n.clone();
-                    self.editors.insert(n, ed);
-                }
+        for k in self.tabs.editors.keys().cloned().collect::<Vec<_>>() {
+            let n = moved_key(&k);
+            if n != k
+                && let Some(mut ed) = self.tabs.editors.remove(&k)
+            {
+                ed.path = n.as_str().to_owned();
+                self.tabs.editors.insert(n, ed);
             }
         }
-        self.buffers.rename(from, to);
-        for k in self.viewers.keys().cloned().collect::<Vec<_>>() {
-            let n = moved(&k);
+        self.saves.buffers.rename(from, to);
+        for k in self.tabs.viewers.keys().cloned().collect::<Vec<_>>() {
+            let n = moved_key(&k);
             if n != k
-                && let Some(v) = self.viewers.remove(&k)
+                && let Some(v) = self.tabs.viewers.remove(&k)
             {
-                self.viewers.insert(n, v);
+                self.tabs.viewers.insert(n, v);
             }
         }
         for list in [
-            &mut self.tabs,
-            &mut self.pinned,
-            &mut self.closed,
-            &mut self.sel.selected,
+            &mut self.tabs.list,
+            &mut self.tabs.pinned,
+            &mut self.tabs.closed,
         ] {
             for p in list.iter_mut() {
-                *p = moved(p);
+                *p = moved_key(p);
             }
         }
-        for p in [
-            &mut self.active,
-            &mut self.tree_cursor,
-            &mut self.sel.anchor,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            *p = moved(p);
+        for p in self.sel.selected.iter_mut() {
+            *p = moved_key(p);
         }
-        if let Some((tabs, active)) = &mut self.restoring {
+        if let Some(p) = &mut self.tabs.active {
+            *p = moved_key(p);
+        }
+        for p in [&mut self.tree_cursor, &mut self.sel.anchor]
+            .into_iter()
+            .flatten()
+        {
+            *p = moved_key(p);
+        }
+        if let Some((tabs, active)) = &mut self.tabs.restoring {
             for p in tabs.iter_mut() {
-                *p = moved(p);
+                *p = moved_key(p);
             }
             if let Some(a) = active {
-                *a = moved(a);
+                *a = moved_key(a);
             }
         }
-        self.collapsed = self.collapsed.drain().map(|k| moved(&k)).collect();
+        self.collapsed = self.collapsed.drain().map(|k| moved_key(&k)).collect();
         self.tree_rows = None;
         self.cursor.0 = moved(&self.cursor.0);
-        self.reloading = self.reloading.drain().map(|k| moved(&k)).collect();
-        self.no_build = self.no_build.drain().map(|k| moved(&k)).collect();
-        self.auto_writes = self.auto_writes.drain().map(|k| moved(&k)).collect();
-        self.history.remap(from, to);
-        self.build.remap(from, to);
-        self.pending_line = self
+        self.saves.reloading = self
+            .saves
+            .reloading
+            .drain()
+            .map(|k| moved_key(&k))
+            .collect();
+        self.saves.no_build = self.saves.no_build.drain().map(|k| moved_key(&k)).collect();
+        self.saves.auto_writes = self
+            .saves
+            .auto_writes
+            .drain()
+            .map(|k| moved_key(&k))
+            .collect();
+        self.panels.history.remap(&from_d, &to_d);
+        self.build.remap(&from_d, &to_d);
+        self.tabs.pending_line = self
+            .tabs
             .pending_line
             .drain()
-            .map(|(k, v)| (moved(&k), v))
+            .map(|(k, v)| (moved_key(&k), v))
             .collect();
-        self.pending_col = self
+        self.tabs.pending_col = self
+            .tabs
             .pending_col
             .drain()
-            .map(|(k, v)| (moved(&k), v))
+            .map(|(k, v)| (moved_key(&k), v))
             .collect();
-        self.pending_folds = self
+        self.tabs.pending_folds = self
+            .tabs
             .pending_folds
             .drain()
-            .map(|(k, v)| (moved(&k), v))
+            .map(|(k, v)| (moved_key(&k), v))
             .collect();
-        self.closing_after_save = self.closing_after_save.drain().map(|k| moved(&k)).collect();
-        self.deleted_conflicts = self.deleted_conflicts.drain().map(|k| moved(&k)).collect();
-        self.conflict_deferred = self.conflict_deferred.drain().map(|k| moved(&k)).collect();
-        if let Some((p, _)) = &mut self.save_error {
+        self.saves.closing_after_save = self
+            .saves
+            .closing_after_save
+            .drain()
+            .map(|k| moved_key(&k))
+            .collect();
+        self.deleted_conflicts = self
+            .deleted_conflicts
+            .drain()
+            .map(|k| moved_key(&k))
+            .collect();
+        self.conflict_deferred = self
+            .conflict_deferred
+            .drain()
+            .map(|k| moved_key(&k))
+            .collect();
+        if let Some((p, _)) = &mut self.saves.save_error {
             *p = moved(p);
         }
-        if let Some(refs) = &mut self.references {
+        if let Some(refs) = &mut self.panels.references {
             for r in refs.iter_mut() {
                 r.0 = moved(&r.0);
             }
@@ -443,24 +510,20 @@ impl Workspace {
     }
 
     /// Gone from disk: tabs close without saving, which would bring the file back.
-    fn trashed(&mut self, backend: &Backend, paths: &[String]) {
+    fn trashed(&mut self, backend: &Backend, paths: &[FileKey]) {
         self.close_gone(backend, paths, false);
-        let gone = |p: &str| {
-            paths
-                .iter()
-                .any(|t| p == t || p.starts_with(&format!("{t}/")))
-        };
+        let gone = |p: &FileKey| paths.iter().any(|t| p.starts_with(t));
         self.sel.selected.retain(|p| !gone(p));
-        self.closed.retain(|p| !gone(p));
-        if self.tree_cursor.as_deref().is_some_and(gone) {
+        self.tabs.closed.retain(|p| !gone(p));
+        if self.tree_cursor.as_ref().is_some_and(gone) {
             self.tree_cursor = None;
         }
-        if self.sel.anchor.as_deref().is_some_and(gone) {
+        if self.sel.anchor.as_ref().is_some_and(gone) {
             self.sel.anchor = None;
         }
-        self.pending_line.retain(|p, _| !gone(p));
-        self.pending_col.retain(|p, _| !gone(p));
-        self.pending_folds.retain(|p, _| !gone(p));
+        self.tabs.pending_line.retain(|p, _| !gone(p));
+        self.tabs.pending_col.retain(|p, _| !gone(p));
+        self.tabs.pending_folds.retain(|p, _| !gone(p));
         self.deleted_conflicts.retain(|p| !gone(p));
         self.conflict_deferred.retain(|p| !gone(p));
     }
@@ -480,7 +543,7 @@ impl Workspace {
         self.push_notice(Notice::new(text, Tone::Ok).action(NoticeAction::UndoFiles));
     }
 
-    pub fn new_item(&mut self, dir: bool, folder: String) {
+    pub fn new_item(&mut self, dir: bool, folder: FolderKey) {
         self.files.error = None;
         self.files.focus = true;
         self.files.dialog = Some(FileDialog::New {
@@ -491,18 +554,23 @@ impl Workspace {
         });
     }
 
-    fn start_rename(&mut self, backend: &Backend, path: String) {
+    fn start_rename(&mut self, backend: &Backend, path: FileKey) {
         self.files.error = None;
         let p = path.clone();
+        let search = p.clone();
         Workspace::job(
             backend,
-            move |s| s.find_references(p).unwrap_or_default(),
+            move |s| {
+                // The shell's path API is project-relative (an absolute path is refused).
+                s.find_references_path(search.rel().as_path())
+                    .unwrap_or_default()
+            },
             move |ws, _, refs| {
                 let update = !refs.is_empty();
                 ws.files.focus = true;
                 ws.files.dialog = Some(FileDialog::Rename {
-                    name: base_name(&path).to_owned(),
-                    path,
+                    name: p.name().to_string_lossy().into_owned(),
+                    path: p,
                     refs,
                     update,
                     busy: false,
@@ -512,14 +580,19 @@ impl Workspace {
     }
 
     /// References to `paths` from files that stay where they are.
-    fn refs_of(shell: &lemmata_shell::Shell, paths: &[String]) -> Vec<Reference> {
+    fn refs_of(shell: &lemmata_shell::Shell, paths: &[FileKey]) -> Vec<Reference> {
         paths
             .iter()
-            .flat_map(|p| shell.find_references(p.clone()).unwrap_or_default())
+            .flat_map(|p| {
+                shell
+                    .find_references_path(p.rel().as_path())
+                    .unwrap_or_default()
+            })
             .filter(|r| {
-                !paths
-                    .iter()
-                    .any(|p| r.file == *p || r.file.starts_with(&format!("{p}/")))
+                !RelPath::parse(&r.file).is_some_and(|rel| {
+                    let key = FileKey::from_rel(rel);
+                    paths.iter().any(|p| key.starts_with(p))
+                })
             })
             .collect()
     }
@@ -529,22 +602,22 @@ impl Workspace {
         &mut self,
         backend: &Backend,
         settings: &Settings,
-        paths: Vec<String>,
-        folder: String,
+        paths: Vec<FileKey>,
+        folder: FolderKey,
     ) {
         self.files.error = None;
-        let list: Vec<String> = top_level(&paths)
+        let list: Vec<FileKey> = top_level_keys(&paths)
             .into_iter()
-            .filter(|p| parent_of(p) != folder)
+            .filter(|p| p.parent() != folder)
             .collect();
         if list.is_empty() {
             return;
         }
-        if let Some(bad) = list
-            .iter()
-            .find(|p| folder == **p || folder.starts_with(&format!("{p}/")))
-        {
-            self.file_failure(format!("{} can't be moved into itself.", base_name(bad)));
+        if let Some(bad) = list.iter().find(|p| match &folder {
+            Some(f) => f == *p || f.starts_with(p),
+            None => false,
+        }) {
+            self.file_failure(format!("{bad} can't be moved into itself."));
             return;
         }
         self.save_all_quietly(backend, settings);
@@ -574,38 +647,50 @@ impl Workspace {
         &mut self,
         backend: &Backend,
         settings: &Settings,
-        paths: Vec<String>,
-        folder: String,
+        paths: Vec<FileKey>,
+        folder: FolderKey,
         update: bool,
     ) {
-        let asked = top_level(&paths).len();
+        let asked = top_level_keys(&paths).len();
+        let root = self.root.clone();
         self.after_saving(backend, settings, move |_, b| {
-            let f = folder.clone();
+            let rel: Vec<std::path::PathBuf> =
+                paths.iter().map(|p| p.rel().to_path_buf()).collect();
+            let folder_rel = folder
+                .as_ref()
+                .map(|f| f.rel().to_path_buf())
+                .unwrap_or_default();
+            let root = root.clone();
             Workspace::job(
                 b,
-                move |s| s.move_paths(paths, f, update),
+                move |s| s.move_paths_os(&rel, &folder_rel, update),
                 move |ws, b, r| match r {
                     Ok(moved) if moved.is_empty() => {}
                     Ok(moved) => {
-                        for m in &moved {
-                            ws.renamed(b, &m.from, &m.to);
+                        let moved: Vec<(FileKey, FileKey)> = moved
+                            .iter()
+                            .filter_map(|(f, t)| {
+                                Some((key_of_abs(&root, f)?, key_of_abs(&root, t)?))
+                            })
+                            .collect();
+                        for (f, t) in &moved {
+                            ws.renamed(b, f, t);
                         }
-                        let from: Vec<String> = moved.iter().map(|m| m.from.clone()).collect();
+                        let from: Vec<FileKey> = moved.iter().map(|(f, _)| f.clone()).collect();
                         let back = moved
                             .iter()
                             .rev()
-                            .map(|m| (m.to.clone(), m.from.clone()))
+                            .map(|(f, t)| (t.clone(), f.clone()))
                             .collect();
                         ws.push_undo(
-                            format!("Move {}", describe(&from)),
+                            format!("Move {}", describe_keys(&from)),
                             Undo::Rename(back, update),
                         );
-                        let to = if folder.is_empty() {
-                            " to the project folder".to_owned()
-                        } else {
-                            format!(" into {}", base_name(&folder))
+                        let to = match &folder {
+                            None => " to the project folder".to_owned(),
+                            Some(f) => format!(" into {}", f.name().to_string_lossy()),
                         };
-                        ws.undo_notice(format!("Moved {}{to}.", describe(&from)));
+                        ws.undo_notice(format!("Moved {}{to}.", describe_keys(&from)));
                         if moved.len() < asked {
                             ws.file_failure(format!(
                                 "{} of {asked} could not be moved.",
@@ -621,9 +706,9 @@ impl Workspace {
     }
 
     /// Deletes entries. The project's own trash can be undone; the system trash cannot.
-    pub fn trash(&mut self, backend: &Backend, settings: &Settings, paths: Vec<String>) {
+    pub fn trash(&mut self, backend: &Backend, settings: &Settings, paths: Vec<FileKey>) {
         self.files.error = None;
-        let list = top_level(&paths);
+        let list = top_level_keys(&paths);
         if list.is_empty() {
             return;
         }
@@ -647,17 +732,14 @@ impl Workspace {
     }
 
     /// Closing an editor whose file is in conflict or whose last save failed drops its edits.
-    fn warn_unsaved_lost(&mut self, paths: &[String]) {
-        let lost: Vec<String> = self
+    fn warn_unsaved_lost(&mut self, paths: &[FileKey]) {
+        let lost: Vec<FileKey> = self
+            .saves
             .buffers
             .conflicts
             .iter()
-            .chain(&self.buffers.failed)
-            .filter(|f| {
-                paths
-                    .iter()
-                    .any(|p| *f == p || f.starts_with(&format!("{p}/")))
-            })
+            .chain(&self.saves.buffers.failed)
+            .filter(|f| paths.iter().any(|p| f.starts_with(p)))
             .cloned()
             .collect();
         if !lost.is_empty() {
@@ -671,23 +753,25 @@ impl Workspace {
         }
     }
 
-    fn run_trash(&mut self, _backend: &Backend, paths: Vec<String>, system: bool) {
+    fn run_trash(&mut self, _backend: &Backend, paths: Vec<FileKey>, system: bool) {
         // Wait for any in-flight save to land before closing the buffers and trashing the files
         // so edits typed right before deleting are captured in the trash and no late save races.
-        self.after_writes.push(Box::new(move |ws, backend| {
+        self.saves.after_writes.push(Box::new(move |ws, backend| {
             ws.warn_unsaved_lost(&paths);
             ws.trashed(backend, &paths);
             Workspace::job(
                 backend,
                 move |s| {
+                    // The shell's path API is project-relative (an absolute path is refused).
+                    let rel: Vec<std::path::PathBuf> =
+                        paths.iter().map(|p| p.rel().to_path_buf()).collect();
                     if system {
-                        paths
-                            .iter()
-                            .try_for_each(|p| s.trash_path(p.clone()))
+                        rel.iter()
+                            .try_for_each(|p| s.trash_path_os(p))
                             .map(|_| None)
                             .map_err(|e| (e, paths.clone()))
                     } else {
-                        s.trash_paths(paths.clone())
+                        s.trash_paths_os(&rel)
                             .map(Some)
                             .map_err(|e| (e, paths.clone()))
                     }
@@ -696,15 +780,15 @@ impl Workspace {
                 move |ws, b, r| {
                     match r {
                         Ok((None, paths)) => ws.notice(
-                            format!("Moved {} to the system trash.", describe(&paths)),
+                            format!("Moved {} to the system trash.", describe_keys(&paths)),
                             Tone::Ok,
                         ),
                         Ok((Some(batch), paths)) => {
                             ws.push_undo(
-                                format!("Delete {}", describe(&paths)),
+                                format!("Delete {}", describe_keys(&paths)),
                                 Undo::Restore(batch.id),
                             );
-                            ws.undo_notice(format!("Deleted {}.", describe(&paths)));
+                            ws.undo_notice(format!("Deleted {}.", describe_keys(&paths)));
                         }
                         Err((e, _)) => ws.file_failure(e),
                     }
@@ -715,24 +799,24 @@ impl Workspace {
     }
 
     /// Copies next to the originals, named "… copy".
-    pub fn duplicate(&mut self, backend: &Backend, settings: &Settings, paths: Vec<String>) {
-        let list = top_level(&paths);
-        let mut made: Vec<(String, String)> = Vec::new();
+    pub fn duplicate(&mut self, backend: &Backend, settings: &Settings, paths: Vec<FileKey>) {
+        let list = top_level_keys(&paths);
+        let mut made: Vec<(FileKey, FileKey)> = Vec::new();
         for p in &list {
-            let Some(e) = crate::workspace::tree::find(&self.info.tree, p) else {
+            let Some(e) = crate::workspace::tree::find_exact(&self.info.tree, p) else {
                 continue;
             };
-            let dir = parent_of(p);
-            let mut taken = names_in(&self.info.tree, dir);
+            let dir = p.parent();
+            let mut taken = names_in(&self.info.tree, dir.clone());
             taken.extend(
                 made.iter()
-                    .filter(|(_, m)| parent_of(m) == dir)
-                    .map(|(_, m)| base_name(m).to_owned()),
+                    .filter(|(_, m)| m.parent() == dir)
+                    .map(|(_, m)| m.name().to_owned()),
             );
-            made.push((
-                p.clone(),
-                join_path(dir, &copy_name(&e.name, e.is_dir, &taken)),
-            ));
+            if let Some(to) = FileKey::in_folder(dir, &copy_name(e.name_exact(), e.is_dir, &taken))
+            {
+                made.push((p.clone(), to));
+            }
         }
         self.copy_into(backend, settings, made, None);
     }
@@ -742,8 +826,8 @@ impl Workspace {
         &mut self,
         backend: &Backend,
         settings: &Settings,
-        pairs: Vec<(String, String)>,
-        pasted: Option<Vec<String>>,
+        pairs: Vec<(FileKey, FileKey)>,
+        pasted: Option<Vec<FileKey>>,
     ) {
         if pairs.is_empty() {
             return;
@@ -755,7 +839,7 @@ impl Workspace {
                     let mut made = Vec::new();
                     let mut err = None;
                     for (from, to) in pairs {
-                        match s.copy_path(from, to.clone()) {
+                        match s.copy_path_os(from.rel().as_path(), to.rel().as_path()) {
                             Ok(()) => made.push(to),
                             Err(e) => {
                                 err = Some(e);
@@ -776,14 +860,14 @@ impl Workspace {
                     match pasted {
                         Some(src) => {
                             ws.push_undo(
-                                format!("Paste {}", describe(&src)),
+                                format!("Paste {}", describe_keys(&src)),
                                 Undo::Trash(made.clone()),
                             );
-                            ws.undo_notice(format!("Pasted {}.", describe(&made)));
+                            ws.undo_notice(format!("Pasted {}.", describe_keys(&made)));
                         }
                         None => {
                             ws.push_undo(
-                                format!("Duplicate {}", describe(&made)),
+                                format!("Duplicate {}", describe_keys(&made)),
                                 Undo::Trash(made.clone()),
                             );
                             ws.tree_select(&made[0]);
@@ -794,23 +878,25 @@ impl Workspace {
         });
     }
 
-    /// Ctrl+C and Ctrl+X in the tree. The paths also go on the system clipboard, so Ctrl+V,
-    /// which only arrives with something on it, works.
-    fn clip(&mut self, ctx: &egui::Context, cut: bool, paths: Vec<String>) {
+    /// Ctrl+C and Ctrl+X in the tree. The paths also go on the system clipboard (as shown text:
+    /// the clipboard is UTF-8, so a non-UTF-8 name is written escaped, never as a look-alike),
+    /// so Ctrl+V, which only arrives with something on it, works.
+    fn clip(&mut self, ctx: &egui::Context, cut: bool, paths: Vec<FileKey>) {
         if paths.is_empty() {
             return;
         }
-        let list = top_level(&paths);
-        ctx.copy_text(list.join("\n"));
+        let list = top_level_keys(&paths);
+        let text: Vec<String> = list.iter().map(|k| k.rel().display_escaped()).collect();
+        ctx.copy_text(text.join("\n"));
         let verb = if cut { "Cut" } else { "Copied" };
         self.notice(
-            format!("{verb} {}. Paste it into a folder.", describe(&list)),
+            format!("{verb} {}. Paste it into a folder.", describe_keys(&list)),
             Tone::Info,
         );
         self.sel.clipboard = Some((cut, list));
     }
 
-    fn paste(&mut self, backend: &Backend, settings: &Settings, folder: String) {
+    fn paste(&mut self, backend: &Backend, settings: &Settings, folder: FolderKey) {
         let Some((cut, paths)) = self.sel.clipboard.clone() else {
             return;
         };
@@ -819,23 +905,25 @@ impl Workspace {
             self.move_paths(backend, settings, paths, folder);
             return;
         }
-        let mut taken = names_in(&self.info.tree, &folder);
+        let mut taken = names_in(&self.info.tree, folder.clone());
         let mut pairs = Vec::new();
         for p in &paths {
-            let Some(e) = crate::workspace::tree::find(&self.info.tree, p) else {
+            let Some(e) = crate::workspace::tree::find_exact(&self.info.tree, p) else {
                 continue;
             };
-            if folder == *p || folder.starts_with(&format!("{p}/")) {
+            if folder.as_ref().is_some_and(|f| f == p || f.starts_with(p)) {
                 self.file_failure(format!("{} can't be copied into itself.", e.name));
                 return;
             }
-            let name = if taken.contains(&e.name) {
-                copy_name(&e.name, e.is_dir, &taken)
+            let name = if taken.contains(&e.name_exact().to_owned()) {
+                copy_name(e.name_exact(), e.is_dir, &taken)
             } else {
-                e.name.clone()
+                e.name_exact().to_owned()
             };
             taken.push(name.clone());
-            pairs.push((p.clone(), join_path(&folder, &name)));
+            if let Some(to) = FileKey::in_folder(folder.clone(), &name) {
+                pairs.push((p.clone(), to));
+            }
         }
         if pairs.is_empty() {
             self.sel.clipboard = None;
@@ -854,7 +942,7 @@ impl Workspace {
         // As for any delete or move: edits saved first, and the files changed only once no save
         // is under way, or a late save would bring a file back (or leave a copy at an old name).
         self.save_all_quietly(backend, settings);
-        self.after_writes.push(Box::new(move |ws, backend| {
+        self.saves.after_writes.push(Box::new(move |ws, backend| {
             if let Undo::Trash(paths) = &step {
                 ws.warn_unsaved_lost(paths);
                 ws.trashed(backend, paths);
@@ -873,7 +961,9 @@ impl Workspace {
                     for (from, to) in pairs {
                         if error.is_some() {
                             rest.push((from, to));
-                        } else if let Err(e) = s.rename_path(from.clone(), to.clone(), update) {
+                        } else if let Err(e) =
+                            s.rename_path_os(from.rel().as_path(), to.rel().as_path(), update)
+                        {
                             error = Some(e);
                             rest.push((from, to));
                         } else {
@@ -882,8 +972,12 @@ impl Workspace {
                     }
                     (done, (rest, update), error)
                 }
-                Undo::Trash(paths) => (vec![], (vec![], false), s.trash_paths(paths).err()),
-                Undo::Restore(id) => (vec![], (vec![], false), s.restore_trash(id).err()),
+                Undo::Trash(paths) => {
+                    let rel: Vec<std::path::PathBuf> =
+                        paths.iter().map(|p| p.rel().to_path_buf()).collect();
+                    (vec![], (vec![], false), s.trash_paths_os(&rel).err())
+                }
+                Undo::Restore(id) => (vec![], (vec![], false), s.restore_trash_paths(id).err()),
             },
             move |ws, b, (done, (rest, update), error)| {
                 // The ones renamed back have new names even when a later one failed.
@@ -903,17 +997,28 @@ impl Workspace {
         );
     }
 
-    fn set_main(&mut self, backend: &Backend, settings: &Settings, path: String) {
-        let p = path.clone();
-        self.set_config(backend, settings, move |c| c.main = Some(p));
-        self.open_file(backend, &path);
+    fn set_main(&mut self, backend: &Backend, settings: &Settings, path: FileKey) {
+        let Some(text) = path.rel().to_str().map(str::to_owned) else {
+            self.notice(
+                "The main file must have a UTF-8 name (lemmata.toml is text).",
+                Tone::Error,
+            );
+            return;
+        };
+        self.set_config(backend, settings, move |c| c.main = Some(text));
+        self.open_file_key(backend, &path);
     }
 
     /// Files dropped from the computer onto the tree: copied into `folder`.
-    pub fn add_dropped(&mut self, backend: &Backend, paths: Vec<String>, folder: String) {
+    pub fn add_dropped(&mut self, backend: &Backend, paths: Vec<String>, folder: FolderKey) {
+        let folder = Self::folder_rel(folder);
         Workspace::job(
             backend,
-            move |s| s.add_files(paths, folder),
+            move |s| {
+                let picked: Vec<std::path::PathBuf> =
+                    paths.iter().map(std::path::PathBuf::from).collect();
+                s.add_files_paths(&picked, &folder)
+            },
             |ws, b, r| match r {
                 Ok(added) => {
                     ws.refresh_tree(b);
@@ -932,19 +1037,20 @@ impl Workspace {
     }
 
     /// "Add files…": files from the computer, copied into `folder`.
-    pub fn upload(&mut self, backend: &Backend, folder: String) {
+    pub fn upload(&mut self, backend: &Backend, folder: FolderKey) {
+        let folder = Self::folder_rel(folder);
         Workspace::job_async(
             backend,
-            |shell| async move {
-                let picked: Vec<String> = rfd::AsyncFileDialog::new()
+            move |shell| async move {
+                let picked: Vec<std::path::PathBuf> = rfd::AsyncFileDialog::new()
                     .set_title("Add files to the project")
                     .pick_files()
                     .await
                     .unwrap_or_default()
                     .iter()
-                    .map(|h| h.path().to_string_lossy().into_owned())
+                    .map(|h| h.path().to_path_buf())
                     .collect();
-                (!picked.is_empty()).then(|| shell.add_files(picked, folder))
+                (!picked.is_empty()).then(|| shell.add_files_paths(&picked, &folder))
             },
             |ws, b, r| match r {
                 Some(Ok(added)) => {
@@ -963,6 +1069,15 @@ impl Workspace {
         );
     }
 
+    /// The project-relative path of a tree folder (`None` is the project root, the empty path):
+    /// the shell's path API refuses absolute ones.
+    fn folder_rel(folder: FolderKey) -> std::path::PathBuf {
+        folder
+            .as_ref()
+            .map(|f| f.rel().to_path_buf())
+            .unwrap_or_default()
+    }
+
     pub(super) fn show_unused(&mut self, backend: &Backend) {
         self.files.dialog = Some(FileDialog::Unused {
             files: None,
@@ -970,11 +1085,11 @@ impl Workspace {
         });
         Workspace::job(
             backend,
-            |s| s.unused_files(),
+            |s| s.unused_files_exact(),
             |ws, _, r| match r {
                 Ok(files) => {
                     if let Some(FileDialog::Unused { files: f, .. }) = &mut ws.files.dialog {
-                        *f = Some(files);
+                        *f = Some(files.into_iter().map(FileKey::from_rel).collect());
                     }
                 }
                 Err(e) => {
@@ -1037,11 +1152,10 @@ impl Workspace {
         }
         let rows = self.tree_paths(settings);
         let cur = self.tree_cursor.clone();
-        let cur_entry = cur
-            .as_deref()
-            .and_then(|c| crate::workspace::tree::find(&self.info.tree, c))
-            .map(|e| (e.is_dir, e.path.clone()));
-        let folder_of_cursor = self.folder_of(cur.as_deref());
+        let cur_entry = cur.as_ref().and_then(|c| {
+            crate::workspace::tree::find_exact(&self.info.tree, c).map(|e| (e.is_dir, c.clone()))
+        });
+        let folder_of_cursor = self.folder_of(cur.as_ref());
         use crate::shortcuts::consume;
         if consume(ctx, "tree-rename") {
             if let Some(c) = cur.clone() {
@@ -1122,32 +1236,31 @@ impl Workspace {
                 i.consume_key(Modifiers::SHIFT, Key::F10),
             )
         });
-        if let Some((is_dir, path)) = &cur_entry {
+        if let Some((is_dir, key)) = &cur_entry {
             if right
                 && *is_dir
-                && !self.collapsed.remove(path)
+                && !self.collapsed.remove(key)
                 && let Some(a) = at
             {
                 let next = rows[(a + 1).min(n - 1)].clone();
                 self.tree_select(&next);
             }
             if left {
-                if *is_dir && !self.collapsed.contains(path) {
-                    self.collapsed.insert(path.clone());
-                } else if !parent_of(path).is_empty() {
-                    let p = parent_of(path).to_owned();
+                if *is_dir && !self.collapsed.contains(key) {
+                    self.collapsed.insert(key.clone());
+                } else if let Some(p) = key.parent() {
                     self.tree_select(&p);
                 }
             }
             if enter {
                 if *is_dir {
-                    if !self.collapsed.remove(path) {
-                        self.collapsed.insert(path.clone());
+                    if !self.collapsed.remove(key) {
+                        self.collapsed.insert(key.clone());
                     }
-                } else if crate::workspace::tree::is_text_file(path)
-                    || crate::workspace::tree::is_viewer_file(path)
+                } else if crate::workspace::tree::is_text_file_path(key.rel().as_path())
+                    || crate::workspace::tree::is_viewer_file_path(key.rel().as_path())
                 {
-                    self.open_file(backend, path);
+                    self.open_file_key(backend, key);
                 }
             }
             if menu {
@@ -1159,7 +1272,7 @@ impl Workspace {
                         r.left_bottom() + vec2(24.0, 0.0)
                     });
                 self.menu = Some(Menu::Tree(
-                    Some(path.clone()),
+                    Some(key.clone()),
                     Rect::from_min_size(at, vec2(0.0, 0.0)),
                 ));
             }
@@ -1204,7 +1317,12 @@ impl Workspace {
             let hit = rows[start.min(n)..]
                 .iter()
                 .chain(&rows[..start.min(n)])
-                .find(|r| base_name(r).to_lowercase().starts_with(&needle))
+                .find(|r| {
+                    r.name()
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .starts_with(&needle)
+                })
                 .cloned();
             if let Some(h) = hit {
                 self.tree_select(&h);
@@ -1219,17 +1337,17 @@ impl Workspace {
         p: &Palette,
         backend: &Backend,
         settings: &mut Settings,
-        entry: Option<String>,
+        entry: Option<FileKey>,
         at: Rect,
     ) {
         let picked = entry
-            .as_deref()
+            .as_ref()
             .map(|e| self.targets(Some(e)))
             .unwrap_or_default();
         let many = picked.len() > 1;
         let target = entry
-            .as_deref()
-            .and_then(|e| crate::workspace::tree::find(&self.info.tree, e))
+            .as_ref()
+            .and_then(|e| crate::workspace::tree::find_exact(&self.info.tree, e))
             .cloned();
         let system = settings.trash_mode == "system";
         let undo_label = self
@@ -1267,10 +1385,19 @@ impl Workspace {
             items.push((MenuItem::new(icons::FILES, "Duplicate"), 8));
         }
         if let Some(t) = target.as_ref().filter(|_| !many) {
-            if !t.is_dir && t.path != self.info.main && t.name.to_lowercase().ends_with(".tex") {
+            let exe = t.path_exact();
+            if !t.is_dir
+                && exe.as_ref().and_then(|p| p.to_str()) != Some(self.info.main.as_str())
+                && t.name.to_lowercase().ends_with(".tex")
+            {
                 items.push((MenuItem::new(icons::FLAG, "Set as main file"), 9));
             }
-            if !t.is_dir && self.can_add_build_target(&t.path) {
+            if !t.is_dir
+                && exe
+                    .as_ref()
+                    .and_then(|p| p.to_str())
+                    .is_some_and(|p| self.can_add_build_target(p))
+            {
                 items.push((MenuItem::new(icons::PLUS, "Add as build target"), 18));
             }
             items.push((MenuItem::new(icons::COPY, "Copy path"), 10));
@@ -1314,34 +1441,41 @@ impl Workspace {
             MenuResult::Clicked(i) => items[i].1,
         };
         self.menu = None;
-        let folder = self.folder_of(entry.as_deref());
+        let folder = self.folder_of(entry.as_ref());
         match what {
             1 | 2 => self.new_item(what == 2, folder),
             3 => self.upload(backend, folder),
             4 | 5 => self.clip(ctx, what == 4, picked),
             6 => self.paste(backend, settings, folder),
             7 => {
-                if let Some(t) = target {
-                    self.start_rename(backend, t.path);
+                if let Some(k) = target.as_ref().and_then(FileKey::from_entry) {
+                    self.start_rename(backend, k);
                 }
             }
             8 => self.duplicate(backend, settings, picked),
             9 => {
-                if let Some(t) = target {
-                    self.set_main(backend, settings, t.path);
+                if let Some(k) = target.as_ref().and_then(FileKey::from_entry) {
+                    self.set_main(backend, settings, k);
                 }
             }
             10 => {
                 if let Some(t) = target {
-                    ctx.copy_text(t.path);
+                    // The clipboard is UTF-8: a non-UTF-8 name is copied escaped, as shown.
+                    let text = match t.path_exact() {
+                        Some(rel) if rel.to_str().is_some() => t.path.clone(),
+                        Some(rel) => rel.display_escaped(),
+                        None => t.path.clone(),
+                    };
+                    ctx.copy_text(text);
                 }
             }
             11 => {
-                if let Some(t) = target {
-                    let abs = self.info.root.join(&t.path);
-                    if let Err(e) = crate::app::reveal_in_file_manager(&abs) {
-                        self.notice(format!("Couldn't open the file manager: {e}"), Tone::Error);
-                    }
+                if let Some(rel) = target.as_ref().and_then(|t| t.path_exact()) {
+                    let abs = rel.join(&self.root);
+                    // The dbus call can wait up to its reply timeout: never on the UI thread.
+                    std::thread::spawn(move || {
+                        let _ = crate::app::reveal_in_file_manager(&abs);
+                    });
                 }
             }
             12 => self.trash(backend, settings, picked),
@@ -1351,8 +1485,10 @@ impl Workspace {
             16 => self.undo_files(backend, settings),
             17 => self.show_deleted(backend),
             18 => {
-                if let Some(t) = target {
-                    self.add_build_target(backend, &t.path);
+                if let Some(t) = target
+                    && let Some(text) = t.path_exact().and_then(|p| p.to_str().map(str::to_owned))
+                {
+                    self.add_build_target(backend, &text);
                 }
             }
             _ => {}
@@ -1373,13 +1509,15 @@ impl Workspace {
         let title = match &dialog {
             FileDialog::New { dir: true, .. } => "New folder".to_owned(),
             FileDialog::New { .. } => "New file".to_owned(),
-            FileDialog::Move { paths, .. } => format!("Move {}", describe(paths)),
-            FileDialog::Rename { path, .. } => format!("Rename {}", base_name(path)),
+            FileDialog::Move { paths, .. } => format!("Move {}", describe_keys(paths)),
+            FileDialog::Rename { path, .. } => {
+                format!("Rename {}", path.name().to_string_lossy())
+            }
             FileDialog::Unused { .. } => "Files nothing refers to".to_owned(),
             FileDialog::Trash { paths, .. } if system => {
-                format!("Move {} to the trash?", describe(paths))
+                format!("Move {} to the trash?", describe_keys(paths))
             }
-            FileDialog::Trash { paths, .. } => format!("Delete {}?", describe(paths)),
+            FileDialog::Trash { paths, .. } => format!("Delete {}?", describe_keys(paths)),
             FileDialog::Deleted(_) => "Recently deleted".to_owned(),
         };
         let subtitle = matches!(dialog, FileDialog::Deleted(_))
@@ -1440,10 +1578,9 @@ impl Workspace {
                             r.request_focus();
                         }
                         enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        let place = if folder.is_empty() {
-                            "the project folder"
-                        } else {
-                            folder.as_str()
+                        let place = match folder.as_ref() {
+                            None => "the project folder".to_owned(),
+                            Some(f) => f.rel().display().into_owned(),
                         };
                         muted(
                             ui,
@@ -1496,15 +1633,14 @@ impl Workspace {
                         refs,
                         update,
                     } => {
-                        let place = if folder.is_empty() {
-                            "the project folder".to_owned()
-                        } else {
-                            folder.clone()
+                        let place = match folder.as_ref() {
+                            None => "the project folder".to_owned(),
+                            Some(f) => f.rel().display().into_owned(),
                         };
                         widgets::Rich::new()
                             .add("Move ", FontId::proportional(13.0), p.muted)
                             .add(
-                                &describe(paths),
+                                &describe_keys(paths),
                                 FontId::new(13.0, crate::theme::font::sans_600()),
                                 p.muted,
                             )
@@ -1561,7 +1697,7 @@ impl Workspace {
                             boxed(ui, p, |ui| {
                                 for file in f.iter() {
                                     let mut on = picked.contains(file);
-                                    if widgets::checkbox(ui, p, &mut on, file).clicked() {
+                                    if widgets::checkbox(ui, p, &mut on, file.as_str()).clicked() {
                                         if on {
                                             picked.push(file.clone());
                                         } else {
@@ -1710,14 +1846,21 @@ impl Workspace {
                 dir, folder, name, ..
             } => {
                 let name = name.trim();
-                let path = join_path(
-                    &folder,
-                    &if dir || name.contains('.') {
-                        name.to_owned()
-                    } else {
-                        format!("{name}.tex")
-                    },
-                );
+                let file_name = if dir || name.contains('.') {
+                    name.to_owned()
+                } else {
+                    format!("{name}.tex")
+                };
+                let Some(path) = FileKey::in_folder(folder.clone(), OsStr::new(&file_name)) else {
+                    self.files.error = Some("A name can't contain a folder separator.".to_owned());
+                    self.files.dialog = Some(FileDialog::New {
+                        dir,
+                        folder,
+                        name: name.to_owned(),
+                        busy: false,
+                    });
+                    return;
+                };
                 let keep = FileDialog::New {
                     dir,
                     folder,
@@ -1727,17 +1870,19 @@ impl Workspace {
                 self.files.dialog = Some(keep);
                 Workspace::job(
                     backend,
-                    move |s| s.create_path(path.clone(), dir).map(|_| path),
+                    move |s| s.create_path_os(path.rel().as_path(), dir).map(|_| path),
                     move |ws, b, r| match r {
                         Ok(path) => {
                             ws.files.dialog = None;
                             ws.push_undo(
-                                format!("Create {}", base_name(&path)),
+                                format!("Create {}", path.name().to_string_lossy()),
                                 Undo::Trash(vec![path.clone()]),
                             );
                             ws.refresh_tree(b);
-                            if !dir && crate::workspace::tree::is_text_file(&path) {
-                                ws.open_file(b, &path);
+                            if !dir
+                                && crate::workspace::tree::is_text_file_path(path.rel().as_path())
+                            {
+                                ws.open_file_key(b, &path);
                             }
                         }
                         Err(e) => {
@@ -1756,7 +1901,17 @@ impl Workspace {
                 update,
                 ..
             } => {
-                let to = join_path(parent_of(&path), name.trim());
+                let Some(to) = FileKey::in_folder(path.parent(), OsStr::new(name.trim())) else {
+                    self.files.error = Some("A name can't contain a folder separator.".to_owned());
+                    self.files.dialog = Some(FileDialog::Rename {
+                        path,
+                        name,
+                        refs,
+                        update,
+                        busy: false,
+                    });
+                    return;
+                };
                 let reload: Vec<String> = refs.iter().map(|r| r.file.clone()).collect();
                 self.files.dialog = Some(FileDialog::Rename {
                     path: path.clone(),
@@ -1769,7 +1924,7 @@ impl Workspace {
                     Workspace::job(
                         b,
                         move |s| {
-                            s.rename_path(path.clone(), to.clone(), update)
+                            s.rename_path_os(path.rel().as_path(), to.rel().as_path(), update)
                                 .map(|n| (path, to, n))
                         },
                         move |ws, b, r| match r {
@@ -1787,7 +1942,7 @@ impl Workspace {
                                     }
                                 }
                                 ws.push_undo(
-                                    format!("Rename {}", base_name(&from)),
+                                    format!("Rename {}", from.name().to_string_lossy()),
                                     Undo::Rename(vec![(to, from)], update),
                                 );
                                 ws.refresh_tree(b);
@@ -1866,7 +2021,7 @@ mod tests {
     #[test]
     fn a_partial_undo_of_a_move_keeps_the_rest_for_later() {
         use crate::app::tests::{app, canonical_str, dirs, wait_for};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let project = tmp.path().join("paper");
         std::fs::create_dir_all(project.join("parts")).unwrap();
         std::fs::write(project.join("main.tex"), "\\documentclass{article}\n").unwrap();
@@ -1885,7 +2040,8 @@ mod tests {
             trusted_projects: vec![root],
             ..crate::store::Settings::default()
         }
-        .save(&d);
+        .save(&d)
+        .unwrap();
         let mut h = app(tmp.path());
         wait_for(&mut h, "the project", |h| h.state().project.is_some());
         let app = h.state_mut();
@@ -1908,7 +2064,8 @@ mod tests {
         let ws = h.state().project.as_ref().unwrap();
         assert!(matches!(
             &ws.files.log[0].1,
-            Undo::Rename(rest, false) if rest == &[("parts/b.tex".to_owned(), "b.tex".to_owned())]
+            Undo::Rename(rest, false)
+                if rest == &[(FileKey::from("parts/b.tex"), FileKey::from("b.tex"))]
         ));
         assert!(project.join("parts/b.tex").exists());
     }
@@ -1916,25 +2073,34 @@ mod tests {
     // treeModel.test.ts
     #[test]
     fn names_paths_and_ranges() {
-        let taken = vec!["main copy.tex".to_owned()];
-        assert_eq!(copy_name("main.tex", false, &[]), "main copy.tex");
-        assert_eq!(copy_name("main.tex", false, &taken), "main copy 2.tex");
-        assert_eq!(copy_name("figs.v2", true, &[]), "figs.v2 copy");
-        assert_eq!(copy_name(".latexmkrc", false, &[]), ".latexmkrc copy");
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(top_level(&s(&["a", "a/b", "c", "a"])), s(&["a", "c"]));
-        let rows = s(&["a", "b", "c", "d"]);
-        assert_eq!(range(&rows, "c", "a"), s(&["a", "b", "c"]));
-        assert_eq!(range(&rows, "x", "b"), s(&["b"]));
+        let taken = vec![OsString::from("main copy.tex")];
+        assert_eq!(
+            copy_name(OsStr::new("main.tex"), false, &[]),
+            "main copy.tex"
+        );
+        assert_eq!(
+            copy_name(OsStr::new("main.tex"), false, &taken),
+            "main copy 2.tex"
+        );
+        assert_eq!(copy_name(OsStr::new("figs.v2"), true, &[]), "figs.v2 copy");
+        assert_eq!(
+            copy_name(OsStr::new(".latexmkrc"), false, &[]),
+            ".latexmkrc copy"
+        );
+        let k = |v: &[&str]| v.iter().map(|x| FileKey::from(*x)).collect::<Vec<_>>();
+        let key = |x: &str| FileKey::from(x);
+        assert_eq!(top_level_keys(&k(&["a", "a/b", "c", "a"])), k(&["a", "c"]));
+        let rows = k(&["a", "b", "c", "d"]);
+        assert_eq!(range(&rows, &key("c"), &key("a")), k(&["a", "b", "c"]));
+        assert_eq!(range(&rows, &key("x"), &key("b")), k(&["b"]));
         assert_eq!(remap("ch/a.tex", "ch", "chapters"), "chapters/a.tex");
         assert_eq!(remap("chx/a.tex", "ch", "chapters"), "chx/a.tex");
         assert_eq!(parent_of("a/b/c.tex"), "a/b");
-        assert_eq!(join_path("", "x"), "x");
         // treeModel.test.ts canMove
-        assert!(can_move(&s(&["a/x.tex"]), ""));
-        assert!(!can_move(&s(&["a/x.tex"]), "a"), "already there");
-        assert!(!can_move(&s(&["a"]), "a/b"), "into itself");
-        assert!(can_move(&s(&["a", "b/c.tex"]), "b/d"));
+        assert!(can_move(&k(&["a/x.tex"]), None));
+        assert!(!can_move(&k(&["a/x.tex"]), Some(key("a"))), "already there");
+        assert!(!can_move(&k(&["a"]), Some(key("a/b"))), "into itself");
+        assert!(can_move(&k(&["a", "b/c.tex"]), Some(key("b/d"))));
     }
 
     #[test]
@@ -1946,6 +2112,8 @@ mod tests {
             size: 0,
             modified: 0,
             children,
+            path_os: None,
+            name_os: None,
         };
         let tree = vec![
             entry("main.tex", false, vec![]),
@@ -1965,10 +2133,11 @@ mod tests {
         ];
         let mut out = std::collections::HashSet::new();
         all_dir_paths(&tree, &mut out);
-        let expected: std::collections::HashSet<String> = ["chapters", "chapters/figs", "appendix"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let expected: std::collections::HashSet<FileKey> =
+            ["chapters", "chapters/figs", "appendix"]
+                .into_iter()
+                .map(FileKey::from)
+                .collect();
         assert_eq!(out, expected);
     }
 
@@ -1977,7 +2146,7 @@ mod tests {
         // BUG-080: Workspace::renamed must remap collapsed, cursor.0, reloading, no_build,
         // auto_writes, and restoring (including directory prefix renames), and rename-reload
         // paths must remap self-referenced files inside renamed folders.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(proj.join("ch/sub")).unwrap();
         std::fs::write(
@@ -2004,36 +2173,44 @@ mod tests {
 
         let mut ed = crate::editor::view::Editor::new("\\input{ch/b}\n", true);
         ed.path = "ch/a.tex".into();
-        ws.editors.insert("ch/a.tex".into(), ed);
-        ws.buffers.loaded("ch/a.tex", "\\input{ch/b}\n");
+        ws.tabs.editors.insert("ch/a.tex".into(), ed);
+        ws.saves.buffers.loaded("ch/a.tex", "\\input{ch/b}\n");
         ws.collapsed.insert("ch".into());
         ws.collapsed.insert("ch/sub".into());
         ws.collapsed.insert("other".into());
         ws.cursor = ("ch/a.tex".into(), 3);
-        ws.reloading.insert("ch/a.tex".into());
-        ws.no_build.insert("ch/a.tex".into());
-        ws.auto_writes.insert("ch/a.tex".into());
-        ws.restoring = Some((
+        ws.saves.reloading.insert("ch/a.tex".into());
+        ws.saves.no_build.insert("ch/a.tex".into());
+        ws.saves.auto_writes.insert("ch/a.tex".into());
+        ws.tabs.restoring = Some((
             vec!["ch/a.tex".into(), "main.tex".into()],
             Some("ch/a.tex".into()),
         ));
 
-        ws.renamed(&backend, "ch", "chapters");
+        ws.renamed(&backend, &FileKey::from("ch"), &FileKey::from("chapters"));
 
-        assert!(ws.editors.contains_key("chapters/a.tex"));
-        assert_eq!(ws.editors["chapters/a.tex"].path, "chapters/a.tex");
-        assert!(ws.buffers.last_saved.contains_key("chapters/a.tex"));
+        assert!(ws.tabs.editors.contains_key("chapters/a.tex"));
+        assert_eq!(ws.tabs.editors["chapters/a.tex"].path, "chapters/a.tex");
+        assert!(ws.saves.buffers.last_saved.contains_key("chapters/a.tex"));
         assert!(ws.collapsed.contains("chapters"));
         assert!(ws.collapsed.contains("chapters/sub"));
         assert!(ws.collapsed.contains("other"));
         assert!(!ws.collapsed.contains("ch"));
         assert!(!ws.collapsed.contains("ch/sub"));
         assert_eq!(ws.cursor, ("chapters/a.tex".into(), 3));
-        assert!(ws.reloading.contains("chapters/a.tex") && !ws.reloading.contains("ch/a.tex"));
-        assert!(ws.no_build.contains("chapters/a.tex") && !ws.no_build.contains("ch/a.tex"));
-        assert!(ws.auto_writes.contains("chapters/a.tex") && !ws.auto_writes.contains("ch/a.tex"));
+        assert!(
+            ws.saves.reloading.contains("chapters/a.tex")
+                && !ws.saves.reloading.contains("ch/a.tex")
+        );
+        assert!(
+            ws.saves.no_build.contains("chapters/a.tex") && !ws.saves.no_build.contains("ch/a.tex")
+        );
+        assert!(
+            ws.saves.auto_writes.contains("chapters/a.tex")
+                && !ws.saves.auto_writes.contains("ch/a.tex")
+        );
         assert_eq!(
-            ws.restoring,
+            ws.tabs.restoring,
             Some((
                 vec!["chapters/a.tex".into(), "main.tex".into()],
                 Some("chapters/a.tex".into())
@@ -2048,7 +2225,7 @@ mod tests {
             "chx/stay.tex".to_owned(),
         ];
         assert_eq!(
-            remapped_reload_paths(&reload, "ch", "chapters"),
+            remapped_reload_paths(&reload, &FileKey::from("ch"), &FileKey::from("chapters"),),
             vec![
                 "main.tex".to_owned(),
                 "chapters/a.tex".to_owned(),
@@ -2061,7 +2238,7 @@ mod tests {
     fn ov8_add_as_build_target_tree_context_menu_appends_and_deduplicates() {
         use egui_kittest::kittest::Queryable;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testing::tempdir().unwrap();
         let proj = tmp.path().join("paper");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(

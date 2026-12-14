@@ -216,6 +216,9 @@ pub fn compute(old: &str, new: &str) -> Vec<Hunk> {
     let (sa, sb) = (starts(&a), starts(&b));
     let mut out = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    // Hunks come in document order, so count the new text's line breaks once as we advance
+    // instead of rescanning `new[..offset]` per hunk (quadratic on large files).
+    let (mut newlines_before, mut counted_to) = (0usize, 0usize);
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
         if i < a.len() && j < b.len() && ka[i] && kb[j] {
@@ -235,13 +238,15 @@ pub fn compute(old: &str, new: &str) -> Vec<Hunk> {
         let nth = seen.entry(base.clone()).or_default();
         let key = format!("{nth}\u{0}{base}");
         *nth += 1;
+        newlines_before += new[counted_to..sb[j0]].matches('\n').count();
+        counted_to = sb[j0];
         out.push(Hunk {
             key,
             old_from: sa[i0],
             old_to: sa[i],
             new_from: sb[j0],
             new_to: sb[j],
-            line: new[..sb[j0]].matches('\n').count() + 1,
+            line: newlines_before + 1,
             old_text: o,
             new_text: n,
         });

@@ -16,11 +16,21 @@ jobs:
   rust:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
         with:
           tool: cargo-audit
           fallback: cargo-binstall
       - run: cargo audit
-
+      # Licences, sources, duplicate-version bans and advisories (deny.toml). Non-blocking at
+      # first: deny.toml is in warn mode and this step is continue-on-error, so a finding opens a
+      # run to look at instead of failing the schedule.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-deny
+          fallback: cargo-binstall
+      - name: cargo deny
+        run: cargo deny check
+        continue-on-error: true

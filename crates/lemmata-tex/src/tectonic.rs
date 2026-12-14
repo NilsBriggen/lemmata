@@ -134,7 +134,7 @@ pub fn version(exe: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--version");
     no_window_std(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = lemmata_env::proc::retry_executable_busy(|| cmd.output()).ok()?;
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .nth(1)
@@ -185,7 +185,13 @@ fn write_pretex_wrapper(project: &Project) -> Option<(PathBuf, String)> {
         .unwrap_or_else(|| "main".into());
     let wrapper_stem = format!("__lemmata_pretex_{stem}");
     let rel = PathBuf::from(&project.config.outdir).join(format!("{wrapper_stem}.tex"));
-    let main = project.main.to_string_lossy().replace('\\', "/");
+    // TeX reads the name as it is, except on Windows, which wants forward slashes.
+    let main = project.main.to_string_lossy().into_owned();
+    let main = if cfg!(windows) {
+        main.replace('\\', "/")
+    } else {
+        main
+    };
     let body = format!("{pre}\n\\input{{{main}}}\n");
     write_build_file(&project.root.join(&rel), body).ok()?;
     Some((rel, wrapper_stem))
@@ -220,7 +226,12 @@ fn mark_first_build_done_in(dir: &Path) -> std::io::Result<()> {
 /// `crate::build::time_limit(project)`.
 fn tectonic_time_limit(project: &Project, first_build_done: bool) -> Duration {
     let limit = crate::build::time_limit(project);
-    if project.trusted && !first_build_done {
+    // Only a default limit is stretched: an explicit timeout_secs is the user's decision.
+    let default_limit = matches!(
+        project.config.timeout_secs,
+        0 | lemmata_project::DEFAULT_TIMEOUT_SECS
+    );
+    if project.trusted && !first_build_done && default_limit {
         limit.max(Duration::from_secs(15 * 60))
     } else {
         limit
@@ -442,6 +453,7 @@ pub async fn build(
                 last_good_synctex: last_st,
                 diagnostics: Vec::new(),
                 latexmk_failed: false,
+                profile: Default::default(),
             });
         }
         Status::Timeout => {
@@ -480,6 +492,7 @@ pub async fn build(
                 last_good_synctex: last_st,
                 diagnostics: d,
                 latexmk_failed: false,
+                profile: Default::default(),
             });
         }
         _ => {}
@@ -554,6 +567,7 @@ pub async fn build(
         last_good_synctex: last_st,
         diagnostics,
         latexmk_failed: false,
+        profile: Default::default(),
     })
 }
 
@@ -803,8 +817,7 @@ pub fn run_tool(name: &str, args: &[&OsString]) -> Result<(), String> {
     let mut cmd = std::process::Command::new(system_tool(name));
     cmd.args(args).stdin(Stdio::null());
     no_window_std(&mut cmd);
-    let out = cmd
-        .output()
+    let out = lemmata_env::proc::retry_executable_busy(|| cmd.output())
         .map_err(|e| format!("could not run {name}: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -896,7 +909,8 @@ fn install_release(rel: &Release, url: &str, dir: &Path) -> Result<PathBuf, Inst
             let mut cmd = std::process::Command::new(&bin);
             cmd.arg("--version");
             no_window_std(&mut cmd);
-            cmd.output().is_ok_and(|o| o.status.success())
+            lemmata_env::proc::retry_executable_busy(|| cmd.output())
+                .is_ok_and(|o| o.status.success())
         };
         if !ok {
             return Err(InstallError::NotWorking(
@@ -916,6 +930,7 @@ fn install_release(rel: &Release, url: &str, dir: &Path) -> Result<PathBuf, Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support as tempfile;
 
     fn project() -> Project {
         let d = tempfile::tempdir().unwrap();
@@ -1296,8 +1311,14 @@ mod tests {
         assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(45));
 
         p.trusted = true;
-        assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(15 * 60));
+        assert_eq!(
+            tectonic_time_limit(&p, false),
+            Duration::from_secs(45),
+            "an explicit limit is not stretched for a first build"
+        );
         assert_eq!(tectonic_time_limit(&p, true), Duration::from_secs(45));
+        p.config.timeout_secs = lemmata_project::DEFAULT_TIMEOUT_SECS;
+        assert_eq!(tectonic_time_limit(&p, false), Duration::from_secs(15 * 60));
     }
 
     #[test]
@@ -1340,12 +1361,9 @@ mod tests {
         let stage = d.path().join("stage");
         std::fs::create_dir_all(&stage).unwrap();
         let bin = stage.join("tectonic");
-        std::fs::write(&bin, "#!/bin/sh\necho 'Tectonic 0.17.0'\n").unwrap();
+        crate::test_support::write_exe(&(bin), "#!/bin/sh\necho 'Tectonic 0.17.0'\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        {}
         let archive = d.path().join("tectonic-fake.tar.gz");
         let tar_ok = std::process::Command::new("tar")
             .args(["-czf"])
@@ -1496,7 +1514,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_3_and_bd_9_tectonic_preserves_last_good_and_ok_stamp_on_cancel() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
             d.path().join("main.tex"),
@@ -1516,8 +1533,7 @@ mod tests {
             format!("%PDF-1.4\n{}\n%%EOF\n", "0".repeat(80)),
         )
         .unwrap();
-        std::fs::write(
-            &fake_exe,
+        crate::test_support::write_exe(&(fake_exe),
             format!(
                 "#!/bin/sh\nMODE=$(cat '{}')\nOUT='{}'\nmkdir -p \"$OUT\"\ncase \"$MODE\" in\n  ok)\n    cp '{}' \"$OUT/main.pdf\"\n    printf 'synctex-v1' > \"$OUT/main.synctex.gz\"\n    printf '\\\\relax\\n' > \"$OUT/main.aux\"\n    printf 'This is XeTeX\\n' > \"$OUT/main.log\"\n    exit 0\n    ;;\n  truncate-fail)\n    : > \"$OUT/main.pdf\"\n    printf '! Undefined control sequence.\\nl.3 \\\\oops\\n' > \"$OUT/main.log\"\n    exit 1\n    ;;\n  sleep-cancel)\n    sleep 10\n    exit 0\n    ;;\nesac\n",
                 mode_file.display(),
@@ -1526,7 +1542,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // 1. Clean build succeeds, writes OK_STAMP and `.last-good.*`.
         std::fs::write(&mode_file, "ok").unwrap();
@@ -1592,8 +1607,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bd_9_tectonic_partial_then_fatal_non_truncating_falls_back_to_last_good() {
-        use std::os::unix::fs::PermissionsExt;
-
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let p = Project::open(d.path()).unwrap();
@@ -1611,8 +1624,7 @@ mod tests {
         std::fs::write(&v2_fixture, &v2_bytes).unwrap();
 
         let fake_exe = d.path().join("fake-tectonic");
-        std::fs::write(
-            &fake_exe,
+        crate::test_support::write_exe(&(fake_exe),
             format!(
                 "#!/bin/sh\nMODE=$(cat '{}')\nOUT='{}'\nmkdir -p \"$OUT\"\ncase \"$MODE\" in\n  ok)\n    cp '{}' \"$OUT/main.pdf\"\n    printf 'synctex-v1' > \"$OUT/main.synctex.gz\"\n    printf 'This is XeTeX\\n' > \"$OUT/main.log\"\n    exit 0\n    ;;\n  partial)\n    cp '{}' \"$OUT/main.pdf\"\n    printf 'synctex-v2-broken' > \"$OUT/main.synctex.gz\"\n    printf '! Undefined control sequence.\\nl.2 \\\\oops\\n' > \"$OUT/main.log\"\n    exit 1\n    ;;\n  fatal-no-touch)\n    printf '! Emergency stop.\\n' > \"$OUT/main.log\"\n    exit 1\n    ;;\n  short-ok)\n    printf '%%PDF-1.4\\n' > \"$OUT/main.pdf\"\n    printf 'This is XeTeX\\n' > \"$OUT/main.log\"\n    exit 0\n    ;;\nesac\n",
                 mode_file.display(),
@@ -1622,7 +1634,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // 1. Clean v1 succeeds -> Fresh + `.last-good.*` populated.
         std::fs::write(&mode_file, "ok").unwrap();

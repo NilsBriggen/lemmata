@@ -56,10 +56,10 @@ pub fn detection() -> lemmata_tex::detect::Detection {
 pub fn recents(now: f64) -> crate::store::Recents {
     crate::store::Recents(
         [
-            ("/home/you/Documents/papers/rl-thesis", 0.0),
-            ("/home/you/Documents/uni/CA_Assignement_4", 86400e3),
-            ("/home/you/Documents/uni/NET_assignment_4", 3.0 * 86400e3),
-            ("/home/you/Documents/cv", 20.0 * 86400e3),
+            ("/home/alex/Documents/papers/rl-thesis", 0.0),
+            ("/home/alex/Documents/uni/CA_Assignement_4", 86400e3),
+            ("/home/alex/Documents/uni/NET_assignment_4", 3.0 * 86400e3),
+            ("/home/alex/Documents/cv", 20.0 * 86400e3),
         ]
         .into_iter()
         .map(|(path, back)| crate::store::Recent {
@@ -67,6 +67,31 @@ pub fn recents(now: f64) -> crate::store::Recents {
             last_opened: now - back,
         })
         .collect(),
+    )
+}
+
+/// A bundled template's preview, the first page of its PDF.
+pub fn template_preview(id: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../templates/{id}/preview.png",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// First-page thumbnails for the recent projects that have been built, as the app saves them
+/// after a build; the CV was never built, so it shows the fallback.
+pub fn built_thumbnails(
+    recents: &crate::store::Recents,
+) -> std::sync::Arc<std::collections::HashMap<String, Vec<u8>>> {
+    let pages = ["thesis", "homework", "article"];
+    std::sync::Arc::new(
+        recents
+            .0
+            .iter()
+            .zip(pages)
+            .map(|(r, t)| (r.path.clone(), template_preview(t)))
+            .collect(),
     )
 }
 
@@ -211,4 +236,45 @@ pub fn assert_timer_schedules_repaint<S>(h: &Harness<'_, S>, context: &str) {
         min_delay < std::time::Duration::MAX,
         "expected time-dependent UI to schedule a future repaint, got Duration::MAX ({context})"
     );
+}
+
+// ── Temporary directories that survive until the test binary exits ───────────
+
+pub use ::tempfile::*;
+
+/// Test directories still on disk, removed when the test binary exits.
+static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn remove_kept() {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    for path in kept.drain(..) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// A temporary directory that lives until the test binary exits.
+///
+/// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory when it
+/// starts, and exits fatally if a directory entry vanishes between listing it and looking it
+/// up. Tests run in parallel and drop their temporary directories all the time, so a TeX run
+/// in one test would die when another test's directory disappeared. Keeping the directories
+/// until exit leaves nothing to vanish; an `atexit` handler removes them at the end.
+pub fn tempdir() -> std::io::Result<TempDir> {
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: the handler only touches a static list and the filesystem, and runs after
+        // the test harness has joined every test thread.
+        unsafe {
+            atexit(remove_kept);
+        }
+    });
+    let mut dir = ::tempfile::tempdir()?;
+    dir.disable_cleanup(true);
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(dir.path().to_path_buf());
+    Ok(dir)
 }

@@ -75,19 +75,30 @@ pub trait ToolBridge: Send + Sync {
 /// or agent instructions (matched case-insensitively at any depth, matching `runs_programs`).
 pub fn is_sensitive_write_path(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
-    let parts: Vec<&str> = norm
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
+    // Normalize `.`/`..` lexically first: `x/../.git/hooks/pre-commit` must be classified
+    // like `.git/hooks/pre-commit`, and a path escaping the root is never "safe".
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return true;
+                }
+            }
+            s => parts.push(s),
+        }
+    }
     if parts.is_empty() {
         return true;
     }
-    if let Some(first) = parts.first()
-        && (first.eq_ignore_ascii_case(".git")
-            || first.eq_ignore_ascii_case(".lemmata")
-            || first.eq_ignore_ascii_case(".claude"))
-    {
-        return true;
+    for seg in &parts {
+        if seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case(".lemmata")
+            || seg.eq_ignore_ascii_case(".claude")
+        {
+            return true;
+        }
     }
     for seg in &parts {
         if seg.eq_ignore_ascii_case("latexmkrc")
@@ -464,8 +475,23 @@ mod tests {
             "chapters/method.tex",
             "refs.bib",
             "figures/plot.tex",
+            "chapters/../main.tex",
         ] {
             assert!(!is_sensitive_write_path(safe), "expected safe: {safe}");
+        }
+    }
+
+    #[test]
+    fn sensitive_paths_are_normalized_segment_wise() {
+        for p in [
+            "x/../.git/hooks/pre-commit",
+            "chapters/../../.claude/settings.json",
+            "/etc/.git/config",
+            ".git/../.git/config",
+            "a/../../outside", // escapes the root: treated as sensitive
+            "sub/.lemmata/build",
+        ] {
+            assert!(is_sensitive_write_path(p), "expected sensitive: {p}");
         }
     }
 }

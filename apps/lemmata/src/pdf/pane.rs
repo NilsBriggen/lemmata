@@ -131,6 +131,16 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// Background work the PDF pane still has in flight, named for a test's settle timeout.
+    #[cfg(test)]
+    pub(crate) fn pending_work(&self) -> Vec<&'static str> {
+        let mut pending = self.view.pending_work();
+        if self.query_at.is_some() {
+            pending.push("the PDF search debounce");
+        }
+        pending
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         Self {
             view: PdfView::new(ctx, egui::Id::unique("pdf-view")),
@@ -503,31 +513,13 @@ impl Pane {
                 );
                 return;
             }
-            let total_issues = errors + warnings;
-            let (chip_icon, chip_text, chip_tone) = if errors > 0 {
-                (
-                    Some(icons::CIRCLE_X),
-                    format!(
-                        "{total_issues} issue{}",
-                        if total_issues == 1 { "" } else { "s" }
-                    ),
-                    widgets::ChipTone::Error,
-                )
+            let chip_text = super::problems::summary(errors, warnings);
+            let (chip_icon, chip_tone) = if errors > 0 {
+                (Some(icons::CIRCLE_X), widgets::ChipTone::Error)
             } else if warnings > 0 {
-                (
-                    Some(icons::TRIANGLE_ALERT),
-                    format!(
-                        "{total_issues} issue{}",
-                        if total_issues == 1 { "" } else { "s" }
-                    ),
-                    widgets::ChipTone::Warn,
-                )
+                (Some(icons::TRIANGLE_ALERT), widgets::ChipTone::Warn)
             } else {
-                (
-                    Some(icons::CHECK),
-                    "No issues".to_owned(),
-                    widgets::ChipTone::Ok,
-                )
+                (Some(icons::CHECK), widgets::ChipTone::Ok)
             };
             let chip =
                 widgets::chip_button(ui, p, chip_icon, &chip_text, "Build issues", chip_tone)
@@ -1008,7 +1000,10 @@ impl Pane {
     fn thumbnails(&mut self, ui: &mut Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let current = self.view.current_page;
-        let follow = std::mem::replace(&mut self.thumb_page, current) != current;
+        let last = std::mem::replace(&mut self.thumb_page, current);
+        // Follow only discrete jumps: a smooth scroll animates through every page in between,
+        // and re-centring on each would fight the user's own scrolling of the list.
+        let follow = last != current && last.abs_diff(current) > 1;
         egui::ScrollArea::vertical()
             .id_salt("pdf-thumbs")
             .auto_shrink([false, false])
@@ -1073,6 +1068,7 @@ impl Pane {
                         if is { p.accent } else { p.muted },
                     );
                     if resp.clicked() {
+                        self.thumb_page = i + 1;
                         self.view.goto_page(i + 1);
                     }
                 }

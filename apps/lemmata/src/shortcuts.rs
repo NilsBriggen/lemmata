@@ -3,6 +3,7 @@
 //! disagree. Keys use CodeMirror's notation: "Mod-Shift-p", where Mod is Ctrl (⌘ on a Mac).
 
 use eframe::egui::{self, Key, Modifiers};
+use std::collections::HashMap;
 
 pub struct Shortcut {
     pub id: &'static str,
@@ -398,6 +399,33 @@ pub fn editable(s: &Shortcut) -> bool {
     !s.keys.is_empty() && s.group != "Presenting" && !FIXED.contains(&s.id)
 }
 
+/// Bumped whenever the user's shortcut choices change, so the parsed-key cache is rebuilt (`E-13`).
+fn key_generation() -> &'static std::sync::atomic::AtomicU64 {
+    static G: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &G
+}
+
+/// Effective keys, already parsed, by shortcut id; `None` until first asked.
+type ParsedCache = std::sync::RwLock<
+    Option<(
+        u64,
+        std::collections::HashMap<&'static str, Vec<(Modifiers, Key)>>,
+    )>,
+>;
+
+#[cfg(not(test))]
+fn parsed_cache() -> &'static ParsedCache {
+    static CACHE: ParsedCache = std::sync::RwLock::new(None);
+    &CACHE
+}
+
+/// One per test thread, like `chosen_keys`.
+#[cfg(test)]
+fn parsed_cache() -> &'static ParsedCache {
+    thread_local!(static CACHE: &'static ParsedCache = Box::leak(Box::default()));
+    CACHE.with(|c| *c)
+}
+
 /// Takes the user's keys from the settings. Unknown ids, specs that don't parse and fixed
 /// shortcuts are left out.
 pub fn choose(chosen: &std::collections::BTreeMap<String, String>) {
@@ -412,6 +440,7 @@ pub fn choose(chosen: &std::collections::BTreeMap<String, String>) {
     if let Ok(mut c) = chosen_keys().write() {
         *c = list;
     }
+    key_generation().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn chosen(id: &str) -> Option<String> {
@@ -438,11 +467,42 @@ pub fn specs(s: &Shortcut) -> Vec<String> {
 
 /// Whether a key press is shortcut `id`, by any of its keys in effect.
 pub fn pressed(id: &str, mods: Modifiers, key: Key) -> bool {
-    SHORTCUTS.iter().find(|s| s.id == id).is_some_and(|s| {
-        specs(s)
-            .into_iter()
-            .any(|spec| matches_spec(&spec, mods, key))
+    with_parsed(id, |parsed| {
+        parsed
+            .iter()
+            .any(|&(m, k)| matches_parsed(m, k, mods, key, MAC))
     })
+}
+
+/// The parsed keys in effect for `id`, from a cache rebuilt only when the user's choices change
+/// (`E-13`): the key handler asks this dozens of times per keystroke.
+fn with_parsed(id: &str, f: impl FnOnce(&[(Modifiers, Key)]) -> bool) -> bool {
+    let generation = key_generation().load(std::sync::atomic::Ordering::Relaxed);
+    {
+        let cache = parsed_cache().read().unwrap();
+        if let Some((g, map)) = cache.as_ref()
+            && *g == generation
+        {
+            return map.get(id).is_some_and(|v| f(v));
+        }
+    }
+    let map = build_parsed();
+    let hit = map.get(id).is_some_and(|v| f(v));
+    *parsed_cache().write().unwrap() = Some((generation, map));
+    hit
+}
+
+fn build_parsed() -> HashMap<&'static str, Vec<(Modifiers, Key)>> {
+    SHORTCUTS
+        .iter()
+        .map(|s| {
+            let parsed = specs(s)
+                .into_iter()
+                .filter_map(|spec| parse(&spec))
+                .collect();
+            (s.id, parsed)
+        })
+        .collect()
 }
 
 /// The main key in effect for `id` ("" when there is none).
@@ -649,6 +709,11 @@ fn matches_spec_for(spec: &str, mods: Modifiers, key: Key, mac: bool) -> bool {
     let Some((want, want_key)) = parse_for(spec, mac) else {
         return false;
     };
+    matches_parsed(want, want_key, mods, key, mac)
+}
+
+/// The matching half of [`matches_spec_for`], on already-parsed keys (`E-13`).
+fn matches_parsed(want: Modifiers, want_key: Key, mods: Modifiers, key: Key, mac: bool) -> bool {
     let primary_ok = if mac {
         // On macOS, Cmd (`mac_cmd`/`Mod`) and Ctrl (`ctrl`) are distinct modifiers (`BUG-034`).
         let cmd = mods.mac_cmd || (mods.command && !mods.ctrl);
@@ -678,9 +743,9 @@ fn matches_spec_for(spec: &str, mods: Modifiers, key: Key, mac: bool) -> bool {
 
 /// Takes the key press of shortcut `id` out of this frame's input, if there is one.
 pub fn consume(ctx: &egui::Context, id: &str) -> bool {
-    let Some(s) = SHORTCUTS.iter().find(|s| s.id == id) else {
+    if !SHORTCUTS.iter().any(|s| s.id == id) {
         return false;
-    };
+    }
     ctx.input_mut(|i| {
         let mut hit = false;
         i.events.retain(|e| match e {
@@ -689,11 +754,7 @@ pub fn consume(ctx: &egui::Context, id: &str) -> bool {
                 pressed: true,
                 modifiers,
                 ..
-            } if !hit
-                && specs(s)
-                    .into_iter()
-                    .any(|spec| matches_spec(&spec, *modifiers, *key)) =>
-            {
+            } if !hit && pressed(id, *modifiers, *key) => {
                 hit = true;
                 false
             }

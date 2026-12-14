@@ -3,11 +3,24 @@ resolver = "3"
 members = ["crates/*", "apps/lemmata"]
 
 [workspace.package]
-version = "4.5.0"
+version = "4.6.0"
 edition = "2024"
+# The MSRV: the toolchain CI uses (dtolnay/rust-toolchain@1.99.1), pinned again in rust-toolchain.toml.
+rust-version = "1.99.1"
 license = "GPL-3.0-only"
 repository = "https://github.com/NilsBriggen/lemmata"
 authors = ["Nils Briggen"]
+
+# What CI already enforces: `cargo clippy --workspace --all-targets -- -D warnings`
+# (CONTRIBUTING.md, .github/workflows/ci.yml). Members opt in with `[lints] workspace = true`,
+# so the same set applies when clippy runs locally without `-D warnings`.
+[workspace.lints.rust]
+# Already warn-by-default in edition 2024: an unsafe op inside an unsafe fn needs its own block.
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# clippy::all = correctness + suspicious + style + complexity + perf: the default lint set.
+all = { level = "deny", priority = -1 }
 
 [workspace.dependencies]
 lemmata-tex = { path = "crates/lemmata-tex" }
@@ -29,11 +42,22 @@ tokio = { version = "1", features = ["process", "sync", "time", "macros", "rt-mu
 thiserror = "2"
 regex = "1"
 which = "8"
-walkdir = "2"
 tempfile = "3"
 # Deflate through flate2 and zlib-rs only: "deflate" adds zopfli, used just for levels above 9.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Shared by two or more members with agreeing versions: members only add their extra features.
+base64 = "0.23"
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+libc = "0.2"
+notify = "8"
+notify-debouncer-mini = "0.7"
+open = "5"
+# Every user disables the default provider and picks ring for TLS: the only crypto stack in the tree.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+url = "2"
 
 [profile.release]
 # ThinLTO parallelizes codegen + LTO across cores (~2-3x faster CI releases with near-identical binary size).
@@ -50,7 +74,8 @@ opt-level = "z"
 
 # Size: dependencies are built for size, except the ones on every frame or keystroke
 # (drawing, text, the PDF and maths renderers, spell check, regex, image decoding), which stay
-# built for speed.
+# built for speed. A new dependency used on a hot path needs its own opt-level = 3 entry below,
+# or it silently gets "s"; CONTRIBUTING.md says so too.
 [profile.release.package."*"]
 opt-level = "s"
 

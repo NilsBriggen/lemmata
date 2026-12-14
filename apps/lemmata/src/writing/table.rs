@@ -466,28 +466,51 @@ fn numeric(v: &str) -> bool {
             .all(|c| c.is_ascii_digit() || c.is_whitespace() || "'.,".contains(c))
 }
 
+/// Splits spreadsheet text into rows of raw cells. A `"..."` cell (how spreadsheets quote a tab,
+/// newline or quote) keeps those characters, `""` is a literal quote, and a newline inside
+/// quotes becomes a space so the cell stays one LaTeX line.
+fn split_cells(text: &str) -> Vec<Vec<String>> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut rows = vec![vec![String::new()]];
+    let mut quoted = false;
+    let mut chars = normalized.trim_end_matches('\n').chars().peekable();
+    while let Some(c) = chars.next() {
+        let row = rows.last_mut().unwrap();
+        let cell = row.last_mut().unwrap();
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cell.push('"');
+                chars.next();
+            }
+            '"' if quoted => quoted = false,
+            // Only a quote opening the cell starts quoting; `5" pipe` stays literal.
+            '"' if cell.is_empty() => quoted = true,
+            '\n' if quoted => cell.push(' '),
+            '\n' => rows.push(vec![String::new()]),
+            '\t' if !quoted => row.push(String::new()),
+            _ => cell.push(c),
+        }
+    }
+    rows
+}
+
 /// Parses tab-separated spreadsheet text into trimmed rows and column count.
 fn parse_tsv(text: &str, min_rows: usize) -> Option<(Vec<Vec<String>>, usize)> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let rows: Vec<&str> = normalized.trim_end_matches('\n').split('\n').collect();
+    let rows = split_cells(text);
     // Tab-indented LaTeX (`\t\\item First`) or command lines (`\item a\tb`) are code, not a table,
     // while rows starting with `\(` inline math are valid spreadsheet cells.
     if rows.len() < min_rows
-        || !rows.iter().all(|r| r.contains('\t'))
-        || rows
-            .iter()
-            .any(|r| r.starts_with('\t') || (r.starts_with('\\') && !r.starts_with("\\(")))
+        || rows.iter().any(|r| {
+            r.len() < 2 || r[0].is_empty() || (r[0].starts_with('\\') && !r[0].starts_with("\\("))
+        })
     {
         return None;
     }
     let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| r.split('\t').map(|c| c.trim().to_owned()).collect())
+        .into_iter()
+        .map(|r| r.into_iter().map(|c| c.trim().to_owned()).collect())
         .collect();
     let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
-    if cols < 2 {
-        return None;
-    }
     Some((cells, cols))
 }
 
@@ -1329,6 +1352,13 @@ pub fn table_block(o: &TableOptions, fields: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tsv_quoted_cells_are_unquoted() {
+        let t = tsv_to_tabular("\"He said \"\"hi\"\"\"\t3\n\"a\nb\tc\"\t4\n").unwrap();
+        assert!(t.contains("He said \"hi\" & 3"), "{t}");
+        assert!(t.contains("a b\tc & 4"), "{t}");
+    }
 
     // table.test.ts
     #[test]

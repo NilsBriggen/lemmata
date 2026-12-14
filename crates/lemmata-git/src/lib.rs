@@ -26,6 +26,9 @@ const MAX_EXTRACT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const LFS_POINTER_HEADER: &str = "version https://git-lfs.github.com/spec/v1";
 /// Git LFS pointer files are small key-value text stubs well under 1 KiB.
 const LFS_POINTER_MAX_BYTES: u64 = 1024;
+/// Cap on how much stdout/stderr a command keeps: a huge diff, log or status
+/// is truncated instead of buffered whole in memory.
+const MAX_DRAIN_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -331,8 +334,18 @@ fn exec_with_opts<S: AsRef<OsStr>>(
     let drain = |mut r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut v = Vec::new();
-            let _ = r.read_to_end(&mut v);
-            String::from_utf8_lossy(&v).into_owned()
+            let _ = r.by_ref().take(MAX_DRAIN_BYTES).read_to_end(&mut v);
+            let truncated = v.len() as u64 == MAX_DRAIN_BYTES && {
+                let mut probe = [0u8; 1];
+                matches!(r.read(&mut probe), Ok(n) if n > 0)
+            };
+            // Keep draining so git never blocks on a full pipe, but drop the rest.
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+            let mut s = String::from_utf8_lossy(&v).into_owned();
+            if truncated {
+                s.push_str("\n… (output truncated)");
+            }
+            s
         })
     };
     let (so, se) = (
@@ -386,25 +399,13 @@ fn exec_with_opts<S: AsRef<OsStr>>(
     })
 }
 
-/// Git's message, trimmed, with passwords in URLs hidden.
+/// Git's message, trimmed, with passwords and tokens hidden.
 fn tidy(s: &str) -> String {
     let mut out = String::new();
     for line in s.trim().lines() {
-        let mut rest = line;
-        while let Some(i) = rest.find("://") {
-            let (head, tail) = rest.split_at(i + 3);
-            out.push_str(head);
-            let end = tail.find(['/', ' ']).unwrap_or(tail.len());
-            // "https://user:secret@host/x" -> "https://***@host/x"
-            match tail[..end].rfind('@') {
-                Some(at) => {
-                    out.push_str("***");
-                    rest = &tail[at..];
-                }
-                None => rest = tail,
-            }
-        }
-        out.push_str(rest);
+        let line = mask_url_auth(line);
+        let line = mask_query(&line);
+        out.push_str(&mask_scp_auth(&line));
         out.push('\n');
     }
     let out = out.trim_end();
@@ -412,6 +413,85 @@ fn tidy(s: &str) -> String {
         Some((i, _)) => format!("{}…", &out[..i]),
         None => out.to_string(),
     }
+}
+
+/// `scheme://user:secret@host/x` → `scheme://***@host/x`.
+fn mask_url_auth(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail.find(['/', ' ']).unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Query parameters that commonly carry credentials.
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("token")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("secret")
+        || matches!(k.as_str(), "key" | "api_key" | "apikey" | "auth")
+}
+
+/// `https://h/x?token=abc&a=1` → `https://h/x?token=***&a=1`.
+fn mask_query(line: &str) -> String {
+    let Some(q) = line.find('?') else {
+        return line.to_owned();
+    };
+    let (head, query) = line.split_at(q + 1);
+    let mut out = String::from(head);
+    for (i, part) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        match part.split_once('=') {
+            Some((k, _)) if is_secret_key(k) => {
+                out.push_str(k);
+                out.push_str("=***");
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
+/// `user:token@host:path` (scp-style remote) → `user:***@host:path`.
+fn mask_scp_auth(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find('@') {
+        // Userinfo never contains whitespace, and a '/' before the ':' means it is a path.
+        let start = rest[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        match rest[start..at].rfind(':') {
+            Some(colon) if !rest[start..at].contains('/') => {
+                out.push_str(&rest[..start + colon + 1]);
+                out.push_str("***");
+                rest = &rest[at..];
+            }
+            _ => {
+                out.push_str(&rest[..at + 1]);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn auth_failure(stderr: &str) -> bool {
@@ -608,10 +688,27 @@ impl Repo {
     /// Runs a read-only / automatic git command with `self.guard` disabling repo hooks, filters,
     /// diff drivers, pagers, and signatures.
     fn run_guarded(&self, args: &[&str], timeout: Duration) -> Result<Out> {
+        self.run_guarded_opts(args, timeout, true)
+    }
+
+    /// [`Self::run_guarded`] with control over `GIT_LITERAL_PATHSPECS` (see `exec_with_opts`).
+    fn run_guarded_opts(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        literal_pathspecs: bool,
+    ) -> Result<Out> {
         let mut all: Vec<&str> = Vec::with_capacity(self.guard.len() + args.len());
         all.extend(self.guard.iter().map(String::as_str));
         all.extend(args);
-        exec(&self.git, Some(&self.top), &all, timeout)
+        exec_with_opts(
+            &self.git,
+            Some(&self.top),
+            &all,
+            timeout,
+            None,
+            literal_pathspecs,
+        )
     }
 
     /// Runs a user-initiated git command with the repository's own config (as in a terminal).
@@ -695,7 +792,8 @@ impl Repo {
         let mut args: Vec<&str> = verb.to_vec();
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
-        self.ok_user(&args).map(|_| ())
+        // Guarded: staging/restoring must not run the repository's clean filters.
+        self.ok_guarded(&args).map(|_| ())
     }
 }
 
@@ -863,7 +961,8 @@ pub fn stage_all(root: &Path) -> Result<()> {
     let r = Repo::open(root)?;
     // Not `.`: the repository's top is where git runs, and only the project's folder is staged.
     let all = if r.prefix.is_empty() { "." } else { &r.prefix };
-    r.ok_user(&["add", "-A", "--", all]).map(|_| ())
+    // Guarded: `git add` would otherwise run the repository's clean filters.
+    r.ok_guarded(&["add", "-A", "--", all]).map(|_| ())
 }
 
 /// Takes files out of the next commit; their contents stay as they are.
@@ -989,6 +1088,34 @@ pub fn abort(root: &Path) -> Result<String> {
         }
         _ => msg("No merge or rebase is in progress."),
     }
+}
+
+/// Finishes an in-progress merge or rebase once its conflicts are resolved and staged.
+pub fn continue_op(root: &Path) -> Result<String> {
+    let r = Repo::open(root)?;
+    let Some(op) = r.in_progress() else {
+        return msg("No merge or rebase is in progress.");
+    };
+    if !r.status()?.conflicted.is_empty() {
+        return msg("Some files still have conflicts. Resolve them and stage them first.");
+    }
+    check_identity(&r.git, &r.top)?;
+    // There is no terminal to edit the commit message in: keep the one git prepared.
+    let no_editor = GitAuthEnv::new(vec![("GIT_EDITOR".into(), "true".into())]);
+    let args: &[&str] = if op == "merge" {
+        &["commit", "--no-edit"]
+    } else {
+        &["rebase", "--continue"]
+    };
+    let o = r.run_user_with_env(args, LOCAL, Some(&no_editor))?;
+    if !o.ok {
+        return msg(tidy(&format!("{}\n{}", o.stdout, o.stderr)));
+    }
+    Ok(if op == "merge" {
+        "Merge finished.".into()
+    } else {
+        "Rebase finished.".into()
+    })
 }
 
 /// Aborts an in-progress rebase, returning an error if no rebase is active.
@@ -1141,7 +1268,8 @@ pub fn stash_push(root: &Path, message: &str) -> Result<String> {
     };
     // Avoid `GIT_LITERAL_PATHSPECS=1` here: Git 2.56 breaks `stash push --include-untracked`
     // when literal pathspecs are forced globally, leaving untracked files on disk.
-    let o = exec_with_opts(&r.git, Some(&r.top), &args, LOCAL, None, false)?;
+    // Guarded so the repository's filters/hooks don't run for a plain stash.
+    let o = r.run_guarded_opts(&args, LOCAL, false)?;
     if o.ok {
         Ok(tidy(&o.stdout))
     } else {
@@ -1152,7 +1280,7 @@ pub fn stash_push(root: &Path, message: &str) -> Result<String> {
 /// Reapplies and removes the most recent stash entry.
 pub fn stash_pop(root: &Path) -> Result<String> {
     let r = Repo::open(root)?;
-    let out = r.ok_user(&["stash", "pop"])?;
+    let out = r.ok_guarded(&["stash", "pop"])?;
     Ok(tidy(&out))
 }
 
@@ -1267,7 +1395,17 @@ pub fn create_branch(root: &Path, name: &str) -> Result<()> {
     if branches(root)?.iter().any(|b| b == name) {
         return msg(format!("A branch called {name} already exists."));
     }
-    r.ok_user(&["switch", "-c", name]).map(|_| ())
+    r.ok_user(&["switch", "-c", name, "--end-of-options"])
+        .map(|_| ())
+}
+
+/// git's relative date, with "0 seconds ago" and the like read as "just now".
+fn humane_age(ar: &str) -> String {
+    if ar.ends_with(" seconds ago") || ar.ends_with(" second ago") {
+        "just now".into()
+    } else {
+        ar.into()
+    }
 }
 
 /// The last 50 commits of the current branch.
@@ -1293,7 +1431,7 @@ pub fn log(root: &Path) -> Result<Vec<Commit>> {
                 hash: f.next().filter(|h| !h.is_empty())?.into(),
                 subject: f.next()?.into(),
                 author: f.next()?.into(),
-                date: f.next()?.into(),
+                date: humane_age(f.next()?),
             })
         })
         .collect())
@@ -2183,6 +2321,42 @@ mod security_tests {
             ".lemmata/*\n!.lemmata/comments/\n"
         );
         assert!(!ensure_comments_unignored(empty.path()).unwrap());
+    }
+
+    #[test]
+    fn a_merge_or_rebase_paused_on_conflicts_can_be_continued() {
+        for op in ["merge", "rebase"] {
+            let d = init_repo();
+            let root = d.path();
+            // An editor that fails: continuing must not need one (there is no terminal).
+            assert!(raw_git(root, &["config", "core.editor", "false"]).ok);
+            assert!(raw_git(root, &["checkout", "-q", "-b", "other"]).ok);
+            std::fs::write(root.join("a.tex"), "theirs\n").unwrap();
+            assert!(raw_git(root, &["commit", "-qam", "theirs"]).ok);
+            assert!(raw_git(root, &["checkout", "-q", "main"]).ok);
+            std::fs::write(root.join("a.tex"), "ours\n").unwrap();
+            assert!(raw_git(root, &["commit", "-qam", "ours"]).ok);
+            assert!(!raw_git(root, &[op, "other"]).ok, "{op} should conflict");
+
+            let early = continue_op(root).unwrap_err().to_string();
+            assert!(early.contains("conflict"), "{op}: {early}");
+            std::fs::write(root.join("a.tex"), "both\n").unwrap();
+            stage(root, &["a.tex".into()]).unwrap();
+            let done = continue_op(root).unwrap();
+            assert!(done.contains("finished"), "{op}: {done}");
+            assert_eq!(Repo::open(root).unwrap().in_progress(), None, "{op}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.tex")).unwrap(),
+                "both\n"
+            );
+        }
+    }
+
+    #[test]
+    fn ages_under_a_minute_read_just_now() {
+        assert_eq!(humane_age("0 seconds ago"), "just now");
+        assert_eq!(humane_age("1 second ago"), "just now");
+        assert_eq!(humane_age("3 minutes ago"), "3 minutes ago");
     }
 
     #[test]

@@ -63,7 +63,190 @@ pub fn fit_preview(size: Vec2, viewport: Vec2) -> Vec2 {
     fit_size(size, vec2(viewport.x * 0.7, viewport.y * 0.38))
 }
 
-type Key = (String, Option<String>, bool, u32, [u8; 4], u32);
+/// Cache key of a rendered formula. The string fields are `Arc<str>` so cloning a key for a
+/// job or a cache entry only bumps a refcount, and lookups go through [`KeyRef`] (`E-08`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    tex: Arc<str>,
+    fallback: Option<Arc<str>>,
+    display: bool,
+    size: u32,
+    color: [u8; 4],
+    ppp: u32,
+}
+
+/// Borrowed view of [`Key`] for `HashMap` lookups, so a cache hit allocates nothing. Its
+/// derived `Hash`/`Eq` must stay field-for-field identical to `Key`'s.
+#[derive(PartialEq, Eq, Hash)]
+struct KeyRef<'a> {
+    tex: &'a str,
+    fallback: Option<&'a str>,
+    display: bool,
+    size: u32,
+    color: [u8; 4],
+    ppp: u32,
+}
+
+impl PartialEq<KeyRef<'_>> for Key {
+    fn eq(&self, o: &KeyRef<'_>) -> bool {
+        &*self.tex == o.tex
+            && self.fallback.as_deref() == o.fallback
+            && self.display == o.display
+            && self.size == o.size
+            && self.color == o.color
+            && self.ppp == o.ppp
+    }
+}
+
+/// Either an owned [`Key`] or a borrowed [`KeyRef`], for the generic map operations.
+trait KeyLike {
+    fn hash_key(&self) -> u64;
+    fn matches(&self, k: &Key) -> bool;
+}
+
+fn hash_of<K: std::hash::Hash + ?Sized>(k: &K) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(k, &mut h);
+    h.finish()
+}
+
+impl KeyLike for Key {
+    fn hash_key(&self) -> u64 {
+        hash_of(self)
+    }
+    fn matches(&self, k: &Key) -> bool {
+        self == k
+    }
+}
+
+impl KeyLike for KeyRef<'_> {
+    fn hash_key(&self) -> u64 {
+        hash_of(self)
+    }
+    fn matches(&self, k: &Key) -> bool {
+        k == self
+    }
+}
+
+/// A map keyed by [`Key`] that also supports allocation-free lookups with a [`KeyRef`] (`E-08`).
+struct KeyMap<V> {
+    buckets: HashMap<u64, Vec<(Key, V)>>,
+}
+
+impl<V> Default for KeyMap<V> {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+}
+
+impl<V> KeyMap<V> {
+    fn get<Q: KeyLike + ?Sized>(&self, q: &Q) -> Option<&V> {
+        self.buckets
+            .get(&q.hash_key())?
+            .iter()
+            .find(|(k, _)| q.matches(k))
+            .map(|(_, v)| v)
+    }
+
+    fn get_mut<Q: KeyLike + ?Sized>(&mut self, q: &Q) -> Option<&mut V> {
+        self.buckets
+            .get_mut(&q.hash_key())?
+            .iter_mut()
+            .find(|(k, _)| q.matches(k))
+            .map(|(_, v)| v)
+    }
+
+    fn contains_key<Q: KeyLike + ?Sized>(&self, q: &Q) -> bool {
+        self.get(q).is_some()
+    }
+
+    fn insert(&mut self, key: Key, v: V) -> Option<V> {
+        let bucket = self.buckets.entry(hash_of(&key)).or_default();
+        if let Some(slot) = bucket.iter_mut().find(|(k, _)| *k == key) {
+            return Some(std::mem::replace(&mut slot.1, v));
+        }
+        bucket.push((key, v));
+        None
+    }
+
+    fn remove<Q: KeyLike + ?Sized>(&mut self, q: &Q) -> Option<V> {
+        let h = q.hash_key();
+        let bucket = self.buckets.get_mut(&h)?;
+        let pos = bucket.iter().position(|(k, _)| q.matches(k))?;
+        let (_, v) = bucket.swap_remove(pos);
+        if bucket.is_empty() {
+            self.buckets.remove(&h);
+        }
+        Some(v)
+    }
+
+    fn len(&self) -> usize {
+        self.buckets.values().map(Vec::len).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buckets.values().all(Vec::is_empty)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Key, &V)> {
+        self.buckets
+            .values()
+            .flat_map(|b| b.iter().map(|(k, v)| (k, v)))
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&Key, &mut V) -> bool) {
+        for bucket in self.buckets.values_mut() {
+            bucket.retain_mut(|(k, v)| f(k, v));
+        }
+        self.buckets.retain(|_, b| !b.is_empty());
+    }
+}
+
+impl Key {
+    fn new(
+        tex: &str,
+        fallback: Option<&str>,
+        display: bool,
+        size: f32,
+        color: Color32,
+        ppp: f32,
+    ) -> Self {
+        Self {
+            tex: tex.into(),
+            fallback: fallback.map(Into::into),
+            display,
+            size: size.to_bits(),
+            color: color.to_array(),
+            ppp: ppp.to_bits(),
+        }
+    }
+
+    fn borrowed<'a>(
+        tex: &'a str,
+        fallback: Option<&'a str>,
+        display: bool,
+        size: f32,
+        color: Color32,
+        ppp: f32,
+    ) -> KeyRef<'a> {
+        KeyRef {
+            tex,
+            fallback,
+            display,
+            size: size.to_bits(),
+            color: color.to_array(),
+            ppp: ppp.to_bits(),
+        }
+    }
+}
 
 struct Job {
     owner: std::thread::ThreadId,
@@ -168,16 +351,13 @@ fn completed() -> &'static Mutex<Vec<DoneJob>> {
     DONE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn math_worker() -> &'static WorkQueue<Job> {
+/// The maths render queue, or `None` when its worker thread could not be started: rendering
+/// then degrades to `PENDING` instead of panicking the UI thread (`E-27`).
+fn math_worker() -> Option<&'static WorkQueue<Job>> {
     static WORKER: OnceLock<WorkQueue<Job>> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let queue = WorkQueue::new(BATCH_CAP);
-        // Spawn worker after initializing `OnceLock` via a static reference below.
-        queue
-    });
-    static STARTED: OnceLock<()> = OnceLock::new();
-    let queue = WORKER.get().unwrap();
-    STARTED.get_or_init(|| {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let queue = WORKER.get_or_init(|| WorkQueue::new(BATCH_CAP));
+    let started = *STARTED.get_or_init(|| {
         std::thread::Builder::new()
             .name("math-render".into())
             .spawn(move || {
@@ -207,9 +387,15 @@ fn math_worker() -> &'static WorkQueue<Job> {
                     job.ctx.request_repaint();
                 }
             })
-            .expect("the math renderer starts");
+            .map_or_else(
+                |e| {
+                    eprintln!("the maths renderer could not start: {e}");
+                    false
+                },
+                |_| true,
+            )
     });
-    queue
+    started.then_some(queue)
 }
 
 fn execute_job(
@@ -275,12 +461,12 @@ struct Cache {
     /// Macros proven to fail RaTeX parsing under the current `macro_gen` (`WR-1`).
     bad_macros: Arc<HashSet<String>>,
     /// Successfully rendered formulas, LRU by `tick` (`MAX_DONE` / `MAX_BYTES`).
-    done: HashMap<Key, CachedMath>,
+    done: KeyMap<CachedMath>,
     /// Separate 64-entry error ring so transient parse errors never evict textures (`WR-4`).
     errors: VecDeque<CachedError>,
     tick: u64,
     /// In-flight jobs keyed by `Key`, storing `(macro_gen, deps)` for scoped invalidation.
-    pending: HashMap<Key, (u64, Vec<String>)>,
+    pending: KeyMap<(u64, Vec<String>)>,
     macro_gen: u64,
     /// Pixels held by `done`'s textures, in bytes.
     bytes: usize,
@@ -291,10 +477,10 @@ impl Default for Cache {
         Self {
             macros: Arc::new(BTreeMap::new()),
             bad_macros: Arc::new(HashSet::new()),
-            done: HashMap::new(),
+            done: KeyMap::default(),
             errors: VecDeque::new(),
             tick: 0,
-            pending: HashMap::new(),
+            pending: KeyMap::default(),
             macro_gen: 0,
             bytes: 0,
         }
@@ -599,7 +785,7 @@ fn receive(ctx: &egui::Context) {
                 Ok((image, size)) => {
                     let math = Math {
                         texture: ctx.load_texture(
-                            format!("math-{}", job.key.0.len()),
+                            format!("math-{}", job.key.tex.len()),
                             image,
                             egui::TextureOptions::LINEAR,
                         ),
@@ -683,21 +869,15 @@ pub fn render_with(
 ) -> Result<Math, String> {
     receive(ctx);
     let ppp = ctx.pixels_per_point();
-    let key: Key = (
-        tex.to_owned(),
-        fallback_tex.map(str::to_owned),
-        display,
-        size.to_bits(),
-        color.to_array(),
-        ppp.to_bits(),
-    );
+    // Look up with a borrowed key so a cache hit allocates nothing (`E-08`).
+    let keyref = Key::borrowed(tex, fallback_tex, display, size, color, ppp);
     let hit = CACHE.with_borrow_mut(|c| {
-        if let Some(entry) = c.done.get_mut(&key) {
+        if let Some(entry) = c.done.get_mut(&keyref) {
             c.tick += 1;
             entry.tick = c.tick;
             return Some(Ok(entry.math.clone()));
         }
-        if let Some(err) = c.errors.iter().find(|e| e.key == key) {
+        if let Some(err) = c.errors.iter().find(|e| e.key == keyref) {
             return Some(Err(err.message.clone()));
         }
         None
@@ -705,7 +885,13 @@ pub fn render_with(
     if let Some(hit) = hit {
         return hit;
     }
+    let key = Key::new(tex, fallback_tex, display, size, color, ppp);
     let owner = std::thread::current().id();
+    // No worker thread (spawn failed): report PENDING without queueing a job that would never
+    // run and never leave `pending` (`E-27`).
+    let Some(queue) = math_worker() else {
+        return Err(PENDING.into());
+    };
     let job = CACHE.with_borrow_mut(|c| {
         if c.pending.contains_key(&key) {
             return None;
@@ -731,7 +917,7 @@ pub fn render_with(
     let Some(job) = job else {
         return Err(PENDING.into());
     };
-    match math_worker().push(job, priority) {
+    match queue.push(job, priority) {
         PushResult::Enqueued(Some(evicted)) => {
             if evicted.owner == owner {
                 CACHE.with_borrow_mut(|c| {
@@ -1120,7 +1306,7 @@ mod tests {
                 .done
                 .iter()
                 .max_by_key(|(_, entry)| entry.tick)
-                .map(|(k, _)| k.0.as_str());
+                .map(|(k, _)| &*k.tex);
             assert_eq!(most_recent, Some("a+1"));
         });
     }
@@ -1232,7 +1418,7 @@ mod tests {
         assert!(m_fb.size.x > 5.0);
         CACHE.with_borrow(|c| {
             assert!(
-                !c.errors.iter().any(|e| e.key.0 == r"x = \al"),
+                !c.errors.iter().any(|e| &*e.key.tex == r"x = \al"),
                 "successful fallback must not pollute errors ring"
             );
         });
@@ -1338,19 +1524,19 @@ mod tests {
         // Fill the error ring past 64 entries.
         CACHE.with_borrow_mut(|c| {
             for i in 0..80 {
-                let k: Key = (
-                    format!("\\baderr{i}"),
+                let k = Key::new(
+                    &format!("\\baderr{i}"),
                     None,
                     false,
-                    24.0f32.to_bits(),
-                    Color32::BLACK.to_array(),
-                    1.0f32.to_bits(),
+                    24.0,
+                    Color32::BLACK,
+                    1.0,
                 );
                 push_error_ring(&mut c.errors, k, "err".into(), vec![format!("\\baderr{i}")]);
             }
             assert_eq!(c.errors.len(), MAX_ERRORS);
-            assert!(c.done.keys().any(|k| k.0 == r"\R + 1"));
-            assert!(c.done.keys().any(|k| k.0 == r"\Q + 1"));
+            assert!(c.done.keys().any(|k| &*k.tex == r"\R + 1"));
+            assert!(c.done.keys().any(|k| &*k.tex == r"\Q + 1"));
         });
 
         // Modifying `\Q` evicts `\Q + 1` while keeping `\R + 1` cached!
@@ -1360,11 +1546,11 @@ mod tests {
         ));
         CACHE.with_borrow(|c| {
             assert!(
-                c.done.keys().any(|k| k.0 == r"\R + 1"),
+                c.done.keys().any(|k| &*k.tex == r"\R + 1"),
                 "unrelated macro change must not evict \\R + 1"
             );
             assert!(
-                !c.done.keys().any(|k| k.0 == r"\Q + 1"),
+                !c.done.keys().any(|k| &*k.tex == r"\Q + 1"),
                 "changed macro \\Q must evict \\Q + 1"
             );
         });

@@ -4,6 +4,8 @@ use crate::screens::library::natural_cmp;
 use lemmata_project::Entry;
 use std::collections::HashSet;
 
+use crate::paths::FileKey;
+
 fn ext(name: &str) -> String {
     match name.rfind('.') {
         Some(i) if i > 0 => name[i + 1..].to_lowercase(),
@@ -18,7 +20,7 @@ fn ext(name: &str) -> String {
 pub struct Rows {
     pub sort: String,
     pub folders_first: bool,
-    pub collapsed: HashSet<String>,
+    pub collapsed: HashSet<FileKey>,
     pub rows: std::rc::Rc<Vec<(Entry, usize, usize)>>,
 }
 
@@ -27,7 +29,7 @@ impl Rows {
         entries: &[Entry],
         sort: &str,
         folders_first: bool,
-        collapsed: &HashSet<String>,
+        collapsed: &HashSet<FileKey>,
     ) -> Self {
         let sorted = sort_entries(entries, sort, folders_first);
         let rows = flatten(&sorted, collapsed)
@@ -35,8 +37,14 @@ impl Rows {
             .map(|(e, depth)| {
                 let count = if e.is_dir { count_files(e) } else { 0 };
                 let bare = Entry {
+                    name: e.name.clone(),
+                    path: e.path.clone(),
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    modified: e.modified,
                     children: Vec::new(),
-                    ..e.clone()
+                    path_os: e.path_os.clone(),
+                    name_os: e.name_os.clone(),
                 };
                 (bare, depth, count)
             })
@@ -49,7 +57,7 @@ impl Rows {
         }
     }
 
-    pub fn fits(&self, sort: &str, folders_first: bool, collapsed: &HashSet<String>) -> bool {
+    pub fn fits(&self, sort: &str, folders_first: bool, collapsed: &HashSet<FileKey>) -> bool {
         self.sort == sort && self.folders_first == folders_first && self.collapsed == *collapsed
     }
 }
@@ -92,16 +100,21 @@ pub fn sort_entries(entries: &[Entry], mode: &str, folders_first: bool) -> Vec<E
 }
 
 /// The rows on screen, top to bottom, with their depth, skipping collapsed folders' insides.
-pub fn flatten<'a>(entries: &'a [Entry], collapsed: &HashSet<String>) -> Vec<(&'a Entry, usize)> {
+pub fn flatten<'a>(entries: &'a [Entry], collapsed: &HashSet<FileKey>) -> Vec<(&'a Entry, usize)> {
     fn walk<'a>(
         list: &'a [Entry],
-        collapsed: &HashSet<String>,
+        collapsed: &HashSet<FileKey>,
         depth: usize,
         out: &mut Vec<(&'a Entry, usize)>,
     ) {
         for e in list {
             out.push((e, depth));
-            if e.is_dir && !collapsed.contains(&e.path) {
+            // By the exact key: a non-UTF-8 folder's lossy `path` is not its key (F10).
+            let folded = e
+                .path_exact()
+                .map(FileKey::from_rel)
+                .is_some_and(|k| collapsed.contains(&k));
+            if e.is_dir && !folded {
                 walk(&e.children, collapsed, depth + 1, out);
             }
         }
@@ -117,6 +130,12 @@ pub fn base_name(path: &str) -> &str {
 
 /// Files the editor opens as text. Everything that opens anywhere uses this.
 pub fn is_text_file(path: &str) -> bool {
+    is_text_file_path(std::path::Path::new(path))
+}
+
+/// [`is_text_file`] on the exact path: the extension decides, so an invalid byte in the
+/// stem still opens (`bad\xff.tex`), and a name that isn't valid UTF-8 is never guessed.
+pub fn is_text_file_path(path: &std::path::Path) -> bool {
     const EXT: &[&str] = &[
         "tex", "bib", "sty", "cls", "bst", "bbx", "cbx", "tikz", "txt", "md", "markdown", "toml",
         "csv", "tsv", "json", "yml", "yaml", "xml", "ini", "cfg", "conf", "py", "r", "m", "jl",
@@ -133,20 +152,50 @@ pub fn is_text_file(path: &str) -> bool {
         ".gitattributes",
         ".editorconfig",
     ];
-    let name = base_name(path).to_lowercase();
-    EXT.contains(&ext(&name).as_str()) || NAMES.contains(&name.as_str())
+    ext_is_path(path, EXT)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| NAMES.iter().any(|w| n.eq_ignore_ascii_case(w)))
+}
+
+/// Whether the exact name's extension is one of `wanted`.
+fn ext_is_path(path: &std::path::Path, wanted: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| wanted.iter().any(|w| e.eq_ignore_ascii_case(w)))
+}
+
+/// Whether `name`'s extension is one of `wanted`, compared without lowercasing the whole name.
+fn ext_is(name: &str, wanted: &[&str]) -> bool {
+    let Some(i) = name.rfind('.') else {
+        return false;
+    };
+    i > 0 && wanted.iter().any(|w| name[i + 1..].eq_ignore_ascii_case(w))
 }
 
 /// Images and PDFs open in a read-only viewer tab.
 pub fn is_viewer_file(path: &str) -> bool {
-    [
-        "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "tif", "tiff", "bmp",
-    ]
-    .contains(&ext(base_name(path)).as_str())
+    is_viewer_file_path(std::path::Path::new(path))
+}
+
+/// [`is_viewer_file`] on the exact path.
+pub fn is_viewer_file_path(path: &std::path::Path) -> bool {
+    ext_is_path(
+        path,
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "tif", "tiff", "bmp",
+        ],
+    )
 }
 
 pub fn is_tex(path: &str) -> bool {
-    ["tex", "sty", "cls"].contains(&ext(base_name(path)).as_str())
+    is_tex_path(std::path::Path::new(path))
+}
+
+/// [`is_tex`] on the exact path.
+pub fn is_tex_path(path: &std::path::Path) -> bool {
+    ext_is_path(path, &["tex", "sty", "cls"])
 }
 
 /// Files (not folders) under an entry, for the folder badge.
@@ -186,6 +235,31 @@ pub fn find<'a>(entries: &'a [Entry], path: &str) -> Option<&'a Entry> {
     None
 }
 
+/// [`find`] by exact key: a non-UTF-8 entry is found by its bytes, never by its lossy path.
+pub fn find_exact<'a>(entries: &'a [Entry], key: &FileKey) -> Option<&'a Entry> {
+    for e in entries {
+        let Some(rel) = e.path_exact() else {
+            continue;
+        };
+        if rel.eq_path(key.rel().as_path()) {
+            return Some(e);
+        }
+        if e.is_dir
+            && key.rel().as_path().starts_with(rel.as_path())
+            && let Some(found) = find_exact(&e.children, key)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A row's name for display: the exact bytes as text, invalid ones as `\xNN`, so two
+/// look-alike names still differ (UTF-8 names are shown unchanged).
+pub fn display_name(e: &Entry) -> String {
+    lemmata_env::fs::display_escaped(std::path::Path::new(e.name_exact()))
+}
+
 /// The icon kind of a file, by extension (Tree.svelte `kind`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -198,15 +272,24 @@ pub enum Kind {
 }
 
 pub fn kind(name: &str) -> Kind {
-    match ext(name).as_str() {
-        "tex" => Kind::Tex,
-        "bib" => Kind::Bib,
-        "png" | "jpg" | "jpeg" | "pdf" | "eps" | "svg" | "gif" | "tif" | "tiff" | "bmp" => {
-            Kind::Image
-        }
-        "sty" | "cls" | "bst" | "bbx" | "cbx" | "tikz" => Kind::Code,
-        "toml" => Kind::Config,
-        _ => Kind::File,
+    // Compared in place: this runs for every row every frame.
+    if ext_is(name, &["tex"]) {
+        Kind::Tex
+    } else if ext_is(name, &["bib"]) {
+        Kind::Bib
+    } else if ext_is(
+        name,
+        &[
+            "png", "jpg", "jpeg", "pdf", "eps", "svg", "gif", "tif", "tiff", "bmp",
+        ],
+    ) {
+        Kind::Image
+    } else if ext_is(name, &["sty", "cls", "bst", "bbx", "cbx", "tikz"]) {
+        Kind::Code
+    } else if ext_is(name, &["toml"]) {
+        Kind::Config
+    } else {
+        Kind::File
     }
 }
 
@@ -228,6 +311,8 @@ mod tests {
             size,
             modified,
             children: vec![],
+            path_os: None,
+            name_os: None,
         }
     }
     fn d(path: &str, children: Vec<Entry>) -> Entry {
@@ -238,6 +323,8 @@ mod tests {
             size: 0,
             modified: 0,
             children,
+            path_os: None,
+            name_os: None,
         }
     }
 
@@ -289,7 +376,7 @@ mod tests {
     #[test]
     fn flattens_skipping_collapsed_folders() {
         let tree = vec![d("ch", vec![f("ch/a.tex", 1, 1)]), f("main.tex", 1, 1)];
-        let rows = |c: &HashSet<String>| {
+        let rows = |c: &HashSet<FileKey>| {
             flatten(&tree, c)
                 .into_iter()
                 .map(|(e, depth)| (e.path.clone(), depth))
@@ -304,13 +391,42 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&HashSet::from(["ch".to_owned()])),
+            rows(&HashSet::from([FileKey::from("ch")])),
             vec![("ch".into(), 0), ("main.tex".into(), 0)]
         );
         assert_eq!(count_files(&tree[0]), 1);
         assert_eq!(
             find(&tree, "ch/a.tex").map(|e| e.name.as_str()),
             Some("a.tex")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collapse_is_by_exact_key_not_the_lossy_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let rel =
+            lemmata_project::RelPath::parse(std::path::Path::new(OsStr::from_bytes(b"ch/bad\xff")))
+                .unwrap();
+        let dir = Entry {
+            name: "bad\u{fffd}".into(),
+            path: rel.display().into_owned(),
+            is_dir: true,
+            size: 0,
+            modified: 0,
+            children: vec![f("child.tex", 1, 1)],
+            path_os: Some(rel.clone()),
+            name_os: None,
+        };
+        let tree = vec![dir];
+        let key = FileKey::from_rel(rel);
+        // The exact key folds the folder...
+        assert_eq!(flatten(&tree, &HashSet::from([key])).len(), 1);
+        // ...while the lossy display name (a different key) does not.
+        assert_eq!(
+            flatten(&tree, &HashSet::from([FileKey::from("ch/bad\u{fffd}")])).len(),
+            2
         );
     }
 

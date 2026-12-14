@@ -46,11 +46,14 @@ fn slug(stem: &str) -> String {
     if s.is_empty() { "figure".into() } else { s }
 }
 
-fn rel(p: &lemmata_project::Project, abs: &Path) -> String {
-    abs.strip_prefix(&p.root)
-        .unwrap_or(abs)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn rel_exact(p: &lemmata_project::Project, abs: &Path) -> CmdResult<lemmata_project::RelPath> {
+    let rel = abs.strip_prefix(&p.root).unwrap_or(abs);
+    lemmata_project::RelPath::parse(rel).ok_or_else(|| {
+        format!(
+            "{} isn't a path inside the project.",
+            lemmata_env::fs::display_escaped(rel)
+        )
+    })
 }
 
 /// A figures folder or a name in it that links out of the project is written through only in a
@@ -63,8 +66,19 @@ impl Shell {
     /// Copies an image into the figures folder, unless it's already inside the
     /// project. Returns its project-relative path.
     pub fn import_figure(&self, path: String) -> CmdResult<String> {
+        let rel = self.import_figure_path(Path::new(&path))?;
+        match rel.to_str() {
+            Some(text) => Ok(text.to_owned()),
+            None => Err(lemmata_env::fs::non_utf8_error(rel.as_path())),
+        }
+    }
+
+    /// [`Shell::import_figure`] for an exact source path; returns the exact project-relative path.
+    pub fn import_figure_path(&self, path: &Path) -> CmdResult<lemmata_project::RelPath> {
         let p = project(self)?;
-        let src = PathBuf::from(&path);
+        // The figure may be copied into the project: no cached tree may outlive it (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        let src = path.to_path_buf();
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
@@ -73,13 +87,13 @@ impl Shell {
         if !IMAGE_EXTS.contains(&ext.as_str()) {
             return Err(format!(
                 "{} isn't an image LaTeX can include (PNG, JPEG, PDF, EPS, SVG, TIFF or BMP).",
-                src.display()
+                lemmata_env::fs::display_escaped(&src)
             ));
         }
         if let Ok(canon) = lemmata_project::canonical(&src)
             && canon.starts_with(&p.root)
         {
-            return Ok(rel(&p, &canon));
+            return rel_exact(&p, &canon);
         }
         let dir = p.root.join(&p.config.figures_dir);
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("figure");
@@ -87,13 +101,24 @@ impl Shell {
         writable(&p, &dest)?;
         std::fs::create_dir_all(&dir).map_err(err)?;
         lemmata_env::fs::copy(&src, &dest).map_err(|e| format!("Could not copy the image: {e}"))?;
-        Ok(rel(&p, &dest))
+        rel_exact(&p, &dest)
     }
 
     /// Saves a pasted image (PNG bytes).
     pub fn save_pasted_image(&self, bytes: &[u8]) -> CmdResult<String> {
+        let rel = self.save_pasted_image_path(bytes)?;
+        match rel.to_str() {
+            Some(text) => Ok(text.to_owned()),
+            None => Err(lemmata_env::fs::non_utf8_error(rel.as_path())),
+        }
+    }
+
+    /// [`Shell::save_pasted_image`] returning the exact project-relative path.
+    pub fn save_pasted_image_path(&self, bytes: &[u8]) -> CmdResult<lemmata_project::RelPath> {
         use std::io::Write;
         let p = project(self)?;
+        // The image is saved into the project: no cached tree may outlive it (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         if !bytes.starts_with(b"\x89PNG") {
             return Err("Only PNG screenshots can be pasted.".into());
         }
@@ -126,7 +151,7 @@ impl Shell {
                         let _ = std::fs::remove_file(&dest);
                         return Err(err(e));
                     }
-                    return Ok(rel(&p, &dest));
+                    return rel_exact(&p, &dest);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     n += 1;
@@ -140,7 +165,13 @@ impl Shell {
     /// implicitly via `beamer` -> `graphicx`, `ED-3`).
     pub fn has_package(&self, package: String) -> CmdResult<bool> {
         let p = project(self)?;
-        let text = lemmata_env::fs::read_text(p.main_abs()).map_err(err)?;
+        let text = lemmata_env::fs::read_project_text(
+            &p.root,
+            p.trusted,
+            &p.main,
+            lemmata_env::fs::TEXT_LIMIT,
+        )
+        .map_err(err)?;
         if text_has_package(&text, &package) {
             return Ok(true);
         }
@@ -247,7 +278,7 @@ mod tests {
     fn slugs_and_unique_names() {
         assert_eq!(slug("My Plot (final)"), "my-plot-final");
         assert_eq!(slug("ü"), "figure");
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(d.path().join("a.png"), "").unwrap();
         assert!(unique(d.path(), "a", "png").ends_with("a-2.png"));
         assert!(unique(d.path(), "b", "png").ends_with("b.png"));
@@ -294,8 +325,8 @@ mod tests {
     /// ED-3: `Shell::has_package` follows `\input` / `.sty` / `.cls` and preserves `beamer` -> `graphicx`.
     #[test]
     fn shell_has_package_follows_inputs_sty_cls_and_beamer() {
-        let proj = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(proj.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -340,8 +371,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unique_and_save_pasted_image_skip_broken_symlinks_and_avoid_toctou() {
-        let proj = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(proj.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let figs = root.join("figures");

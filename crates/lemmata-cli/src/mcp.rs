@@ -66,6 +66,17 @@ fn find_descriptor(project_dir: &Path) -> anyhow::Result<RuntimeDescriptor> {
     )
 }
 
+/// The HTTP request head and body sent to the running Lemmata MCP server. Separate from
+/// [`post_mcp`] so the framing can be tested without a socket.
+fn request(desc: &RuntimeDescriptor, body: &str) -> String {
+    format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        desc.port,
+        desc.token,
+        body.len()
+    )
+}
+
 async fn post_mcp(desc: &RuntimeDescriptor, body: &str) -> anyhow::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", desc.port))
         .await
@@ -75,12 +86,7 @@ async fn post_mcp(desc: &RuntimeDescriptor, body: &str) -> anyhow::Result<String
                 desc.port
             )
         })?;
-    let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        desc.port,
-        desc.token,
-        body.len()
-    );
+    let req = request(desc, body);
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
@@ -122,4 +128,32 @@ pub async fn run(project_dir: &Path) -> anyhow::Result<()> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The request head is well-formed HTTP: every header line has a name and a value, and the
+    /// content type is the JSON one (a `...ype:` typo once slipped through untested).
+    #[test]
+    fn request_head_is_well_formed() {
+        let desc = RuntimeDescriptor {
+            project_root: "/p".into(),
+            port: 4242,
+            token: "tok".into(),
+        };
+        let req = request(&desc, "{\"id\":1}");
+        let (head, body) = req.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "{\"id\":1}");
+        let mut lines = head.split("\r\n");
+        assert_eq!(lines.next(), Some("POST /mcp HTTP/1.1"));
+        let headers: Vec<(&str, &str)> = lines.map(|l| l.split_once(": ").unwrap()).collect();
+        assert!(headers.contains(&("Host", "127.0.0.1:4242")));
+        assert!(headers.contains(&("Authorization", "Bearer tok")));
+        assert!(headers.contains(&("Content-Type", "application/json")));
+        let len = body.len().to_string();
+        assert!(headers.contains(&("Content-Length", len.as_str())));
+        assert!(headers.iter().all(|(name, _)| !name.is_empty()));
+    }
 }

@@ -68,12 +68,18 @@ pub enum Event {
     BuildStarted,
     /// What the build status says now (Tectonic fetching packages).
     BuildProgress(String),
+    /// A copy of the running build's first-pass PDF, to show while it runs more passes.
+    EarlyPdf(PathBuf),
     /// The active compiler changed from a `% !TeX program` directive (`BD-5`).
     EngineChanged(lemmata_project::Engine),
     /// Files changed or removed by another program.
     FilesChanged {
-        changed: Vec<String>,
-        removed: Vec<String>,
+        changed: Vec<PathBuf>,
+        removed: Vec<PathBuf>,
+        /// Git's index, HEAD or branches changed.
+        git: bool,
+        /// Shared review comments changed.
+        comments: bool,
     },
     /// A message from texlab, tagged with the server's generation.
     LspMessage {
@@ -277,10 +283,15 @@ fn first_or_fresh_detection(state: &Shell, take: bool) -> Detection {
 
 impl Shell {
     pub fn tex_status(&self, extra_dir: Option<String>) -> TexStatus {
+        self.tex_status_path(extra_dir.as_deref().map(Path::new))
+    }
+
+    /// [`Shell::tex_status`] for an exact extra TeX folder.
+    pub fn tex_status_path(&self, extra_dir: Option<&Path>) -> TexStatus {
         let mut fresh = false;
         if let Some(dir) = extra_dir {
             let mut extra = self.extra_tex_dirs.lock_safe();
-            let dir = PathBuf::from(dir);
+            let dir = dir.to_path_buf();
             if !extra.contains(&dir) {
                 extra.insert(0, dir);
             }
@@ -306,6 +317,13 @@ pub struct ProjectInfo {
     pub main_candidates: Vec<String>,
     pub config: Config,
     pub tree: Vec<Entry>,
+    /// `main` as an exact path, skipped in JSON: `main` stays the UTF-8 boundary and
+    /// `None` means it isn't UTF-8 (the JSON/MCP consumer sees the lossy text).
+    #[serde(skip)]
+    pub main_path: Option<lemmata_project::RelPath>,
+    /// `main_candidates` as exact paths, same JSON rule.
+    #[serde(skip)]
+    pub main_candidate_paths: Vec<lemmata_project::RelPath>,
 }
 
 #[derive(Serialize)]
@@ -328,7 +346,7 @@ pub(crate) fn rel_string(p: &Path) -> String {
 fn project_info(p: &Project) -> ProjectInfo {
     project_info_with_tree(
         p,
-        lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted),
+        lemmata_project::tree_all_with_trust(&p.root, &p.config.outdir, p.trusted),
     )
 }
 
@@ -342,6 +360,12 @@ fn project_info_with_tree(p: &Project, tree: Vec<Entry>) -> ProjectInfo {
             .unwrap_or_default(),
         main: rel_string(&p.main),
         main_candidates: p.main_candidates.iter().map(|c| rel_string(c)).collect(),
+        main_path: lemmata_project::RelPath::parse(&p.main),
+        main_candidate_paths: p
+            .main_candidates
+            .iter()
+            .filter_map(lemmata_project::RelPath::parse)
+            .collect(),
         config: p.config.clone(),
         tree,
     }
@@ -460,7 +484,7 @@ impl Shell {
     pub fn analyze_project(&self) -> CmdResult<ProjectAnalysis> {
         let _ = self.sync_magic_engine();
         let p = project(self)?;
-        let tree = lemmata_project::tree_with_trust(&p.root, &p.config.outdir, p.trusted);
+        let tree = lemmata_project::tree_all_with_trust(&p.root, &p.config.outdir, p.trusted);
         Ok(analysis_of_cached(self, &p, tree))
     }
 
@@ -472,6 +496,18 @@ impl Shell {
         path: String,
         trusted: bool,
     ) -> CmdResult<ProjectAnalysis> {
+        self.open_project_path(generation, Path::new(&path), trusted)
+    }
+
+    /// [`Shell::open_project`] for an exact OS path.
+    pub fn open_project_path(
+        &self,
+        generation: u64,
+        path: &Path,
+        trusted: bool,
+    ) -> CmdResult<ProjectAnalysis> {
+        // Opening a project through a lossy name would open a different folder (F10).
+        exact_path(path)?;
         self.generation
             .fetch_max(generation, std::sync::atomic::Ordering::Relaxed);
         // Before the lock: a running build holds it for its whole run. An open already
@@ -485,13 +521,7 @@ impl Shell {
             return Err("A newer project open superseded this one.".into());
         }
         lemmata_synctex::forget_all();
-        let (mut project, tree) = Project::open_with_tree(&path).map_err(err)?;
-        project.trusted = trusted;
-        let tree = if trusted {
-            lemmata_project::tree_with_trust(&project.root, &project.config.outdir, true)
-        } else {
-            tree
-        };
+        let (project, tree) = Project::open_with_tree_all_trusted(path, trusted).map_err(err)?;
         let analysis = analysis_of(&project, tree);
         if self.current_project() != generation {
             return Err("A newer project open superseded this one.".into());
@@ -505,14 +535,26 @@ impl Shell {
         self.latin1.lock_safe().clear();
         self.bib_cache.lock_safe().clear();
         // Without a watcher the app still works; it just won't notice outside edits.
-        *self.watcher.lock_safe() = files::watch(
+        let watcher = files::watch(
             watcher_sink,
             project.root.clone(),
             project.config.outdir.clone(),
             self.written.clone(),
         )
         .ok();
-        *self.project.lock_safe() = Some(project);
+        // A cached tree is only safe while the watcher reports its changes (`F6`).
+        let watching = watcher.is_some();
+        *self.watcher.lock_safe() = watcher;
+        {
+            let mut slot = self.project.lock_safe();
+            // Unwatch the old root first: reopening the same project would otherwise drop the
+            // cache the new watcher just enabled (and leave it unwatched until the next open).
+            if let Some(old) = slot.take() {
+                lemmata_project::set_tree_watched(&old.root, false);
+            }
+            lemmata_project::set_tree_watched(&project.root, watching);
+            *slot = Some(project);
+        }
         Ok(analysis)
     }
 }
@@ -520,14 +562,25 @@ impl Shell {
 /// Why the Git panel is off in a restricted project.
 pub const NEEDS_TRUST_GIT: &str = "Git is off for this restricted project: a repository can bring hooks and filters that run programs. Trust the project in its settings to use Git here.";
 
+/// Refuses a path whose last component the UI may only know in lossy form: a non-UTF-8
+/// sibling that reads the same would be the file actually opened or deleted (F10).
+fn exact_path(path: &Path) -> CmdResult<PathBuf> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Some(shadow) = lemmata_env::fs::lossy_shadow(parent, name)
+    {
+        return Err(lemmata_env::fs::non_utf8_error(&shadow));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Opens a file or a web address with the system's program for it. From an AppImage it goes
 /// through xdg-open with the user's environment: the plain opener would hand the AppImage's
 /// libraries on to the PDF viewer or browser, which can then crash.
-fn open_external(target: &str) -> Result<(), String> {
+fn open_external(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("APPDIR").is_some() {
         let mut child = lemmata_env::host(&mut std::process::Command::new("xdg-open"))
-            .arg(target)
+            .arg(target.as_ref())
             .spawn()
             .map_err(|e| e.to_string())?;
         std::thread::spawn(move || child.wait());
@@ -552,19 +605,22 @@ impl Shell {
         let p = project(self)?;
         let pdf = lemmata_tex::usable_pdf(&p)
             .ok_or("There is no PDF yet. Compile the document first.")?;
-        open_external(&pdf.to_string_lossy()).map_err(|e| format!("Could not open the PDF: {e}"))
+        open_external(&pdf).map_err(|e| format!("Could not open the PDF: {e}"))
     }
 
-    /// Opens a file inside the project (e.g. the PDF of tracked changes) with the system's default program.
-    pub fn open_project_file(&self, path: String) -> CmdResult<()> {
+    /// Opens a file inside the project (e.g. the PDF of tracked changes) with the system's default
+    /// program, for an exact OS path.
+    pub fn open_project_file_path(&self, path: &Path) -> CmdResult<()> {
         let root = project(self)?.root;
-        let full = lemmata_project::canonical(Path::new(&path))
-            .map_err(|e| format!("Could not open {path}: {e}"))?;
+        files::refuse_lossy(&root, path)?;
+        let shown = lemmata_env::fs::display_escaped(path);
+        let full =
+            lemmata_project::canonical(path).map_err(|e| format!("Could not open {shown}: {e}"))?;
         // Only files of the open project, never an arbitrary path the page sends.
         if !full.starts_with(&root) || !full.is_file() {
-            return Err(format!("{path} is not a file of this project."));
+            return Err(format!("{shown} is not a file of this project."));
         }
-        open_external(&full.to_string_lossy()).map_err(|e| format!("Could not open {path}: {e}"))
+        open_external(&full).map_err(|e| format!("Could not open {shown}: {e}"))
     }
 
     /// The user trusted the open project, or took the trust back. The caller restarts texlab
@@ -581,37 +637,59 @@ impl Shell {
 
     pub fn project_info_cmd(&self) -> CmdResult<ProjectInfo> {
         let _ = self.sync_magic_engine();
-        let guard = self.project.lock_safe();
-        guard
-            .as_ref()
-            .map(project_info)
-            .ok_or_else(|| "No project is open.".into())
+        // Clone under the lock, but walk the tree after releasing it: a big project must not
+        // block every other command (saves, builds) while its tree is read.
+        let p = project(self)?;
+        Ok(project_info(&p))
     }
 
     pub fn set_config(&self, config: Config) -> CmdResult<ProjectInfo> {
-        let mut guard = self.project.lock_safe();
-        let p = guard.as_mut().ok_or("No project is open.")?;
-        if !lemmata_project::valid_outdir(&config.outdir) {
-            return Err("The build folder must stay inside the project.".into());
-        }
-        if !lemmata_project::valid_outdir(&config.figures_dir) {
-            return Err("The figures folder must stay inside the project.".into());
-        }
-        // Mutate and persist a clone first so a failed `save_config()` never mutates in-memory state (`BUG-044`).
-        let mut candidate = p.clone();
-        if let Some(main) = &config.main {
-            let main_path = PathBuf::from(main);
-            if !lemmata_project::main_inside(&candidate.root, &main_path) {
-                return Err(format!(
-                    "The main file {main} does not exist inside the project."
-                ));
+        let (p, old_outdir) = {
+            let mut guard = self.project.lock_safe();
+            let p = guard.as_mut().ok_or("No project is open.")?;
+            if !lemmata_project::valid_outdir(&config.outdir) {
+                return Err("The build folder must stay inside the project.".into());
             }
-            candidate.main = main_path;
+            if !lemmata_project::valid_outdir(&config.figures_dir) {
+                return Err("The figures folder must stay inside the project.".into());
+            }
+            // Mutate and persist a clone first so a failed `save_config()` never mutates in-memory state (`BUG-044`).
+            let mut candidate = p.clone();
+            if let Some(main) = &config.main {
+                let main_path = lemmata_project::tidy_main(Path::new(main));
+                if !lemmata_project::main_inside(&candidate.root, &main_path) {
+                    return Err(format!(
+                        "The main file {main} does not exist inside the project."
+                    ));
+                }
+                candidate.main = main_path;
+            }
+            candidate.config = config;
+            candidate.save_config().map_err(err)?;
+            let old_outdir = p.config.outdir.clone();
+            *p = candidate;
+            (p.clone(), old_outdir)
+        };
+        // lemmata.toml (or the main file) changed: the cached tree is stale (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
+        // The watcher's build-folder filter is fixed when it starts: after an outdir change it
+        // would report artifacts in the new folder as outside edits (full rescan, buffer reloads).
+        if p.config.outdir != old_outdir {
+            let sink = self.sink.clone();
+            let generation = self.current_project();
+            let watcher_sink: Sink =
+                Arc::new(move |event| sink(Event::Project(generation, Box::new(event))));
+            let watcher = files::watch(
+                watcher_sink,
+                p.root.clone(),
+                p.config.outdir.clone(),
+                self.written.clone(),
+            )
+            .ok();
+            lemmata_project::set_tree_watched(&p.root, watcher.is_some());
+            *self.watcher.lock_safe() = watcher;
         }
-        candidate.config = config;
-        candidate.save_config().map_err(err)?;
-        *p = candidate;
-        Ok(project_info(p))
+        Ok(project_info(&p))
     }
 
     /// Re-evaluates `% !TeX program` under `BD-5` precedence (`lemmata.toml` > `% !TeX program` >
@@ -642,9 +720,20 @@ impl Shell {
     /// Resolves a `% !TeX root` directive chain starting from `path` (project-relative), returning
     /// the resolved project-relative root file if declared (`BD-5`).
     pub fn resolve_root_for(&self, path: &str) -> CmdResult<Option<String>> {
+        Ok(self
+            .resolve_root_for_path(Path::new(path))?
+            .map(|r| r.display().into_owned()))
+    }
+
+    /// [`Shell::resolve_root_for`] for an exact project-relative path.
+    pub fn resolve_root_for_path(
+        &self,
+        path: &Path,
+    ) -> CmdResult<Option<lemmata_project::RelPath>> {
         let p = project(self)?;
-        let rel = files::safe_rel(path)?;
-        Ok(lemmata_project::resolve_root_for(&p.root, &rel).map(|r| rel_string(&r)))
+        let rel = files::safe_rel_os(path)?;
+        Ok(lemmata_project::resolve_root_for(&p.root, &rel)
+            .and_then(lemmata_project::RelPath::parse))
     }
 }
 
@@ -658,27 +747,44 @@ pub(crate) fn project(state: &Shell) -> CmdResult<Project> {
         .ok_or_else(|| "No project is open.".into())
 }
 
-fn resolve(state: &Shell, rel: &str) -> CmdResult<PathBuf> {
+fn resolve(state: &Shell, rel: &Path) -> CmdResult<PathBuf> {
     let guard = state.project.lock_safe();
     let root = &guard.as_ref().ok_or("No project is open.")?.root;
-    Ok(root.join(files::safe_rel(rel)?))
+    Ok(root.join(files::safe_project_rel_os(root, rel)?))
+}
+
+/// The open project's root and trust, cloned so the lock is released before any file work.
+fn project_root(state: &Shell) -> CmdResult<(PathBuf, bool)> {
+    let guard = state.project.lock_safe();
+    let p = guard.as_ref().ok_or("No project is open.")?;
+    Ok((p.root.clone(), p.trusted))
 }
 
 impl Shell {
     pub fn read_text(&self, path: String) -> CmdResult<String> {
+        self.read_text_path(Path::new(&path))
+    }
+
+    /// [`Shell::read_text`] for an exact project-relative path.
+    pub fn read_text_path(&self, path: &Path) -> CmdResult<String> {
         // A data file of hundreds of megabytes would make the editor unusable, not editable.
         const MAX_TEXT: u64 = 32 * 1024 * 1024;
-        let abs = resolve(self, &path)?;
-        if std::fs::metadata(&abs).is_ok_and(|m| m.len() > MAX_TEXT) {
-            return Err(format!(
-                "{path} is larger than 32 MB, too large to edit here. Open it in another program."
-            ));
-        }
-        let bytes =
-            lemmata_env::fs::read(&abs).map_err(|e| format!("Could not open {path}: {e}"))?;
+        let (root, trusted) = project_root(self)?;
+        let rel = files::safe_project_rel_os(&root, path)?;
+        let shown = lemmata_env::fs::display_escaped(path);
+        // Same sandbox as the write path: in an untrusted project a link out of it is refused.
+        let bytes = match lemmata_env::fs::read_project_bytes(&root, trusted, &rel, MAX_TEXT) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(format!(
+                    "{shown} is larger than 32 MB, too large to edit here. Open it in another program."
+                ));
+            }
+            Err(e) => return Err(format!("Could not open {shown}: {e}")),
+        };
         let (text, latin1) = lemmata_env::fs::decode_text(bytes);
         if latin1 {
-            self.latin1.lock_safe().insert(abs);
+            self.latin1.lock_safe().insert(root.join(rel));
         }
         Ok(text)
     }
@@ -699,7 +805,22 @@ impl Shell {
         content: String,
         expected: Option<u32>,
     ) -> CmdResult<()> {
-        let abs = root.join(files::safe_rel(&path)?);
+        self.write_text_path(root, Path::new(&path), content, expected)
+    }
+
+    /// [`Shell::write_text`] for an exact project-relative path.
+    pub fn write_text_path(
+        &self,
+        root: &Path,
+        path: &Path,
+        content: String,
+        expected: Option<u32>,
+    ) -> CmdResult<()> {
+        let rel = files::safe_project_rel_os(root, path)?;
+        let abs = root.join(&rel);
+        // A save may create a file: no cached tree may outlive it (`F6`).
+        lemmata_project::invalidate_tree(root);
+        let shown = lemmata_env::fs::display_escaped(path);
         // Check trust/symlink boundaries BEFORE creating any parent directories so an untrusted
         // project cannot create folders outside itself through a symlinked directory.
         let trusted = self
@@ -708,18 +829,20 @@ impl Shell {
             .as_ref()
             .is_some_and(|p| p.trusted && p.root == root);
         lemmata_env::fs::may_write(root, trusted, &abs)
-            .map_err(|e| format!("Could not save {path}: {e}."))?;
+            .map_err(|e| format!("Could not save {shown}: {e}."))?;
         // A file that is in Windows-1252 (see `read_text`) stays in it.
         let disk_text = lemmata_env::fs::read_text(&abs).ok();
         // Check external edits AND external deletion before touching disk.
         if let Some(expected) = expected {
             match &disk_text {
                 Some(disk) if files::content_hash(disk.as_bytes()) != expected => {
-                    return Err(format!("{CONFLICT} {path} was changed by another program."));
+                    return Err(format!(
+                        "{CONFLICT} {shown} was changed by another program."
+                    ));
                 }
                 None => {
                     return Err(format!(
-                        "{CONFLICT} {path} was deleted or moved by another program."
+                        "{CONFLICT} {shown} was deleted or moved by another program."
                     ));
                 }
                 _ => {}
@@ -733,26 +856,26 @@ impl Shell {
             && lemmata_env::fs::read(&abs).is_ok_and(|b| b.is_ascii());
         let bytes = if latin1 {
             lemmata_env::fs::encode_cp1252(&content).map_err(|c| {
-                format!("Could not save {path}: it is written in Windows-1252 (latin1), which has no {c:?}. Remove the character, or convert the file to UTF-8.")
+                format!("Could not save {shown}: it is written in Windows-1252 (latin1), which has no {c:?}. Remove the character, or convert the file to UTF-8.")
             })?
         } else {
             lemmata_env::fs::encode_like_disk(&abs, &content)
-                .map_err(|e| format!("Could not save {path}: {e}."))?
+                .map_err(|e| format!("Could not save {shown}: {e}."))?
         };
         let staged = lemmata_env::fs::stage(&abs, &bytes)
-            .map_err(|e| format!("Could not save {path}: {e}"))?;
+            .map_err(|e| format!("Could not save {shown}: {e}"))?;
         let written = staged
             .commit()
-            .map_err(|e| format!("Could not save {path}: {e}"))?;
+            .map_err(|e| format!("Could not save {shown}: {e}"))?;
         // From here on, an event for this exact content is our own doing.
         self.written
             .lock_safe()
             .insert(written, files::hash_bytes(&bytes));
-        let is_open_main = self.project.lock_safe().as_ref().is_some_and(|p| {
-            p.root == root
-                && (p.main_abs() == abs
-                    || rel_string(&p.main) == path.trim_start_matches("./").replace('\\', "/"))
-        });
+        let is_open_main = self
+            .project
+            .lock_safe()
+            .as_ref()
+            .is_some_and(|p| p.root == root && (p.main_abs() == abs || p.main == rel));
         if is_open_main {
             let _ = self.sync_magic_engine();
         }
@@ -800,6 +923,13 @@ fn stop_background_blocking(root: &Path) {
 
 impl Shell {
     pub async fn build(&self, force: bool) -> CmdResult<Outcome> {
+        self.build_focus(force, None).await
+    }
+
+    /// Builds only the chapter `focus` (an `\include` name, as `include_only` takes it) when
+    /// given and the project doesn't filter chapters itself: the app's builds while typing.
+    /// `lemmata.toml` is not touched. Tectonic builds ignore `focus`.
+    pub async fn build_focus(&self, force: bool, focus: Option<String>) -> CmdResult<Outcome> {
         let generation = cancel_running(self);
         // Wait for the cancelled build to kill latexmk and its children before starting another in the same folder.
         let _running = self.build_lock.lock().await;
@@ -821,6 +951,7 @@ impl Shell {
                 last_good_synctex: None,
                 diagnostics: Vec::new(),
                 latexmk_failed: false,
+                profile: Default::default(),
             });
         }
         let _ = self.sync_magic_engine();
@@ -875,7 +1006,18 @@ impl Shell {
             perl_dir: detection.tool("perl").and_then(|p| p.parent()),
         };
         let skip_latexmk = self.latexmk_broken.load(Ordering::Relaxed) || !latexmk.is_file();
-        let outcome = lemmata_tex::build_with(&project, &opts, rx, skip_latexmk, force)
+        let mut project = project;
+        if let Some(chapter) = focus
+            && project.config.include_only.is_empty()
+        {
+            project.config.include_only = vec![chapter];
+        }
+        let sink = Arc::clone(&self.sink);
+        let generation = self.current_project();
+        let outcome =
+            lemmata_tex::build_with_early(&project, &opts, rx, skip_latexmk, force, move |pdf| {
+                sink(Event::Project(generation, Box::new(Event::EarlyPdf(pdf))))
+            })
             .await
             .map_err(err)?;
         forget_synctex_after_build(&project, &outcome);
@@ -917,7 +1059,8 @@ impl Shell {
             .lock_safe()
             .clone()
             .ok_or("No project is open.")?;
-        Ok(lemmata_tex::up_to_date(&project))
+        let r = lemmata_tex::up_to_date(&project);
+        Ok(r)
     }
 }
 
@@ -981,7 +1124,17 @@ impl Shell {
         line: u32,
         column: u32,
     ) -> CmdResult<Vec<lemmata_synctex::PdfBox>> {
-        self.synctex_forward_hint(path, line, column, lemmata_synctex::ForwardHint::default())
+        self.synctex_forward_path(Path::new(&path), line, column)
+    }
+
+    /// [`Shell::synctex_forward`] for an exact project-relative path.
+    pub fn synctex_forward_path(
+        &self,
+        path: &Path,
+        line: u32,
+        column: u32,
+    ) -> CmdResult<Vec<lemmata_synctex::PdfBox>> {
+        self.synctex_forward_hint_path(path, line, column, lemmata_synctex::ForwardHint::default())
     }
 
     pub fn synctex_forward_hint(
@@ -991,8 +1144,19 @@ impl Shell {
         column: u32,
         hint: lemmata_synctex::ForwardHint,
     ) -> CmdResult<Vec<lemmata_synctex::PdfBox>> {
+        self.synctex_forward_hint_path(Path::new(&path), line, column, hint)
+    }
+
+    /// [`Shell::synctex_forward_hint`] for an exact project-relative path.
+    pub fn synctex_forward_hint_path(
+        &self,
+        path: &Path,
+        line: u32,
+        column: u32,
+        hint: lemmata_synctex::ForwardHint,
+    ) -> CmdResult<Vec<lemmata_synctex::PdfBox>> {
         let (synctex, pdf, root, _) = synctex_and_pdf(self)?;
-        let abs = resolve(self, &path)?;
+        let abs = resolve(self, path)?;
         lemmata_synctex::forward_with_hint(&synctex, &pdf, &root, &abs, line, column, hint)
             .map_err(err)
     }
@@ -1019,14 +1183,21 @@ impl Shell {
         };
         // Plain form, like the project root: with `\\?\` it would never be inside the project on Windows.
         let file = lemmata_project::canonical(&loc.file).unwrap_or(loc.file);
-        let (path, inside_project) = match file.strip_prefix(&root) {
-            Ok(rel) => (rel_string(rel), true),
-            Err(_) => (file.to_string_lossy().into_owned(), false),
+        let rel = file.strip_prefix(&root).ok();
+        // A jump to a file whose name isn't UTF-8 has no exact tab path: refuse
+        // loudly instead of opening the file its lossy name points at (F10).
+        let Some(shown) = rel.unwrap_or(&file).to_str() else {
+            return Err(lemmata_env::fs::non_utf8_error(&file));
+        };
+        let path = if cfg!(windows) {
+            shown.replace('\\', "/")
+        } else {
+            shown.to_string()
         };
         Ok(Some(SourceHit {
             path,
             line: loc.line,
-            inside_project,
+            inside_project: rel.is_some(),
         }))
     }
 }
@@ -1070,6 +1241,16 @@ impl Shell {
         self.save_as_template_with_preview(path, name, description, None)
     }
 
+    /// [`Shell::save_as_template`] for an exact project path.
+    pub fn save_as_template_path(
+        &self,
+        path: &Path,
+        name: String,
+        description: String,
+    ) -> CmdResult<String> {
+        self.save_as_template_with_preview_path(path, name, description, None)
+    }
+
     /// Like [`Shell::save_as_template`], optionally writing explicit PNG preview bytes to
     /// `.lemmata-preview.png` (or falling back to the project's cached thumbnail PNG if `None`).
     pub fn save_as_template_with_preview(
@@ -1079,7 +1260,18 @@ impl Shell {
         description: String,
         preview_png: Option<Vec<u8>>,
     ) -> CmdResult<String> {
-        let p = Project::open(&path).map_err(err)?;
+        self.save_as_template_with_preview_path(Path::new(&path), name, description, preview_png)
+    }
+
+    /// [`Shell::save_as_template_with_preview`] for an exact project path.
+    pub fn save_as_template_with_preview_path(
+        &self,
+        path: &Path,
+        name: String,
+        description: String,
+        preview_png: Option<Vec<u8>>,
+    ) -> CmdResult<String> {
+        let p = Project::open(path).map_err(err)?;
         let trusted = self
             .project
             .lock_safe()
@@ -1110,12 +1302,22 @@ impl Shell {
         parent: String,
         name: String,
     ) -> CmdResult<PathBuf> {
+        self.create_project_path(template, Path::new(&parent), name)
+    }
+
+    /// [`Shell::create_project`] for an exact parent folder.
+    pub fn create_project_path(
+        &self,
+        template: String,
+        parent: &Path,
+        name: String,
+    ) -> CmdResult<PathBuf> {
         let dir = projects::create_from_template(
             &templates_dir(self)?,
             &online_templates_dir(self)?,
             &user_templates_dir(self)?,
             &template,
-            Path::new(&parent),
+            parent,
             &name,
         )?;
         // Only Tectonic can build here, so the project should say so.
@@ -1131,11 +1333,17 @@ impl Shell {
 
     /// Starts a folder that has no main document: writes a minimal main.tex, never over an existing one.
     pub fn create_main(&self, dir: String) -> CmdResult<()> {
-        let dir = Path::new(&dir);
+        self.create_main_path(Path::new(&dir))
+    }
+
+    /// [`Shell::create_main`] for an exact folder.
+    pub fn create_main_path(&self, dir: &Path) -> CmdResult<()> {
         if !dir.is_dir() {
             return Err(format!("{} is not a folder.", dir.display()));
         }
         let main = dir.join("main.tex");
+        // The folder gains a file: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(dir);
         std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1179,41 +1387,67 @@ impl Shell {
     /// Copies files chosen by the user into a project folder (`folder` is
     /// project-relative; empty for the root). Returns the new relative paths.
     pub fn add_files(&self, paths: Vec<String>, folder: String) -> CmdResult<Vec<String>> {
+        let exact: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        self.add_files_paths(&exact, Path::new(&folder))?
+            .into_iter()
+            .map(|r| match r.to_str() {
+                Some(text) => Ok(text.to_owned()),
+                None => Err(lemmata_env::fs::non_utf8_error(r.as_path())),
+            })
+            .collect()
+    }
+
+    /// [`Shell::add_files`] for exact paths: the sources may be non-UTF-8, and the added
+    /// project-relative paths come back exact.
+    pub fn add_files_paths(
+        &self,
+        paths: &[PathBuf],
+        folder: &Path,
+    ) -> CmdResult<Vec<lemmata_project::RelPath>> {
         let p = project(self)?;
-        let rel = if folder.is_empty() {
+        let rel = if folder.as_os_str().is_empty() {
             PathBuf::new()
         } else {
-            files::safe_rel(&folder)?
+            files::safe_project_rel_os(&p.root, folder)?
         };
         let dest_dir = p.root.join(&rel);
+        // The files may change: no cached tree may outlive this (`F6`).
+        lemmata_project::invalidate_tree(&p.root);
         // Check symlink/trust boundaries before creating destination directories or copying.
-        for path_str in &paths {
-            let src = Path::new(path_str);
+        for src in paths {
             let name = src.file_name().ok_or("Not a file.")?;
             let dest = dest_dir.join(name);
-            lemmata_env::fs::may_write(&p.root, p.trusted, &dest)
-                .map_err(|e| format!("Could not add {}: {e}.", name.to_string_lossy()))?;
+            lemmata_env::fs::may_write(&p.root, p.trusted, &dest).map_err(|e| {
+                format!(
+                    "Could not add {}: {e}.",
+                    lemmata_env::fs::display_escaped(Path::new(name))
+                )
+            })?;
             if dest.exists() {
                 return Err(format!(
                     "{} already exists in the project.",
-                    name.to_string_lossy()
+                    lemmata_env::fs::display_escaped(Path::new(name))
                 ));
             }
         }
         std::fs::create_dir_all(&dest_dir).map_err(err)?;
         let mut added = Vec::new();
-        for path_str in paths {
-            let src = PathBuf::from(&path_str);
+        for src in paths {
             let name = src.file_name().ok_or("Not a file.")?;
             let dest = dest_dir.join(name);
-            lemmata_env::fs::copy(&src, &dest)
-                .map_err(|e| format!("Could not copy {path_str}: {e}"))?;
-            added.push(
-                dest.strip_prefix(&p.root)
-                    .unwrap_or(&dest)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
+            lemmata_env::fs::copy(src, &dest).map_err(|e| {
+                format!(
+                    "Could not copy {}: {e}",
+                    lemmata_env::fs::display_escaped(src)
+                )
+            })?;
+            let added_rel = dest.strip_prefix(&p.root).unwrap_or(&dest);
+            added.push(lemmata_project::RelPath::parse(added_rel).ok_or_else(|| {
+                format!(
+                    "{} isn't a path inside the project.",
+                    lemmata_env::fs::display_escaped(added_rel)
+                )
+            })?);
         }
         Ok(added)
     }
@@ -1224,11 +1458,26 @@ impl Shell {
         parent: String,
         name: String,
     ) -> CmdResult<Vec<PathBuf>> {
-        projects::import_zip(Path::new(&zip), Path::new(&parent), &name)
+        self.import_overleaf_zip_paths(Path::new(&zip), Path::new(&parent), name)
+    }
+
+    /// [`Shell::import_overleaf_zip`] for exact paths.
+    pub fn import_overleaf_zip_paths(
+        &self,
+        zip: &Path,
+        parent: &Path,
+        name: String,
+    ) -> CmdResult<Vec<PathBuf>> {
+        projects::import_zip(zip, parent, &name)
     }
 
     pub fn inspect_zip(&self, zip: String) -> CmdResult<projects::ZipInfo> {
-        projects::inspect_zip(Path::new(&zip))
+        self.inspect_zip_path(Path::new(&zip))
+    }
+
+    /// [`Shell::inspect_zip`] for an exact path.
+    pub fn inspect_zip_path(&self, zip: &Path) -> CmdResult<projects::ZipInfo> {
+        projects::inspect_zip(zip)
     }
 }
 
@@ -1242,20 +1491,23 @@ fn thumbnail_key(canonical_root: &str) -> String {
     out
 }
 
-fn thumbnail_file_for(state: &Shell, root: &str) -> PathBuf {
+fn thumbnail_file_for(state: &Shell, root: &Path) -> CmdResult<PathBuf> {
     // The library asks with the path as it was opened, the project saves with its canonical root:
     // on Windows a short name (RUNNER~1) or another case would otherwise miss the thumbnail.
-    let root = lemmata_project::canonical(Path::new(root))
-        .map_or_else(|_| root.to_owned(), |p| p.to_string_lossy().into_owned());
-    state
+    let root = lemmata_project::canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    // A lossy key would let one project show (or overwrite) another's thumbnail.
+    let exact = root
+        .to_str()
+        .ok_or_else(|| lemmata_env::fs::non_utf8_error(&root))?;
+    Ok(state
         .dirs
         .cache
         .join("thumbnails")
-        .join(format!("{}.png", thumbnail_key(&root)))
+        .join(format!("{}.png", thumbnail_key(exact))))
 }
 
-fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
-    let path = thumbnail_file_for(state, root);
+fn thumbnail_path(state: &Shell, root: &Path) -> CmdResult<PathBuf> {
+    let path = thumbnail_file_for(state, root)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(err)?;
     }
@@ -1263,25 +1515,43 @@ fn thumbnail_path(state: &Shell, root: &str) -> CmdResult<PathBuf> {
 }
 
 fn existing_thumbnail_bytes(state: &Shell, root: &Path) -> Option<Vec<u8>> {
-    let path = thumbnail_file_for(state, &root.to_string_lossy());
+    let path = thumbnail_file_for(state, root).ok()?;
     lemmata_env::fs::read(path).ok().filter(|b| !b.is_empty())
 }
 
 impl Shell {
-    /// Stores page 1 of a project's PDF, rendered by the frontend, for the library.
-    pub fn save_thumbnail(&self, root: &str, png: &[u8]) -> CmdResult<()> {
-        std::fs::write(thumbnail_path(self, root)?, png).map_err(err)
+    /// [`Shell::save_thumbnail_path`] for an exact project root.
+    pub fn save_thumbnail_path(&self, root: &Path, png: &[u8]) -> CmdResult<()> {
+        // Atomic: a crash mid-write must not leave a truncated PNG shown as a broken preview.
+        lemmata_env::fs::write_atomic(&thumbnail_path(self, root)?, png)
+            .map(|_| ())
+            .map_err(err)
     }
 
+    /// Kept for the library screen, whose project list (`recent.json`) is still text-keyed:
+    /// the root arrives as the UTF-8 string it was stored as. Prefer
+    /// [`Shell::save_thumbnail_path`] / [`Shell::load_thumbnail_path`] with a real path.
     pub fn load_thumbnail(&self, root: String) -> CmdResult<Vec<u8>> {
-        let bytes = lemmata_env::fs::read(thumbnail_path(self, &root)?)
+        self.load_thumbnail_path(Path::new(&root))
+    }
+
+    /// [`Shell::load_thumbnail`] for an exact project root.
+    pub fn load_thumbnail_path(&self, root: &Path) -> CmdResult<Vec<u8>> {
+        let bytes = lemmata_env::fs::read(thumbnail_path(self, root)?)
             .map_err(|_| "No thumbnail yet.".to_string())?;
         Ok(bytes)
     }
 
     /// Moves a whole project folder to the system trash, from the library.
     pub fn trash_project(&self, path: String) -> CmdResult<()> {
-        let dir = projects::deletable_project(Path::new(&path), self.dirs.home.as_deref())?;
+        self.trash_project_path(Path::new(&path))
+    }
+
+    /// [`Shell::trash_project`] for an exact project path.
+    pub fn trash_project_path(&self, path: &Path) -> CmdResult<()> {
+        // Deleting through a lossy name could delete a different project (F10).
+        exact_path(path)?;
+        let dir = projects::deletable_project(path, self.dirs.home.as_deref())?;
         let is_open = || {
             self.project
                 .lock_safe()
@@ -1296,7 +1566,10 @@ impl Shell {
         if is_open() {
             cancel_running(self);
             *self.watcher.lock_safe() = None;
-            *self.project.lock_safe() = None;
+            if let Some(p) = self.project.lock_safe().take() {
+                // No watcher any more: drop the cached tree with the project (`F6`).
+                lemmata_project::set_tree_watched(&p.root, false);
+            }
             lemmata_synctex::forget_all();
             // texlab works in the folder. The app stops it on closing only once it has started,
             // so one still starting when the project closed runs on; dropping it kills it, and a
@@ -1307,19 +1580,20 @@ impl Shell {
         // A precompiled preamble may still be in the making there, open or not.
         stop_background_blocking(&dir);
         // Its thumbnail's name comes from the folder, which is gone afterwards.
-        let thumb = thumbnail_path(self, &path);
+        let thumb = thumbnail_path(self, path);
         // Windows refuses while a process still has a file in the folder open: the language server
         // was only just told to quit, and virus scanners and the indexer open new files for a moment.
+        // About two seconds in all: this runs on an app thread, and the UI can retry.
         let mut tries = 0;
         while let Err(e) = trash::delete(&dir) {
             tries += 1;
-            if tries == 100 {
+            if tries == 20 {
                 return Err(format!(
-                    "Could not move {} to the trash: {e}",
+                    "Could not move {} to the trash: {e}. Close any program using it and try again.",
                     dir.display()
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if let Ok(thumb) = thumb {
             let _ = std::fs::remove_file(thumb);
@@ -1506,7 +1780,10 @@ impl Shell {
             .lsp_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        if let Some(old) = self.lsp.lock().await.take() {
+        // Take the server and release the lock before waiting for it to die: stopping texlab
+        // must not block `lsp_send` or `lsp_stop`.
+        let old = self.lsp.lock().await.take();
+        if let Some(old) = old {
             old.stop().await;
         }
         if self.current_project() != project {
@@ -1653,14 +1930,14 @@ mod tests {
     /// A latin1 document opens, and its saves stay latin1: no false conflict, no re-encoding.
     #[test]
     fn a_windows_1252_file_reads_and_saves_as_it_is() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path();
         std::fs::write(
             root.join("main.tex"),
             b"\\documentclass{article}\n% Gr\xfc\xdfe \x80\n",
         )
         .unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1695,10 +1972,103 @@ mod tests {
         assert!(e.contains("Windows-1252"), "{e}");
     }
 
+    /// A link in an untrusted project that points out of it is not read, like the write path.
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_read_text_refuses_external_symlink() {
+        let d = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let secret = outside.path().join("secret.tex");
+        std::fs::write(&secret, "SECRET\n").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("notes.tex")).unwrap();
+        let data = crate::test_support::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        let e = shell.read_text("notes.tex".into()).unwrap_err();
+        assert!(e.contains("outside the project"), "{e}");
+        assert!(shell.read_binary("notes.tex".into()).is_err());
+        // A trusted project may read through the link.
+        shell.set_trusted(true);
+        assert_eq!(shell.read_text("notes.tex".into()).unwrap(), "SECRET\n");
+    }
+
+    /// A non-UTF-8 file is listed, opened, edited+saved, renamed and trashed/restored
+    /// exactly; the JSON and lemmata.toml boundaries refuse it instead of writing U+FFFD.
+    // APFS (macOS) refuses non-UTF-8 names with EILSEQ, so only Linux can create them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_file_is_opened_saved_renamed_and_trashed_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+        let d = crate::test_support::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let name = OsStr::from_bytes(b"bad\xff.tex");
+        std::fs::write(root.join(name), "one").unwrap();
+        let data = crate::test_support::tempdir().unwrap();
+        let shell = test_shell(data.path());
+        shell.open_project_path(1, &root, false).unwrap();
+
+        let rel = PathBuf::from(name);
+        // Listed exactly (the String tree still leaves it out: the app isn't migrated yet).
+        let all = lemmata_project::tree_all(&root, ".lemmata/build");
+        assert!(
+            all.iter()
+                .any(|e| e.path_exact().is_some_and(|p| p.as_path() == rel.as_path())),
+            "{all:?}"
+        );
+
+        // Open.
+        assert_eq!(shell.read_text_path(&rel).unwrap(), "one");
+        // Edit + save, with the conflict check the editor uses.
+        let expected = crate::files::content_hash(b"one");
+        shell
+            .write_text_path(&root, &rel, "two".into(), Some(expected))
+            .unwrap();
+        assert_eq!(std::fs::read(root.join(&rel)).unwrap(), b"two");
+        // A stale hash is refused, not written.
+        assert!(
+            shell
+                .write_text_path(&root, &rel, "three".into(), Some(expected))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(root.join(&rel)).unwrap(), b"two");
+
+        // Rename to another non-UTF-8 name, exactly.
+        let renamed = PathBuf::from(OsStr::from_bytes(b"renamed\xfe.tex"));
+        shell.rename_path_os(&rel, &renamed, false).unwrap();
+        assert!(!root.join(&rel).exists());
+        assert_eq!(shell.read_text_path(&renamed).unwrap(), "two");
+
+        // Trash and restore.
+        let batch = shell
+            .trash_paths_os(std::slice::from_ref(&renamed))
+            .unwrap();
+        assert!(!root.join(&renamed).exists());
+        assert_eq!(
+            shell.restore_trash_paths(batch.id.clone()).unwrap(),
+            vec![renamed.clone()]
+        );
+        assert_eq!(std::fs::read(root.join(&renamed)).unwrap(), b"two");
+
+        // lemmata.toml is UTF-8: a non-UTF-8 main is refused, not stored as U+FFFD.
+        let mut config = lemmata_project::Config::default();
+        assert!(config.set_main(Some(&renamed)).is_err());
+        assert!(config.main.is_none());
+        // JSON can't carry it either.
+        let exact = lemmata_project::RelPath::parse(&renamed).unwrap();
+        assert!(serde_json::to_string(&exact).is_err());
+    }
+
     /// A latin1 thesis: its chapters are still used, and a rename keeps them latin1.
     #[test]
     fn project_wide_readers_and_renames_handle_windows_1252_files() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = d.path();
         std::fs::write(
             root.join("main.tex"),
@@ -1706,7 +2076,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("ch.tex"), b"\\label{sec:a} Gr\xfc\xdfe\n").unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1719,9 +2089,10 @@ mod tests {
             .unwrap();
         assert!(
             !shell
-                .unused_files()
+                .unused_files_exact()
                 .unwrap()
-                .contains(&"ch.tex".to_string())
+                .iter()
+                .any(|p| p.eq_path(std::path::Path::new("ch.tex")))
         );
         shell
             .rename_symbol(
@@ -1740,11 +2111,11 @@ mod tests {
     /// stays latin1 for the next one.
     #[test]
     fn a_latin1_file_stays_latin1_through_saves() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), b"\\documentclass{article}\n").unwrap();
         std::fs::write(root.join("ch.tex"), b"Gr\xfc\xdfe\n").unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1772,7 +2143,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_each_source_once_and_keeps_one_snapshot() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::create_dir(d.path().join("chapters")).unwrap();
         std::fs::write(
             d.path().join("main.tex"),
@@ -1816,7 +2187,7 @@ mod tests {
 
     #[test]
     fn a_thumbnail_is_found_under_any_spelling_of_its_folder() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let project = d.path().join("paper");
         std::fs::create_dir(&project).unwrap();
         let dirs = crate::Dirs {
@@ -1827,9 +2198,7 @@ mod tests {
         };
         let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
         let canonical = lemmata_project::canonical(&project).unwrap();
-        shell
-            .save_thumbnail(&canonical.to_string_lossy(), b"png")
-            .unwrap();
+        shell.save_thumbnail_path(&canonical, b"png").unwrap();
         // As the library may have it: not canonical (here `.` and `..` in it).
         let other = project.join(".").join("..").join("paper");
         assert_eq!(
@@ -1842,7 +2211,7 @@ mod tests {
 
     #[test]
     fn add_package_conflicts_preserve_the_external_version() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
@@ -1876,7 +2245,7 @@ mod tests {
     fn add_package_write_failure_preserves_the_original_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let original = "\\documentclass{article}\n";
         std::fs::write(d.path().join("main.tex"), original).unwrap();
         let shell = crate::Shell::new(
@@ -1903,7 +2272,7 @@ mod tests {
 
     #[test]
     fn add_package_inserts_after_documentclass_and_keeps_the_final_newline() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         std::fs::write(d.path().join("main.tex"), "\\documentclass{article}\n").unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
@@ -1926,7 +2295,7 @@ mod tests {
 
     #[test]
     fn an_older_open_cannot_replace_a_newer_project() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         for name in ["a", "b"] {
             let root = d.path().join(name);
             std::fs::create_dir(&root).unwrap();
@@ -1959,8 +2328,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_restricted_project_writes_through_no_link_out_of_it() {
-        let d = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let victim = outside.path().join("victim");
@@ -1969,7 +2338,7 @@ mod tests {
         let toml = outside.path().join("settings.toml");
         std::fs::write(&toml, "# mine\n").unwrap();
         std::os::unix::fs::symlink(&toml, root.join("lemmata.toml")).unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let dirs = crate::Dirs {
             resources: data.path().into(),
             data: data.path().into(),
@@ -1993,6 +2362,73 @@ mod tests {
             .write_text(&root, "refs.bib".into(), "@misc{x}".into(), None)
             .unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "@misc{x}");
+    }
+
+    /// Every shell mutation drops the cached tree walk (`F6`): with the cache marked watched
+    /// (and the real watcher dropped, so no asynchronous event can mask a missing call), the
+    /// tree seen right after each mutation must already show its effect.
+    #[test]
+    fn every_shell_mutation_invalidates_the_cached_tree() {
+        let d = crate::test_support::tempdir().unwrap();
+        let root = lemmata_project::canonical(d.path()).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(root.join("a.tex"), "a").unwrap();
+        let data = crate::test_support::tempdir().unwrap();
+        let dirs = crate::Dirs {
+            resources: data.path().into(),
+            data: data.path().into(),
+            cache: data.path().into(),
+            home: None,
+        };
+        let shell = crate::Shell::new(dirs, std::sync::Arc::new(|_| {}));
+        shell
+            .open_project(1, root.to_string_lossy().into_owned(), false)
+            .unwrap();
+        *shell.watcher.lock().unwrap() = None;
+        lemmata_project::set_tree_watched(&root, true);
+        let tree = || lemmata_project::tree(&root, "build");
+        let names = || tree().iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let has = |name: &str| names().iter().any(|n| n == name);
+        assert!(has("a.tex") && has("main.tex"));
+        let first = names();
+        assert_eq!(names(), first, "a watched walk is cached");
+
+        shell.create_path("b.tex".into(), false).unwrap();
+        assert!(has("b.tex"), "create: {:?}", names());
+        shell
+            .write_text(&root, "c.tex".into(), "c".into(), None)
+            .unwrap();
+        assert!(has("c.tex"), "write: {:?}", names());
+        shell
+            .rename_path("b.tex".into(), "d.tex".into(), false)
+            .unwrap();
+        assert!(has("d.tex") && !has("b.tex"), "rename: {:?}", names());
+        shell.copy_path("d.tex".into(), "e.tex".into()).unwrap();
+        assert!(has("e.tex"), "copy: {:?}", names());
+        let batch = shell.trash_paths(vec!["e.tex".into()]).unwrap();
+        assert!(!has("e.tex"), "trash: {:?}", names());
+        shell.restore_trash(batch.id).unwrap();
+        assert!(has("e.tex"), "restore: {:?}", names());
+        shell.create_path("sub".into(), true).unwrap();
+        shell
+            .move_paths(vec!["d.tex".into()], "sub".into(), false)
+            .unwrap();
+        let sub = tree().into_iter().find(|e| e.name == "sub").unwrap();
+        assert!(
+            sub.children.iter().any(|e| e.name == "d.tex"),
+            "move: {:?}",
+            sub.children
+        );
+        // The bibliography writes go through their own helpers.
+        shell
+            .bib_add_manual(
+                "@misc{f6,\n  title = {x},\n}\n".into(),
+                "f6".into(),
+                "refs.bib".into(),
+            )
+            .unwrap();
+        assert!(has("refs.bib"), "bib write: {:?}", names());
+        lemmata_project::set_tree_watched(&root, false);
     }
 
     #[test]
@@ -2027,8 +2463,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn untrusted_symlinks_blocked_across_analysis_bib_cache_and_shell_ops() {
-        let proj = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let proj = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(proj.path()).unwrap();
 
         let secret_bib = outside.path().join("secret.bib");
@@ -2054,7 +2490,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("target.tex"), "local target\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = crate::Shell::new(
             crate::Dirs {
                 resources: data.path().into(),
@@ -2097,9 +2533,11 @@ mod tests {
                 .is_empty(),
             "find_references leaked external symlink"
         );
-        let unused = shell.unused_files().unwrap();
+        let unused = shell.unused_files_exact().unwrap();
         assert!(
-            unused.contains(&"target.tex".to_string()),
+            unused
+                .iter()
+                .any(|p| p.eq_path(std::path::Path::new("target.tex"))),
             "unused_files should ignore references from external symlink"
         );
         assert!(
@@ -2208,8 +2646,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn set_config_failed_save_does_not_mutate_in_memory_project() {
-        let d = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let outside = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         std::fs::write(root.join("other.tex"), "\\documentclass{article}\n").unwrap();
@@ -2217,7 +2655,7 @@ mod tests {
         std::fs::write(&ext_toml, "# external\n").unwrap();
         std::os::unix::fs::symlink(&ext_toml, root.join("lemmata.toml")).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2238,7 +2676,7 @@ mod tests {
     /// BUG-045: `clean_build` waits for `build_lock` before deleting build artifacts.
     #[test]
     fn clean_build_waits_for_in_flight_build_lock() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
         let outdir = root.join(".lemmata/build");
@@ -2246,7 +2684,7 @@ mod tests {
         let aux = outdir.join("main.aux");
         std::fs::write(&aux, "\\relax\n").unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = std::sync::Arc::new(test_shell(data.path()));
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2283,8 +2721,8 @@ mod tests {
     /// and multi-line `\usepackage[...]{...}`.
     #[test]
     fn add_package_rejects_empty_and_handles_multiline_commands() {
-        let d = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
 
         let multiline_cls = "\
@@ -2352,7 +2790,7 @@ Hi
     /// BD-5: `lemmata.toml` > `% !TeX program` > `Engine::Pdflatex`, plus `resolve_root_for`.
     #[test]
     fn magic_engine_precedence_and_root_resolution() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::create_dir_all(root.join("chapters")).unwrap();
         std::fs::write(
@@ -2366,7 +2804,7 @@ Hi
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2432,7 +2870,7 @@ Hi
     #[test]
     fn read_pdf_and_synctex_fall_back_to_last_good_and_escape_sty() {
         let bp = |pt: f64| (pt * 65781.76).round() as i64;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         let build = root.join(".lemmata/build");
         std::fs::create_dir_all(root.join("chapters")).unwrap();
@@ -2478,7 +2916,7 @@ Hi
         );
         std::fs::write(build.join("main.last-good.synctex"), synctex_text).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2532,9 +2970,7 @@ Hi
     #[cfg(unix)]
     #[test]
     fn untrusted_build_keeps_shell_escape_for_lemmata_tex_reporting() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -2548,8 +2984,7 @@ Hi
         let args_file = d.path().join("pdflatex-args.txt");
         let fake_pdflatex = bin.join("pdflatex");
         let pdf_payload = String::from_utf8(valid_pdf_bytes("built")).unwrap();
-        std::fs::write(
-            &fake_pdflatex,
+        crate::test_support::write_exe(&(fake_pdflatex),
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmkdir -p .lemmata/build\nprintf '%s' '{}' > .lemmata/build/main.pdf\nprintf 'Output written on main.pdf.\\n' > .lemmata/build/main.log\nexit 0\n",
                 args_file.display(),
@@ -2557,9 +2992,8 @@ Hi
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         *shell.detection.lock().unwrap() = Some(lemmata_tex::Detection {
             bin_dir: Some(bin),
@@ -2604,7 +3038,7 @@ Hi
     /// and `history_enable` refuses without creating a shadow `.lemmata/history` store.
     #[test]
     fn untrusted_git_repo_history_status_and_enable_never_create_shadow_store() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(
@@ -2613,7 +3047,7 @@ Hi
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let shell = test_shell(data.path());
         shell
             .open_project(1, root.to_string_lossy().into_owned(), false)
@@ -2637,7 +3071,7 @@ Hi
     /// never overriding an explicit `engine` in `lemmata.toml`.
     #[test]
     fn sync_magic_engine_emits_event_and_respects_lemmata_toml() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_support::tempdir().unwrap();
         let root = lemmata_project::canonical(d.path()).unwrap();
         std::fs::write(
             root.join("main.tex"),
@@ -2645,7 +3079,7 @@ Hi
         )
         .unwrap();
 
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_support::tempdir().unwrap();
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_events = events.clone();
         let dirs = crate::Dirs {
@@ -2715,5 +3149,70 @@ Hi
             super::thumbnail_key("/tmp/project-a"),
             super::thumbnail_key("/tmp/project-b")
         );
+    }
+}
+
+/// Helpers shared by the crate's inline test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write;
+    use std::path::Path;
+
+    pub(crate) use ::tempfile::*;
+
+    /// Writes a fake executable, flushes it to disk and closes it, then makes it executable.
+    ///
+    /// Closing before the chmod keeps the ETXTBSY window small: a child forked by another
+    /// test thread while the write handle is open would inherit it, and exec of the file
+    /// would fail until that child execs or exits.
+    pub(crate) fn write_exe(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(contents.as_ref())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    /// Test directories still on disk, removed when the test binary exits.
+    static KEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn remove_kept() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for path in kept.drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// A temporary directory that lives until the test binary exits.
+    ///
+    /// This TeX Live's kpathsea walks every ancestor of a TeX program's working directory
+    /// when it starts, and exits fatally if a directory entry vanishes between listing it and
+    /// looking it up. Tests run in parallel and drop their temporary directories all the
+    /// time, so a TeX run in one test would die when another test's directory disappeared.
+    /// Keeping the directories until exit leaves nothing to vanish; an `atexit` handler
+    /// removes them at the end.
+    pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only touches a static list and the filesystem, and runs
+            // after the test harness has joined every test thread.
+            unsafe {
+                atexit(remove_kept);
+            }
+        });
+        let mut dir = ::tempfile::tempdir()?;
+        dir.disable_cleanup(true);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.path().to_path_buf());
+        Ok(dir)
     }
 }

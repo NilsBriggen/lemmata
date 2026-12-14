@@ -308,6 +308,7 @@ fn clamped(
 pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Option<Action> {
     let mut action = None;
     let can = st.can_create();
+    let needs_name = st.name.trim().is_empty();
     let busy = st.busy;
     let chosen_name = st
         .templates
@@ -622,7 +623,7 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
             widgets::field(&mut cols[0], p, "Folder name", |ui| {
                 let r = ui
                     .add_enabled_ui(!busy, |ui| {
-                        widgets::text_input(ui, p, &mut st.name, "master-thesis", false)
+                        widgets::text_input(ui, p, &mut st.name, "e.g. master-thesis", false)
                     })
                     .inner;
                 if !st.focused {
@@ -654,12 +655,21 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
                 .kind(Kind::Primary)
                 .enabled(can && !busy)
                 .show(ui, p)
+                .on_disabled_hover_text("Give the project a folder name first.")
                 .clicked()
             {
                 action = Some(Action::Submit);
             }
             if Button::new("Cancel").enabled(!busy).show(ui, p).clicked() {
                 action = Some(Action::Close);
+            }
+            // Why Create is disabled, right beside it.
+            if needs_name && !busy {
+                ui.label(
+                    egui::RichText::new("Name the folder to create the project")
+                        .size(13.0)
+                        .color(p.ink),
+                );
             }
             if let Some(name) = &chosen_name {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -825,6 +835,15 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
                             );
                             ly += 9.0;
                         }
+                        // An online template's picture comes with it; say so instead of
+                        // looking unfinished.
+                        painter.text(
+                            pos2(thumb.center().x, thumb.bottom() - 6.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            "No preview",
+                            FontId::proportional(10.5),
+                            p.muted,
+                        );
                     }
                 }
                 let y = thumb.bottom() + 8.0;
@@ -1286,6 +1305,8 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                     });
             }
             location(ui, p, "Location", &mut st.parent, !busy, &mut body_action);
+            let target = std::path::Path::new(&st.parent).join(st.name().trim());
+            let taken = !busy && !st.name().trim().is_empty() && target.exists();
             widgets::field(ui, p, "Folder name", |ui| {
                 let mut name = st.name();
                 let nr = ui
@@ -1298,8 +1319,24 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                 if nr.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && st.can_submit()
+                    && !taken
                 {
                     body_action = Some(Action::Submit);
+                }
+                // Where it goes, and whether something is there already (git would refuse).
+                if !st.name().trim().is_empty() && !st.parent.is_empty() {
+                    let (text, color) = if taken {
+                        (
+                            "A folder with this name is already there. Choose another name."
+                                .to_owned(),
+                            p.error,
+                        )
+                    } else {
+                        (format!("Creates {}", target.display()), p.muted)
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap(),
+                    );
                 }
             });
             if busy {
@@ -1309,7 +1346,7 @@ pub fn clone(ctx: &egui::Context, p: &Palette, st: &mut Clone) -> Option<Action>
                 );
             }
             error_line(ui, p, &st.error);
-            can_cell.set(st.can_submit());
+            can_cell.set(st.can_submit() && !taken);
         },
         Some(&mut |ui: &mut Ui| {
             if Button::new(if busy { "Cloning…" } else { "Clone" })
@@ -1674,16 +1711,27 @@ mod tests {
         }
     }
 
-    /// The mock backend's templates.
+    /// The mock backend's templates. The bundled ones carry their real preview.png, as the
+    /// backend reads it; the online ones have none here.
     fn mock_templates() -> Vec<Template> {
-        let d = |id: &str, name: &str, desc: &str, cat: &str| Template {
-            id: id.into(),
-            name: name.into(),
-            description: desc.into(),
-            user: false,
-            category: cat.into(),
-            tags: vec![],
-            preview: None,
+        let d = |id: &str, name: &str, desc: &str, cat: &str| {
+            use base64::Engine;
+            let bundled = ["article", "thesis", "slides", "cv", "letter", "homework"].contains(&id);
+            Template {
+                id: id.into(),
+                name: name.into(),
+                description: desc.into(),
+                user: false,
+                category: cat.into(),
+                tags: vec![],
+                preview: bundled.then(|| {
+                    format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD
+                            .encode(crate::testing::template_preview(id))
+                    )
+                }),
+            }
         };
         vec![
             d(
@@ -1783,7 +1831,7 @@ mod tests {
     fn dialogs_match_the_references() {
         let mut results = egui_kittest::SnapshotResults::new();
         for (p, scheme) in [(theme::LIGHT, "light"), (theme::DARK, "dark")] {
-            let mut np = NewProject::new("/home/you/Documents/papers".into(), String::new());
+            let mut np = NewProject::new("/home/alex/Documents/papers".into(), String::new());
             np.set_templates(mock_templates(), true);
             np.online_loading = false;
             results.add(snap(
@@ -1793,7 +1841,7 @@ mod tests {
                     new_project(ctx, p, &mut np);
                 },
             ));
-            let mut np = NewProject::new("/home/you/Documents/papers".into(), String::new());
+            let mut np = NewProject::new("/home/alex/Documents/papers".into(), String::new());
             np.set_templates(mock_templates(), true);
             np.online_loading = false;
             np.show_cat("Papers");
@@ -1804,7 +1852,11 @@ mod tests {
                     new_project(ctx, p, &mut np);
                 },
             ));
-            let mut cl = Clone::new("/home/you/Documents/papers".into(), String::new());
+            // As after pasting a link: the folder name comes from the URL.
+            let mut cl = Clone::new(
+                "/home/alex/Documents/papers".into(),
+                "https://github.com/alex/rl-thesis.git".into(),
+            );
             results.add(snap(
                 &format!("library-clone-{scheme}"),
                 p,
@@ -1813,8 +1865,8 @@ mod tests {
                 },
             ));
             let mut im = Import::new(
-                "/home/you/Downloads/Overleaf Projects (6 items).zip".into(),
-                "/home/you/Documents/papers".into(),
+                "/home/alex/Downloads/Overleaf Projects (6 items).zip".into(),
+                "/home/alex/Documents/papers".into(),
             );
             im.set_info(ZipInfo {
                 bulk: true,
@@ -1837,7 +1889,7 @@ mod tests {
                 },
             ));
             let mut sv = SaveTemplate::new(
-                "/home/you/Documents/papers/rl-thesis".into(),
+                "/home/alex/Documents/papers/rl-thesis".into(),
                 "rl-thesis".into(),
             );
             results.add(snap(
@@ -1848,6 +1900,23 @@ mod tests {
                 },
             ));
         }
+    }
+
+    #[test]
+    fn cloning_onto_an_existing_folder_is_refused_with_a_reason() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let d = crate::testing::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("thesis")).unwrap();
+        let mut cl = Clone::new(
+            d.path().to_string_lossy().into_owned(),
+            "https://github.com/you/thesis.git".into(),
+        );
+        let mut h = crate::testing::harness(theme::LIGHT, move |ui| {
+            clone(ui.ctx(), &theme::LIGHT, &mut cl);
+        });
+        h.run();
+        assert!(h.query_by_label_contains("already there").is_some());
+        assert!(h.get_by_label("Clone").accesskit_node().is_disabled());
     }
 
     #[test]

@@ -12,6 +12,11 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+  # Work lands on main only through pull requests from beta, and each one has to pass here: main's branch
+  # protection requires this check, so it runs for every pull request into main (one that never started
+  # would block the merge).
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     paths:
@@ -21,6 +26,13 @@ on:
       - "apps/lemmata/**"
       - "scripts/windows-smoke.ps1"
       - ".github/workflows/windows.yml"
+
+# A newer push to a pull request makes its older run pointless; on main every commit gets its own
+# group. Called from release.yml, github.workflow is "Release" here and in ci.yml alike: the
+# "windows-" prefix keeps the two out of one group, where one would cancel the other.
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -38,9 +50,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Cache MiKTeX basic package repository
         id: miktex-repo-cache
         uses: actions/cache@v4
@@ -141,7 +153,7 @@ jobs:
           cargo test --locked -p lemmata-app app::scenarios:: -- --test-threads=1
       - name: Upload the snapshots that differ
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshots-windows-miktex
           path: |
@@ -159,7 +171,7 @@ jobs:
       # MiKTeX's PDFs, to try the PDF view on them elsewhere (pdf::engine's pdf_timing test).
       - name: Upload the PDFs MiKTeX built
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: miktex-pdfs
           path: |

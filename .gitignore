@@ -6,6 +6,12 @@ dist/
 !crates/*/tests/**/*.log
 .DS_Store
 .claude/worktrees/
+# Local audit and tooling leftovers at the root (never tracked).
+/CLAUDE-SECURITY-*/
+/hayro-issue-*.md
+/lemmata-app.AppDir/
+/vendor/
+.superpowers/
 /apps/lemmata/tests/snapshots/*.old.png
 /apps/lemmata/tests/snapshots/*.diff.png
 /apps/lemmata/tests/snapshots/*.new.png

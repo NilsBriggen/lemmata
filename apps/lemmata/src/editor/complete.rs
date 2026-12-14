@@ -6,7 +6,7 @@ use super::buffer::Doc;
 use crate::store::Snippet;
 use crate::writing::{math, symbols};
 use regex::Regex;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The icon before an item (CodeMirror's completion types).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,36 +23,36 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Apply {
     /// A template with `${}` fields.
-    Snippet(String),
+    Snippet(Arc<str>),
     /// An LSP-syntax snippet (`$1`, `${1:arg}`, `${1|a,b|}`, `$0`, `ED-4`).
-    LspSnippet(String),
-    Text(String),
+    LspSnippet(Arc<str>),
+    Text(Arc<str>),
     /// `\begin{`, then the list of environment names opens.
     Begin,
 }
 
 #[derive(Clone, Debug)]
 pub struct Item {
-    pub label: String,
+    pub label: Arc<str>,
     /// Shown instead of the label (texlab's commands come without their backslash).
-    pub display: Option<String>,
-    pub detail: Option<String>,
+    pub display: Option<Arc<str>>,
+    pub detail: Option<Arc<str>>,
     /// A note in the side panel.
-    pub info: Option<String>,
+    pub info: Option<Arc<str>>,
     /// Maths to render beside the label and in the side panel.
-    pub preview: Option<String>,
+    pub preview: Option<Arc<str>>,
     pub kind: Kind,
     pub boost: i32,
     pub apply: Apply,
     /// The document should load this package for what was inserted.
-    pub pkg: Option<String>,
+    pub pkg: Option<Arc<str>>,
     /// The span this item replaces.
     pub from: usize,
     pub to: usize,
 }
 
 impl Item {
-    fn new(label: impl Into<String>, kind: Kind, apply: Apply) -> Self {
+    fn new(label: impl Into<Arc<str>>, kind: Kind, apply: Apply) -> Self {
         Self {
             label: label.into(),
             display: None,
@@ -67,7 +67,7 @@ impl Item {
             to: 0,
         }
     }
-    fn detail(mut self, d: impl Into<String>) -> Self {
+    fn detail(mut self, d: impl Into<Arc<str>>) -> Self {
         self.detail = Some(d.into());
         self
     }
@@ -127,6 +127,16 @@ pub struct Lookups {
     pub hover: Option<(String, u64, usize, usize, String)>,
     /// texlab's quick-fix code actions for a hovered problem line: file, doc version, 0-based line, actions.
     pub code_actions: Option<(String, u64, usize, Vec<crate::lsp::CodeAction>)>,
+    /// Memo of the active buffer's preamble packages (`ED-3`, E-05): keyed by a hash of the
+    /// preamble text and the span being edited, so it survives keystrokes in the body.
+    pub pkg_cache: std::cell::RefCell<PkgCache>,
+}
+
+/// See [`Lookups::pkg_cache`].
+#[derive(Default)]
+pub struct PkgCache {
+    hash: u64,
+    sets: std::collections::HashMap<Option<(usize, usize)>, std::collections::HashSet<String>>,
 }
 
 impl Lookups {
@@ -697,12 +707,12 @@ fn math_completions(boost: i32) -> Vec<Item> {
             let mut it = Item::new(
                 m.label.clone(),
                 Kind::Keyword,
-                Apply::Snippet(m.template.clone()),
+                Apply::Snippet(m.template.clone().into()),
             )
             .detail(m.detail.clone())
             .boost(boost);
-            it.preview = Some(m.preview.clone());
-            it.pkg = m.pkg.map(str::to_owned);
+            it.preview = Some(m.preview.clone().into());
+            it.pkg = m.pkg.map(Arc::from);
             it
         })
         .collect()
@@ -734,22 +744,39 @@ fn text_commands(math: bool) -> Vec<Item> {
             if !detail.is_empty() {
                 it.detail = Some(detail.into());
             }
-            it.pkg = pkg.map(str::to_owned);
+            it.pkg = pkg.map(Arc::from);
             it
         })
         .collect()
 }
 
+/// The base vocabularies, built once: cloning them per keystroke only bumps `Arc`s (`E-07`).
+static MATH_BASE: LazyLock<Vec<Item>> = LazyLock::new(|| math_completions(0));
+static TEXT_BASE: LazyLock<Vec<Item>> = LazyLock::new(|| text_commands(false));
+static TEXT_BASE_MATH: LazyLock<Vec<Item>> = LazyLock::new(|| text_commands(true));
+
 // ── Sources (completions.ts) ───────────────────────────────────────────────
 
-static REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\([a-zA-Z]*ref[a-zA-Z]*)\*?\{([^{}\n]*)$").unwrap());
-/// Commands REF matches that don't take a label.
-static NOT_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\(?:href|refstepcounter)\{[^{}\n]*$").unwrap());
-static CITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\[a-zA-Z]*cite[a-zA-Z]*\*?(?:\[[^\]\n]*\]){0,2}\{([^{}\n]*)$").unwrap()
+/// `\ref{`, `\cref*{a,`, `\crefrange{a}{`: the command, an earlier group, what's typed so far.
+static REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\([a-zA-Z]*ref(?:range)?)\*?\s*(\{[^{}\n]*\}\s*)?\{([^{}\n]*)$").unwrap()
 });
+/// Commands REF matches that don't take a label.
+static NOT_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\href\s*\{[^{}\n]*$").unwrap());
+/// `\cite[pre][post]{`, `\parencites(pre)(post)[a]{x}[b]{y,` : the command and what's typed.
+static CITE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\\([a-zA-Z]*cite[a-zA-Z]*)\*?(?:\s*\([^()\n]*\)){0,2}(?:\s*(?:\[[^\]\n]*\]\s*){0,2}\{[^{}\n]*\})*(?:\s*\[[^\]\n]*\]){0,2}\s*\{([^{}\n]*)$",
+    )
+    .unwrap()
+});
+/// Macros whose name has `cite` in it but that take no citation keys.
+fn not_a_cite(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "setcitestyle" | "citestyle" | "defcitealias" | "citetext" | "citecolor" | "citesetup"
+    ) || cmd.starts_with("Declare")
+}
 static FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\\(input|include|subfile|includegraphics|bibliography|addbibresource|includepdf)\*?(?:\[[^\]\n]*\])?\{([^{}\n]*)$").unwrap()
 });
@@ -1016,12 +1043,13 @@ pub fn buffer_loaded_packages(
 /// Union of project-wide `look.loaded_packages` and the active dirty buffer's preamble (`ED-3`).
 /// When `skip_span` covers a package name currently being edited/re-typed in `\usepackage{...}`,
 /// that exact name is excluded from `look.loaded_packages` as well so it stays selectable.
+/// The buffer scan is memoized by preamble hash in `look.pkg_cache` (E-05).
 fn effective_loaded_packages(
     d: &Doc,
     look: &Lookups,
     skip_span: Option<(usize, usize)>,
 ) -> std::collections::HashSet<String> {
-    let mut loaded = buffer_loaded_packages(d, skip_span);
+    let mut loaded = cached_buffer_loaded_packages(d, look, skip_span);
     let editing_buf = skip_span
         .filter(|&(a, b)| a < b)
         .map(|(a, b)| d.slice(a, b));
@@ -1036,6 +1064,60 @@ fn effective_loaded_packages(
             .cloned(),
     );
     loaded
+}
+
+/// A hash of the text `buffer_loaded_packages` may read (up to 300 lines, stopping where it stops
+/// at `\begin{document}`). A superset is fine: a changed line only causes a needless rescan, a
+/// missed one would return a stale set.
+fn preamble_hash(d: &Doc) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let max_lines = d.line_count().min(300);
+    max_lines.hash(&mut h);
+    for l in 0..max_lines {
+        let slice = d.rope.line(l);
+        for chunk in slice.chunks() {
+            chunk.hash(&mut h);
+        }
+        // Mirror the scan's stop condition, so edits in the body don't invalidate the memo.
+        let Some(line) = slice.as_str() else {
+            continue;
+        };
+        let code = match super::commands::comment_start(line) {
+            Some(c) => line.char_indices().nth(c).map_or(line, |(b, _)| &line[..b]),
+            None => line,
+        };
+        if let Some(pos) = code.find("\\begin{document}") {
+            let bs = code.as_bytes()[..pos]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if bs % 2 == 0 {
+                break;
+            }
+        }
+    }
+    h.finish()
+}
+
+fn cached_buffer_loaded_packages(
+    d: &Doc,
+    look: &Lookups,
+    skip_span: Option<(usize, usize)>,
+) -> std::collections::HashSet<String> {
+    let hash = preamble_hash(d);
+    let mut cache = look.pkg_cache.borrow_mut();
+    if cache.hash != hash || cache.sets.is_empty() {
+        cache.hash = hash;
+        cache.sets.clear();
+    }
+    if let Some(set) = cache.sets.get(&skip_span) {
+        return set.clone();
+    }
+    let set = buffer_loaded_packages(d, skip_span);
+    cache.sets.insert(skip_span, set.clone());
+    set
 }
 
 /// True when char column `col` on `line` lies inside an unclosed inline verbatim body
@@ -1151,9 +1233,9 @@ pub fn latex_with_verbatim(
             .iter()
             .map(|e| {
                 let apply = if plain {
-                    Apply::Text(plain_text(e.name))
+                    Apply::Text(plain_text(e.name).into())
                 } else {
-                    Apply::Snippet(env_snippet(e))
+                    Apply::Snippet(env_snippet(e).into())
                 };
                 let base_boost = if open.as_deref() == Some(e.name) {
                     30
@@ -1166,7 +1248,7 @@ pub fn latex_with_verbatim(
                     .detail(e.detail)
                     .boost(base_boost);
                 if !plain {
-                    it.pkg = e.pkg.map(str::to_owned);
+                    it.pkg = e.pkg.map(Arc::from);
                 }
                 it
             })
@@ -1177,9 +1259,9 @@ pub fn latex_with_verbatim(
         for tok in super::envs::tokens(d).iter() {
             if tok.begin && used.insert(tok.name.clone()) {
                 let apply = if plain {
-                    Apply::Text(plain_text(&tok.name))
+                    Apply::Text(plain_text(&tok.name).into())
                 } else {
-                    Apply::Snippet(format!("{0}}}\n\t${{}}\n\\end{{{0}}}", tok.name))
+                    Apply::Snippet(format!("{0}}}\n\t${{}}\n\\end{{{0}}}", tok.name).into())
                 };
                 let boost = if open.as_deref() == Some(tok.name.as_str()) {
                     30
@@ -1187,7 +1269,7 @@ pub fn latex_with_verbatim(
                     8
                 };
                 items.push(
-                    Item::new(&tok.name, Kind::Class, apply)
+                    Item::new(tok.name.as_str(), Kind::Class, apply)
                         .detail("used here")
                         .boost(boost),
                 );
@@ -1199,15 +1281,15 @@ pub fn latex_with_verbatim(
                 continue;
             }
             let apply = if plain {
-                Apply::Text(plain_text(name))
+                Apply::Text(plain_text(name).into())
             } else {
-                Apply::Snippet(format!("{name}}}\n\t${{}}\n\\end{{{name}}}"))
+                Apply::Snippet(format!("{name}}}\n\t${{}}\n\\end{{{name}}}").into())
             };
             let mut it = Item::new(*name, Kind::Class, apply)
                 .detail(*pkg)
                 .boost(8 + pkg_boost(Some(*pkg)));
             if !plain {
-                it.pkg = Some((*pkg).to_owned());
+                it.pkg = Some(Arc::from(*pkg));
             }
             items.push(it);
         }
@@ -1222,9 +1304,13 @@ pub fn latex_with_verbatim(
         return None;
     }
 
-    if let Some(m) = REF.captures(&before).filter(|_| !NOT_REF.is_match(&before)) {
+    if let Some(m) = REF
+        .captures(&before)
+        .filter(|m| m.get(2).is_none() || m[1].ends_with("range"))
+        .filter(|_| !NOT_REF.is_match(&before))
+    {
         let cmd = &m[1];
-        let inner = &m[2];
+        let inner = &m[3];
         let (from, typed) = list_item(inner, pos);
         let tail = after
             .chars()
@@ -1238,12 +1324,16 @@ pub fn latex_with_verbatim(
             .iter()
             .filter(|l| !present.contains(&l.label))
             .map(|l| {
-                let mut it = Item::new(&l.label, Kind::Constant, Apply::Text(l.label.clone()))
-                    .detail(format!("{}:{}", l.file, l.line));
+                let mut it = Item::new(
+                    l.label.as_str(),
+                    Kind::Constant,
+                    Apply::Text(l.label.as_str().into()),
+                )
+                .detail(format!("{}:{}", l.file, l.line));
                 if is_eqref && math::MATH_ENVS.contains(&l.env.as_str()) {
                     it.boost += 40;
                 }
-                it.info = (!l.context.is_empty()).then(|| l.context.clone());
+                it.info = (!l.context.is_empty()).then(|| l.context.as_str().into());
                 it
             })
             .collect();
@@ -1253,8 +1343,8 @@ pub fn latex_with_verbatim(
         });
     }
 
-    if let Some(m) = CITE.captures(&before) {
-        let inner = &m[1];
+    if let Some(m) = CITE.captures(&before).filter(|m| !not_a_cite(&m[1])) {
+        let inner = &m[2];
         let (from, _) = list_item(inner, pos);
         let tail = after
             .chars()
@@ -1273,9 +1363,13 @@ pub fn latex_with_verbatim(
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                let mut it =
-                    Item::new(&e.key, Kind::Text, Apply::Text(e.key.clone())).detail(detail);
-                it.info = (!e.title.is_empty()).then(|| e.title.clone());
+                let mut it = Item::new(
+                    e.key.as_str(),
+                    Kind::Text,
+                    Apply::Text(e.key.as_str().into()),
+                )
+                .detail(detail);
+                it.info = (!e.title.is_empty()).then(|| e.title.as_str().into());
                 it
             })
             .collect();
@@ -1384,7 +1478,7 @@ pub fn latex_with_verbatim(
             .packages
             .iter()
             .filter(|n| !present.contains(n.as_str()) && !loaded.contains(n.as_str()))
-            .map(|n| Item::new(n, Kind::Namespace, Apply::Text(n.clone())))
+            .map(|n| Item::new(n.as_str(), Kind::Namespace, Apply::Text(n.as_str().into())))
             .collect();
         return Some(Found {
             items: at(items, from, to),
@@ -1405,12 +1499,18 @@ pub fn latex_with_verbatim(
         let in_math = math::in_math(d, pos);
         let loaded = effective_loaded_packages(d, look, None);
         let mut items = if in_math {
-            let mut v = math_completions(20);
-            v.extend(text_commands(true));
+            let mut v = MATH_BASE.clone();
+            for it in &mut v {
+                it.boost = 20;
+            }
+            v.extend(TEXT_BASE_MATH.iter().cloned());
             v
         } else {
-            let mut v = math_completions(-40);
-            v.extend(text_commands(false));
+            let mut v = MATH_BASE.clone();
+            for it in &mut v {
+                it.boost = -40;
+            }
+            v.extend(TEXT_BASE.iter().cloned());
             v
         };
         // ED-3: boost commands whose package is built-in (`None`) or already loaded by `+8`.
@@ -1434,7 +1534,7 @@ pub fn latex_with_verbatim(
                     Item::new(
                         format!("\\end{{{}}}", t.name),
                         Kind::Class,
-                        Apply::Text(format!("\\end{{{}}}", t.name)),
+                        Apply::Text(format!("\\end{{{}}}", t.name).into()),
                     )
                     .detail("close the open environment")
                     .boost(30),
@@ -1490,16 +1590,20 @@ pub fn snippets_with_verbatim(
     let items = hits
         .into_iter()
         .map(|s| {
-            let mut it = Item::new(&s.trigger, Kind::Text, Apply::Snippet(s.body.clone()))
-                .detail(if s.description.is_empty() {
-                    "snippet".to_owned()
-                } else {
-                    s.description.clone()
-                })
-                .boost(99);
+            let mut it = Item::new(
+                s.trigger.as_str(),
+                Kind::Text,
+                Apply::Snippet(s.body.as_str().into()),
+            )
+            .detail(if s.description.is_empty() {
+                Arc::from("snippet")
+            } else {
+                Arc::from(s.description.as_str())
+            })
+            .boost(99);
             static PLACEHOLDER: LazyLock<Regex> =
                 LazyLock::new(|| Regex::new(r"\$\{[^}]*\}").unwrap());
-            it.info = Some(PLACEHOLDER.replace_all(&s.body, "…").into_owned());
+            it.info = Some(PLACEHOLDER.replace_all(&s.body, "…").into_owned().into());
             it.from = from;
             it.to = pos;
             it
@@ -1608,14 +1712,14 @@ pub fn server_items(names: &[crate::lsp::CompletionItem], from: usize, to: usize
                 .map(|t| t.trim_start_matches('\\').to_owned())
                 .unwrap_or_else(|| bare.clone());
             let apply = if i.is_snippet {
-                Apply::LspSnippet(insert)
+                Apply::LspSnippet(insert.into())
             } else {
-                Apply::Text(insert)
+                Apply::Text(insert.into())
             };
             let mut it = Item::new(filter_key, kind, apply);
-            it.display = Some(format!("\\{bare}"));
-            it.detail = i.detail.clone();
-            it.info = i.documentation.clone();
+            it.display = Some(format!("\\{bare}").into());
+            it.detail = i.detail.clone().map(Arc::from);
+            it.info = i.documentation.clone().map(Arc::from);
             it.from = from;
             it.to = to;
             it
@@ -1647,13 +1751,21 @@ impl FuzzyPattern {
         Self { raw, lower }
     }
 
-    fn match_label(&self, label: &str) -> Option<(i32, Vec<usize>)> {
+    /// `l`/`ll` are caller-owned scratch buffers (cleared here): reusing them keeps this
+    /// allocation-free across the hundreds of candidates ranked per keystroke (E-06).
+    fn match_label(
+        &self,
+        label: &str,
+        l: &mut Vec<char>,
+        ll: &mut Vec<char>,
+    ) -> Option<(i32, Vec<usize>)> {
         let p = &self.raw;
         let pl = &self.lower;
         if p.is_empty() {
             return Some((NOT_FULL, Vec::new()));
         }
-        let l: Vec<char> = label.chars().collect();
+        l.clear();
+        l.extend(label.chars());
         if l.len() < p.len() {
             return None;
         }
@@ -1667,10 +1779,8 @@ impl FuzzyPattern {
         if l.starts_with(p) {
             return Some((full(0), (0..p.len()).collect()));
         }
-        let ll: Vec<char> = l
-            .iter()
-            .map(|c| c.to_lowercase().next().unwrap_or(*c))
-            .collect();
+        ll.clear();
+        ll.extend(l.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)));
         if ll.starts_with(pl) {
             return Some((full(CASE_FOLD), (0..p.len()).collect()));
         }
@@ -1721,7 +1831,8 @@ impl FuzzyPattern {
 /// How well `pattern` matches `label`, and which chars matched; None when it doesn't.
 #[cfg(test)]
 pub fn fuzzy(pattern: &str, label: &str) -> Option<(i32, Vec<usize>)> {
-    FuzzyPattern::new(pattern).match_label(label)
+    let (mut l, mut ll) = (Vec::new(), Vec::new());
+    FuzzyPattern::new(pattern).match_label(label, &mut l, &mut ll)
 }
 
 /// Zero-alloc ASCII case-insensitive substring check, falling back to Unicode lowercasing.
@@ -1749,6 +1860,9 @@ pub fn rank(d: &Doc, found: Vec<Found>) -> Vec<(Item, Vec<usize>)> {
     let mut pattern = FuzzyPattern::new("");
     let mut typed_lower = String::new();
     let mut typed_chars = 0usize;
+    // Scratch buffers for `match_label`, reused across every candidate (E-06).
+    let mut l_buf: Vec<char> = Vec::new();
+    let mut ll_buf: Vec<char> = Vec::new();
     for f in found {
         if !f.filter {
             for it in f.items {
@@ -1765,7 +1879,8 @@ pub fn rank(d: &Doc, found: Vec<Found>) -> Vec<(Item, Vec<usize>)> {
                 cached_from = Some(it.from);
             }
             // texlab's items store the bare command in `it.label` and `\<cmd>` in `it.display`.
-            if let Some((score, mut hits)) = pattern.match_label(&it.label) {
+            if let Some((score, mut hits)) = pattern.match_label(&it.label, &mut l_buf, &mut ll_buf)
+            {
                 if it.display.is_some() {
                     hits.iter_mut().for_each(|h| *h += 1);
                 }
@@ -1849,6 +1964,7 @@ mod tests {
             server: None,
             hover: None,
             code_actions: None,
+            pkg_cache: Default::default(),
         }
     }
 
@@ -1860,7 +1976,7 @@ mod tests {
     }
     fn labels(f: &Option<Found>) -> Vec<String> {
         f.as_ref()
-            .map(|f| f.items.iter().map(|i| i.label.clone()).collect())
+            .map(|f| f.items.iter().map(|i| i.label.to_string()).collect())
             .unwrap_or_default()
     }
 
@@ -1890,11 +2006,11 @@ mod tests {
     fn package_environments_are_offered_with_their_package() {
         let r = complete("\\begin{}", Some(7));
         let items = &r.as_ref().unwrap().items;
-        let find = |n: &str| items.iter().find(|i| i.label == n).unwrap();
+        let find = |n: &str| items.iter().find(|i| &*i.label == n).unwrap();
         assert_eq!(find("minted").pkg.as_deref(), Some("minted"));
         assert_eq!(find("tcolorbox").pkg.as_deref(), Some("tcolorbox"));
         assert_eq!(find("algorithm").detail.as_deref(), Some("algorithm"));
-        assert_eq!(items.iter().filter(|i| i.label == "minted").count(), 1);
+        assert_eq!(items.iter().filter(|i| &*i.label == "minted").count(), 1);
     }
 
     // completions.test.ts
@@ -1907,7 +2023,7 @@ mod tests {
             .unwrap()
             .items
             .iter()
-            .find(|i| i.label == "itemize")
+            .find(|i| &*i.label == "itemize")
             .unwrap();
         assert_eq!(
             (it.from, it.to),
@@ -1920,7 +2036,7 @@ mod tests {
             .unwrap()
             .items
             .iter()
-            .find(|i| i.label == "itemize")
+            .find(|i| &*i.label == "itemize")
             .unwrap();
         // ED-9: paired rename preserves `}` so `envs::paired_edit` keeps `c.to <= t.to`.
         assert_eq!((itemize.from, itemize.to), (7, 10));
@@ -1930,7 +2046,7 @@ mod tests {
             r.unwrap()
                 .items
                 .iter()
-                .find(|i| i.label == "align")
+                .find(|i| &*i.label == "align")
                 .unwrap()
                 .apply,
             Apply::Text(_)
@@ -1964,10 +2080,10 @@ mod tests {
         // \end{ ranks the open environment first.
         let r = complete("\\begin{proof}\nx\n\\end{", None).unwrap();
         let top = r.items.iter().max_by_key(|i| i.boost).unwrap();
-        assert_eq!(top.label, "proof");
+        assert_eq!(&*top.label, "proof");
         // The rest of the name after the cursor is replaced too.
         let r = complete("\\begin{alxign}", Some(9)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "align").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "align").unwrap();
         assert_eq!((it.from, it.to), (7, 14));
         // \href takes a URL, not a label.
         assert!(!labels(&complete("\\href{s", None)).contains(&"sec:intro".into()));
@@ -2017,6 +2133,34 @@ mod tests {
         assert!(complete("hello wor", None).is_none());
     }
 
+    #[test]
+    fn ref_and_cite_completion_only_where_a_label_or_key_goes() {
+        let has = |doc: &str, l: &str| labels(&complete(doc, None)).contains(&l.to_string());
+        for doc in ["\\preface{", "\\refname{", "\\renewcommand\\refname{Lit"] {
+            assert!(!has(doc, "sec:intro"), "{doc}");
+        }
+        for doc in ["\\ref {", "\\crefrange{sec:a}{", "\\Cref*{"] {
+            assert!(has(doc, "sec:intro"), "{doc}");
+        }
+        for doc in [
+            "\\setcitestyle{",
+            "\\citestyle{",
+            "\\defcitealias{",
+            "\\citetext{",
+        ] {
+            assert!(!has(doc, "knuth1984"), "{doc}");
+        }
+        for doc in [
+            "\\cite [p.~1]{",
+            "\\cite {",
+            "\\parencites[pre]{a}[post]{",
+            "\\cites{a}{",
+            "\\parencites(see)()[p.~2]{",
+        ] {
+            assert!(has(doc, "knuth1984"), "{doc}");
+        }
+    }
+
     /// An opaque key is still found by what the entry shows beside it.
     #[test]
     fn a_citation_is_found_by_author_or_title() {
@@ -2026,7 +2170,7 @@ mod tests {
             let found = latex(&d, d.len(), &look(), false).unwrap();
             rank(&d, vec![found])
                 .into_iter()
-                .map(|(i, _)| i.label)
+                .map(|(i, _)| i.label.to_string())
                 .collect::<Vec<_>>()
         };
         assert_eq!(ranked("\\cite{knuth"), ["knuth1984"]);
@@ -2042,7 +2186,7 @@ mod tests {
                 .unwrap()
                 .items
                 .iter()
-                .find(|i| i.label == l)
+                .find(|i| &*i.label == l)
                 .unwrap()
                 .boost
         };
@@ -2051,7 +2195,7 @@ mod tests {
         assert!(boost(&inside, "\\alpha") > boost(&inside, "\\section"));
         assert!(boost(&prose, "\\alpha") < 0 && boost(&prose, "\\section") > 0);
         let r = complete("$\\fra", None).unwrap();
-        let frac = r.items.iter().find(|i| i.label == "\\frac").unwrap();
+        let frac = r.items.iter().find(|i| &*i.label == "\\frac").unwrap();
         assert_eq!(frac.preview.as_deref(), Some("\\frac{a}{b}"));
         assert_eq!(frac.apply, Apply::Snippet("\\frac{${}}{${}}".into()));
         assert!(math_items().len() > 150);
@@ -2079,7 +2223,7 @@ mod tests {
             4,
         );
         assert_eq!(
-            items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            items.iter().map(|i| i.label.as_ref()).collect::<Vec<_>>(),
             ["sectionmark", "myfunc"]
         );
         assert_eq!(items[0].display.as_deref(), Some("\\sectionmark"));
@@ -2098,17 +2242,17 @@ mod tests {
     fn ed2_context_specific_tail_replacement() {
         // CMD: replaces trailing ASCII letters after cursor.
         let r = complete("\\secxyz{Title}", Some(4)).unwrap();
-        let sec = r.items.iter().find(|i| i.label == "\\section").unwrap();
+        let sec = r.items.iter().find(|i| &*i.label == "\\section").unwrap();
         assert_eq!((sec.from, sec.to), (0, 7));
 
         // REF: stops at `,` or `}`.
         let r = complete("\\ref{sec:inxxx,other}", Some(11)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "sec:intro").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "sec:intro").unwrap();
         assert_eq!((it.from, it.to), (5, 14));
 
         // CITE: stops at `,` or `}`.
         let r = complete("\\cite{knuXX,other}", Some(9)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "knuth1984").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "knuth1984").unwrap();
         assert_eq!((it.from, it.to), (6, 11));
 
         // FILE (non-bib): stops only at `}` so filenames with spaces replace cleanly.
@@ -2119,7 +2263,7 @@ mod tests {
         let it = r
             .items
             .iter()
-            .find(|i| i.label == "figures/my plot.png")
+            .find(|i| &*i.label == "figures/my plot.png")
             .unwrap();
         assert_eq!((it.from, it.to), (17, 35));
 
@@ -2129,34 +2273,74 @@ mod tests {
         let it_open = r_open
             .items
             .iter()
-            .find(|i| i.label == "figures/my plot.png")
+            .find(|i| &*i.label == "figures/my plot.png")
             .unwrap();
         assert_eq!((it_open.from, it_open.to), (17, 28));
 
         // FILE (bib): stops at `,` as well as `}`.
         let r = complete("\\bibliography{reXX,other}", Some(16)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "refs").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "refs").unwrap();
         assert_eq!((it.from, it.to), (14, 18));
 
         // PKG: stops at `,` or `}`.
         let r = complete("\\usepackage{amXX,graphicx}", Some(14)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "amsmath").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "amsmath").unwrap();
         assert_eq!((it.from, it.to), (12, 16));
 
         // MINTED_LANG: stops at `}`.
         let r = complete("\\begin{minted}{pyXX}", Some(17)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "python").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "python").unwrap();
         assert_eq!((it.from, it.to), (15, 19));
+    }
+
+    #[test]
+    fn ed5_preamble_package_cache_is_keyed_by_content() {
+        use crate::editor::buffer::{Change, ChangeSet, EditKind, Selection};
+        let l = look();
+        let a = Doc::new("\\usepackage{amsmath}\n\\begin{document}\nx");
+        let b = Doc::new("\\usepackage{booktabs}\n\\begin{document}\nx");
+        // Both documents start at version 0: the cache must not leak between them.
+        let sa = effective_loaded_packages(&a, &l, None);
+        let sb = effective_loaded_packages(&b, &l, None);
+        assert!(sa.contains("amsmath") && !sa.contains("booktabs"), "{sa:?}");
+        assert!(sb.contains("booktabs") && !sb.contains("amsmath"), "{sb:?}");
+        // A second call for the same text is a hit with the same answer.
+        assert_eq!(effective_loaded_packages(&a, &l, None), sa);
+        // The `skip_span` variant is cached separately: it hides the item being typed.
+        let skipped = effective_loaded_packages(&a, &l, Some((12, 19)));
+        assert!(!skipped.contains("amsmath"), "{skipped:?}");
+        assert_eq!(effective_loaded_packages(&a, &l, None), sa);
+        // Editing the preamble changes the hash and the answer.
+        let mut c = Doc::new("\\usepackage{amsmath}\n\\begin{document}\nx");
+        c.apply(
+            ChangeSet::new(vec![Change {
+                from: 12,
+                to: 19,
+                insert: "booktabs".into(),
+            }]),
+            Selection::cursor(0),
+            EditKind::Input,
+        );
+        let sc = effective_loaded_packages(&c, &l, None);
+        assert!(sc.contains("booktabs") && !sc.contains("amsmath"), "{sc:?}");
     }
 
     #[test]
     fn ed3_package_metadata_boost_and_dirty_preamble() {
         // Curated pkg metadata on COMMANDS and math_items.
         let prose = complete("\\top", None).unwrap();
-        let toprule = prose.items.iter().find(|i| i.label == "\\toprule").unwrap();
+        let toprule = prose
+            .items
+            .iter()
+            .find(|i| &*i.label == "\\toprule")
+            .unwrap();
         assert_eq!(toprule.pkg.as_deref(), Some("booktabs"));
         let maths = complete("$\\mathb", None).unwrap();
-        let mathbb = maths.items.iter().find(|i| i.label == "\\mathbb").unwrap();
+        let mathbb = maths
+            .items
+            .iter()
+            .find(|i| &*i.label == "\\mathbb")
+            .unwrap();
         assert_eq!(mathbb.pkg.as_deref(), Some("amssymb"));
 
         // Project-wide Lookups.loaded_packages gives +8 boost.
@@ -2166,7 +2350,7 @@ mod tests {
             .unwrap()
             .items
             .into_iter()
-            .find(|i| i.label == "\\toprule")
+            .find(|i| &*i.label == "\\toprule")
             .unwrap()
             .boost;
         l.loaded_packages.insert("booktabs".into());
@@ -2174,7 +2358,7 @@ mod tests {
             .unwrap()
             .items
             .into_iter()
-            .find(|i| i.label == "\\toprule")
+            .find(|i| &*i.label == "\\toprule")
             .unwrap()
             .boost;
         assert_eq!(boost_loaded - boost_unloaded, 8);
@@ -2185,7 +2369,7 @@ mod tests {
             .unwrap()
             .items
             .into_iter()
-            .find(|i| i.label == "\\toprule")
+            .find(|i| &*i.label == "\\toprule")
             .unwrap()
             .boost;
         assert_eq!(boost_dirty, boost_loaded);
@@ -2249,8 +2433,8 @@ mod tests {
         // \eqref boosts math-environment labels by +40 over non-math labels.
         let d = Doc::new("\\eqref{");
         let items = latex(&d, d.len(), &l, true).unwrap().items;
-        let eq = items.iter().find(|i| i.label == "eq:euler").unwrap();
-        let sec = items.iter().find(|i| i.label == "sec:intro").unwrap();
+        let eq = items.iter().find(|i| &*i.label == "eq:euler").unwrap();
+        let sec = items.iter().find(|i| &*i.label == "sec:intro").unwrap();
         assert_eq!(eq.boost - sec.boost, 40);
     }
 
@@ -2285,7 +2469,7 @@ mod tests {
         let doc = "\\begin{document}\n\\begin{ite}\n\\end{document}";
         let pos = "\\begin{document}\n\\begin{ite".chars().count();
         let r = complete(doc, Some(pos)).unwrap();
-        let it = r.items.iter().find(|i| i.label == "itemize").unwrap();
+        let it = r.items.iter().find(|i| &*i.label == "itemize").unwrap();
         assert!(matches!(it.apply, Apply::Snippet(_)));
         assert_eq!(it.to, pos + 1);
 
@@ -2378,7 +2562,7 @@ mod tests {
         assert!(!is_suppressed(&d_verb, pos_end, true));
         let end_found = latex_with_verbatim(&d_verb, pos_end, &l, false, true).unwrap();
         let top = end_found.items.iter().max_by_key(|i| i.boost).unwrap();
-        assert_eq!(top.label, "lstlisting");
+        assert_eq!(&*top.label, "lstlisting");
         assert!(!wants_server_with_verbatim(&d_verb, pos_end, false, true));
 
         // Open-env suggestion skips `document` when another env is open, suggests it when sole open env.
@@ -2400,7 +2584,7 @@ mod tests {
         let found = latex(&d, d.len(), &look(), false).unwrap();
         let ranked = rank(&d, vec![found]);
         assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].0.label, "knuth1984");
+        assert_eq!(&*ranked[0].0.label, "knuth1984");
 
         // Server item highlights shift by +1 for leading `\`.
         let mut d2 = Doc::new("\\sec");

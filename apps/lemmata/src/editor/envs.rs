@@ -40,28 +40,159 @@ impl Token {
 
 /// All `\begin`/`\end` tokens, paired by nesting. Commented parts are skipped.
 pub fn tokens(d: &Doc) -> Arc<Vec<Token>> {
+    tokens_inner(d).0
+}
+
+/// How `tokens_inner` got its answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    Cached,
+    Patched,
+    Scanned,
+}
+
+/// The tokens of one version, with enough of its shape to patch them after an edit (`E-02`).
+pub(super) struct EnvCache {
+    version: u64,
+    tokens: Arc<Vec<Token>>,
+    /// Lines and chars of the scanned text, to shift the tail after an edit.
+    lines: usize,
+    chars: usize,
+}
+
+fn tokens_inner(d: &Doc) -> (Arc<Vec<Token>>, Answer) {
     let mut cache = d.env_tokens.borrow_mut();
-    match &*cache {
-        Some((v, t)) if *v == d.version => t.clone(),
-        _ => {
-            let t = Arc::new(scan(d));
-            *cache = Some((d.version, t.clone()));
-            t
-        }
+    if let Some(c) = &*cache
+        && c.version == d.version
+    {
+        return (c.tokens.clone(), Answer::Cached);
     }
+    // The span covers every change since `base`, so it can patch a cache scanned at `base`.
+    let span = d.env_edit.take();
+    let patched = match (&*cache, span) {
+        (Some(c), Some((base, from, tail))) if base == c.version => patch(d, c, from, tail),
+        _ => None,
+    };
+    let (t, how) = match patched {
+        Some(t) => (Arc::new(t), Answer::Patched),
+        None => (Arc::new(scan(d)), Answer::Scanned),
+    };
+    *cache = Some(EnvCache {
+        version: d.version,
+        tokens: t.clone(),
+        lines: d.line_count(),
+        chars: d.len(),
+    });
+    (t, how)
 }
 
 fn scan(d: &Doc) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    // Inside verbatim or lstlisting a `\begin` or `\end` is text; only its own `\end` counts.
     let mut literal: Option<String> = None;
+    let mut next = 0;
+    scan_lines(d, 0, d.line_count(), &mut next, &mut literal, &mut out);
+    pair(&mut out);
+    out
+}
+
+/// Patches `c` from the lines `[from, old_end]` the span `(from, tail)` covers (`E-02`): rescans
+/// from `from` until the literal state matches the old one again, then shifts the tail.
+fn patch(d: &Doc, c: &EnvCache, from: usize, tail: usize) -> Option<Vec<Token>> {
+    if from >= d.line_count() {
+        return None;
+    }
+    let old_end = c.lines.checked_sub(1)?.saturating_sub(tail);
+    if from > old_end {
+        return None;
+    }
+    let delta_lines = d.line_count() as isize - c.lines as isize;
+    let new_end = (old_end as isize + delta_lines).max(from as isize) as usize;
+    let delta_chars = d.len() as isize - c.chars as isize;
+    let old = &c.tokens;
+    let prefix = old.partition_point(|t| t.line < from);
+    let mut out: Vec<Token> = old[..prefix].to_vec();
+    // The literal environment open at `from`, in the old text and in the rescan.
+    let mut literal: Option<String> = None;
+    for t in &old[..prefix] {
+        literal_step(&mut literal, t);
+    }
+    let mut old_idx = prefix;
+    let mut old_literal = literal.clone();
+    let mut next = d.line_start(from);
+    let mut nl = from;
+    let mut converged = false;
+    while nl < d.line_count() {
+        if nl > new_end {
+            let ol = (nl as isize - delta_lines) as usize;
+            while old_idx < old.len() && old[old_idx].line < ol {
+                literal_step(&mut old_literal, &old[old_idx]);
+                old_idx += 1;
+            }
+            // Same literal state and untouched lines: the rest rescans exactly as before.
+            if old_literal == literal {
+                converged = true;
+                break;
+            }
+        }
+        scan_lines(d, nl, nl + 1, &mut next, &mut literal, &mut out);
+        nl += 1;
+    }
+    if converged {
+        for t in &old[old_idx..] {
+            let mut t = t.clone();
+            t.line = (t.line as isize + delta_lines) as usize;
+            t.from = (t.from as isize + delta_chars) as usize;
+            t.to = (t.to as isize + delta_chars) as usize;
+            out.push(t);
+        }
+    }
+    pair(&mut out);
+    Some(out)
+}
+
+/// The literal environment after token `t`, as the scan enters and leaves verbatim blocks.
+fn literal_step(literal: &mut Option<String>, t: &Token) {
+    match literal {
+        Some(name) if !t.begin && *name == t.name => *literal = None,
+        None if t.begin && super::commands::VERBATIM.contains(&t.name.as_str()) => {
+            *literal = Some(t.name.clone());
+        }
+        _ => {}
+    }
+}
+
+/// Pairs `\begin`/`\end` by nesting, the innermost same-named begin with each end.
+fn pair(out: &mut [Token]) {
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..out.len() {
+        out[i].partner = None;
+        if out[i].begin {
+            stack.push(i);
+        } else if let Some(pos) = stack.iter().rposition(|&b| out[b].name == out[i].name) {
+            let b = stack[pos];
+            out[i].partner = Some(b);
+            out[b].partner = Some(i);
+            stack.truncate(pos);
+        }
+    }
+}
+
+/// Scans lines `from..to`, appending their tokens; `next` is the char offset of line `from`,
+/// `literal` the verbatim environment open there.
+fn scan_lines(
+    d: &Doc,
+    from: usize,
+    to: usize,
+    next: &mut usize,
+    literal: &mut Option<String>,
+    out: &mut Vec<Token>,
+) {
     // Typed at every key near a token, in thesis-sized files: lines are borrowed from the rope,
     // and only those that can hold a token are looked at.
-    let mut next = 0;
-    for (line_no, slice) in d.rope.lines().enumerate() {
-        let start = next;
-        next += slice.len_chars();
+    for line_no in from..to {
+        let slice = d.rope.line(line_no);
+        let start = *next;
+        *next += slice.len_chars();
         let owned;
         let line = match slice.as_str() {
             Some(l) => l,
@@ -98,39 +229,27 @@ fn scan(d: &Doc) -> Vec<Token> {
                 continue;
             }
             let name = m.get(2).unwrap();
-            if let Some(v) = &literal {
+            if let Some(v) = &*literal {
                 if &m[1] != "end" || name.as_str() != v {
                     continue;
                 }
-                literal = None;
+                *literal = None;
                 comment = comment_from(&line[whole.end()..], whole.end());
             } else if &m[1] == "begin" && super::commands::VERBATIM.contains(&name.as_str()) {
-                literal = Some(name.as_str().to_owned());
+                *literal = Some(name.as_str().to_owned());
                 comment = None;
             }
             let from = start + line[..name.start()].chars().count();
-            let t = Token {
+            out.push(Token {
                 begin: &m[1] == "begin",
                 name: name.as_str().into(),
                 from,
                 to: from + name.as_str().chars().count(),
                 line: line_no,
                 partner: None,
-            };
-            let i = out.len();
-            let begin = t.begin;
-            out.push(t);
-            if begin {
-                stack.push(i);
-            } else if let Some(pos) = stack.iter().rposition(|&b| out[b].name == out[i].name) {
-                let b = stack[pos];
-                out[i].partner = Some(b);
-                out[b].partner = Some(i);
-                stack.truncate(pos);
-            }
+            });
         }
     }
-    out
 }
 
 /// The name-aware stack of environments open strictly before char offset `pos` (outermost first).
@@ -460,6 +579,81 @@ mod tests {
                 (true, "itemize"),
                 (false, "itemize"),
             ]
+        );
+    }
+
+    /// Property: after any sequence of edits (and undos/redos), the incrementally patched token
+    /// list equals a full scan, and the patch path really runs (`E-02`).
+    #[test]
+    fn incremental_tokens_match_a_full_scan_across_random_edits() {
+        // A small deterministic PRNG, so a failure is reproducible.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pieces = [
+            "a",
+            "b",
+            " ",
+            "\n",
+            "\\begin{a}",
+            "\\end{a}",
+            "\\begin{verbatim}",
+            "\\end{verbatim}",
+            "%",
+            "\\\\",
+            "{",
+            "}",
+            "\\begin{itemize}",
+            "\\end{itemize}",
+        ];
+        let mut d = Doc::new(
+            "\\begin{document}\nhi\n\\begin{itemize}\n\\item x\n\\end{itemize}\n\\end{document}\n",
+        );
+        let _ = tokens(&d);
+        let (mut patched, mut scanned) = (0, 0);
+        for step in 0..400 {
+            // Sometimes several edits pile up before the cache looks again.
+            for _ in 0..1 + rnd() % 3 {
+                let len = d.len();
+                let from = if len == 0 { 0 } else { rnd() as usize % len };
+                let del = if len > from {
+                    (rnd() as usize % 9).min(len - from)
+                } else {
+                    0
+                };
+                let ins = pieces[rnd() as usize % pieces.len()];
+                let change = ChangeSet::new(vec![Change {
+                    from,
+                    to: from + del,
+                    insert: ins.into(),
+                }]);
+                d.apply(change, Selection::cursor(0), EditKind::Input);
+            }
+            if step % 7 == 3 {
+                d.undo();
+            } else if step % 11 == 5 {
+                d.redo();
+            }
+            let (inc, how) = tokens_inner(&d);
+            match how {
+                Answer::Patched => patched += 1,
+                Answer::Scanned => scanned += 1,
+                Answer::Cached => {}
+            }
+            assert_eq!(
+                inc.as_ref(),
+                &scan(&d),
+                "step {step} ({how:?}): {:?}",
+                d.text()
+            );
+        }
+        assert!(
+            patched > 100,
+            "the incremental path must actually run: {patched} patched, {scanned} scanned"
         );
     }
 }

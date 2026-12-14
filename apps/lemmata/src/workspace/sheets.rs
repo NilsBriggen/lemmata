@@ -42,13 +42,13 @@ const GROUPS: [&str; 8] = [
 
 impl Workspace {
     pub fn open_word_count(&mut self, backend: &Backend) {
-        self.words = Some(Words::Counting);
+        self.overlays.words = Some(Words::Counting);
         Workspace::job(
             backend,
             |s| s.word_count(),
             |ws, _, r| {
-                if ws.words.is_some() {
-                    ws.words = Some(match r {
+                if ws.overlays.words.is_some() {
+                    ws.overlays.words = Some(match r {
                         Ok(c) => Words::Done(c),
                         Err(e) => Words::Failed(e),
                     });
@@ -64,7 +64,7 @@ impl Workspace {
         settings: &mut Settings,
         action: &mut Option<super::Action>,
     ) {
-        if let Some(w) = &self.words {
+        if let Some(w) = &self.overlays.words {
             let mut done = false;
             let r = widgets::modal_with(
                 ctx,
@@ -84,11 +84,11 @@ impl Workspace {
                 }),
             );
             if r.closed || done {
-                self.words = None;
+                self.overlays.words = None;
             }
         }
         let mut told: Option<String> = None;
-        if let Some(query) = &mut self.shortcut_sheet {
+        if let Some(query) = &mut self.overlays.shortcut_sheet {
             // The next key press while a shortcut is recording is its new key; Escape stops,
             // before the dialog takes Escape for closing.
             if let Some(id) = recording(ctx) {
@@ -173,7 +173,7 @@ impl Workspace {
                 *action = Some(super::Action::Settings);
             }
             if r.closed || done {
-                self.shortcut_sheet = None;
+                self.overlays.shortcut_sheet = None;
                 set_recording(ctx, None);
             }
         }

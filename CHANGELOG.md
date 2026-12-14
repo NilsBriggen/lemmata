@@ -2,6 +2,94 @@
 
 All notable changes to Lemmata.
 
+## 4.6.0 (2026-12-14)
+
+### Added
+- Crash reports in the data folder, message box on a fatal panic or failed start, 8 MiB main-thread stack
+
+### Fixed
+- Throbber while a turn runs, keep content inside the panel, render Markdown
+- Lemmata.toml main with a ./ component no longer panics on open; Windows-only lint fixes
+
+## 4.6.0-beta.4 (2026-12-10)
+
+A full code review, fixed: steadier, faster typing in long documents, and safer with files.
+
+### Fixed
+- Certain non-English characters near the top of a document (a spell-check magic comment, comments in the preamble) no longer crash the app.
+- Presenter notes and ink, settings and open-tab sessions are never overwritten when their file can't be read; a failed save says so.
+- An untrusted project can no longer read or write files outside its folder through a symbolic link, and the AI assistant's file writes stay inside the project.
+- A planted file in the build folder can no longer hang Lemmata when opening a project.
+- On Linux, files whose names aren't valid UTF-8 are listed, opened, saved, renamed and deleted by their exact name, never confused with a look-alike.
+- Searching the PDF after clearing the search finds every match again.
+- AI assistant: a cancelled session no longer keeps a CPU core busy, prompts are no longer visible in the system's process list, and shell commands time out.
+
+### Faster
+- Typing in long documents: lines aren't laid out again on every keystroke, and environments, completion and Find no longer rescan the whole document.
+- The window stays responsive when files change outside Lemmata, when revealing a file in the file manager, and while a presentation saves its notes.
+- PDFs share one memory budget, each PDF is parsed once, and searching and presenting are smoother.
+- Builds skip redundant rescans of the project and the bibliography.
+
+### Changed
+- Settings from an older version are copied over in the background on first start.
+
+## 4.6.0-beta.3 (2026-12-02)
+
+Clearer reviewing and Git, and settings that say what they do.
+
+### Changed
+- Reviewing changes since a snapshot: a tidier header, −/+ on every changed line, and the changed words highlighted. Accept is the stronger button; Reject is red.
+- Git says "not connected to a server" in plain words, offers "Connect a server…", and hides Pull and Push until there is one.
+- Problems show a code excerpt once per line, even when several problems point at it; the error line is visible in the dark theme.
+- Preferences: Compile has its own choices, "Every save" and "Only on Ctrl+S"; the selected option has a coloured edge.
+- New project: the reason "Create project" is unavailable sits right beside it.
+- Library cards without a preview say "Open it to see a preview".
+
+### Fixed
+- A stale test screenshot that failed CI.
+
+## 4.6.0-beta.2 (2026-12-02)
+
+A pass over every screen: clearer labels, fewer surprises, and fixes from a code review.
+
+### Added
+- One problem count everywhere ("1 error, 4 warnings") instead of different numbers per indicator.
+- Disabled buttons say why; Bibliography and Comments keep Delete in a "…" menu.
+- Clone shows the folder it will create and refuses a name that is already taken.
+- Preferences fades at the bottom when more settings are below.
+- Clearer dark theme: card edges, selected states and toggles are easier to see.
+
+### Changed
+- Problem excerpts wrap at spaces, never mid-word; the error line stands out in both themes.
+- Git: a labelled "New branch" button; Push is off only when no server is set; the commit box hides when nothing changed.
+- Presenter: "Talk length" instead of "Target".
+- AI switches read positively: "AI for everyone on this project" and "AI for this project, on this computer only".
+- Welcome: a visible "Skip setup" button and plain shortcut labels.
+
+### Fixed
+- Bugs from the code review: AI streams split inside a character, silent AI errors, long streams cut off, the MCP lockout, TikZ highlighting, multi-line citations, continuing a merge or rebase, and Beamer note drift.
+- Bibliography rows no longer drift out of line.
+
+### Documentation
+- The Git and Comments sections of the guide match the app.
+
+## 4.6.0-beta.1 (2026-12-02)
+
+The first beta: a PDF that keeps up with your typing in long documents, and opt-in beta updates.
+
+### Added
+- **Beta updates (off by default):** Preferences → Updates → **Beta updates** also offers test versions like this one before they are released. Lemmata then offers whichever is newer, the latest beta or the latest release. Turning it off doesn't go back to an older version.
+- **Where the build time goes:** hover over *Compiled N s* to see how long each step took (pdflatex passes, biber, latexmk) and whether the preamble was precompiled, and if not, why. `lemmata build` prints the same line, and `lemmata build --warm` waits until the preamble is precompiled, so the next build starts faster.
+
+### Faster
+- **Only the chapter you are editing:** in a document split into chapters with `\include`, the builds that follow your typing compile only the current chapter; page numbers and references to other chapters stay as they were. The status reads *Compiled … · one chapter*. Saving with Ctrl+S, Recompile and exporting build all chapters, and a chapter filter you set yourself always wins. On a 169-page thesis, an edit went from 0.94 s to 0.54 s.
+- **The first pass's PDF right away:** when an edit changes references, the contents or the bibliography, the PDF of the first pass is shown at once while Lemmata finishes the remaining passes (about 1 s instead of 1.9 s on the same thesis).
+- **Builds with an error in the document:** while you fix a LaTeX error, builds no longer start over through latexmk: the first one takes 2.3 s instead of 4.2 s and the ones after 1.3 s instead of 3.1 s on the thesis.
+- **Builds start sooner:** after an autosave the build starts after 0.3 s instead of 0.8 s.
+- **Unchanged bibliographies:** a reference manager writing the same `.bib` file again (Better BibTeX does, on every library change) no longer reruns biber or BibTeX.
+- **The assistant's builds** reuse the last good build when nothing changed, instead of always building from scratch.
+- **Smaller and lighter:** opening a project reads only the newest AI conversations, dark-mode PDF pages use less memory, downloaded spell-check dictionaries take 66 to 75% less disk space, and the file tree rebuilds with less work.
+
 ## 4.5.0 (2026-12-01)
 
 An optional, off-by-default AI assistant that works with both direct API models and your own local CLI subscriptions (Claude Code, Gemini CLI, Codex, OpenCode), plus a faster release pipeline.
