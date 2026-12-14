@@ -6109,8 +6109,9 @@ fn to_the_privacy_card(h: &mut Harness<App>, label: &str) {
 }
 
 /// The macOS runner has no TeX, and there the card never came: the TeX setup's state stayed set
-/// after "Continue without compiling", and the card waited for it to go. Forced here, so every
-/// OS runs this path, TeX installed or not.
+/// after "Continue without compiling", and the card waited for it to go. On Windows it came too
+/// early instead, before the TeX check answered, and vanished under the TeX setup. Forced here,
+/// so every OS runs this path, TeX installed or not.
 #[test]
 fn without_tex_the_privacy_card_follows_continue_without_compiling() {
     let tmp = crate::testing::tempdir().unwrap();
@@ -6118,6 +6119,10 @@ fn without_tex_the_privacy_card_follows_continue_without_compiling() {
     let mut h = app(tmp.path());
     // The real check first, so its answer cannot land after the one below.
     wait_for(&mut h, "the TeX check", |h| h.state().tex.is_some());
+    // A check in flight: the card waits for its answer.
+    h.state_mut().checking = true;
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep everything offline").is_none());
     {
         let a = h.state_mut();
         let ctx = a.backend.ctx().clone();

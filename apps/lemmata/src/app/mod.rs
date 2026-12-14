@@ -373,9 +373,12 @@ impl App {
     }
 
     /// Whether the one-time privacy card is due: not on top of the welcome, the TeX setup or the
-    /// what's-new window, and only once the start has decided what to show.
+    /// what's-new window, and only once the start has decided what to show. That includes the TeX
+    /// check: shown before its answer, the card vanished under the TeX setup on a machine without
+    /// TeX, and a click on it went nowhere.
     fn relay_card_due(&self) -> bool {
         self.started
+            && !self.checking
             && !self.settings.relay_onboarding_seen
             && self.welcome.is_none()
             && !self.onboarding_shown()

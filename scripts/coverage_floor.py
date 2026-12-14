@@ -10,9 +10,9 @@ module's folder; test files (`tests.rs`, anything in a `tests` folder) don't cou
 can't cover themselves. A module that matches no file fails too: a move or rename must not
 switch its floor off without anyone noticing.
 
-The floors sit a few points under what ci.yml's `coverage` job measures (Linux, no TeX: tests
-that need TeX skip there). Raise a floor when coverage rises for good; lower one only with a
-reason in the commit message.
+The floors sit about three points under what ci.yml's `coverage` job measured when they were set
+(Linux, no TeX: tests that need TeX skip there): 88.5% build logic, 91.7% git, 95.3% env. Raise
+a floor when coverage rises for good; lower one only with a reason in the commit message.
 """
 
 from __future__ import annotations
@@ -24,9 +24,9 @@ from pathlib import PurePosixPath
 
 # (name, folder relative to the repository root, minimum line coverage in percent)
 FLOORS: list[tuple[str, str, float]] = [
-    ("lemmata-tex build logic", "crates/lemmata-tex/src/build/", 80.0),
-    ("lemmata-git", "crates/lemmata-git/src/", 75.0),
-    ("lemmata-env process/sandbox", "crates/lemmata-env/src/", 80.0),
+    ("lemmata-tex build logic", "crates/lemmata-tex/src/build/", 85.0),
+    ("lemmata-git", "crates/lemmata-git/src/", 88.0),
+    ("lemmata-env process/sandbox", "crates/lemmata-env/src/", 92.0),
 ]
 
 
