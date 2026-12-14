@@ -2,6 +2,15 @@
 
 All notable changes to Lemmata.
 
+## 4.9.0-beta.1 (2026-12-14)
+
+### Added
+- Journal and conference pre-flight checker (v4.9.0)
+- Pre-Flight Check, side-by-side PDF compare, presenter timer and preview polish
+
+### Fixed
+- Remove duplicate preflight menu and palette arm
+
 ## 4.8.0-beta.1 (2026-12-14)
 
 ### Added
