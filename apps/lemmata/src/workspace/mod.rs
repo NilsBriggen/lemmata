@@ -3,6 +3,7 @@
 //! of toolbar, sidebar, code column and PDF pane.
 
 pub mod ai;
+mod ai_markdown;
 mod analysis;
 mod arxiv;
 mod bib;

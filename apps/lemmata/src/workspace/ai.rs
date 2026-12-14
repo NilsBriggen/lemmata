@@ -3,7 +3,7 @@
 //!
 //! Completely dormant when `Settings::ai.enabled == false` or disabled for the project.
 
-use super::{Tone, Workspace, panels};
+use super::{Tone, Workspace, ai_markdown, panels};
 use crate::backend::{Backend, Msg};
 use crate::icons;
 use crate::panels::hunks::{self, Hunk};
@@ -1976,6 +1976,10 @@ impl Workspace {
             .max_height(thread_rect.height())
             .stick_to_bottom(true)
             .show(&mut thread_ui, |ui| {
+                // Everything in the thread wraps or truncates inside this width; a long token or
+                // code line may never widen the content past the panel.
+                let thread_w = ui.available_width();
+                ui.set_max_width(thread_w);
                 let is_empty = self.ai.current_thread().messages.is_empty();
                 if is_empty {
                     ui.add_space(16.0);
@@ -2011,6 +2015,7 @@ impl Workspace {
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         if !msg.attachments.is_empty() {
                                             ui.horizontal_wrapped(|ui| {
                                                 for att in &msg.attachments {
@@ -2035,6 +2040,8 @@ impl Workspace {
                                     } else {
                                         icons::CHEVRON_RIGHT
                                     };
+                                    // One line: a long summary is cut with an ellipsis (full text
+                                    // on hover), not allowed to run past the panel edge.
                                     let clicked = ui
                                         .horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -2045,8 +2052,10 @@ impl Workspace {
                                                         .size(11.5)
                                                         .color(tone),
                                                 )
-                                                .frame(false),
+                                                .frame(false)
+                                                .truncate(),
                                             )
+                                            .on_hover_text(&tc.summary)
                                             .clicked()
                                         })
                                         .inner;
@@ -2064,18 +2073,19 @@ impl Workspace {
                                             .corner_radius(CornerRadius::same(4))
                                             .inner_margin(Margin::same(6))
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&tc.output_preview)
-                                                        .font(FontId::monospace(11.0))
-                                                        .color(p.muted),
-                                                );
+                                                ui.set_width(ui.available_width());
+                                                ui.add(egui::Label::new(wrapped_mono(
+                                                    &tc.output_preview,
+                                                    11.0,
+                                                    p.muted,
+                                                    ui.available_width(),
+                                                )));
                                             });
                                     }
                                 }
                                 if !msg.text.is_empty() {
                                     ui.add_space(2.0);
-                                    if let Some(code) = render_assistant_markdown(ui, p, &msg.text)
-                                    {
+                                    if let Some(code) = ai_markdown::render(ui, p, &msg.text) {
                                         insert_snippet = Some(code);
                                     }
                                 }
@@ -2087,6 +2097,7 @@ impl Workspace {
                                         .corner_radius(CornerRadius::same(5))
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
                                             ui.label(RichText::new(err).size(12.0).color(p.error));
                                         });
                                 }
@@ -2098,38 +2109,31 @@ impl Workspace {
                                         .corner_radius(CornerRadius::same(5))
                                         .inner_margin(Margin::symmetric(8, 4))
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Checkpoint · {}",
-                                                        cp.label
-                                                    ))
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(format!("Checkpoint · {}", cp.label))
                                                     .size(11.5)
                                                     .color(p.muted),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if Button::new("Restore")
-                                                            .kind(Kind::Ghost)
-                                                            .size(Size::Sm)
-                                                            .show(ui, p)
-                                                            .clicked()
-                                                        {
-                                                            restore_cp = Some(cp.clone());
-                                                        }
-                                                        if Button::new("View changes")
-                                                            .kind(Kind::Ghost)
-                                                            .size(Size::Sm)
-                                                            .show(ui, p)
-                                                            .clicked()
-                                                        {
-                                                            open_first_changed = true;
-                                                        }
-                                                    },
-                                                );
+                                            );
+                                            // Wrapped, so the two buttons drop to a second row
+                                            // in a narrow panel instead of running off its edge.
+                                            ui.horizontal_wrapped(|ui| {
+                                                if Button::new("View changes")
+                                                    .kind(Kind::Ghost)
+                                                    .size(Size::Sm)
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                {
+                                                    open_first_changed = true;
+                                                }
+                                                if Button::new("Restore")
+                                                    .kind(Kind::Ghost)
+                                                    .size(Size::Sm)
+                                                    .show(ui, p)
+                                                    .clicked()
+                                                {
+                                                    restore_cp = Some(cp.clone());
+                                                }
                                             });
                                         });
                                 }
@@ -2137,6 +2141,14 @@ impl Workspace {
                         }
                         ui.add_space(8.0);
                     }
+                }
+
+                if self.ai.streaming {
+                    let status = turn_status(
+                        self.ai.current_thread().messages.last(),
+                        !self.ai.approvals.is_empty(),
+                    );
+                    working_row(ui, p, &status);
                 }
 
                 let mut decided: Vec<(usize, ApprovalDecision)> = Vec::new();
@@ -2147,6 +2159,7 @@ impl Workspace {
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.label(
                                 RichText::new(&appr.req.summary)
                                     .size(12.0)
@@ -2155,11 +2168,12 @@ impl Workspace {
                             );
                             if !appr.req.detail.is_empty() {
                                 ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(&appr.req.detail)
-                                        .font(FontId::monospace(11.0))
-                                        .color(p.muted),
-                                );
+                                ui.add(egui::Label::new(wrapped_mono(
+                                    &appr.req.detail,
+                                    11.0,
+                                    p.muted,
+                                    ui.available_width(),
+                                )));
                             }
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -2752,105 +2766,84 @@ fn trailing_mention(s: &str) -> Option<(usize, &str)> {
     tok.strip_prefix('@').map(|q| (start, q))
 }
 
-/// Renders assistant markdown with headings, bullet items, and fenced code blocks
-/// (with Copy and Insert at cursor buttons). Returns code to insert if the user clicked Insert.
-fn render_assistant_markdown(ui: &mut Ui, p: &Palette, text: &str) -> Option<String> {
-    let mut to_insert: Option<String> = None;
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_buf = String::new();
+/// Monospace text that wraps at `width`, breaking inside a word when one is wider than the line
+/// (tool output, shell commands, paths).
+fn wrapped_mono(text: &str, size: f32, color: egui::Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: FontId::monospace(size),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = width;
+    job.wrap.break_anywhere = true;
+    job
+}
 
-    for line in text.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix("```") {
-            if in_code {
-                let snippet = code_buf.trim_end_matches('\n').to_owned();
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let lbl = if code_lang.is_empty() {
-                                "code"
-                            } else {
-                                code_lang.as_str()
-                            };
-                            ui.label(RichText::new(lbl).size(10.5).color(p.muted));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if Button::new("Insert")
-                                        .kind(Kind::Ghost)
-                                        .size(Size::Sm)
-                                        .show(ui, p)
-                                        .clicked()
-                                    {
-                                        to_insert = Some(snippet.clone());
-                                    }
-                                    if Button::new("Copy")
-                                        .kind(Kind::Ghost)
-                                        .size(Size::Sm)
-                                        .show(ui, p)
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(snippet.clone());
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(&snippet)
-                                .font(FontId::monospace(11.5))
-                                .color(p.ink),
-                        );
-                    });
-                ui.add_space(4.0);
-                code_buf.clear();
-                code_lang.clear();
-                in_code = false;
-            } else {
-                in_code = true;
-                code_lang = rest.trim().to_owned();
-            }
-            continue;
-        }
-        if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(h) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
-            ui.add_space(2.0);
-            ui.label(RichText::new(h).size(13.0).strong().color(p.ink));
-        } else if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new("•").size(12.5).color(p.muted));
-                ui.label(RichText::new(item).size(12.5).color(p.ink));
-            });
-        } else if !trimmed.is_empty() {
-            ui.label(RichText::new(line).size(12.5).color(p.ink));
-        } else {
-            ui.add_space(3.0);
-        }
+/// What the assistant is doing while a turn streams: the line beside the throbber. A pending
+/// approval wins (nothing moves until the user answers), then a running tool, then whether any
+/// text has arrived yet.
+fn turn_status(last: Option<&Message>, awaiting_approval: bool) -> String {
+    if awaiting_approval {
+        return "Waiting for your approval…".into();
     }
-    if in_code && !code_buf.is_empty() {
-        ui.label(
-            RichText::new(code_buf.trim_end())
-                .font(FontId::monospace(11.5))
-                .color(p.ink),
+    let Some(m) = last.filter(|m| m.role == Role::Assistant) else {
+        return "Thinking…".into();
+    };
+    if let Some(tc) = m
+        .tool_calls
+        .iter()
+        .rev()
+        .find(|c| matches!(c.status, ToolCallStatus::Running))
+    {
+        return format!("Running {}", tc.summary);
+    }
+    if m.text.is_empty() {
+        "Thinking…".into()
+    } else {
+        "Writing…".into()
+    }
+}
+
+/// A spinning arc over a faint ring, in the palette's accent: the "working" mark of a turn in flight.
+fn throbber(ui: &mut Ui, p: &Palette, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let center = rect.center();
+    let radius = size * 0.5 - 1.5;
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, Stroke::new(2.0, p.border_strong));
+    let tau = std::f32::consts::TAU;
+    let start = (ui.input(|i| i.time) as f32 * tau / 0.9).rem_euclid(tau);
+    let steps = 14;
+    let points = (0..=steps)
+        .map(|k| {
+            let a = start + tau * 0.28 * k as f32 / steps as f32;
+            center + radius * vec2(a.cos(), a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(2.5, p.accent)));
+}
+
+/// The throbber row at the end of the thread while a turn streams.
+fn working_row(ui: &mut Ui, p: &Palette, status: &str) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        throbber(ui, p, 16.0);
+        ui.add(
+            egui::Label::new(RichText::new(status).size(12.0).color(p.muted))
+                .truncate()
+                .selectable(false),
         );
-    }
-    to_insert
+    });
+    ui.add_space(6.0);
+    // The arc turns on its own clock: keep frames coming while it is on screen.
+    ui.ctx().request_repaint_after(theme::ANIMATION_FRAME);
 }
 
 #[cfg(all(test, unix))]
@@ -3106,5 +3099,43 @@ mod tests {
             "the old editor's hunks leaked: {after:?}"
         );
         assert!(!after.iter().any(|h| h.new_text.contains('b')));
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use lemmata_ai::ToolCallEntry;
+
+    fn tool(summary: &str, status: ToolCallStatus) -> ToolCallEntry {
+        ToolCallEntry {
+            id: summary.into(),
+            name: "t".into(),
+            summary: summary.into(),
+            args_preview: String::new(),
+            output_preview: String::new(),
+            status,
+        }
+    }
+
+    #[test]
+    fn status_follows_the_turn() {
+        assert_eq!(turn_status(None, false), "Thinking…");
+        let user = Message::user("hi", Vec::new());
+        assert_eq!(turn_status(Some(&user), false), "Thinking…");
+
+        let mut m = Message::assistant();
+        assert_eq!(turn_status(Some(&m), false), "Thinking…");
+        m.text = "partial".into();
+        assert_eq!(turn_status(Some(&m), false), "Writing…");
+
+        m.tool_calls
+            .push(tool("Read main.tex", ToolCallStatus::Done));
+        assert_eq!(turn_status(Some(&m), false), "Writing…");
+        m.tool_calls
+            .push(tool("Edit main.tex", ToolCallStatus::Running));
+        assert_eq!(turn_status(Some(&m), false), "Running Edit main.tex");
+
+        assert_eq!(turn_status(Some(&m), true), "Waiting for your approval…");
     }
 }
