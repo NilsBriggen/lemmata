@@ -98,7 +98,7 @@ pub(super) fn audience_ui(
                     Align2::CENTER_CENTER,
                     e,
                     FontId::proportional(14.0),
-                    Color32::from_gray(200),
+                    theme::fixed::stage::CAPTION,
                 );
             } else if p.total() > 0
                 && let Some((slide_rect, _)) = p.draw_deck_item(ui, rect, aud_page)

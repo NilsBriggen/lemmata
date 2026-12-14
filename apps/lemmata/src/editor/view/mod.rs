@@ -15,7 +15,7 @@ use super::highlight::{Highlighter, Token};
 use super::popup::{self, Completion};
 use super::search::{self, Search};
 use crate::shortcuts;
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 use eframe::egui::{
     self, Color32, Event, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat,
     Ui, Vec2, epaint::text::cursor::CCursor, pos2, text::LayoutJob, vec2,

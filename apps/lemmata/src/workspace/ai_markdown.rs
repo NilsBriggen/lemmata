@@ -1,6 +1,7 @@
 //! Markdown for the AI panel's assistant messages: a small parser for what chat models actually
-//! write (headings, emphasis, inline code, links, lists, quotes, rules, fenced code) and a renderer
-//! that lays every block out inside the width it is given, so nothing pushes the sidebar wider.
+//! write (headings, emphasis, inline code, links, lists, quotes, rules, fenced code, GFM tables) and
+//! a renderer that lays every block out inside the width it is given, so nothing pushes the sidebar
+//! wider.
 //!
 //! No Markdown crate: the subset is small, streaming text arrives half-finished (an unclosed fence
 //! or `**` must render as it stands, then settle), and every new dependency needs its own
@@ -59,7 +60,22 @@ pub(crate) enum Block {
         lang: String,
         text: String,
     },
+    /// A GFM table: one alignment per column, a header row and the body rows. Every row has exactly
+    /// `aligns.len()` cells (short rows are padded, long ones cut).
+    Table {
+        aligns: Vec<ColAlign>,
+        header: Vec<Vec<Span>>,
+        rows: Vec<Vec<Vec<Span>>>,
+    },
     Rule,
+}
+
+/// A table column's alignment, from the `:---`, `:---:` and `---:` of the delimiter row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColAlign {
+    Left,
+    Center,
+    Right,
 }
 
 // ── Block parser ───────────────────────────────────────────────────────
@@ -96,7 +112,11 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
     let mut open: Option<Open> = None;
     let mut fence: Option<(String, String)> = None; // (language, collected text)
 
-    for line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        at += 1;
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed
             .strip_prefix("```")
@@ -125,6 +145,35 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
                 o.close(&mut out);
             }
             continue;
+        }
+        if trimmed.contains('|')
+            && !trimmed.starts_with('>')
+            && let Some(delimiter) = lines.get(at)
+            && let Some(aligns) = delimiter_row(delimiter)
+        {
+            let header = split_row(trimmed);
+            if header.len() == aligns.len() {
+                if let Some(o) = open.take() {
+                    o.close(&mut out);
+                }
+                at += 1;
+                let mut rows = Vec::new();
+                while let Some(next) = lines.get(at) {
+                    let t = next.trim();
+                    // A body row needs a pipe: a plain line ends the table and starts a paragraph.
+                    if t.is_empty() || !t.contains('|') || is_fence(t) {
+                        break;
+                    }
+                    rows.push(table_cells(t, aligns.len()));
+                    at += 1;
+                }
+                out.push(Block::Table {
+                    header: table_cells(trimmed, aligns.len()),
+                    aligns,
+                    rows,
+                });
+                continue;
+            }
         }
         if let Some(Open::Quote(_)) = &open
             && let Some(rest) = trimmed.strip_prefix('>')
@@ -164,6 +213,70 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
 enum Started {
     Done(Block),
     Open(Open),
+}
+
+fn is_fence(trimmed: &str) -> bool {
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// The cells of one table row, outer pipes optional and `\|` kept as a literal pipe.
+fn split_row(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // Keep the backslash: the inline parser turns `\|` into `|`.
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push_str("\\|");
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cur).trim().to_owned()),
+            _ => cur.push(c),
+        }
+    }
+    // No closing pipe: the last cell is still being written.
+    if !cur.trim().is_empty() {
+        cells.push(cur.trim().to_owned());
+    }
+    cells
+}
+
+/// `| --- | :-: | --: |`: the alignments, if `line` is a table's delimiter row.
+fn delimiter_row(line: &str) -> Option<Vec<ColAlign>> {
+    // A pipe keeps `---` (a rule) and `-` (a list) from passing as a one-column delimiter.
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_row(line);
+    if cells.is_empty() {
+        return None;
+    }
+    cells
+        .iter()
+        .map(|c| {
+            let left = c.starts_with(':');
+            let right = c.ends_with(':');
+            let dashes = c.trim_matches(':');
+            if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+                return None;
+            }
+            Some(match (left, right) {
+                (true, true) => ColAlign::Center,
+                (false, true) => ColAlign::Right,
+                _ => ColAlign::Left,
+            })
+        })
+        .collect()
+}
+
+/// A row's cells as inline spans, padded or cut to `n` columns.
+fn table_cells(line: &str, n: usize) -> Vec<Vec<Span>> {
+    let mut cells: Vec<Vec<Span>> = split_row(line).iter().map(|c| parse_inline(c)).collect();
+    cells.resize_with(n, Vec::new);
+    cells
 }
 
 /// The block a line starts, if it starts one (otherwise it continues the open paragraph).
@@ -601,6 +714,14 @@ pub(crate) fn render(ui: &mut Ui, p: &Palette, text: &str) -> Option<String> {
                         to_insert = Some(text);
                     }
                 }
+                Block::Table {
+                    aligns,
+                    header,
+                    rows,
+                } => {
+                    table(ui, p, &aligns, &header, &rows);
+                    ui.add_space(4.0);
+                }
                 Block::Rule => {
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
@@ -721,9 +842,195 @@ fn code_block(ui: &mut Ui, p: &Palette, lang: &str, text: &str) -> bool {
     insert
 }
 
+// ── Tables ─────────────────────────────────────────────────────────────
+
+/// Table text is a notch smaller than a paragraph so more columns fit a narrow panel.
+const TABLE_TEXT: f32 = 12.0;
+const CELL_PAD_X: f32 = 8.0;
+const CELL_PAD_Y: f32 = 5.0;
+/// No column is squeezed below this (padding included) while there is room to scroll instead.
+const MIN_COL_W: f32 = 40.0;
+/// A column's narrowest width is its longest word, but never more than this (padding excluded).
+const MAX_WORD_FLOOR: f32 = 110.0;
+
+/// Column widths for a table that wants `natural` and can shrink columns to `floor` (both include
+/// padding): natural widths when they fit `avail`, otherwise every column gives up the same
+/// share of what it wants beyond its floor. The sum is `avail`, or more when even the floors
+/// don't fit: the caller scrolls then.
+fn fit_columns(natural: &[f32], floor: &[f32], avail: f32) -> Vec<f32> {
+    if natural.iter().sum::<f32>() <= avail {
+        return natural.to_vec();
+    }
+    let floors: Vec<f32> = floor.iter().zip(natural).map(|(f, n)| f.min(*n)).collect();
+    let floor_total: f32 = floors.iter().sum();
+    if floor_total >= avail {
+        return floors;
+    }
+    let want: Vec<f32> = natural.iter().zip(&floors).map(|(n, f)| n - f).collect();
+    let want_total: f32 = want.iter().sum();
+    let spare = avail - floor_total;
+    floors
+        .iter()
+        .zip(&want)
+        .map(|(f, w)| f + spare * w / want_total)
+        .collect()
+}
+
+/// The text of `spans` without styling.
+fn plain_text(spans: &[Span]) -> String {
+    spans.iter().map(|s| s.text.as_str()).collect()
+}
+
+/// A GFM table inside the panel's width: columns shrink and cells wrap, and only when even the
+/// narrowest columns don't fit does the table scroll sideways instead of widening the panel.
+fn table(
+    ui: &mut Ui,
+    p: &Palette,
+    aligns: &[ColAlign],
+    header: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+) {
+    let avail = ui.available_width();
+    let cols = aligns.len();
+    let mut natural = vec![MIN_COL_W; cols];
+    let mut floor = vec![MIN_COL_W; cols];
+    for (r, row) in std::iter::once(header)
+        .chain(rows.iter().map(Vec::as_slice))
+        .enumerate()
+    {
+        for (c, cell) in row.iter().enumerate().take(cols) {
+            let (job, _) = layout(cell, p, TABLE_TEXT, r == 0, f32::INFINITY);
+            let width = ui.fonts_mut(|f| f.layout_job(job)).size().x;
+            natural[c] = natural[c].max(width + 2.0 * CELL_PAD_X);
+            let word = plain_text(cell)
+                .split_whitespace()
+                .max_by_key(|w| w.chars().count())
+                .map_or(0.0, |w| {
+                    let font = if r == 0 {
+                        FontId::new(TABLE_TEXT, theme::font::sans_600())
+                    } else {
+                        FontId::proportional(TABLE_TEXT)
+                    };
+                    ui.fonts_mut(|f| f.layout_no_wrap(w.to_owned(), font, p.ink))
+                        .size()
+                        .x
+                });
+            floor[c] = floor[c].max(word.min(MAX_WORD_FLOOR) + 2.0 * CELL_PAD_X);
+        }
+    }
+    let widths = fit_columns(&natural, &floor, avail);
+    if widths.iter().sum::<f32>() > avail + 0.5 {
+        egui::ScrollArea::horizontal()
+            .auto_shrink([false, true])
+            .show(ui, |ui| paint_table(ui, p, aligns, &widths, header, rows));
+    } else {
+        paint_table(ui, p, aligns, &widths, header, rows);
+    }
+}
+
+/// Lays the cells out at `widths`, then draws the grid under them: a tinted header, hairlines
+/// between cells, and a quiet stripe on every other body row.
+fn paint_table(
+    ui: &mut Ui,
+    p: &Palette,
+    aligns: &[ColAlign],
+    widths: &[f32],
+    header: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+) {
+    let all: Vec<&[Vec<Span>]> = std::iter::once(header)
+        .chain(rows.iter().map(Vec::as_slice))
+        .collect();
+    let heights: Vec<f32> = all
+        .iter()
+        .enumerate()
+        .map(|(r, row)| {
+            let tallest = row
+                .iter()
+                .zip(widths)
+                .map(|(cell, w)| {
+                    let (job, _) = layout(cell, p, TABLE_TEXT, r == 0, w - 2.0 * CELL_PAD_X);
+                    ui.fonts_mut(|f| f.layout_job(job)).size().y
+                })
+                .fold(0.0, f32::max);
+            tallest.max((TABLE_TEXT * 1.45).round()) + 2.0 * CELL_PAD_Y
+        })
+        .collect();
+    let total = vec2(widths.iter().sum(), heights.iter().sum());
+    let (rect, _) = ui.allocate_exact_size(total, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let radius = CornerRadius::same(5);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, p.elevation(1));
+    let mut y = rect.top();
+    for (r, h) in heights.iter().enumerate() {
+        let band = egui::Rect::from_min_size(egui::pos2(rect.left(), y), vec2(rect.width(), *h));
+        if r == 0 {
+            painter.rect_filled(
+                band,
+                CornerRadius {
+                    nw: 5,
+                    ne: 5,
+                    sw: 0,
+                    se: 0,
+                },
+                p.surface_3,
+            );
+        } else if r % 2 == 0 {
+            painter.rect_filled(band, 0, p.surface_2);
+        }
+        y += h;
+        if r + 1 < heights.len() {
+            let line = if r == 0 { p.border_strong } else { p.border };
+            painter.hline(rect.x_range(), y, Stroke::new(1.0, line));
+        }
+    }
+    let mut x = rect.left();
+    for w in &widths[..widths.len().saturating_sub(1)] {
+        x += w;
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, p.border));
+    }
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, p.border_strong),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut y = rect.top();
+    for (r, row) in all.iter().enumerate() {
+        let mut x = rect.left();
+        for ((cell, w), align) in row.iter().zip(widths).zip(aligns) {
+            let cell_rect = egui::Rect::from_min_size(
+                egui::pos2(x, y + CELL_PAD_Y),
+                vec2(*w, heights[r] - 2.0 * CELL_PAD_Y),
+            )
+            .shrink2(vec2(CELL_PAD_X, 0.0));
+            let cross = match align {
+                ColAlign::Left => Align::Min,
+                ColAlign::Center => Align::Center,
+                ColAlign::Right => Align::Max,
+            };
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(cell_rect)
+                    .layout(Layout::top_down(cross)),
+            );
+            child.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
+            child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            rich_text(&mut child, p, cell, TABLE_TEXT, r == 0);
+            x += w;
+        }
+        y += heights[r];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
 
     fn plain(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()
@@ -859,6 +1166,14 @@ mod tests {
     #[test]
     fn hostile_input_does_not_panic() {
         for text in [
+            "|",
+            "| a |\n|",
+            "| a |\n| - |",
+            "|||\n|||",
+            "a|b\n-|-\n|",
+            "| a | b |\n|:-:|\n| 1",
+            "\\|\n\\|",
+            "| a | b |\n| --- | --- |\n| `x | y` | \\| |\n```",
             "[",
             "[a](",
             "[a](b",
@@ -883,5 +1198,189 @@ mod tests {
         }
         let deep = "*".repeat(500) + "a" + &"*".repeat(500);
         let _ = parse(&deep);
+    }
+
+    const TABLE: &str = "Intro\n\n| Name | Role | Score |\n| :--- | :---: | ---: |\n| Alice | Author | 9 |\n| Bob | **Editor** | 7 |\n\nAfter";
+
+    #[test]
+    fn a_gfm_table_parses_with_alignments_and_inline_cells() {
+        let blocks = parse(TABLE);
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert!(matches!(&blocks[0], Block::Paragraph(s) if plain(s) == "Intro"));
+        assert!(matches!(&blocks[2], Block::Paragraph(s) if plain(s) == "After"));
+        let Block::Table {
+            aligns,
+            header,
+            rows,
+        } = &blocks[1]
+        else {
+            panic!("not a table: {:?}", blocks[1]);
+        };
+        assert_eq!(aligns, &[ColAlign::Left, ColAlign::Center, ColAlign::Right]);
+        assert_eq!(
+            header.iter().map(|c| plain(c)).collect::<Vec<_>>(),
+            ["Name", "Role", "Score"]
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(plain(&rows[0][0]), "Alice");
+        assert!(rows[1][1][0].bold, "inline markup works in a cell");
+        assert_eq!(plain(&rows[1][2]), "7");
+    }
+
+    #[test]
+    fn table_rows_are_padded_cut_and_may_omit_outer_pipes() {
+        let blocks = parse("a | b | c\n--|--|--\n1 | 2\n1 | 2 | 3 | 4\n| x |");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.len() == 3), "{rows:?}");
+        assert!(rows[0][2].is_empty(), "a short row is padded");
+        assert_eq!(plain(&rows[1][2]), "3", "a long row is cut");
+    }
+
+    #[test]
+    fn an_escaped_pipe_stays_inside_its_cell() {
+        let blocks = parse("| a | b |\n|---|---|\n| x \\| y | z |");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(plain(&rows[0][0]), "x | y");
+        assert_eq!(plain(&rows[0][1]), "z");
+    }
+
+    #[test]
+    fn a_table_ends_at_a_blank_line_a_plain_line_or_a_fence() {
+        for end in ["\n\ntext", "\ntext", "\n```\ncode\n```"] {
+            let blocks = parse(&format!("| a |\n|---|\n| 1 |{end}"));
+            let Block::Table { rows, .. } = &blocks[0] else {
+                panic!("{blocks:?}");
+            };
+            assert_eq!(rows.len(), 1, "{end:?}");
+            assert!(blocks.len() >= 2, "{end:?}: {blocks:?}");
+        }
+    }
+
+    #[test]
+    fn pipes_without_a_delimiter_row_stay_text() {
+        for text in [
+            "a | b\nplain text",
+            "a | b\n---",
+            "| a | b |\n| - | - | - |",
+            "- not | a table\n- list",
+        ] {
+            assert!(
+                parse(text)
+                    .iter()
+                    .all(|b| !matches!(b, Block::Table { .. })),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_streaming_in_settles_row_by_row() {
+        // Header and delimiter are enough for a table; the half-written row pads out.
+        let blocks = parse("| a | b |\n|---|---|\n| 1 | 2 |\n| 3");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(plain(&rows[1][0]), "3");
+        assert!(rows[1][1].is_empty());
+    }
+
+    #[test]
+    fn fit_columns_keeps_natural_widths_when_they_fit() {
+        assert_eq!(
+            fit_columns(&[50.0, 80.0], &[40.0, 40.0], 200.0),
+            [50.0, 80.0]
+        );
+    }
+
+    #[test]
+    fn fit_columns_squeezes_wide_columns_not_narrow_ones_to_the_width() {
+        let w = fit_columns(&[60.0, 400.0, 100.0], &[40.0, 60.0, 50.0], 300.0);
+        assert!((w.iter().sum::<f32>() - 300.0).abs() < 0.01, "{w:?}");
+        for ((w, n), f) in w.iter().zip([60.0, 400.0, 100.0]).zip([40.0, 60.0, 50.0]) {
+            assert!(*w <= n + 0.01 && *w >= f - 0.01, "{w} not in {f}..{n}");
+        }
+        // The wide column takes most of the squeeze.
+        assert!(w[1] < 400.0 && w[0] > 40.0);
+    }
+
+    #[test]
+    fn fit_columns_returns_the_floors_when_even_they_do_not_fit() {
+        let w = fit_columns(&[300.0, 300.0], &[120.0, 120.0], 200.0);
+        assert_eq!(w, [120.0, 120.0]);
+    }
+
+    /// Renders `md` in a panel `width` wide and returns the harness.
+    fn panel(md: &str, p: Palette, width: f32) -> egui_kittest::Harness<'static, String> {
+        let mut h = crate::testing::cpu_harness_state(
+            [width, 500.0],
+            p,
+            move |ui, md: &mut String| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    render(ui, &p, md);
+                });
+            },
+            md.to_owned(),
+        );
+        h.run_steps(3);
+        h
+    }
+
+    #[test]
+    fn a_table_fits_a_narrow_panel_in_light_and_dark() {
+        for (name, p) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+            let width = 260.0;
+            let h = panel(TABLE, p, width);
+            for label in ["Name", "Role", "Score", "Alice", "Editor", "9"] {
+                let cell = h
+                    .query_all_by_label(label)
+                    .next()
+                    .unwrap_or_else(|| panic!("{name}: no cell {label:?}"));
+                let r = cell.rect();
+                assert!(
+                    r.min.x >= -0.5 && r.max.x <= width + 0.5,
+                    "{name}: {label:?} at {r:?} leaves the {width}px panel"
+                );
+            }
+            crate::testing::assert_ui_geometry(&h, name);
+        }
+    }
+
+    #[test]
+    fn a_table_is_painted_with_the_active_themes_tokens() {
+        let fills = |h: &egui_kittest::Harness<'_, String>| -> Vec<egui::Color32> {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) => Some(r.fill),
+                    _ => None,
+                })
+                .collect()
+        };
+        for p in [theme::LIGHT, theme::DARK] {
+            let h = panel(TABLE, p, 360.0);
+            let f = fills(&h);
+            assert!(f.contains(&p.surface_3), "header fill, dark={}", p.dark);
+            assert!(f.contains(&p.elevation(1)), "body fill, dark={}", p.dark);
+            // Header, body and stripe must be told apart from one another.
+            assert_ne!(p.surface_3, p.elevation(1));
+            assert_ne!(p.surface_2, p.surface_3);
+        }
+    }
+
+    #[test]
+    fn a_wide_table_scrolls_instead_of_widening_the_panel() {
+        let wide = "| a_very_long_unbreakable_word_1 | a_very_long_unbreakable_word_2 | a_very_long_unbreakable_word_3 | a_very_long_unbreakable_word_4 |\n|---|---|---|---|\n| 1 | 2 | 3 | 4 |";
+        let h = panel(wide, theme::LIGHT, 240.0);
+        // The panel's own scroll area never grows past its window: no widget lies fully outside
+        // it on the left, and the content stays reachable.
+        assert!(h.query_all_by_label("1").next().is_some());
+        crate::testing::assert_ui_geometry(&h, "wide table");
     }
 }

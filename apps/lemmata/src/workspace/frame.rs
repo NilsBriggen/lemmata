@@ -375,11 +375,7 @@ impl Workspace {
                 egui::Id::unique("drawer-bg"),
                 egui::Sense::click_and_drag(),
             );
-            ui.painter().rect_filled(
-                scrim,
-                0,
-                egui::Color32::from_rgba_unmultiplied(12, 17, 22, 48),
-            );
+            ui.painter().rect_filled(scrim, 0, p.scrim_at(48));
             ui.painter()
                 .add(p.shadow_lg.as_shape(drawer, egui::CornerRadius::ZERO));
             ui.painter().rect_filled(drawer, 0, p.app);

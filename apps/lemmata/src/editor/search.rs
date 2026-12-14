@@ -5,7 +5,7 @@ use super::buffer::{Change, ChangeSet, Doc, EditKind, Range, Selection};
 use super::view::Editor;
 use crate::theme::{self, Palette};
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    self, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 pub struct Search {
@@ -375,17 +375,7 @@ fn cm_button(ui: &mut Ui, p: &Palette, label: &str, size: f32) -> egui::Response
         Sense::click(),
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let (top, bottom) = if p.dark {
-        (
-            Color32::from_rgb(0x39, 0x39, 0x39),
-            Color32::from_rgb(0x11, 0x11, 0x11),
-        )
-    } else {
-        (
-            Color32::from_rgb(0xef, 0xf1, 0xf5),
-            Color32::from_rgb(0xd9, 0xd9, 0xdf),
-        )
-    };
+    let (top, bottom) = (p.cm_top, p.cm_bottom);
     let (top, bottom) = if r.is_pointer_button_down_on() {
         (bottom, top)
     } else {
@@ -402,7 +392,7 @@ fn cm_button(ui: &mut Ui, p: &Palette, label: &str, size: f32) -> egui::Response
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(1),
-        Stroke::new(1.0, Color32::from_rgb(0x88, 0x88, 0x88)),
+        Stroke::new(1.0, p.cm_edge),
         StrokeKind::Inside,
     );
     ui.painter()
@@ -420,12 +410,8 @@ fn cm_field(
     width: f32,
 ) -> egui::Response {
     let font = FontId::proportional(size * 0.7);
-    let fill = if p.dark { p.surface_2 } else { Color32::WHITE };
-    let border = if p.dark {
-        Color32::from_rgb(0x55, 0x55, 0x55)
-    } else {
-        Color32::from_rgb(0xc0, 0xc0, 0xc0)
-    };
+    let fill = p.cm_field;
+    let border = p.cm_field_border;
     let out = egui::TextEdit::singleline(text)
         .font(font)
         .hint_text(hint)

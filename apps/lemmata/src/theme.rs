@@ -52,11 +52,54 @@ pub struct Palette {
     /// An off switch's track: 3:1 against the surface so it reads as a control.
     pub toggle_off: Color32,
 
+    // Semantic tokens (4.7.0). Components reach for these instead of a hex literal, so light and
+    // dark stay in step.
+    /// Elevation ladder: a card on the ground, a popover or raised row above it, and a modal on top.
+    /// Light keeps all three white (depth comes from the shadows); dark lightens with height.
+    pub elevation_1: Color32,
+    pub elevation_2: Color32,
+    pub elevation_3: Color32,
+    /// The dimmed layer behind a modal, 36 % near-black; see `Palette::scrim_at` for other strengths.
+    pub scrim: Color32,
+    /// Diagnostic glyphs, bars and squiggles in the editor and PDF problems.
+    pub diag_error: Color32,
+    pub diag_warning: Color32,
+    pub diag_info: Color32,
+    /// Removed and added rows of a diff.
+    pub diff_removed: Color32,
+    pub diff_added: Color32,
+    /// Other occurrences of the selected word.
+    pub hl_selection_match: Color32,
+    /// A comment's range, idle and active, with the line under it.
+    pub hl_comment: Color32,
+    pub hl_comment_active: Color32,
+    pub hl_comment_edge: Color32,
+    /// Search hits in a PDF: every hit, and the current one with its outline.
+    pub hl_hit: Color32,
+    pub hl_hit_current: Color32,
+    pub hl_hit_current_edge: Color32,
+    /// The find panel's gradient buttons and text field (CodeMirror's `.cm-button`/`.cm-textfield`).
+    pub cm_top: Color32,
+    pub cm_bottom: Color32,
+    pub cm_edge: Color32,
+    pub cm_field: Color32,
+    pub cm_field_border: Color32,
+    /// A miniature page: its paper, its title bar and its text lines.
+    pub page_paper: Color32,
+    pub thumb_title: Color32,
+    pub thumb_line: Color32,
+    /// The two squares of the transparency checkerboard.
+    pub checker_a: Color32,
+    pub checker_b: Color32,
+
     pub shadow_card: Shadow,
     pub shadow: Shadow,
     pub shadow_lg: Shadow,
     pub dark: bool,
 }
+
+/// The colour of every modal scrim, in both themes: near-black with a blue cast.
+const SCRIM_RGB: [u8; 3] = [12, 17, 22];
 
 const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -117,6 +160,33 @@ pub const LIGHT: Palette = Palette {
     segment_on: hex(0xffffff),
     toggle_off: hex(0x8b96a1),
 
+    elevation_1: hex(0xffffff),
+    elevation_2: hex(0xffffff),
+    elevation_3: hex(0xffffff),
+    scrim: rgba(12, 17, 22, 0.36),
+    diag_error: hex(0xb83c24),
+    diag_warning: hex(0x8a5f08),
+    diag_info: hex(0x7c8792),
+    diff_removed: rgba(0xee, 0x44, 0x33, 0.157),
+    diff_added: rgba(0x22, 0xbb, 0x22, 0.133),
+    hl_selection_match: rgba(0x99, 0xff, 0x77, 0.5),
+    hl_comment: rgba(240, 190, 40, 0.22),
+    hl_comment_active: rgba(240, 190, 40, 0.42),
+    hl_comment_edge: rgba(220, 160, 20, 0.70),
+    hl_hit: rgba(0xf2, 0xc2, 0x30, 0.42),
+    hl_hit_current: rgba(0xf0, 0x8a, 0x24, 0.55),
+    hl_hit_current_edge: hex(0xf08a24),
+    cm_top: hex(0xeff1f5),
+    cm_bottom: hex(0xd9d9df),
+    cm_edge: hex(0x888888),
+    cm_field: hex(0xffffff),
+    cm_field_border: hex(0xc0c0c0),
+    page_paper: hex(0xffffff),
+    thumb_title: hex(0xa6aeb6),
+    thumb_line: hex(0xdfe3e7),
+    checker_a: hex(0xffffff),
+    checker_b: hex(0xececec),
+
     shadow_card: shadow(1, 2, 0, rgba(16, 24, 32, 0.06)),
     shadow: shadow(8, 24, -8, rgba(16, 24, 32, 0.18)),
     shadow_lg: shadow(24, 60, -20, rgba(16, 24, 32, 0.35)),
@@ -162,6 +232,33 @@ pub const DARK: Palette = Palette {
     segment_on: hex(0x3a4652),
     toggle_off: hex(0x5c6976),
 
+    elevation_1: hex(0x171d23),
+    elevation_2: hex(0x1b2229),
+    elevation_3: hex(0x232b33),
+    scrim: rgba(12, 17, 22, 0.36),
+    diag_error: hex(0xec7f69),
+    diag_warning: hex(0xe4b55a),
+    diag_info: hex(0x93a0ac),
+    diff_removed: rgba(0xee, 0x44, 0x33, 0.157),
+    diff_added: rgba(0x22, 0xbb, 0x22, 0.133),
+    hl_selection_match: rgba(0xaa, 0xfe, 0x66, 0.10),
+    hl_comment: rgba(240, 190, 40, 0.22),
+    hl_comment_active: rgba(240, 190, 40, 0.42),
+    hl_comment_edge: rgba(220, 160, 20, 0.70),
+    hl_hit: rgba(0xf2, 0xc2, 0x30, 0.42),
+    hl_hit_current: rgba(0xf0, 0x8a, 0x24, 0.55),
+    hl_hit_current_edge: hex(0xf08a24),
+    cm_top: hex(0x393939),
+    cm_bottom: hex(0x111111),
+    cm_edge: hex(0x888888),
+    cm_field: hex(0x1b2229),
+    cm_field_border: hex(0x555555),
+    page_paper: hex(0x171d23),
+    thumb_title: hex(0x95a0ab),
+    thumb_line: hex(0x4e5a67),
+    checker_a: hex(0x20262e),
+    checker_b: hex(0x28303a),
+
     shadow_card: shadow(1, 2, 0, rgba(0, 0, 0, 0.40)),
     shadow: shadow(8, 24, -8, rgba(0, 0, 0, 0.6)),
     shadow_lg: shadow(24, 60, -20, rgba(0, 0, 0, 0.75)),
@@ -173,6 +270,95 @@ pub const R: u8 = 6;
 pub const R_MD: u8 = 8;
 pub const R_LG: u8 = 10;
 pub const R_XL: u8 = 14;
+
+/// The spacing scale (px): a 2/4/6/8/12/16/24 ladder. Gaps between related controls come from the
+/// low end, panel padding and section breaks from the high end. Like a palette, a scale keeps steps
+/// nothing has asked for yet.
+#[allow(dead_code)]
+pub mod space {
+    pub const XXS: f32 = 2.0;
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 6.0;
+    pub const MD: f32 = 8.0;
+    pub const LG: f32 = 12.0;
+    pub const XL: f32 = 16.0;
+    pub const XXL: f32 = 24.0;
+
+    /// Every step, ascending.
+    pub const SCALE: [f32; 7] = [XXS, XS, SM, MD, LG, XL, XXL];
+
+    /// Side-panel header (Files, Outline, Search, Git, History, To-dos, AI, ...): one height and one
+    /// title inset for all of them, so switching panels never makes the title jump. Windows shorter
+    /// than `COMPACT_WINDOW_H` give back four pixels of every header to the content below.
+    pub const PANEL_HEADER_H: f32 = 32.0;
+    pub const PANEL_HEADER_COMPACT_H: f32 = 28.0;
+    pub const COMPACT_WINDOW_H: f32 = 560.0;
+    /// Title inset from the panel's left edge, and the actions' inset from its right edge.
+    pub const PANEL_INSET: f32 = LG;
+    pub const PANEL_ACTIONS_INSET: f32 = MD;
+    /// Gap between the header's action buttons.
+    pub const PANEL_ACTIONS_GAP: f32 = XXS;
+
+    /// The header's height in a window `window_h` tall.
+    pub fn panel_header_h(window_h: f32) -> f32 {
+        if window_h < COMPACT_WINDOW_H {
+            PANEL_HEADER_COMPACT_H
+        } else {
+            PANEL_HEADER_H
+        }
+    }
+}
+
+/// Colours that deliberately do not follow the light/dark theme: the always-dark terminal box,
+/// the editor's lint glyphs (CodeMirror's), and presentation-stage tools drawn on a slide.
+pub mod fixed {
+    use super::{Color32, hex, rgba};
+
+    /// The command box in onboarding and PDF problems.
+    pub mod terminal {
+        use super::*;
+        pub const BG: Color32 = hex(0x0f1418);
+        pub const INK: Color32 = hex(0xd5dde3);
+        pub const PROMPT: Color32 = hex(0x6c99bb);
+        pub const BORDER: Color32 = hex(0x252f38);
+        pub const BTN: Color32 = hex(0x1d252c);
+        pub const BTN_HOVER: Color32 = hex(0x263039);
+        pub const BTN_BORDER: Color32 = hex(0x2c343d);
+        pub const BTN_OK: Color32 = hex(0x1b3b2b);
+        pub const BTN_OK_BORDER: Color32 = hex(0x2f7a52);
+    }
+
+    /// The editor gutter's lint markers: `(fill, outline)` of the error circle, warning triangle
+    /// and info square.
+    pub const LINT_ERROR: (Color32, Color32) = (hex(0xff8877), hex(0xff4433));
+    pub const LINT_WARNING: (Color32, Color32) = (hex(0xffee88), hex(0xffdd77));
+    pub const LINT_INFO: (Color32, Color32) = (hex(0xaaaaff), hex(0x7777ee));
+
+    /// The presentation stage: ink on a (white) slide, whatever the app theme.
+    pub mod stage {
+        use super::*;
+        pub const PEN_CRIMSON: Color32 = hex(0xe83b3b);
+        pub const PEN_SKY: Color32 = hex(0x1f8dd6);
+        pub const PEN_AMBER: Color32 = hex(0xd97706);
+        pub const PEN_EMERALD: Color32 = hex(0x1f8a5b);
+        pub const LASER: Color32 = hex(0xe03b3b);
+        /// A laser trail segment fades from this colour with alpha `a`.
+        pub const fn laser_trail(a: u8) -> Color32 {
+            Color32::from_rgba_unmultiplied_const(255, 56, 56, a)
+        }
+        pub const LASER_GLOW: Color32 = rgba(255, 45, 45, 0.216);
+        pub const LASER_DOT: Color32 = rgba(255, 48, 48, 0.863);
+        pub const LASER_CORE: Color32 = hex(0xffebeb);
+        pub const SPOTLIGHT_SCRIM: Color32 = rgba(5, 8, 12, 0.647);
+        pub const SPOTLIGHT_RING: Color32 = rgba(255, 255, 255, 0.765);
+        /// The slide's hairline and ruled-grid lines.
+        pub const SLIDE_EDGE: Color32 = rgba(16, 24, 32, 0.086);
+        pub const SLIDE_GRID: Color32 = rgba(42, 113, 164, 0.133);
+        pub const SLIDE_PAPER: Color32 = hex(0xffffff);
+        /// Placeholder text on the audience view.
+        pub const CAPTION: Color32 = Color32::from_gray(200);
+    }
+}
 
 /// The 0.12 s hover and pop transitions.
 pub const EASE_SECS: f32 = 0.12;
@@ -203,6 +389,22 @@ impl Palette {
     /// `color-mix(in srgb, c pct%, transparent)`.
     pub fn mix(c: Color32, pct: f32) -> Color32 {
         c.gamma_multiply(pct / 100.0)
+    }
+
+    /// The modal scrim at another strength (`alpha` 0-255): lighter for a popover, heavier for a dialog.
+    pub fn scrim_at(&self, alpha: u8) -> Color32 {
+        let [r, g, b] = SCRIM_RGB;
+        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+    }
+
+    /// The fill at elevation `level`: 0 is the window ground, 1 a card, 2 a popover, 3 and up a modal.
+    pub fn elevation(&self, level: u8) -> Color32 {
+        match level {
+            0 => self.app,
+            1 => self.elevation_1,
+            2 => self.elevation_2,
+            _ => self.elevation_3,
+        }
     }
 
     /// `::selection`, 28 % accent.
@@ -800,6 +1002,171 @@ mod tests {
                 assert!(r >= 4.5, "{theme}: {fg_n} on {bg_n} = {r:.2}:1 (< 4.5)");
             }
         }
+    }
+
+    fn lum(c: Color32) -> f64 {
+        let f = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+
+    fn ratio(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn elevation_rises_in_dark_and_stays_white_in_light() {
+        assert_eq!(LIGHT.elevation(1), LIGHT.surface);
+        assert_eq!(LIGHT.elevation(2), LIGHT.surface);
+        assert_eq!(LIGHT.elevation(3), LIGHT.surface);
+        assert_eq!(DARK.elevation(1), DARK.surface);
+        assert_eq!(DARK.elevation(2), DARK.surface_2);
+        assert_eq!(DARK.elevation(3), DARK.surface_3);
+        assert!(lum(DARK.elevation(0)) < lum(DARK.elevation(1)));
+        assert!(lum(DARK.elevation(1)) < lum(DARK.elevation(2)));
+        assert!(lum(DARK.elevation(2)) < lum(DARK.elevation(3)));
+        assert_eq!(DARK.elevation(9), DARK.elevation(3), "the top step caps");
+    }
+
+    /// Diagnostic marks must stand out from the editor ground in both themes (3:1, WCAG's bar for
+    /// graphical objects), and the three severities must be told apart.
+    #[test]
+    fn diagnostic_tokens_read_on_the_editor_ground_and_differ() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (tok, c) in [
+                ("diag_error", p.diag_error),
+                ("diag_warning", p.diag_warning),
+                ("diag_info", p.diag_info),
+            ] {
+                let r = ratio(c, p.surface);
+                assert!(r >= 3.0, "{name}: {tok} on surface = {r:.2}:1 (< 3)");
+            }
+            assert_ne!(p.diag_error, p.diag_warning, "{name}");
+            assert_ne!(p.diag_warning, p.diag_info, "{name}");
+            assert_ne!(p.diag_error, p.diag_info, "{name}");
+        }
+    }
+
+    #[test]
+    fn highlight_and_diff_tokens_are_translucent_so_text_shows_through() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (tok, c) in [
+                ("hl_selection_match", p.hl_selection_match),
+                ("hl_comment", p.hl_comment),
+                ("hl_comment_active", p.hl_comment_active),
+                ("hl_hit", p.hl_hit),
+                ("hl_hit_current", p.hl_hit_current),
+                ("diff_removed", p.diff_removed),
+                ("diff_added", p.diff_added),
+                ("scrim", p.scrim),
+            ] {
+                assert!(c.a() > 0 && c.a() < 200, "{name}: {tok} alpha {}", c.a());
+            }
+            assert!(p.hl_comment_active.a() > p.hl_comment.a(), "{name}");
+            assert!(p.hl_hit_current.a() > p.hl_hit.a(), "{name}");
+        }
+    }
+
+    #[test]
+    fn scrim_strengths_keep_the_hue_and_change_only_the_alpha() {
+        for p in [&LIGHT, &DARK] {
+            let soft = p.scrim_at(48);
+            assert_eq!(soft.a(), 48);
+            assert_eq!(
+                soft,
+                Color32::from_rgba_unmultiplied(12, 17, 22, 48),
+                "the 4.6 modal scrim, unchanged"
+            );
+            assert_eq!(p.scrim, Color32::from_rgba_unmultiplied(12, 17, 22, 92));
+            assert!(p.scrim_at(107).a() > p.scrim_at(48).a());
+        }
+    }
+
+    /// The pieces drawn from tokens differ between the two themes where the ground does.
+    #[test]
+    fn grounds_follow_the_theme() {
+        assert_ne!(LIGHT.checker_a, DARK.checker_a);
+        assert_ne!(LIGHT.checker_a, LIGHT.checker_b, "the squares differ");
+        assert_ne!(DARK.checker_a, DARK.checker_b, "the squares differ");
+        assert_eq!(LIGHT.page_paper, Color32::WHITE);
+        assert_eq!(DARK.page_paper, DARK.surface);
+        for p in [&LIGHT, &DARK] {
+            assert!(ratio(p.thumb_title, p.page_paper) >= 1.8, "title bar shows");
+            assert!(ratio(p.thumb_line, p.page_paper) >= 1.2, "text lines show");
+            assert!(ratio(p.cm_edge, p.cm_field) >= 1.5, "find-bar edge shows");
+        }
+    }
+
+    #[test]
+    fn the_spacing_and_radius_scales_ascend() {
+        assert!(space::SCALE.windows(2).all(|w| w[0] < w[1]));
+        let radii = [R_SM, R, R_MD, R_LG, R_XL];
+        assert!(radii.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn panel_headers_give_back_height_in_short_windows() {
+        assert_eq!(space::panel_header_h(900.0), space::PANEL_HEADER_H);
+        assert_eq!(space::panel_header_h(560.0), space::PANEL_HEADER_H);
+        assert_eq!(space::panel_header_h(559.0), space::PANEL_HEADER_COMPACT_H);
+        assert_eq!(space::panel_header_h(360.0), space::PANEL_HEADER_COMPACT_H);
+        // The small ghost buttons in the header still fit its compact height.
+        const { assert!(space::PANEL_HEADER_COMPACT_H >= 26.0) };
+    }
+
+    /// The point of the semantic tokens: product code names a role, not a colour. No source file
+    /// outside `theme.rs` may spell a literal colour (derived ones, from a palette field, are fine).
+    #[test]
+    fn no_hardcoded_colour_literals_outside_the_theme() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        assert!(files.len() > 50, "found the source tree");
+        let mut offenders = Vec::new();
+        for file in files {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "theme.rs" || name == "tests.rs" || name == "testing.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            for (n, line) in code.lines().enumerate() {
+                let literal = |needle: &str| {
+                    line.match_indices(needle).any(|(i, _)| {
+                        line[i + needle.len()..]
+                            .trim_start()
+                            .starts_with(|c: char| c.is_ascii_digit())
+                    })
+                };
+                if literal("Color32::from_rgb(")
+                    || literal("Color32::from_gray(")
+                    || literal("Color32::from_rgba_unmultiplied(")
+                {
+                    offenders.push(format!("{}:{}", file.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "literal colours outside theme.rs (use a Palette token or theme::fixed): {offenders:#?}"
+        );
     }
 
     #[test]

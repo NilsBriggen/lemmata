@@ -1,6 +1,7 @@
 //! Pure data models, timers, geometry helpers, `.tex` speaker-note extraction, and persistence
 //! for Lemmata's presentation & presenter view.
 
+use crate::theme;
 use eframe::egui::{Color32, Pos2, Rect, pos2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -282,10 +283,10 @@ impl PenColor {
 
     pub fn color32(self) -> Color32 {
         match self {
-            PenColor::Crimson => Color32::from_rgb(0xe8, 0x3b, 0x3b),
-            PenColor::Sky => Color32::from_rgb(0x1f, 0x8d, 0xd6),
-            PenColor::Amber => Color32::from_rgb(0xd9, 0x77, 0x06),
-            PenColor::Emerald => Color32::from_rgb(0x1f, 0x8a, 0x5b),
+            PenColor::Crimson => theme::fixed::stage::PEN_CRIMSON,
+            PenColor::Sky => theme::fixed::stage::PEN_SKY,
+            PenColor::Amber => theme::fixed::stage::PEN_AMBER,
+            PenColor::Emerald => theme::fixed::stage::PEN_EMERALD,
         }
     }
 

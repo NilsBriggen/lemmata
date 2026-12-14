@@ -12,8 +12,8 @@ use crate::theme::{self, Palette as Colors};
 use crate::widgets;
 use crate::workspace::tree;
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke,
-    StrokeKind, pos2, vec2,
+    self, CornerRadius, FontId, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, StrokeKind,
+    pos2, vec2,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -37,6 +37,8 @@ pub enum Cmd {
     GotoCol(String, usize, usize),
     Wrap(&'static str),
     SwitchProject(String),
+    /// A setting of Preferences (an index of `screens::prefs_search::INDEX`): opens its section.
+    Pref(usize),
 }
 
 #[derive(Clone)]
@@ -149,6 +151,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("history", "History", ""),
     ("comment", "Add a comment", "add-comment"),
     ("comments", "Comments", ""),
+    ("share-review", "Share for review", ""),
     ("bib-manager", "Bibliography manager…", ""),
     ("git", "Git", ""),
     ("todos", "TODOs", ""),
@@ -257,6 +260,22 @@ pub fn label(id: &str, focus_mode: bool) -> &'static str {
 }
 
 pub const GUIDE: &str = "https://github.com/NilsBriggen/lemmata/blob/main/docs/guide.md";
+
+/// One palette command per setting of Preferences, named like "Preferences: Dark PDF pages", with
+/// its section on the right and its search words behind it.
+fn pref_items() -> impl Iterator<Item = Item> {
+    crate::screens::prefs_search::INDEX
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Item {
+            label: format!("Preferences: {}", e.title),
+            detail: e.section.title().to_owned(),
+            search_extra: e.keywords.to_owned(),
+            mru_rank: None,
+            icon: Some(icons::SETTINGS),
+            cmd: Cmd::Pref(i),
+        })
+}
 
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut chars = s.chars();
@@ -570,6 +589,7 @@ impl Palette {
                 "cite" | "bib-manager" | "zotero-cite" | "zotero-sync" => icons::BOOK_OPEN,
                 "symbols" => icons::SIGMA,
                 "present" | "present-console" => icons::PRESENTATION,
+                "share-review" => icons::UPLOAD,
                 _ => icons::SPARKLES,
             },
             _ => icons::SPARKLES,
@@ -624,8 +644,7 @@ impl Palette {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 17, 22, 82));
+                ui.painter().rect_filled(rect, 0, p.scrim_at(82));
                 r
             });
         let width = 500.0f32.min(screen.width() - 32.0).max(280.0);
@@ -1006,7 +1025,7 @@ impl Workspace {
                     self.tabs.editors.contains_key(a) && a.to_ascii_lowercase().ends_with(".tex")
                 });
                 let ai_on = self.ai_enabled(settings);
-                COMMANDS
+                let mut items: Vec<Item> = COMMANDS
                     .iter()
                     .filter(|c| !matches!(c.0, "ai-open" | "ai-ask") || ai_on)
                     .filter(|c| {
@@ -1045,7 +1064,10 @@ impl Workspace {
                         icon: None,
                         cmd: Cmd::Command(id),
                     })
-                    .collect()
+                    .collect();
+                // Every setting of Preferences is a command too: "Preferences: Dark PDF pages".
+                items.extend(pref_items());
+                items
             }
             Kind::Files => {
                 fn files(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
@@ -1231,6 +1253,7 @@ impl Workspace {
                 }
                 None
             }
+            Some(Cmd::Pref(i)) => Some(Action::PreferencesAt(i)),
             Some(Cmd::Command(id)) => {
                 self.nav.record_recent_command(id);
                 self.run_command(ctx, id, backend, settings)
@@ -1278,6 +1301,21 @@ impl Workspace {
                 }
             }
             "comments" => panel(self, SidePanel::Comments, settings),
+            "share-review" => {
+                if settings.share_enabled {
+                    // The popover hangs under the top right of the window, where the PDF's
+                    // Share button usually is.
+                    let screen = ctx.content_rect();
+                    let anchor = Rect::from_min_size(
+                        pos2(screen.right() - 160.0, screen.top() + 96.0),
+                        vec2(32.0, 28.0),
+                    );
+                    self.open_share(settings, anchor);
+                } else if let Some(i) = crate::screens::prefs_search::index_of("Share for review") {
+                    // Off until switched on: show where.
+                    return Some(Action::PreferencesAt(i));
+                }
+            }
             "bib-manager" => self.open_bib_manager(backend, settings),
             "git" => panel(self, SidePanel::Git, settings),
             "todos" => panel(self, SidePanel::Todos, settings),
@@ -1749,6 +1787,133 @@ mod tests {
         assert_eq!(
             h.state().0.overlays.palette.as_ref().unwrap().kind,
             Kind::Environments
+        );
+    }
+
+    /// A workspace over an empty project, for the palette tests that need no files.
+    fn bare_workspace(tmp: &std::path::Path) -> (Workspace, Backend, egui::Context) {
+        let proj = tmp.join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.join("config"),
+            data: tmp.join("data"),
+            cache: tmp.join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        (ws, backend, ctx)
+    }
+
+    #[test]
+    fn share_for_review_is_a_palette_command() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let (mut ws, backend, ctx) = bare_workspace(tmp.path());
+        let mut settings = Settings::default();
+
+        ws.open_palette(Kind::Commands, &settings);
+        let pal = ws.overlays.palette.as_ref().unwrap();
+        assert!(
+            pal.items
+                .iter()
+                .any(|i| i.cmd == Cmd::Command("share-review") && i.label == "Share for review"),
+            "the command is listed under its name"
+        );
+        assert_eq!(label("share-review", false), "Share for review");
+
+        // Sharing is off until Preferences turn it on: the command shows where.
+        assert!(!settings.share_enabled);
+        let action = ws.run_command(&ctx, "share-review", &backend, &mut settings);
+        let Some(Action::PreferencesAt(i)) = action else {
+            panic!("expected Preferences at the setting, got {action:?}");
+        };
+        assert_eq!(
+            crate::screens::prefs_search::INDEX[i].title,
+            "Share for review"
+        );
+        assert!(ws.share.create.is_none());
+
+        // Switched on: it opens the create dialog like the Share button does.
+        settings.share_enabled = true;
+        let action = ws.run_command(&ctx, "share-review", &backend, &mut settings);
+        assert_eq!(action, None);
+        assert!(ws.share.create.is_some());
+    }
+
+    #[test]
+    fn every_preference_is_searchable_in_the_command_palette() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let (mut ws, _backend, _ctx) = bare_workspace(tmp.path());
+        let settings = Settings::default();
+
+        ws.open_palette(Kind::Commands, &settings);
+        let pal = ws.overlays.palette.as_mut().unwrap();
+        let prefs: Vec<&Item> = pal
+            .items
+            .iter()
+            .filter(|i| matches!(i.cmd, Cmd::Pref(_)))
+            .collect();
+        assert_eq!(prefs.len(), crate::screens::prefs_search::INDEX.len());
+        assert!(prefs.iter().all(|i| i.label.starts_with("Preferences: ")));
+        assert!(prefs.iter().all(|i| !i.detail.is_empty()), "section shown");
+
+        // By title, and by a word that is only in its keywords.
+        for (query, title) in [
+            ("dark pdf", "Dark PDF pages"),
+            ("telemetry", "Crash reports"),
+            ("save delay", "Save delay"),
+        ] {
+            pal.query = format!(">{query}");
+            let hit = pal.results().into_iter().find_map(|i| match i.cmd {
+                Cmd::Pref(n) => Some(crate::screens::prefs_search::INDEX[n].title),
+                _ => None,
+            });
+            assert_eq!(hit, Some(title), "{query}");
+        }
+    }
+
+    #[test]
+    fn picking_a_preference_opens_preferences_at_its_section() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let (mut ws, backend, ctx) = bare_workspace(tmp.path());
+        let mut settings = Settings::default();
+        let i = crate::screens::prefs_search::index_of("Beta updates").unwrap();
+
+        ws.open_palette(Kind::Commands, &settings);
+        ws.overlays.palette.as_mut().unwrap().query = ">beta updates".into();
+        let mut h =
+            crate::testing::cpu_harness_state(
+                [900.0, 600.0],
+                crate::theme::LIGHT,
+                |ui,
+                 (ws, backend, settings, out): &mut (
+                    Workspace,
+                    Backend,
+                    Settings,
+                    Option<Action>,
+                )| {
+                    let p = crate::theme::LIGHT;
+                    if let Some(a) = ws.palette_ui(ui.ctx(), &p, backend, settings) {
+                        *out = Some(a);
+                    }
+                },
+                (ws, backend, std::mem::take(&mut settings), None),
+            );
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        let _ = ctx;
+        let picked = h.state().3.as_ref();
+        // The best match for the query is the preference or the command that names it.
+        assert!(
+            matches!(picked, Some(Action::PreferencesAt(n)) if *n == i),
+            "{picked:?}"
         );
     }
 }

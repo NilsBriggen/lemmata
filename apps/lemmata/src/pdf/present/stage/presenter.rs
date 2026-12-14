@@ -619,7 +619,7 @@ pub(super) fn stage_tools_track(p: &mut Presentation, ui: &mut Ui, pal: &Palette
         }
         let icon_col = if on {
             match tool {
-                StageTool::Laser => Color32::from_rgb(0xe0, 0x3b, 0x3b),
+                StageTool::Laser => theme::fixed::stage::LASER,
                 StageTool::Spotlight => pal.warn,
                 StageTool::Zoom => pal.accent,
                 StageTool::Pen | StageTool::Highlighter => p.pen_color.color32(),

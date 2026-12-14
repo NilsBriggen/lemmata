@@ -807,12 +807,12 @@ fn engine_display_name(engine: &str) -> &str {
 /// Read-only command box for unrecognized `fix.command` strings: lets the user copy the command
 /// manually without ever offering to execute an arbitrary string in a terminal.
 fn copy_only_command_box(ui: &mut Ui, p: &Palette, command: &str, copied: &mut Option<Instant>) {
-    const BOX: Color32 = Color32::from_rgb(0x0f, 0x14, 0x18);
-    const INK: Color32 = Color32::from_rgb(0xd5, 0xdd, 0xe3);
-    const PROMPT: Color32 = Color32::from_rgb(0x6c, 0x99, 0xbb);
+    const BOX: Color32 = theme::fixed::terminal::BG;
+    const INK: Color32 = theme::fixed::terminal::INK;
+    const PROMPT: Color32 = theme::fixed::terminal::PROMPT;
     egui::Frame::new()
         .fill(BOX)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0x25, 0x2f, 0x38)))
+        .stroke(Stroke::new(1.0, theme::fixed::terminal::BORDER))
         .corner_radius(theme::R_MD)
         .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
@@ -840,18 +840,18 @@ fn copy_only_command_box(ui: &mut Ui, p: &Palette, command: &str, copied: &mut O
                     rect,
                     CornerRadius::same(theme::R_SM),
                     if showing_copied {
-                        Color32::from_rgb(0x1b, 0x3b, 0x2b)
+                        theme::fixed::terminal::BTN_OK
                     } else if hover {
-                        Color32::from_rgb(0x26, 0x30, 0x39)
+                        theme::fixed::terminal::BTN_HOVER
                     } else {
-                        Color32::from_rgb(0x1d, 0x25, 0x2c)
+                        theme::fixed::terminal::BTN
                     },
                     Stroke::new(
                         1.0,
                         if showing_copied {
-                            Color32::from_rgb(0x2f, 0x7a, 0x52)
+                            theme::fixed::terminal::BTN_OK_BORDER
                         } else {
-                            Color32::from_rgb(0x2c, 0x34, 0x3d)
+                            theme::fixed::terminal::BTN_BORDER
                         },
                     ),
                     StrokeKind::Inside,

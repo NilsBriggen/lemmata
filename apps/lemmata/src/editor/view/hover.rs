@@ -149,9 +149,9 @@ pub(super) fn problem_tooltip<'a>(
                             .response;
                         let bar = Rect::from_min_size(resp.rect.min, vec2(5.0, resp.rect.height()));
                         let c = match pr.severity {
-                            Severity::Error => Color32::from_rgb(0xdd, 0x11, 0x11),
-                            Severity::Warning => Color32::from_rgb(0xff, 0xa5, 0x00),
-                            Severity::Info => Color32::from_gray(0x99),
+                            Severity::Error => p.diag_error,
+                            Severity::Warning => p.diag_warning,
+                            Severity::Info => p.diag_info,
                         };
                         ui.painter().rect_filled(bar, 0, c);
                     }
