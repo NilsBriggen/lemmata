@@ -2,6 +2,11 @@
 
 All notable changes to Lemmata.
 
+## 4.9.0-beta.2 (2026-12-14)
+
+### Fixed
+- Remove duplicate preflight entry in COMMANDS
+
 ## 4.9.0-beta.1 (2026-12-14)
 
 ### Added
