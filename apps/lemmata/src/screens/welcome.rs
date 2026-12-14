@@ -33,6 +33,14 @@ pub(super) struct StepItem {
     pub subtitle: &'static str,
 }
 
+/// The version at the foot of the guided shell's rail. Tests draw a fixed one, so the welcome and
+/// TeX setup snapshots don't go red on every release's version bump.
+const SHOWN_VERSION: &str = if cfg!(test) {
+    "Version 0.0.0-test"
+} else {
+    concat!("Version ", env!("CARGO_PKG_VERSION"))
+};
+
 const WELCOME_STEPS: [StepItem; 4] = [
     StepItem {
         title: "Welcome",
@@ -390,11 +398,7 @@ pub(super) fn guide_shell(
                 .layout(egui::Layout::bottom_up(egui::Align::Min)),
         );
         bui.spacing_mut().item_spacing.y = 8.0;
-        bui.label(
-            egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
-                .size(11.5)
-                .color(p.faint),
-        );
+        bui.label(egui::RichText::new(SHOWN_VERSION).size(11.5).color(p.faint));
         if show_skip
             && Button::new("Skip setup")
                 .kind(Kind::Ghost)

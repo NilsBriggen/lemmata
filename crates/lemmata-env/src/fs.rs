@@ -1115,7 +1115,13 @@ mod tests {
 
             let staged = stage(&d.path().join("refs.bib"), b"new").unwrap();
             assert_eq!(staged.target(), real.canonicalize().unwrap());
-            assert!(staged.temp_path().starts_with(d.path()));
+            // Next to the resolved target: canonical, as macOS's temp folder sits behind a link
+            // (/var -> /private/var).
+            assert!(
+                staged
+                    .temp_path()
+                    .starts_with(d.path().canonicalize().unwrap())
+            );
             drop(staged);
 
             assert_eq!(std::fs::read_to_string(&real).unwrap(), "old");

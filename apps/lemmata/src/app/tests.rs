@@ -6094,14 +6094,58 @@ fn returning_user(root: &std::path::Path, relay: impl FnOnce(&mut Settings)) -> 
     d
 }
 
+/// Waits for the privacy card (`label` is one of its buttons). Without TeX on the machine (the
+/// macOS test runner) the TeX setup comes first: "Continue without compiling" gets past it, and
+/// the card follows.
+fn to_the_privacy_card(h: &mut Harness<App>, label: &str) {
+    wait_for(h, "the privacy card or the TeX setup", |h| {
+        h.query_by_label(label).is_some()
+            || h.query_by_label("Continue without compiling").is_some()
+    });
+    if h.query_by_label(label).is_none() {
+        h.get_by_label("Continue without compiling").click();
+        wait_for(h, "the privacy card", |h| h.query_by_label(label).is_some());
+    }
+}
+
+/// The macOS runner has no TeX, and there the card never came: the TeX setup's state stayed set
+/// after "Continue without compiling", and the card waited for it to go. On Windows it came too
+/// early instead, before the TeX check answered, and vanished under the TeX setup. Forced here,
+/// so every OS runs this path, TeX installed or not.
+#[test]
+fn without_tex_the_privacy_card_follows_continue_without_compiling() {
+    let tmp = crate::testing::tempdir().unwrap();
+    returning_user(tmp.path(), |_| {});
+    let mut h = app(tmp.path());
+    // The real check first, so its answer cannot land after the one below.
+    wait_for(&mut h, "the TeX check", |h| h.state().tex.is_some());
+    // A check in flight: the card waits for its answer.
+    h.state_mut().checking = true;
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+    {
+        let a = h.state_mut();
+        let ctx = a.backend.ctx().clone();
+        a.on_msg(&ctx, Msg::Tex(crate::screens::onboarding::tests::no_tex()));
+    }
+    wait_for(&mut h, "the TeX setup", |h| {
+        h.query_by_label("Continue without compiling").is_some()
+    });
+    // Not on top of the TeX setup.
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+    h.get_by_label("Continue without compiling").click();
+    wait_for(&mut h, "the privacy card", |h| {
+        h.query_by_label("Keep everything offline").is_some()
+    });
+}
+
 #[test]
 fn the_privacy_card_comes_once_and_keeping_everything_offline_ends_it() {
     let tmp = crate::testing::tempdir().unwrap();
     let d = returning_user(tmp.path(), |_| {});
     let mut h = app(tmp.path());
-    wait_for(&mut h, "the privacy card", |h| {
-        h.query_by_label("Keep everything offline").is_some()
-    });
+    to_the_privacy_card(&mut h, "Keep everything offline");
     assert!(
         h.query_all_by_label("Optional cloud tools — built so we can't see your work.")
             .next()
@@ -6132,9 +6176,7 @@ fn saving_the_privacy_card_applies_each_switch_on_its_own() {
     let tmp = crate::testing::tempdir().unwrap();
     let d = returning_user(tmp.path(), |_| {});
     let mut h = app(tmp.path());
-    wait_for(&mut h, "the privacy card", |h| {
-        h.query_by_label("Save").is_some()
-    });
+    to_the_privacy_card(&mut h, "Save");
     h.get_by_label("Ask before sending crash reports").click();
     h.run_steps(2);
     h.get_by_label("Save").click();
