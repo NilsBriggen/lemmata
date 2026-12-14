@@ -2498,6 +2498,38 @@ fn an_update_is_offered_and_a_failed_download_says_so() {
     assert!(AFTER_EXIT.lock().unwrap().is_none(), "nothing to start");
 }
 
+/// Regression: "Install and restart" closes the window and `main` starts the new version. The
+/// session marker must be gone by then, or the new start reports a crash that never happened.
+#[test]
+fn a_self_update_restart_ends_the_session_and_the_next_start_reports_no_crash() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |s| {
+        s.relay_onboarding_seen = true;
+        s.crash_reporting_enabled = true;
+    });
+    let logs = crate::crash::log_dir(&d.data);
+    // The running session, as `crash::install` leaves it.
+    crate::crash::start_session(&logs, env!("CARGO_PKG_VERSION"));
+    assert!(logs.join("session.running").exists());
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    // The window closing after the update was put in place.
+    eframe::App::on_exit(h.state_mut());
+    assert!(
+        !logs.join("session.running").exists(),
+        "the marker must be cleared before the process restarts"
+    );
+    drop(h);
+
+    // The restarted Lemmata: no note about an unclean end, nothing offered to send.
+    assert!(crate::crash::note_abnormal_end(&logs, env!("CARGO_PKG_VERSION")).is_none());
+    assert!(crate::crash::newest_report(&logs).is_none());
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    assert!(h.state().crash.is_none());
+    assert!(h.query_by_label("Send crash report").is_none());
+}
+
 /// A file dropped from the computer, as egui-winit hands it over.
 #[derive(Debug)]
 struct Dropped(std::path::PathBuf);

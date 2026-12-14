@@ -2034,6 +2034,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // This session ends on purpose (a plain quit, or the quit before a self-update restart):
+        // without this the next start would report a crash that did not happen.
+        crate::crash::end_session(&crate::crash::log_dir(&self.dirs.data));
         // From here a new launch is no longer handed to this window.
         crate::instance::release(&self.dirs.cache);
         self.flush_settings();
