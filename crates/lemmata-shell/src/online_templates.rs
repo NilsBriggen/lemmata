@@ -370,18 +370,34 @@ async fn download(
     Ok(count)
 }
 
+/// Where the collection lives: the published one, or (debug builds) `LEMMATA_TEMPLATES_URL`,
+/// so a local copy of the repository can test changes before they're published.
+fn default_base() -> String {
+    #[cfg(debug_assertions)]
+    return std::env::var("LEMMATA_TEMPLATES_URL").unwrap_or_else(|_| BASE.to_string());
+    #[cfg(not(debug_assertions))]
+    BASE.to_string()
+}
+
 /// Brings the cache up to date with the template collection. Returns how many templates it has.
 /// Files that fail their check are not kept; a template then stays as it was, or absent.
 pub async fn refresh(cache: &Path) -> Result<usize, String> {
+    refresh_from(cache, None).await
+}
+
+/// [`refresh`] from `base` (a folder URL) instead of the published collection. A caller that
+/// passes `Some` is not affected by `LEMMATA_TEMPLATES_URL`, so tests can point one shell at a
+/// dead or local server without touching the process environment.
+pub async fn refresh_from(cache: &Path, base: Option<&str>) -> Result<usize, String> {
     // One refresh at a time: a second would remove the first one's staging folder.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
     let client = client()?;
-    // Debug builds can point elsewhere (a local copy of the repository) to test changes before they're published.
-    #[cfg(debug_assertions)]
-    let base = std::env::var("LEMMATA_TEMPLATES_URL").unwrap_or_else(|_| BASE.to_string());
-    #[cfg(not(debug_assertions))]
-    let base = BASE.to_string();
+    let base = match base {
+        Some(base) if base.ends_with('/') => base.to_string(),
+        Some(base) => format!("{base}/"),
+        None => default_base(),
+    };
     let entries = std::sync::Arc::new(parse(
         &fetch(client, &format!("{base}index.json"), MAX_INDEX_BYTES).await?,
     )?);
@@ -541,6 +557,21 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("restoring"));
         assert!(staging.join(".backup/ieee/main.tex").exists());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_base_wins_over_the_environment_and_needs_no_trailing_slash() {
+        let d = crate::test_support::tempdir().unwrap();
+        let cache = d.path();
+        let base = serve(index(&file("main.tex", b"new")));
+        let bare = base.trim_end_matches('/').to_string();
+        // No `set_var` here: the explicit base is the race-free way to pick a server, and it
+        // must not depend on what other tests put in `LEMMATA_TEMPLATES_URL`.
+        assert_eq!(refresh_from(cache, Some(&bare)).await.unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(cache.join("ieee/main.tex")).unwrap(),
+            "new"
+        );
     }
 
     #[tokio::test]

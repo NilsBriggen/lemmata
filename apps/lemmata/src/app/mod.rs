@@ -185,6 +185,10 @@ impl App {
         cc.egui_ctx
             .set_zoom_factor(settings.ui_zoom.clamp(0.5, 3.0) as f32);
         let backend = Backend::new(cc.egui_ctx.clone(), &dirs);
+        // Tests never reach the live collection: a refused connection fails at once, so the
+        // dialog's "couldn't reach the collection" state is deterministic.
+        #[cfg(test)]
+        backend.shell.set_templates_base("http://127.0.0.1:9/");
         #[cfg(not(debug_assertions))]
         {
             // Later launches hand their files and links to this one, which comes to the front.
