@@ -33,6 +33,7 @@ lemmata-log = { path = "crates/lemmata-log" }
 lemmata-synctex = { path = "crates/lemmata-synctex" }
 lemmata-project = { path = "crates/lemmata-project" }
 lemmata-pkgmap = { path = "crates/lemmata-pkgmap" }
+lemmata-preflight = { path = "crates/lemmata-preflight" }
 lemmata-history = { path = "crates/lemmata-history" }
 lemmata-git = { path = "crates/lemmata-git" }
 lemmata-spell = { path = "crates/lemmata-spell" }
@@ -268,6 +269,9 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package.lemmata-pkgmap]
+opt-level = "s"
+
+[profile.release.package.lemmata-preflight]
 opt-level = "s"
 
 [profile.release.package.lemmata-grammar]

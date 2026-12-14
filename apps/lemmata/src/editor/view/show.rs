@@ -1,7 +1,10 @@
 //! The per-frame `show` entry point: painting, interactions, keyboard and completion.
 
+use super::conflict_bars::*;
+use super::grammar_tip::*;
 use super::hover::*;
 use super::input::*;
+use super::keyboard::*;
 use super::layout::*;
 use super::paint::*;
 use super::support::*;
@@ -430,10 +433,8 @@ pub fn show(
             bucket_spans(&ed.doc, ed.problems.iter().map(|pr| (pr.from, pr.to)));
         let (unmatched_by_line, long_unmatched) =
             bucket_spans(&ed.doc, ed.unmatched.1.iter().copied());
-        let (grammar_by_line, long_grammar) = bucket_spans(
-            &ed.doc,
-            ed.grammar_marks.1.iter().map(|g| (g.from, g.to)),
-        );
+        let (grammar_by_line, long_grammar) =
+            bucket_spans(&ed.doc, ed.grammar_marks.1.iter().map(|g| (g.from, g.to)));
         // Keep only the layouts near the viewport: scrolling evicts the rest instead of
         // throwing the whole map away past a fixed count (`E-16`).
         let keep_lo = first.saturating_sub(64);
@@ -1017,7 +1018,12 @@ pub fn show(
             if ed.math_hidden.is_some() && ed.math_hidden != block {
                 ed.math_hidden = None;
             }
-            if let Some(span) = ed.math_cache.3.clone().filter(|s| ed.math_hidden != Some(s.from)) {
+            if let Some(span) = ed
+                .math_cache
+                .3
+                .clone()
+                .filter(|s| ed.math_hidden != Some(s.from))
+            {
                 let row = preview_row(&span).cloned();
                 let (primary_tex, fallback_tex) = match &row {
                     Some(r) => (r.tex.as_str(), None),
@@ -1142,8 +1148,10 @@ pub fn show(
             for (bi, b) in ed.conflicts.1.blocks.iter().enumerate() {
                 if b.start_line < tops.len() && ed.heights[b.start_line] > 0.0 {
                     let bar_top = screen(0.0, tops[b.start_line] - CONFLICT_BAR_H).y;
-                    let bar_rect =
-                        Rect::from_min_max(pos2(bar_x0, bar_top), pos2(bar_x1, bar_top + CONFLICT_BAR_H));
+                    let bar_rect = Rect::from_min_max(
+                        pos2(bar_x0, bar_top),
+                        pos2(bar_x1, bar_top + CONFLICT_BAR_H),
+                    );
                     if bar_rect.intersects(visible) {
                         conflict_bars.push((bi, bar_rect));
                     }
@@ -1238,11 +1246,7 @@ pub fn show(
             let local = vec2(pos.x - screen(text_x, 0.0).x, (y - tops[n]).max(0.0));
             let (cw, tab) = (geo.lay.cw, geo.tab);
             let col = col_at(geo.line(ui, d, n), local, cw, tab);
-            (
-                d.line_start(n) + col.min(d.line_len(n)),
-                n,
-                local.x,
-            )
+            (d.line_start(n) + col.min(d.line_len(n)), n, local.x)
         };
         // Hovering a problem's text shows its message too (after CodeMirror's 300 ms).
         if !tooltip_shown
@@ -1313,7 +1317,8 @@ pub fn show(
                 .is_some_and(|(pt, h)| h.2.expand(4.0).contains(pt));
             let found = response.hover_pos().and_then(|pos| {
                 let (at, n, _) = hit(&mut geo, ui, &ed.doc, pos);
-                crate::editor::hover::target_at(&ed.doc.line(n), at - ed.doc.line_start(n)).map(|t| (n, t))
+                crate::editor::hover::target_at(&ed.doc.line(n), at - ed.doc.line_start(n))
+                    .map(|t| (n, t))
             });
             match found {
                 Some((n, t))
@@ -1665,113 +1670,19 @@ pub fn show(
             ed.drag = None;
         }
         // Paint and interact inline Git conflict action bars on top of the editor surface (`OV-4`).
-        let mut resolve_choice: Option<(usize, crate::panels::conflicts::ConflictChoice)> = None;
-        if !conflict_bars.is_empty() {
-            let (ours_lbl, theirs_lbl) =
-                crate::panels::conflicts::button_labels(ed.conflict_operation.as_deref());
-            let unbalanced = ed.conflicts.1.unbalanced;
-            let disabled_tip =
-                "Conflict markers in this file are unbalanced. Fix them manually before using one-click resolution.";
-            for &(bi, bar_rect) in &conflict_bars {
-                let clipped = bar_rect.intersect(visible);
-                if clipped.height() <= 0.0 || clipped.width() <= 0.0 {
-                    continue;
-                }
-                painter.rect_filled(bar_rect, 0, p.surface_2);
-                painter.hline(
-                    bar_rect.x_range(),
-                    bar_rect.top() + 0.5,
-                    Stroke::new(1.0, p.border),
-                );
-                let content_rect = Rect::from_min_max(
-                    pos2(screen(text_x, 0.0).x, bar_rect.top()),
-                    bar_rect.max,
-                );
-                let mut bar_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("conflict-bar", bi))
-                        .max_rect(content_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                bar_ui.set_clip_rect(clipped);
-                bar_ui.spacing_mut().item_spacing.x = 6.0;
-                let mut btn = |label: &str, choice: crate::panels::conflicts::ConflictChoice| {
-                    let fg = if unbalanced { p.faint } else { p.accent_text };
-                    let galley = bar_ui.painter().layout_no_wrap(
-                        label.to_owned(),
-                        FontId::new(11.5, crate::theme::font::sans_500()),
-                        fg,
-                    );
-                    let size = vec2(galley.size().x + 12.0, 18.0);
-                    let sense = if unbalanced {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    };
-                    let (r, resp) = bar_ui.allocate_exact_size(size, sense);
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, !unbalanced, label)
-                    });
-                    let fill = if unbalanced {
-                        p.surface_3
-                    } else if resp.hovered() {
-                        p.accent_soft
-                    } else {
-                        p.surface
-                    };
-                    let stroke = if unbalanced {
-                        p.border
-                    } else if resp.hovered() {
-                        p.accent
-                    } else {
-                        p.border_strong
-                    };
-                    bar_ui.painter().rect(
-                        r,
-                        egui::CornerRadius::same(4),
-                        fill,
-                        Stroke::new(1.0, stroke),
-                        egui::StrokeKind::Inside,
-                    );
-                    bar_ui
-                        .painter()
-                        .galley(r.center() - galley.size() / 2.0, galley, fg);
-                    let resp = if unbalanced {
-                        resp.on_hover_text(disabled_tip)
-                    } else {
-                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    };
-                    if !unbalanced && resp.clicked() {
-                        resolve_choice = Some((bi, choice));
-                    }
-                };
-                btn(ours_lbl, crate::panels::conflicts::ConflictChoice::Ours);
-                btn(theirs_lbl, crate::panels::conflicts::ConflictChoice::Theirs);
-                btn("Keep both", crate::panels::conflicts::ConflictChoice::Both);
-                if unbalanced {
-                    bar_ui
-                        .label(
-                            egui::RichText::new("Unbalanced conflict markers — resolve manually")
-                                .size(11.0)
-                                .color(p.error),
-                        )
-                        .on_hover_text(disabled_tip);
-                }
-            }
-        } else if ed.conflicts.1.unbalanced {
-            let warn_rect = Rect::from_min_size(
-                pos2(screen(gutter_w, 0.0).x, visible.top()),
-                vec2((content_w - gutter_w).max(area.width() - gutter_w), 22.0),
-            );
-            painter.rect_filled(warn_rect, 0, p.error_soft);
-            painter.text(
-                pos2(screen(text_x, 0.0).x, warn_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "Unbalanced Git conflict markers detected — edit markers manually.",
-                FontId::new(11.5, crate::theme::font::sans_500()),
-                p.error,
-            );
-        }
+        let resolve_choice = conflict_bar_ui(
+            ui,
+            p,
+            ed,
+            &painter,
+            visible,
+            &conflict_bars,
+            origin,
+            text_x,
+            gutter_w,
+            content_w,
+            area.width(),
+        );
         (
             visible,
             origin,
@@ -1805,331 +1716,29 @@ pub fn show(
         }
     }
 
-    let hit_outside = |geo: &mut Geo, ui: &Ui, d: &Doc, pos: Pos2| -> (usize, usize, f32) {
-        let y = pos.y - scroll_origin.y;
-        let n = tops
-            .partition_point(|&t| t <= y)
-            .saturating_sub(1)
-            .min(d.line_count() - 1);
-        let local = vec2(pos.x - (scroll_origin.x + text_x), (y - tops[n]).max(0.0));
-        let (cw, tab) = (geo.lay.cw, geo.tab);
-        let col = col_at(geo.line(ui, d, n), local, cw, tab);
-        (d.line_start(n) + col.min(d.line_len(n)), n, local.x)
-    };
-    let pos_anchor = |geo: &mut Geo, ui: &Ui, d: &Doc, pos: usize| -> Pos2 {
-        let clamped = pos.min(d.len());
-        let n = d.line_of(clamped);
-        let col = clamped.saturating_sub(d.line_start(n));
-        let pt = col_pos(geo.line(ui, d, n), col, cw, tab).0;
-        let line_top = tops.get(n).copied().unwrap_or(0.0);
-        scroll_origin + vec2(text_x, line_top) + pt.to_vec2()
+    let anchors = Anchors {
+        tops: tops.as_slice(),
+        scroll_origin,
+        text_x,
+        cw,
+        tab,
     };
 
     // The keyboard.
     if ui.memory(|m| m.has_focus(id)) {
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                id,
-                egui::EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            )
-        });
-        // Moved out instead of cloned: a paste payload can be megabytes (`E-15`). Handed back
-        // below, once the editor has read them, so outer panels still see this frame's events.
-        let events = ui.input_mut(|i| std::mem::take(&mut i.events));
-        let page = (visible.height() / style.line_height).floor().max(1.0) as usize;
-        let mut quick_fix_consumed = false;
-        let mut open_quick_fix = |ed: &mut Editor, geo: &mut Geo| {
-            let head = ed.doc.selection.main().head;
-            if let Some(&(from, to, ref word)) =
-                spell_words.iter().find(|w| head >= w.0 && head <= w.1)
-            {
-                let raw = ed.doc.slice(from, to);
-                let cell = checks.spell.suggest_async(word, ui.ctx());
-                let at = pos_anchor(geo, ui, &ed.doc, from) + vec2(0.0, style.line_height);
-                ed.grammar_tip = None;
-                ed.completion = None;
-                ed.hover = None;
-                ed.spell_menu = Some(SpellMenu {
-                    doc_version: ed.doc.version,
-                    word: word.clone(),
-                    raw,
-                    from,
-                    to,
-                    at,
-                    quick_fix: true,
-                    selected: 0,
-                    suggestions: cell,
-                });
-            } else if let Some(g) = ed
-                .grammar_marks
-                .1
-                .iter()
-                .find(|g| head >= g.from && head <= g.to)
-                .cloned()
-            {
-                let at = pos_anchor(geo, ui, &ed.doc, g.from);
-                ed.spell_menu = None;
-                ed.completion = None;
-                ed.hover = None;
-                ed.grammar_tip = Some(GrammarTip {
-                    doc_version: ed.doc.version,
-                    mark: g,
-                    at,
-                    keyboard: true,
-                    selected: 0,
-                });
-            }
-        };
-
-        if ed.queued == Some("quick-fix") {
-            ed.queued = None;
-            open_quick_fix(ed, &mut geo);
-            quick_fix_consumed = true;
-        } else if let Some(q) = ed.queued.take() {
-            let indent = style.indent;
-            key_press(
-                ui,
-                ed,
-                style,
-                Key::F35,
-                Modifiers::NONE,
-                &mut geo,
-                page,
-                &mut out,
-                indent,
-                Some(q),
-            );
-        }
-
-        // Pre-pass for keyboard quick-fix trigger (`Alt+Enter` / macOS `Cmd+.`) and popover
-        // navigation (`↑`/`↓`/`Enter`/`Esc`/`1`–`6`/`I`), suppressing paired `Event::Text` so
-        // digits or `i` never leak into `ed.doc` (`WR-10`). Also consumes `Escape` (or closes on
-        // typing) for mouse right-click `SpellMenu` so Escape doesn't also dismiss Find/selections.
-        for e in &events {
-            let Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = e
-            else {
-                continue;
-            };
-            if shortcuts::pressed("quick-fix", *modifiers, *key) {
-                open_quick_fix(ed, &mut geo);
-                quick_fix_consumed = true;
-                break;
-            }
-            let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
-            let num_idx = (!modifiers.shift)
-                .then_some(match key {
-                    Key::Num1 => Some(0usize),
-                    Key::Num2 => Some(1),
-                    Key::Num3 => Some(2),
-                    Key::Num4 => Some(3),
-                    Key::Num5 => Some(4),
-                    Key::Num6 => Some(5),
-                    _ => None,
-                })
-                .flatten();
-            if let Some(m) = &ed.spell_menu
-                && !m.quick_fix
-            {
-                ed.spell_menu = None;
-                if *key == Key::Escape {
-                    quick_fix_consumed = true;
-                    break;
-                }
-            } else if ed.spell_menu.as_ref().is_some_and(|m| m.quick_fix) {
-                let (word, raw, from, to, suggestions, selected) = {
-                    let m = ed.spell_menu.as_ref().unwrap();
-                    let sugs = match m.suggestions.lock() {
-                        Ok(g) => g.clone(),
-                        Err(e) => e.into_inner().clone().or_else(|| Some(Vec::new())),
-                    };
-                    (
-                        m.word.clone(),
-                        m.raw.clone(),
-                        m.from,
-                        m.to,
-                        sugs,
-                        m.selected,
-                    )
-                };
-                let sug_count = suggestions.as_ref().map_or(0, |l| l.len().min(6));
-                let total = sug_count + 3;
-                if *key == Key::Escape {
-                    ed.spell_menu = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && *key == Key::I && !word.is_empty() {
-                    checks.spell.ignore_session(&word);
-                    ed.spell_menu = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain
-                    && let Some(idx) = num_idx
-                    && let Some(list) = &suggestions
-                    && let Some(sgn) = list.get(idx)
-                {
-                    if apply_spell_replacement(ed, from, to, &raw, sgn) {
-                        ed.last_activity = now;
-                        ed.reveal = true;
-                    }
-                    ed.spell_menu = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && !modifiers.shift && *key == Key::ArrowDown {
-                    if let Some(m) = &mut ed.spell_menu {
-                        m.selected = (selected + 1) % total;
-                    }
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && !modifiers.shift && *key == Key::ArrowUp {
-                    if let Some(m) = &mut ed.spell_menu {
-                        m.selected = if selected == 0 {
-                            total - 1
-                        } else {
-                            (selected.min(total - 1)) - 1
-                        };
-                    }
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && !modifiers.shift && *key == Key::Enter {
-                    let sel = selected.min(total - 1);
-                    if let Some(list) = &suggestions
-                        && let Some(sgn) = list.get(sel)
-                    {
-                        if apply_spell_replacement(ed, from, to, &raw, sgn) {
-                            ed.last_activity = now;
-                            ed.reveal = true;
-                        }
-                    } else if sel == sug_count {
-                        checks.spell.ignore_session(&word);
-                    } else if sel == sug_count + 1 {
-                        checks.spell.mark_known(&word);
-                        out.add_word = Some(word);
-                    } else {
-                        checks.spell.mark_known(&word);
-                        out.add_project_word = Some(word);
-                    }
-                    ed.spell_menu = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else {
-                    ed.spell_menu = None;
-                }
-            } else if ed.grammar_tip.as_ref().is_some_and(|t| t.keyboard) {
-                let (mark, selected) = {
-                    let t = ed.grammar_tip.as_ref().unwrap();
-                    (t.mark.clone(), t.selected)
-                };
-                let rep_count = if mark.editable {
-                    mark.replacements.len().min(6)
-                } else {
-                    0
-                };
-                let total = rep_count + 1;
-                if *key == Key::Escape {
-                    ed.grammar_tip = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && *key == Key::I {
-                    out.ignore_rule = Some(mark.rule);
-                    ed.grammar_tip = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain
-                    && mark.editable
-                    && let Some(idx) = num_idx
-                    && let Some(rep) = mark.replacements.get(idx)
-                {
-                    if apply_grammar_replacement(ed, &mark, rep) {
-                        ed.last_activity = now;
-                        ed.reveal = true;
-                    }
-                    ed.grammar_tip = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain
-                    && !modifiers.shift
-                    && matches!(key, Key::ArrowDown | Key::ArrowRight)
-                {
-                    if let Some(t) = &mut ed.grammar_tip {
-                        t.selected = (selected + 1) % total;
-                    }
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && !modifiers.shift && matches!(key, Key::ArrowUp | Key::ArrowLeft)
-                {
-                    if let Some(t) = &mut ed.grammar_tip {
-                        t.selected = if selected == 0 {
-                            total - 1
-                        } else {
-                            (selected.min(total - 1)) - 1
-                        };
-                    }
-                    quick_fix_consumed = true;
-                    break;
-                } else if plain && !modifiers.shift && *key == Key::Enter {
-                    let sel = selected.min(total - 1);
-                    if mark.editable
-                        && let Some(rep) = mark.replacements.get(sel)
-                    {
-                        if apply_grammar_replacement(ed, &mark, rep) {
-                            ed.last_activity = now;
-                            ed.reveal = true;
-                        }
-                    } else {
-                        out.ignore_rule = Some(mark.rule);
-                    }
-                    ed.grammar_tip = None;
-                    quick_fix_consumed = true;
-                    break;
-                } else {
-                    ed.grammar_tip = None;
-                }
-            }
-        }
-
-        if !quick_fix_consumed {
-            for e in &events {
-                // An edit inside a \begin or \end name renames its partner in the same undo step.
-                let sync = ed.tex
-                    && style.env_sync
-                    && matches!(
-                        e,
-                        Event::Text(_)
-                            | Event::Paste(_)
-                            | Event::Key {
-                                key: Key::Backspace | Key::Delete,
-                                pressed: true,
-                                ..
-                            }
-                    )
-                    && cmd_is_plain(e)
-                    && envs::near_token(&ed.doc, ed.doc.line_of(ed.doc.selection.main().head));
-                let before = sync.then(|| (envs::tokens(&ed.doc), ed.doc.journal.len()));
-                if handle_event(ui, ed, style, e, &mut geo, page, &mut out) {
-                    ed.last_activity = now;
-                }
-                if let Some((toks, len)) = before
-                    && ed.doc.journal.len() == len + 1
-                    && let Some(p) = envs::paired_edit(&toks, &ed.doc.journal[len].clone(), &ed.doc)
-                {
-                    ed.doc.apply_merged(p);
-                }
-            }
-        }
-        // Hand the events back for the rest of the frame: outer panels (References, global
-        // shortcuts, dialogs) still read them, exactly as they did when this list was cloned.
-        // Moving it back keeps the no-copy win for the editor's own pass (`E-15`).
-        ui.input_mut(|i| i.events = events);
+        keyboard(
+            ui,
+            ed,
+            style,
+            id,
+            visible,
+            &spell_words,
+            checks,
+            &mut geo,
+            &anchors,
+            &mut out,
+            now,
+        );
     }
 
     ed.update_completion(
@@ -2148,141 +1757,16 @@ pub fn show(
         layout_doc_version,
     );
 
-    // Grammar tooltip / keyboard quick-fix popover (`BUG-038`, `WR-10`).
-    if let Some(tip) = ed.grammar_tip.clone()
-        && (!tooltip_shown || tip.keyboard)
-    {
-        let g = &tip.mark;
-        let rep_count = if g.editable {
-            g.replacements.len().min(6)
-        } else {
-            0
-        };
-        let sel = tip.selected.min(rep_count);
-        let mut keep = tip.keyboard;
-        let mut closed_by_action = false;
-        let r = egui::Area::new(egui::Id::unique("grammar-tip"))
-            .order(if tip.keyboard {
-                egui::Order::Foreground
-            } else {
-                egui::Order::Tooltip
-            })
-            .pivot(egui::Align2::LEFT_BOTTOM)
-            .fixed_pos(tip.at - vec2(0.0, 2.0))
-            .constrain_to(ui.ctx().content_rect().shrink(4.0))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(8)
-                    .shadow(p.shadow)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_max_width(340.0);
-                        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-                        ui.label(egui::RichText::new(&g.message).size(13.0).color(p.ink));
-                        if !g.editable && !g.replacements.is_empty() {
-                            let preview = g
-                                .replacements
-                                .iter()
-                                .take(3)
-                                .map(|s| if s.is_empty() { "(delete)" } else { s.as_str() })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Suggested: {preview} (contains LaTeX markup — edit manually)"
-                                ))
-                                .size(11.5)
-                                .color(p.muted),
-                            );
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            let button =
-                                |ui: &mut Ui, label: &str, badge: Option<&str>, active: bool| {
-                                    let shown = match badge {
-                                        Some(b) => format!("{b}  {label}"),
-                                        None => label.to_owned(),
-                                    };
-                                    let galley = ui.painter().layout_no_wrap(
-                                        shown,
-                                        FontId::proportional(12.0),
-                                        p.ink,
-                                    );
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        galley.size() + vec2(16.0, 6.0),
-                                        Sense::click(),
-                                    );
-                                    let fill = if active {
-                                        p.accent_soft
-                                    } else if resp.hovered() {
-                                        p.surface_3
-                                    } else {
-                                        p.surface_2
-                                    };
-                                    let stroke_c = if active { p.accent } else { p.border };
-                                    ui.painter().rect(
-                                        r,
-                                        crate::theme::R_SM,
-                                        fill,
-                                        Stroke::new(1.0, stroke_c),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    ui.painter().galley(r.min + vec2(8.0, 3.0), galley, p.ink);
-                                    resp.widget_info(|| {
-                                        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-                                    });
-                                    resp.clicked()
-                                };
-                            if g.editable {
-                                for (idx, rep_) in g.replacements.iter().take(6).enumerate() {
-                                    let badge = tip.keyboard.then(|| (idx + 1).to_string());
-                                    if button(
-                                        ui,
-                                        if rep_.is_empty() { "(delete)" } else { rep_ },
-                                        badge.as_deref(),
-                                        tip.keyboard && sel == idx,
-                                    ) {
-                                        apply_grammar_replacement(ed, g, rep_);
-                                        closed_by_action = true;
-                                        ed.grammar_tip = None;
-                                        return;
-                                    }
-                                }
-                            }
-                            if button(
-                                ui,
-                                "Ignore this rule",
-                                tip.keyboard.then_some("I"),
-                                tip.keyboard && sel == rep_count,
-                            ) {
-                                out.ignore_rule = Some(g.rule.clone());
-                                closed_by_action = true;
-                                ed.grammar_tip = None;
-                            }
-                        });
-                    });
-            })
-            .response
-            .rect;
-        if !closed_by_action {
-            if tip.keyboard {
-                if ui.input(|i| i.pointer.any_pressed())
-                    && ui
-                        .input(|i| i.pointer.interact_pos())
-                        .is_some_and(|pt| !r.contains(pt))
-                {
-                    keep = false;
-                }
-            } else if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                let (at, _, _) = hit_outside(&mut geo, ui, &ed.doc, pos);
-                keep = r.expand(6.0).contains(pos) || (at >= g.from && at < g.to && editor_hovered);
-            }
-            if !keep {
-                ed.grammar_tip = None;
-            }
-        }
-    }
+    draw_grammar_tip(
+        ui,
+        p,
+        ed,
+        &mut out,
+        &mut geo,
+        &anchors,
+        tooltip_shown,
+        editor_hovered,
+    );
 
     ed.draw_spell_menu(ui, p, checks, &mut out);
 
@@ -2340,432 +1824,4 @@ pub fn show(
         out.consumed_escape = true;
     }
     out
-}
-
-impl Editor {
-    /// The completion list: recomputed when the text, the cursor or the lookups change, and the
-    /// popup drawn and accepted. Extracted from `show` (`E-23`).
-    #[allow(clippy::too_many_arguments)]
-    fn update_completion(
-        &mut self,
-        ui: &mut Ui,
-        p: &Palette,
-        style: &Style,
-        look: &Lookups,
-        id: egui::Id,
-        out: &mut Output,
-        tops: &[f32],
-        geo: &mut Geo<'_>,
-        cw: f32,
-        tab: usize,
-        scroll_origin: Pos2,
-        text_x: f32,
-        layout_doc_version: u64,
-    ) {
-        // The completion list: computed again when the text, the cursor or the lookups change.
-        let main = self.doc.selection.main();
-        let key = (self.doc.version, main.head, look.generation);
-        let wanted = self.complete_wanted.take();
-        // egui counts a click on the list as one outside the editor and takes its focus away.
-        if self.completion.as_ref().is_some_and(|c| {
-            ui.input(|i| i.pointer.interact_pos())
-                .is_some_and(|at| c.rect.contains(at))
-        }) && !ui.memory(|m| m.has_focus(id))
-        {
-            ui.memory_mut(|m| m.request_focus(id));
-        }
-        let focused = ui.memory(|m| m.has_focus(id));
-        // A composition the editor lost focus in is over; left set, it would swallow typing.
-        if !focused {
-            self.preedit = None;
-        }
-        let cmd_span = |d: &Doc, head: usize| -> (usize, usize, String) {
-            let n = d.line_of(head);
-            let before = d.slice(d.line_start(n), head);
-            let after = d.slice(head, d.line_end(n));
-            let name: String = before
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_alphabetic())
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let tail = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
-                .count();
-            (head - name.chars().count(), head + tail, name)
-        };
-        if !focused || !main.is_empty() || self.doc.selection.ranges.len() > 1 {
-            self.completion = None;
-            self.awaiting_server = None;
-        } else if let Some(explicit) = wanted
-            .or_else(|| {
-                self.completion
-                    .as_ref()
-                    .filter(|c| c.key != key)
-                    .map(|c| c.explicit)
-            })
-            .or_else(|| {
-                // texlab answered for this command after the list closed (or never opened).
-                self.awaiting_server
-                    .as_ref()
-                    .and_then(|(req_from, _, _, e, _)| {
-                        let (cur_from, _, cur_typed) = cmd_span(&self.doc, main.head);
-                        (*req_from == cur_from
-                            && look
-                                .server
-                                .as_ref()
-                                .is_some_and(|s| s.matches(&self.path, cur_from, &cur_typed)))
-                        .then_some(*e)
-                    })
-            })
-        {
-            // Patch highlighter before querying verbatim state so edits typed earlier in this frame
-            // never read stale states (`ED-1`, `ED-10`).
-            sync_line_caches(self);
-            // Budgeted: completion must not synchronously scan to line 20k on the first key after a
-            // jump. An unknown state counts as not verbatim and repaints later (`E-14`).
-            let in_verbatim = if self.tex {
-                let (verbatim, exact) = self
-                    .hl
-                    .is_verbatim_line_budgeted(&self.doc, self.doc.line_of(main.head));
-                if !exact {
-                    ui.ctx().request_repaint();
-                }
-                verbatim
-            } else {
-                false
-            };
-            let mut found: Vec<complete::Found> = [
-                complete::latex_with_verbatim(&self.doc, main.head, look, explicit, in_verbatim),
-                complete::snippets_with_verbatim(&self.doc, main.head, look, in_verbatim),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            // texlab's extra commands arrive on their own and join the list (lspCommandCompletions, ED-4).
-            if complete::wants_server_with_verbatim(&self.doc, main.head, explicit, in_verbatim) {
-                let (cur_from, cur_to, cur_typed) = cmd_span(&self.doc, main.head);
-                match &look.server {
-                    Some(cache) if cache.matches(&self.path, cur_from, &cur_typed) => {
-                        self.awaiting_server = None;
-                        found.push(complete::Found {
-                            items: complete::server_items(&cache.items, cur_from, cur_to),
-                            filter: true,
-                        });
-                    }
-                    _ => {
-                        let already_pending =
-                            self.awaiting_server
-                                .as_ref()
-                                .is_some_and(|(f, h, p, _, ver)| {
-                                    *f == cur_from
-                                        && *h == main.head
-                                        && *p == cur_typed
-                                        && *ver == self.doc.version
-                                });
-                        if !already_pending {
-                            out.server_complete = Some((main.head, cur_from));
-                            self.awaiting_server =
-                                Some((cur_from, main.head, cur_typed, explicit, self.doc.version));
-                        }
-                    }
-                }
-            } else {
-                self.awaiting_server = None;
-            }
-            let prev_selected = if wanted.is_none() {
-                self.completion
-                    .as_ref()
-                    .and_then(|c| c.items.get(c.selected).map(|(it, _)| it.label.clone()))
-            } else {
-                None
-            };
-            let items = complete::rank(&self.doc, found);
-            let selected = prev_selected
-                .as_deref()
-                .and_then(|label| items.iter().position(|(it, _)| &*it.label == label))
-                .unwrap_or(0);
-            let top = if selected >= 6 {
-                selected.saturating_sub(5)
-            } else {
-                0
-            };
-            self.completion = (!items.is_empty()).then_some(Completion {
-                items,
-                selected,
-                explicit,
-                key,
-                top,
-                scrolled: 0.0,
-                rect: Rect::NOTHING,
-            });
-        }
-        // Always compute `popup_anchor` after `self.completion` is finalized (`BUG-190`) so switching
-        // completion contexts (e.g. accepting `\begin` into `\begin{|}`) never lags by one frame.
-        let popup_anchor = self.completion.as_ref().and_then(|c| {
-            let (it, _) = c.items.first()?;
-            let n = self.doc.line_of(it.from.min(self.doc.len()));
-            let &line_top = tops.get(n)?;
-            if self.doc.version != layout_doc_version {
-                geo.layouts.remove(&n);
-            }
-            let col = it.from.saturating_sub(self.doc.line_start(n));
-            let pt = col_pos(geo.line(ui, &self.doc, n), col, cw, tab).0;
-            Some(scroll_origin + vec2(text_x, line_top) + pt.to_vec2())
-        });
-        if let (Some(anchor), Some(c)) = (popup_anchor, &mut self.completion) {
-            // A small rendered glyph beside each maths item (.cm-math-glyph, KaTeX's 1.21 em).
-            let mut glyph =
-                |ui: &Ui, tex: &str, at: Pos2, size: f32| match crate::writing::render::render(
-                    ui.ctx(),
-                    tex,
-                    false,
-                    size * 1.21,
-                    p.ink,
-                ) {
-                    Ok(m) => {
-                        let r = Rect::from_min_size(pos2(at.x, at.y - m.size.y / 2.0), m.size);
-                        ui.painter().image(
-                            m.texture.id(),
-                            r,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        m.size.x
-                    }
-                    Err(_) => 0.0,
-                };
-            let mut info = |ui: &mut Ui, it: &complete::Item| {
-                if let Some(t) = &it.info {
-                    ui.label(egui::RichText::new(t.as_ref()).color(p.ink));
-                } else if let Some(t) = &it.preview {
-                    // .cm-math-info: the symbol large, the code it inserts under it.
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    if let Ok(m) =
-                        crate::writing::render::render(ui.ctx(), t, true, 13.0 * 1.21, p.ink)
-                    {
-                        ui.image((m.texture.id(), m.size));
-                    }
-                    let code = match &it.apply {
-                        Apply::Snippet(a) => a.replace("${}", "▢"),
-                        Apply::LspSnippet(a) => crate::editor::snippet::parse_lsp(a).text,
-                        _ => t.to_string(),
-                    };
-                    ui.label(
-                        egui::RichText::new(code)
-                            .font(FontId::monospace(11.0))
-                            .color(p.muted),
-                    );
-                }
-            };
-            if let popup::Picked::Item(i) = popup::show(
-                ui.ctx(),
-                p,
-                &style.font,
-                anchor,
-                style.line_height,
-                c,
-                &mut glyph,
-                &mut info,
-            ) {
-                accept(self, i, style.indent, style.env_sync, &mut *out);
-                ui.memory_mut(|m| m.request_focus(id));
-            }
-        }
-    }
-}
-
-impl Editor {
-    /// The spell quick-fix menu (suggestions, ignore, dictionaries). Extracted from `show`
-    /// (`E-23`).
-    fn draw_spell_menu(
-        &mut self,
-        ui: &mut Ui,
-        p: &Palette,
-        checks: &mut crate::writing::Checks,
-        out: &mut Output,
-    ) {
-        if let Some(menu) = &self.spell_menu {
-            let suggestions = match menu.suggestions.lock() {
-                Ok(g) => g.clone(),
-                Err(e) => e.into_inner().clone().or_else(|| Some(Vec::new())),
-            };
-            let (word, raw, from, to, quick_fix, selected) = (
-                menu.word.clone(),
-                menu.raw.clone(),
-                menu.from,
-                menu.to,
-                menu.quick_fix,
-                menu.selected,
-            );
-            let sug_count = suggestions.as_ref().map_or(0, |l| l.len().min(6));
-            let sel = selected.min(sug_count + 2);
-            let mut close = ui.input(|i| i.key_pressed(Key::Escape));
-            let r = egui::Area::new(egui::Id::unique("spell-menu"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(menu.at)
-                .constrain_to(ui.ctx().content_rect().shrink(4.0))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(crate::theme::R_LG)
-                        .shadow(p.shadow)
-                        .inner_margin(egui::Margin::same(5))
-                        .show(ui, |ui| {
-                            ui.set_min_width(220.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let muted = |ui: &mut Ui, t: &str| {
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.label(egui::RichText::new(t).size(12.0).color(p.muted));
-                                    });
-                            };
-                            let item = |ui: &mut Ui,
-                                        t: &str,
-                                        color: Color32,
-                                        badge: Option<&str>,
-                                        active: bool| {
-                                let text_w = ui
-                                    .painter()
-                                    .layout_no_wrap(t.into(), FontId::proportional(13.0), color)
-                                    .size()
-                                    .x;
-                                let extra = if badge.is_some() { 34.0 } else { 20.0 };
-                                let w = ui.available_width().max(220.0).max(text_w + extra);
-                                let (r, resp) =
-                                    ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                                if active {
-                                    ui.painter()
-                                        .rect_filled(r, crate::theme::R_SM, p.accent_soft);
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(r, crate::theme::R_SM, p.surface_3);
-                                }
-                                ui.painter().text(
-                                    pos2(r.left() + 10.0, r.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    t,
-                                    FontId::proportional(13.0),
-                                    color,
-                                );
-                                if let Some(b) = badge {
-                                    ui.painter().text(
-                                        pos2(r.right() - 10.0, r.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        b,
-                                        FontId::monospace(11.0),
-                                        p.muted,
-                                    );
-                                }
-                                resp.widget_info(|| {
-                                    egui::WidgetInfo::labeled(egui::Role::MenuItem, true, t)
-                                });
-                                resp.clicked()
-                            };
-                            if !quick_fix {
-                                // Cut and Copy are always enabled (matching Ctrl+X/Ctrl+C cutting/copying the current line).
-                                for (label, enabled, cmd) in [
-                                    ("Cut", true, egui::ViewportCommand::RequestCut),
-                                    ("Copy", true, egui::ViewportCommand::RequestCopy),
-                                    ("Paste", true, egui::ViewportCommand::RequestPaste),
-                                ] {
-                                    let color = if enabled { p.ink } else { p.faint };
-                                    if item(ui, label, color, None, false) && enabled {
-                                        ui.ctx().send_viewport_cmd(cmd);
-                                        close = true;
-                                    }
-                                }
-                            }
-                            if word.is_empty() {
-                                return;
-                            }
-                            if !quick_fix {
-                                ui.add_space(4.0);
-                                let line_y = ui.cursor().top();
-                                ui.painter().hline(
-                                    ui.min_rect().x_range(),
-                                    line_y,
-                                    Stroke::new(1.0, p.border),
-                                );
-                                ui.add_space(4.0);
-                            }
-                            match &suggestions {
-                                None => muted(ui, "Finding suggestions…"),
-                                Some(list) if list.is_empty() => muted(ui, "No suggestions"),
-                                Some(list) => {
-                                    for (idx, sgn) in list.iter().take(6).enumerate() {
-                                        let badge = quick_fix.then(|| (idx + 1).to_string());
-                                        if item(
-                                            ui,
-                                            sgn,
-                                            p.ink,
-                                            badge.as_deref(),
-                                            quick_fix && sel == idx,
-                                        ) {
-                                            apply_spell_replacement(self, from, to, &raw, sgn);
-                                            close = true;
-                                        }
-                                    }
-                                }
-                            }
-                            ui.add_space(4.0);
-                            let line_y = ui.cursor().top();
-                            ui.painter().hline(
-                                ui.min_rect().x_range(),
-                                line_y,
-                                Stroke::new(1.0, p.border),
-                            );
-                            ui.add_space(4.0);
-                            if item(
-                                ui,
-                                &format!("Ignore “{word}” for this session"),
-                                p.muted,
-                                quick_fix.then_some("I"),
-                                quick_fix && sel == sug_count,
-                            ) {
-                                checks.spell.ignore_session(&word);
-                                close = true;
-                            }
-                            if item(
-                                ui,
-                                &format!("Add “{word}” to personal dictionary"),
-                                p.muted,
-                                None,
-                                quick_fix && sel == sug_count + 1,
-                            ) {
-                                checks.spell.mark_known(&word);
-                                out.add_word = Some(word.clone());
-                                close = true;
-                            }
-                            if item(
-                                ui,
-                                &format!("Add “{word}” to project dictionary"),
-                                p.muted,
-                                None,
-                                quick_fix && sel == sug_count + 2,
-                            ) {
-                                checks.spell.mark_known(&word);
-                                out.add_project_word = Some(word.clone());
-                                close = true;
-                            }
-                        });
-                })
-                .response
-                .rect;
-            if ui.input(|i| i.pointer.any_pressed())
-                && ui
-                    .input(|i| i.pointer.interact_pos())
-                    .is_some_and(|pt| !r.contains(pt))
-            {
-                close = true;
-            }
-            if close {
-                self.spell_menu = None;
-            }
-        }
-    }
 }

@@ -27,12 +27,13 @@ pub fn menus(
         Menu::Main(anchor) => {
             use crate::workspace::palette::label;
             // The palette's commands, by id; "" is a separator, "#…" a heading.
-            const MENU: [&str; 29] = [
+            const MENU: [&str; 30] = [
                 "#Project",
                 "close",
                 "project-settings",
                 "save-template",
                 "words",
+                "preflight",
                 "",
                 "#Tools",
                 "git",

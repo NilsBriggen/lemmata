@@ -2786,6 +2786,7 @@ dependencies = [
  "lemmata-grammar",
  "lemmata-history",
  "lemmata-log",
+ "lemmata-preflight",
  "lemmata-project",
  "lemmata-relay",
  "lemmata-shell",
@@ -2851,6 +2852,7 @@ dependencies = [
  "lemmata-git",
  "lemmata-history",
  "lemmata-log",
+ "lemmata-preflight",
  "lemmata-project",
  "lemmata-tex",
  "notify",
@@ -2922,6 +2924,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemmata-preflight"
+version = "4.8.0-beta.1"
+dependencies = [
+ "lemmata-bib",
+ "lemmata-env",
+ "lemmata-log",
+ "lemmata-project",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lemmata-project"
 version = "4.8.0-beta.1"
 dependencies = [
@@ -2966,6 +2983,7 @@ dependencies = [
  "lemmata-grammar",
  "lemmata-history",
  "lemmata-pkgmap",
+ "lemmata-preflight",
  "lemmata-project",
  "lemmata-spell",
  "lemmata-synctex",

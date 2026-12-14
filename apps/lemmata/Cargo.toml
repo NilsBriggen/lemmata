@@ -33,6 +33,7 @@ lemmata-tex.workspace = true
 lemmata-env.workspace = true
 lemmata-log.workspace = true
 lemmata-bib.workspace = true
+lemmata-preflight.workspace = true
 lemmata-grammar.workspace = true
 lemmata-spell.workspace = true
 lemmata-git.workspace = true

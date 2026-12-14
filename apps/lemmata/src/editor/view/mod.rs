@@ -23,11 +23,16 @@ use eframe::egui::{
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod completion;
+mod conflict_bars;
+mod grammar_tip;
 mod hover;
 mod input;
+mod keyboard;
 mod layout;
 mod paint;
 mod show;
+mod spell_menu;
 mod support;
 
 #[cfg(test)]

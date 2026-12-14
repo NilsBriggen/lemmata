@@ -86,6 +86,7 @@ fn help_lists_every_command() {
         "build",
         "watch",
         "lint",
+        "preflight",
         "wordcount",
         "bib",
         "export",
@@ -327,6 +328,105 @@ fn lint_passes_once_the_references_resolve() {
             .all(|x| x["severity"] != "error"),
         "{v}"
     );
+}
+
+#[test]
+fn preflight_reports_the_fixtures_unresolved_citation_with_its_place() {
+    // No --build: the fixture has no build log, so this runs without TeX.
+    let d = article_copy();
+    let o = lemmata(&["preflight", arg(d.path())]);
+    let text = stdout(&o);
+    assert_eq!(code(&o), 1, "{text}");
+    assert!(text.starts_with("Pre-flight, generic profile:"), "{text}");
+    assert!(
+        text.contains(" fail  chapters/method.tex:7: Citation `nobody2020` is in no .bib file"),
+        "{text}"
+    );
+    assert!(text.contains(" warn  No build log"), "{text}");
+
+    let j = json(&lemmata(&["preflight", arg(d.path()), "--json"]));
+    assert_eq!(j["profile"], "generic");
+    assert!(j["summary"]["fail"].as_u64().unwrap() >= 2, "{j}");
+    let cite = j["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["check"] == "unresolved-cites")
+        .unwrap();
+    assert_eq!(cite["status"], "fail");
+    assert_eq!(cite["file"], "chapters/method.tex");
+    assert_eq!(cite["line"], 7);
+}
+
+#[test]
+fn preflight_profile_and_strict_decide_the_exit_status() {
+    let d = crate::test_support::tempdir().unwrap();
+    let tex = "\\documentclass{article}\n\\begin{document}\n% TODO: finish\nDone and dusted.\n\\end{document}\n";
+    fs::write(d.path().join("main.tex"), tex).unwrap();
+
+    // A TODO is a warning for generic and arXiv, a failure for a thesis.
+    assert_eq!(code(&lemmata(&["preflight", arg(d.path())])), 0);
+    assert_eq!(code(&lemmata(&["preflight", arg(d.path()), "--strict"])), 1);
+    assert_eq!(
+        code(&lemmata(&[
+            "preflight",
+            arg(d.path()),
+            "--profile",
+            "arxiv"
+        ])),
+        0
+    );
+    let thesis = lemmata(&["preflight", arg(d.path()), "--profile", "thesis", "--json"]);
+    assert_eq!(code(&thesis), 1);
+    assert_eq!(json(&thesis)["profile"], "thesis");
+
+    // lemmata.toml picks the profile, and overrides what it checks.
+    fs::write(
+        d.path().join("lemmata.toml"),
+        "[preflight]\nprofile = \"thesis\"\n",
+    )
+    .unwrap();
+    assert_eq!(code(&lemmata(&["preflight", arg(d.path())])), 1);
+    fs::write(
+        d.path().join("lemmata.toml"),
+        "[preflight]\nprofile = \"thesis\"\nallow_todos = true\n",
+    )
+    .unwrap();
+    assert_eq!(code(&lemmata(&["preflight", arg(d.path())])), 0);
+    fs::write(
+        d.path().join("lemmata.toml"),
+        "[preflight]\nprofile = \"thesis\"\nallow_todos = true\nmax_words = 1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        code(&lemmata(&["preflight", arg(d.path())])),
+        1,
+        "the word limit fails"
+    );
+}
+
+#[test]
+fn preflight_refuses_an_unknown_profile_as_a_usage_error() {
+    let o = lemmata(&["preflight", "--profile", "nature"]);
+    assert_eq!(code(&o), 2);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(err.contains("nature") && err.contains("arxiv"), "{err}");
+
+    // A bad profile in lemmata.toml is an error too, not a silent default.
+    let d = crate::test_support::tempdir().unwrap();
+    fs::write(
+        d.path().join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("lemmata.toml"),
+        "[preflight]\nprofile = \"nature\"\n",
+    )
+    .unwrap();
+    let o = lemmata(&["preflight", arg(d.path())]);
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown pre-flight profile"));
 }
 
 /// A file of the zip through `unzip`; None when it isn't installed.

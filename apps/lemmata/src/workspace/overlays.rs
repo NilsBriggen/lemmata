@@ -17,6 +17,8 @@ pub struct Overlays {
     pub project_settings: Option<project_settings::ProjectSettings>,
     /// Unified `Export for arXiv…` submission preflight modal (`OV-6`).
     pub arxiv_preflight: Option<ArxivPreflight>,
+    /// The journal and conference pre-flight sheet (`lemmata preflight`).
+    pub preflight: Option<preflight::PreflightSheet>,
     pub palette: Option<palette::Palette>,
     pub words: Option<sheets::Words>,
     /// The shortcuts sheet, with its search.

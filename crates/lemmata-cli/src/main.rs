@@ -4,6 +4,7 @@ mod bib;
 mod export;
 mod lint;
 mod mcp;
+mod preflight;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -75,6 +76,30 @@ enum Cmd {
         #[arg(long, conflicts_with = "target")]
         all_targets: bool,
         /// Print diagnostics as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Warnings also fail the check (exit 1).
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Check the project against a journal, conference or thesis profile before you submit it:
+    /// unresolved references and citations, missing files, overfull boxes, unused figures and
+    /// bibliography entries, TODO markers, page and word limits, and for arXiv the upload's
+    /// files. Exits 1 on failures. Reads the last build; `--build` compiles first.
+    Preflight {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Submission profile (default: `[preflight] profile` in lemmata.toml, else generic).
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(lemmata_preflight::PROFILE_NAMES)
+        )]
+        profile: Option<String>,
+        /// Compile the project first, so the page count and overfull boxes are current.
+        #[arg(long)]
+        build: bool,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
         /// Warnings also fail the check (exit 1).
@@ -318,6 +343,13 @@ async fn main() -> anyhow::Result<()> {
                 lint_targets(&dir, target.as_deref(), all_targets, json, strict).await?
             }
         }
+        Cmd::Preflight {
+            dir,
+            profile,
+            build,
+            json,
+            strict,
+        } => preflight::run(&dir, profile.as_deref(), build, json, strict).await?,
         Cmd::Wordcount { dir, json } => return wordcount(&dir, json),
         Cmd::Bib {
             dir,
@@ -2102,6 +2134,68 @@ mod tests {
             .is_ok_and(|s| s.success());
         assert!(!alive, "TeX is still running");
         assert!(!interrupt(), "nothing to stop once the build is over");
+    }
+
+    /// `lemmata preflight --build` compiles first; without it the page limit cannot be checked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preflight_build_compiles_first_so_the_page_count_is_known() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = BUILDS.lock().await;
+        let tmp = crate::test_support::tempdir().unwrap();
+        let (proj, bin) = (tmp.path().join("proj"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            proj.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("lemmata.toml"),
+            "[preflight]\nprofile = \"ieee\"\n",
+        )
+        .unwrap();
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'pdfTeX 3.14\n'; exit 0; fi
+mkdir -p .lemmata/build
+printf '%s\n%s\n%s\n' '%PDF-1.4' '% minimal valid pdf fixture padding for is_valid_pdf validation check' '%%EOF' > .lemmata/build/main.pdf
+printf 'Output written on main.pdf (12 pages, 100 bytes).\n' > .lemmata/build/main.log
+"#;
+        for tool in ["latexmk", "pdflatex"] {
+            let path = bin.join(tool);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        TEST_TEX_BIN
+            .scope(bin, async {
+                // No build yet: the page count is unknown, which only warns.
+                assert!(
+                    preflight::run(&proj, None, false, true, false)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !preflight::run(&proj, None, false, true, true)
+                        .await
+                        .unwrap(),
+                    "--strict fails on the warning"
+                );
+                // Built first, the 12 pages break the 8-page IEEE limit.
+                assert!(
+                    !preflight::run(&proj, None, true, true, false)
+                        .await
+                        .unwrap()
+                );
+                assert!(proj.join(".lemmata/build/main.log").is_file());
+                // Another profile has no page limit.
+                assert!(
+                    preflight::run(&proj, Some("thesis"), false, true, false)
+                        .await
+                        .unwrap()
+                );
+            })
+            .await;
     }
 
     /// End-to-end async test covering `lemmata build --all-targets`, `lemmata lint --all-targets`,
