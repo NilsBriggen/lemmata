@@ -10,6 +10,9 @@ rust-version = "1.99.1"
 license = "GPL-3.0-only"
 repository = "https://github.com/NilsBriggen/lemmata"
 authors = ["Nils Briggen"]
+# Internal crates of one GPL app, never published to crates.io. Also lets cargo-deny accept the
+# version-less path dependencies between them (deny.toml: allow-wildcard-paths).
+publish = false
 
 # What CI already enforces: `cargo clippy --workspace --all-targets -- -D warnings`
 # (CONTRIBUTING.md, .github/workflows/ci.yml). Members opt in with `[lints] workspace = true`,
