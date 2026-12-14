@@ -2,6 +2,11 @@
 
 All notable changes to Lemmata.
 
+## 4.7.0-beta.2 (2026-12-14)
+
+### Fixed
+- Privacy card waits for the TeX check; macOS-safe staged-write test; tighter coverage floors
+
 ## 4.7.0-beta.1 (2026-12-14)
 
 ### Added
