@@ -372,14 +372,21 @@ impl App {
         }
     }
 
-    /// Whether the one-time privacy card is due: not on top of the welcome or the what's-new
-    /// window, and only once the start has decided what to show.
+    /// Whether the one-time privacy card is due: not on top of the welcome, the TeX setup or the
+    /// what's-new window, and only once the start has decided what to show.
     fn relay_card_due(&self) -> bool {
         self.started
             && !self.settings.relay_onboarding_seen
             && self.welcome.is_none()
-            && self.onboarding.is_none()
+            && !self.onboarding_shown()
             && self.whats_new.is_empty()
+    }
+
+    /// Whether the TeX setup fills the window. `onboarding` keeps its state after "Continue
+    /// without compiling" or once a project is open, where the screen is no longer drawn: gating
+    /// on `onboarding.is_some()` alone hid the privacy card for good on a machine without TeX.
+    fn onboarding_shown(&self) -> bool {
+        self.onboarding.is_some() && !self.without_tex && self.project.is_none()
     }
 
     /// Whether the startup crash dialog is up: a crash report to answer, after the other first

@@ -602,7 +602,7 @@ fn footer(ui: &mut Ui, p: &Palette, checking: bool, can_skip: bool, action: &mut
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testing;
     use lemmata_tex::os::{Family, OsInfo};
