@@ -10,9 +10,9 @@ use std::time::Duration;
 /// The relay's cap on one encrypted PDF.
 pub const MAX_BLOB_BYTES: usize = 25 * 1024 * 1024;
 
-pub const HEADER_TTL_DAYS: &str = "X-Relay-Ttl-Days";
-pub const HEADER_NONCE: &str = "X-Relay-Nonce";
-pub const HEADER_PASSWORD_SALT: &str = "X-Relay-Password-Salt";
+pub const HEADER_TTL_DAYS: &str = "X-Ttl-Days";
+pub const HEADER_NONCE: &str = "X-Nonce";
+pub const HEADER_PASSWORD_SALT: &str = "X-Password-Salt";
 
 /// What `POST`/`PUT /api/v1/shares` take: the ciphertext as the body and the rest as headers.
 #[derive(Debug, Clone)]
@@ -32,6 +32,9 @@ pub struct ShareCreated {
     pub revision: u32,
     #[serde(deserialize_with = "time_secs")]
     pub expires_at: i64,
+    /// Not read by the app (it keeps the lifetime the author picked); the relay sends it.
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -39,21 +42,47 @@ pub struct ShareUpdated {
     pub revision: u32,
     #[serde(deserialize_with = "time_secs")]
     pub expires_at: i64,
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
 }
 
+/// `GET /api/v1/shares/{id}/comments`: the relay's `{comments, next_cursor, revision, expires_at}`.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct CommentPage {
     #[serde(default)]
     pub comments: Vec<EncryptedComment>,
-    /// Pass back as `since` to get only what came after.
-    #[serde(default, alias = "next_cursor")]
+    /// The `seq` of the last comment (a JSON integer on the live relay; text is accepted too).
+    /// Pass it back as `since` to get only what came after.
+    #[serde(default, alias = "next_cursor", deserialize_with = "cursor_text")]
     pub cursor: Option<String>,
+    /// The share's current revision, so a caller can tell a comment is from an older draft.
+    #[serde(default)]
+    pub revision: Option<u32>,
+    #[serde(default, deserialize_with = "opt_time_secs")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
 struct CrashAck {
     #[serde(default)]
     crash_id: serde_json::Value,
+}
+
+/// A cursor from a JSON integer (the relay's `seq`) or from text; `null` and "" are none.
+fn cursor_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    use serde::de::Error as _;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(serde_json::Value::String(s)) => Ok(Some(s).filter(|s| !s.is_empty())),
+        Some(_) => Err(D::Error::custom("not a cursor")),
+    }
+}
+
+fn opt_time_secs<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Secs(#[serde(deserialize_with = "time_secs")] i64);
+    Ok(Option::<Secs>::deserialize(d)?.map(|s| s.0))
 }
 
 /// Unix seconds, from a number or an RFC 3339 string.
@@ -174,10 +203,11 @@ impl Client {
     }
 
     /// `GET /api/v1/shares/{id}/comments?since={cursor}`: encrypted, decrypted by the caller.
+    /// The relay needs no authentication for it (the ciphertext is useless without the key),
+    /// so the owner token is not sent.
     pub async fn fetch_comments(
         &self,
         share_id: &str,
-        owner_token: &str,
         since: Option<&str>,
     ) -> Result<CommentPage, Error> {
         valid_id(share_id)?;
@@ -186,13 +216,7 @@ impl Client {
         if let Some(cursor) = since.filter(|c| !c.is_empty()) {
             url.query_pairs_mut().append_pair("since", cursor);
         }
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(owner_token)
-            .send()
-            .await
-            .map_err(net)?;
+        let resp = self.http.get(url).send().await.map_err(net)?;
         parse(resp).await
     }
 }
@@ -358,8 +382,8 @@ pub(crate) mod tests {
     fn creating_a_share_sends_only_ciphertext_and_the_documented_headers() {
         rt().block_on(async {
             let (url, log) = relay(vec![(
-                200,
-                r#"{"share_id":"Sh4re_1","owner_token":"owner-secret","revision":1,"expires_at":1800000000}"#.into(),
+                201,
+                r#"{"share_id":"Sh4re_1","owner_token":"owner-secret","revision":1,"expires_at":1800000000,"ttl_days":14}"#.into(),
             )])
             .await;
             let key = Key::random().unwrap();
@@ -396,7 +420,8 @@ pub(crate) mod tests {
         rt().block_on(async {
             let (url, log) = relay(vec![(
                 200,
-                r#"{"revision":2,"expires_at":"2027-01-01T00:00:00Z"}"#.into(),
+                r#"{"share_id":"Sh4re_1","revision":2,"expires_at":1798761600,"ttl_days":7}"#
+                    .into(),
             )])
             .await;
             let key = Key::random().unwrap();
@@ -420,7 +445,8 @@ pub(crate) mod tests {
                 up,
                 ShareUpdated {
                     revision: 2,
-                    expires_at: 1_798_761_600
+                    expires_at: 1_798_761_600,
+                    ttl_days: Some(7)
                 }
             );
             let req = log.lock().unwrap()[0].clone();
@@ -464,27 +490,69 @@ pub(crate) mod tests {
                 &CommentBody {
                     author: "R".into(),
                     page: 2,
-                    x: 1.0,
-                    y: 2.0,
+                    x: 0.25,
+                    y: 0.5,
                     quote: None,
                     body: "typo".into(),
                     created_at: 1.0,
                 },
             )
             .unwrap();
-            let body = serde_json::json!({ "comments": [enc], "next_cursor": "42" }).to_string();
+            let body = serde_json::json!({
+                "comments": [{
+                    "seq": 42, "comment_id": enc.comment_id, "revision": 1, "nonce": enc.nonce,
+                    "ciphertext": enc.ciphertext, "created_at": 1_800_000_000
+                }],
+                "next_cursor": 42, "revision": 2, "expires_at": 1_801_000_000
+            })
+            .to_string();
             let (url, log) = relay(vec![(200, body)]).await;
-            let page = Client::without_proxy(&url)
-                .fetch_comments("abc", "tok", Some("a b&c"))
+            let c = Client::without_proxy(&url);
+            let page = c.fetch_comments("abc", Some("41")).await.unwrap();
+            let req = log.lock().unwrap()[0].clone();
+            assert_eq!(req.target, "/api/v1/shares/abc/comments?since=41");
+            // Public on the relay: no owner token goes along.
+            assert_eq!(req.header("authorization"), None);
+            // The relay's cursor is a JSON integer; it comes back as text to send as `since`.
+            assert_eq!(page.cursor.as_deref(), Some("42"));
+            assert_eq!(
+                (page.revision, page.expires_at),
+                (Some(2), Some(1_801_000_000))
+            );
+            assert_eq!(page.comments[0].seq, Some(42));
+            let done = crate::comments::decrypt_all(&key, &page.comments);
+            assert_eq!(done.comments[0].body, "typo");
+        });
+    }
+
+    #[test]
+    fn a_cursor_may_be_a_number_text_or_missing() {
+        for (json, want) in [
+            (r#"{"comments":[],"next_cursor":0}"#, Some("0")),
+            (r#"{"comments":[],"next_cursor":42}"#, Some("42")),
+            (r#"{"comments":[],"next_cursor":"42"}"#, Some("42")),
+            (r#"{"comments":[],"cursor":"abc"}"#, Some("abc")),
+            (r#"{"comments":[],"next_cursor":null}"#, None),
+            (r#"{"comments":[]}"#, None),
+        ] {
+            let page: CommentPage = serde_json::from_str(json).unwrap();
+            assert_eq!(page.cursor.as_deref(), want, "{json}");
+        }
+        assert!(serde_json::from_str::<CommentPage>(r#"{"next_cursor":[1]}"#).is_err());
+    }
+
+    #[test]
+    fn a_since_that_needs_escaping_is_escaped() {
+        rt().block_on(async {
+            let (url, log) = relay(vec![(200, r#"{"comments":[]}"#.into())]).await;
+            Client::without_proxy(&url)
+                .fetch_comments("abc", Some("a b&c"))
                 .await
                 .unwrap();
             assert_eq!(
                 log.lock().unwrap()[0].target,
                 "/api/v1/shares/abc/comments?since=a+b%26c"
             );
-            assert_eq!(page.cursor.as_deref(), Some("42"));
-            let done = crate::comments::decrypt_all(&key, &page.comments);
-            assert_eq!(done.comments[0].body, "typo");
         });
     }
 
@@ -518,7 +586,7 @@ pub(crate) mod tests {
             let up = || ShareUpload { ciphertext: vec![1], nonce: [0; 12], ttl_days: 14, password_salt: None };
             assert!(matches!(c.create_share(up()).await, Err(Error::Http { status: 429, ref message }) if message == "slow down"));
             assert!(matches!(c.update_share("x", "t", up()).await, Err(Error::Gone)));
-            assert!(matches!(c.fetch_comments("x", "t", None).await, Err(Error::Protocol(_))));
+            assert!(matches!(c.fetch_comments("x", None).await, Err(Error::Protocol(_))));
             // Nothing is listening: a network error, not a panic.
             let dead = Client::without_proxy("http://127.0.0.1:9");
             assert!(matches!(dead.post_crash("{}").await, Err(Error::Network(_))));

@@ -656,13 +656,19 @@ impl Workspace {
                     Err(e) => return Err(e.to_string()),
                 };
                 // Where each comment sits in the source: SyncTeX needs the PDF it was made from,
-                // so a comment on an older revision may land a line or two off.
-                let spots: Vec<(u32, f64, f64)> =
-                    pulled.fresh.iter().map(|c| (c.page, c.x, c.y)).collect();
+                // so a comment on an older revision may land a line or two off. The reviewer's
+                // position is a fraction of the page, so the page sizes of the PDF turn it into
+                // the points SyncTeX takes; without them the comment keeps its "[p. N]" fallback.
+                let sizes = shell
+                    .read_pdf()
+                    .ok()
+                    .and_then(crate::pdf::engine::page_sizes);
+                let spots = spots_on_pages(&pulled.fresh, sizes.as_deref());
                 let located = tokio::task::spawn_blocking(move || {
                     spots
                         .into_iter()
-                        .map(|(page, x, y)| {
+                        .map(|spot| {
+                            let (page, x, y) = spot?;
                             shell
                                 .synctex_backward(page, x, y)
                                 .ok()
@@ -771,6 +777,22 @@ const GONE: &str = "This share no longer exists on the relay (it expired or was 
 
 const NOTE_LINK_KEY: &str = "Anyone with this link can view and comment. The decryption key is inside the link: we cannot recover it, so keep it somewhere safe.";
 
+/// Where SyncTeX should look for each comment: `(page, x, y)` in points from the page's top-left,
+/// or `None` when the page size is unknown (then the thread names the page instead).
+pub fn spots_on_pages(
+    comments: &[Comment],
+    sizes: Option<&[(f64, f64)]>,
+) -> Vec<Option<(u32, f64, f64)>> {
+    comments
+        .iter()
+        .map(|c| {
+            let size = sizes.and_then(|s| s.get(c.page.checked_sub(1)? as usize).copied());
+            let (x, y) = c.point_on(size)?;
+            Some((c.page, x, y))
+        })
+        .collect()
+}
+
 /// The Comments-panel thread for a reviewer's comment. `spot` is where SyncTeX put it in the
 /// source; without one the thread goes to the main file with the page named in its text.
 pub fn thread_for(
@@ -846,12 +868,29 @@ mod tests {
             revision: rev,
             author: "Dr. Meier".into(),
             page,
-            x: 100.0,
-            y: 200.0,
+            x: 0.5,
+            y: 0.25,
             quote: Some("the proof is trivial".into()),
             body: "Please justify this step.".into(),
             created_ms: 1_760_000_000_000.0,
         }
+    }
+
+    #[test]
+    fn spots_turn_page_fractions_into_points_of_that_page() {
+        let comments = [comment("a", 1, 1), comment("b", 1, 2), comment("c", 1, 9)];
+        // Page 1 is A4, page 2 is Letter; the comment on page 9 has no such page.
+        let sizes = [(595.0, 842.0), (612.0, 792.0)];
+        let spots = spots_on_pages(&comments, Some(&sizes));
+        assert_eq!(
+            spots[0],
+            Some((1, 297.5, 210.5)),
+            "0.5 is half the A4 width"
+        );
+        assert_eq!(spots[1], Some((2, 306.0, 198.0)), "half the Letter width");
+        assert_eq!(spots[2], None, "no page 9: the comment keeps its page note");
+        // No readable PDF: nothing to look up, so every comment falls back.
+        assert_eq!(spots_on_pages(&comments, None), vec![None; 3]);
     }
 
     fn record() -> ShareRecord {

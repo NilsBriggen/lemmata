@@ -115,7 +115,7 @@ pub async fn pull_comments(client: &Client, record: &ShareRecord) -> Result<Pull
     let (mut all, mut rejected) = (Vec::new(), 0);
     for _ in 0..MAX_PAGES {
         let page = client
-            .fetch_comments(&record.share_id, &record.owner_token, cursor.as_deref())
+            .fetch_comments(&record.share_id, cursor.as_deref())
             .await?;
         let empty = page.comments.is_empty();
         let done = comments::decrypt_all(&key, &page.comments);
@@ -154,14 +154,14 @@ mod tests {
     const PDF: &[u8] = b"%PDF-1.7 first draft";
 
     fn created_json() -> String {
-        r#"{"share_id":"Sh4re","owner_token":"owner-tok","revision":1,"expires_at":1800000000}"#
+        r#"{"share_id":"Sh4re","owner_token":"owner-tok","revision":1,"expires_at":1800000000,"ttl_days":14}"#
             .into()
     }
 
     #[test]
     fn creating_a_share_gives_a_record_whose_link_opens_what_was_uploaded() {
         rt().block_on(async {
-            let (url, log) = relay(vec![(200, created_json())]).await;
+            let (url, log) = relay(vec![(201, created_json())]).await;
             let new = encrypt_new(PDF, None, Expiry::Fortnight).unwrap();
             let rec = upload_new(&Client::without_proxy(&url), &url, new, Expiry::Fortnight)
                 .await
@@ -176,7 +176,7 @@ mod tests {
             let (_, id, key) = parse_share_url(&rec.link().unwrap()).unwrap();
             assert_eq!(id, "Sh4re");
             let req = log.lock().unwrap()[0].clone();
-            let nonce = crypto::decode_b64(req.header("x-relay-nonce").unwrap()).unwrap();
+            let nonce = crypto::decode_b64(req.header("x-nonce").unwrap()).unwrap();
             assert_eq!(crypto::open(&key, &nonce, &req.body).unwrap(), PDF);
         });
     }
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn a_password_share_keeps_the_derived_key_but_never_the_password() {
         rt().block_on(async {
-            let (url, _) = relay(vec![(200, created_json())]).await;
+            let (url, _) = relay(vec![(201, created_json())]).await;
             let new = encrypt_new(PDF, Some("hunter2"), Expiry::Month).unwrap();
             let rec = upload_new(&Client::without_proxy(&url), &url, new, Expiry::Month)
                 .await
@@ -222,8 +222,12 @@ mod tests {
     fn updating_re_encrypts_under_the_same_key_so_the_link_does_not_change() {
         rt().block_on(async {
             let (url, log) = relay(vec![
-                (200, created_json()),
-                (200, r#"{"revision":2,"expires_at":1801000000}"#.into()),
+                (201, created_json()),
+                (
+                    200,
+                    r#"{"share_id":"Sh4re","revision":2,"expires_at":1801000000,"ttl_days":14}"#
+                        .into(),
+                ),
             ])
             .await;
             let client = Client::without_proxy(&url);
@@ -246,17 +250,17 @@ mod tests {
             assert_eq!(second.target, "/api/v1/shares/Sh4re");
             assert_eq!(second.header("authorization"), Some("Bearer owner-tok"));
             assert_eq!(
-                second.header("x-relay-ttl-days"),
+                second.header("x-ttl-days"),
                 Some("14"),
                 "the timer restarts"
             );
             assert_eq!(
-                second.header("x-relay-password-salt"),
-                first.header("x-relay-password-salt")
+                second.header("x-password-salt"),
+                first.header("x-password-salt")
             );
             // A new nonce, a different ciphertext, the same key.
-            let n2 = crypto::decode_b64(second.header("x-relay-nonce").unwrap()).unwrap();
-            let n1 = crypto::decode_b64(first.header("x-relay-nonce").unwrap()).unwrap();
+            let n2 = crypto::decode_b64(second.header("x-nonce").unwrap()).unwrap();
+            let n1 = crypto::decode_b64(first.header("x-nonce").unwrap()).unwrap();
             assert_ne!(n1, n2);
             let eff = rec.encryption_key().unwrap();
             assert_eq!(
@@ -274,8 +278,8 @@ mod tests {
             &CommentBody {
                 author: "Reviewer".into(),
                 page: 1,
-                x: 10.0,
-                y: 20.0,
+                x: 0.1,
+                y: 0.2,
                 quote: None,
                 body: body.into(),
                 created_at: at,
@@ -307,11 +311,12 @@ mod tests {
             let a = comment(&key, "a", 1, "first", 1_000.0);
             let b = comment(&key, "b", 2, "second", 2_000.0);
             let spam = comment(&Key::random().unwrap(), "x", 1, "spam", 3_000.0);
-            let page1 = serde_json::json!({ "comments": [b, a, spam], "cursor": "c2" }).to_string();
-            let page2 = serde_json::json!({ "comments": [], "cursor": "c2" }).to_string();
+            let page1 =
+                serde_json::json!({ "comments": [b, a, spam], "next_cursor": 3 }).to_string();
+            let page2 = serde_json::json!({ "comments": [], "next_cursor": 3 }).to_string();
             let c = comment(&key, "c", 2, "third", 4_000.0);
-            let page3 = serde_json::json!({ "comments": [c, a], "cursor": "c3" }).to_string();
-            let page4 = serde_json::json!({ "comments": [], "cursor": "c3" }).to_string();
+            let page3 = serde_json::json!({ "comments": [c, a], "next_cursor": 5 }).to_string();
+            let page4 = serde_json::json!({ "comments": [], "next_cursor": 5 }).to_string();
             let (url, log) =
                 relay(vec![(200, page1), (200, page2), (200, page3), (200, page4)]).await;
             let client = Client::without_proxy(&url);
@@ -328,7 +333,7 @@ mod tests {
                 first.rejected, 1,
                 "the comment posted without the key is dropped"
             );
-            assert_eq!(first.cursor.as_deref(), Some("c2"));
+            assert_eq!(first.cursor.as_deref(), Some("3"));
             rec = after_import(&rec, &first);
             assert_eq!(rec.imported, ["a", "b"]);
             assert_eq!(
@@ -342,7 +347,7 @@ mod tests {
             assert_eq!(bodies, ["third"]);
             let log = log.lock().unwrap();
             assert_eq!(log[0].target, "/api/v1/shares/Sh4re/comments");
-            assert_eq!(log[2].target, "/api/v1/shares/Sh4re/comments?since=c2");
+            assert_eq!(log[2].target, "/api/v1/shares/Sh4re/comments?since=3");
         });
     }
 

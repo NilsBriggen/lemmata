@@ -23,6 +23,8 @@ reqwest = { workspace = true }
 rustls.workspace = true
 # RFC 3339 expiry times, should a relay send them as text instead of Unix seconds.
 chrono = { version = "0.4", default-features = false }
+# The password is NFC-normalised before PBKDF2, so one typed as one or two code points opens the same share.
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt"] }

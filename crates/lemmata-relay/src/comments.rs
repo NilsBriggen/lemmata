@@ -12,9 +12,12 @@ use std::collections::HashSet;
 /// Longest comment text kept (the relay limits a comment to 8 KB of ciphertext anyway).
 const MAX_BODY_CHARS: usize = 8_000;
 
-/// One comment as the relay stores and serves it.
+/// One comment as the relay stores and serves it (`seq` and `created_at` are what the relay
+/// adds when it lists them; they are not part of what a reviewer posts).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncryptedComment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
     pub comment_id: String,
     /// The revision of the shared PDF the reviewer was reading.
     #[serde(default)]
@@ -23,6 +26,10 @@ pub struct EncryptedComment {
     pub nonce: String,
     /// base64url, ciphertext followed by the tag.
     pub ciphertext: String,
+    /// When the relay received it, Unix seconds. Plain metadata, not trusted: the comment's own
+    /// (encrypted) `created_at` is what Lemmata shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// What the reviewer wrote, as encrypted: `{ author, page, x, y, quote?, body, created_at }`.
@@ -32,7 +39,8 @@ pub struct CommentBody {
     pub author: String,
     /// 1-based page of the shared PDF.
     pub page: u32,
-    /// Position on the page in PDF points from the top-left, like SyncTeX.
+    /// Position on the page as a **fraction (0-1) of its width and height from the top-left**
+    /// (`docs/CRYPTO.md` in lemmata-relay). [`Comment::point_on`] turns it into PDF points.
     #[serde(default)]
     pub x: f64,
     #[serde(default)]
@@ -52,12 +60,24 @@ pub struct Comment {
     pub revision: u32,
     pub author: String,
     pub page: u32,
+    /// Fractions of the page's width and height from its top-left, clamped to 0-1.
     pub x: f64,
     pub y: f64,
     pub quote: Option<String>,
     pub body: String,
     /// Milliseconds since the epoch; 0 when the reviewer's browser sent none.
     pub created_ms: f64,
+}
+
+impl Comment {
+    /// Where the comment sits in PDF points from the page's top-left (what SyncTeX takes), given
+    /// that page's size in points. `None` when the size is not known, so the caller falls back to
+    /// "page N, first line" instead of guessing a spot.
+    pub fn point_on(&self, page_size: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        let (w, h) =
+            page_size.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)?;
+        Some((self.x * w, self.y * h))
+    }
 }
 
 /// What the interface does with one sync's results.
@@ -77,10 +97,12 @@ pub fn encrypt_comment(
     let json = serde_json::to_vec(body).map_err(|e| Error::Protocol(e.to_string()))?;
     let sealed = crypto::seal(key, &json)?;
     Ok(EncryptedComment {
+        seq: None,
         comment_id: comment_id.to_owned(),
         revision,
         nonce: crypto::encode_b64(&sealed.nonce),
         ciphertext: crypto::encode_b64(&sealed.ciphertext),
+        created_at: None,
     })
 }
 
@@ -98,8 +120,8 @@ pub fn decrypt_comment(key: &Key, c: &EncryptedComment) -> Result<Comment, Error
         revision: c.revision,
         author: body.author.trim().to_owned(),
         page: body.page.max(1),
-        x: finite(body.x),
-        y: finite(body.y),
+        x: unit(body.x),
+        y: unit(body.y),
         quote: body
             .quote
             .map(|q| q.trim().to_owned())
@@ -116,6 +138,11 @@ pub fn decrypt_comment(key: &Key, c: &EncryptedComment) -> Result<Comment, Error
 
 fn finite(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+/// A page fraction: anything outside the page (a reviewer's browser can send it) is pulled to its edge.
+fn unit(v: f64) -> f64 {
+    finite(v).clamp(0.0, 1.0)
 }
 
 /// Decrypts what the relay returned, dropping what does not decrypt or has no text.
@@ -154,8 +181,8 @@ mod tests {
         CommentBody {
             author: " Dr. Meier ".into(),
             page: 3,
-            x: 120.5,
-            y: 410.0,
+            x: 0.25,
+            y: 0.5,
             quote: Some("the proof is trivial".into()),
             body: text.into(),
             created_at: 1_760_000_000_000.0,
@@ -187,10 +214,53 @@ mod tests {
         assert_eq!(c.comment_id, "c-1");
         assert_eq!(c.revision, 2);
         assert_eq!(c.author, "Dr. Meier");
-        assert_eq!((c.page, c.x, c.y), (3, 120.5, 410.0));
+        assert_eq!((c.page, c.x, c.y), (3, 0.25, 0.5));
         assert_eq!(c.quote.as_deref(), Some("the proof is trivial"));
         assert_eq!(c.body, "Please cite Euler.");
         assert_eq!(c.created_ms, 1_760_000_000_000.0);
+    }
+
+    #[test]
+    fn a_comment_is_placed_on_the_page_by_fractions_of_its_size() {
+        let key = Key::random().unwrap();
+        let mut b = body("here");
+        (b.x, b.y) = (0.5, 0.25);
+        let c = decrypt_comment(&key, &encrypt_comment(&key, "a", 1, &b).unwrap()).unwrap();
+        // A4 in points: half the width, a quarter of the height.
+        assert_eq!(c.point_on(Some((595.0, 842.0))), Some((297.5, 210.5)));
+        // US Letter: the same fractions, another page, another point.
+        assert_eq!(c.point_on(Some((612.0, 792.0))), Some((306.0, 198.0)));
+        // Without a page size there is no point to look up.
+        assert_eq!(c.point_on(None), None);
+        assert_eq!(c.point_on(Some((0.0, 842.0))), None);
+        assert_eq!(c.point_on(Some((f64::NAN, 842.0))), None);
+    }
+
+    #[test]
+    fn positions_outside_the_page_are_pulled_to_its_edge() {
+        let key = Key::random().unwrap();
+        let mut b = body("x");
+        (b.x, b.y) = (-0.5, 7.0);
+        let c = decrypt_comment(&key, &encrypt_comment(&key, "a", 1, &b).unwrap()).unwrap();
+        assert_eq!((c.x, c.y), (0.0, 1.0));
+    }
+
+    /// The relay lists `seq` and `created_at` next to the ciphertext; both are read and neither
+    /// matters for decrypting.
+    #[test]
+    fn what_the_live_relay_lists_parses() {
+        let key = Key::random().unwrap();
+        let enc = encrypt_comment(&key, "c-9", 3, &body("note")).unwrap();
+        let json = serde_json::json!({
+            "seq": 7, "comment_id": "c-9", "revision": 3, "nonce": enc.nonce,
+            "ciphertext": enc.ciphertext, "created_at": 1_800_000_000, "unknown_future_field": true
+        });
+        let parsed: EncryptedComment = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            (parsed.seq, parsed.created_at),
+            (Some(7), Some(1_800_000_000))
+        );
+        assert_eq!(decrypt_comment(&key, &parsed).unwrap().body, "note");
     }
 
     #[test]

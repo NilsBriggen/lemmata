@@ -5,7 +5,7 @@
 //! browser never sends to a server. The relay therefore cannot read the PDF or the comments.
 //!
 //! With a reviewer password the key that encrypts is
-//! `K_eff = HKDF-SHA256(ikm = K, salt = PBKDF2-HMAC-SHA256(password, share salt, 600 000), info = HKDF_INFO)`,
+//! `K_eff = HKDF-SHA256(ikm = K, salt = PBKDF2-HMAC-SHA256(NFC(password), share salt, 600 000), info = HKDF_INFO)`,
 //! built from primitives WebCrypto has (`PBKDF2` → `HKDF`), so the browser viewer needs no plugin.
 //! Only `K` and the salt are kept (never the password): `K_eff` is derived once, when the share
 //! is created, and kept beside them so later updates and comment syncs need no password prompt.
@@ -20,6 +20,7 @@ use ring::hkdf::{HKDF_SHA256, Salt};
 use ring::pbkdf2::{PBKDF2_HMAC_SHA256, derive};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::num::NonZeroU32;
+use unicode_normalization::UnicodeNormalization as _;
 
 /// Bytes of an AES-256 key.
 pub const KEY_LEN: usize = 32;
@@ -27,8 +28,8 @@ pub const KEY_LEN: usize = 32;
 pub const SALT_LEN: usize = 16;
 /// PBKDF2 rounds; WebCrypto in a current browser does this in well under a second.
 pub const PBKDF2_ROUNDS: u32 = 600_000;
-/// HKDF's `info`, which the browser viewer uses too.
-pub const HKDF_INFO: &[u8] = b"lemmata-relay/v1 share key";
+/// HKDF's `info`, which the relay's browser viewer uses too (`docs/CRYPTO.md` in lemmata-relay).
+pub const HKDF_INFO: &[u8] = b"lemmata-relay/v1/share-key";
 
 /// 256 random bits: the share's key `K`, or the effective key derived from it.
 #[derive(Clone, PartialEq, Eq)]
@@ -113,7 +114,7 @@ fn effective_key_with_rounds(key: &Key, password: Option<(&str, &[u8])>, rounds:
         PBKDF2_HMAC_SHA256,
         NonZeroU32::new(rounds).unwrap_or(NonZeroU32::MIN),
         salt,
-        password.as_bytes(),
+        password.nfc().collect::<String>().as_bytes(),
         &mut stretched,
     );
     let mut out = [0_u8; KEY_LEN];
@@ -215,6 +216,33 @@ mod tests {
         let other =
             effective_key_with_rounds(&Key::random().unwrap(), Some(("correct horse", &salt)), FEW);
         assert!(open(&other, &sealed.nonce, &sealed.ciphertext).is_err());
+    }
+
+    /// Values made by lemmata-relay's independent `scripts/share_client.py` (`effective_key`,
+    /// Python `cryptography`) from the same inputs. A round trip cannot catch a wrong HKDF
+    /// `info` or PBKDF2 round count, because both sides of it would share the mistake: this can.
+    #[test]
+    fn the_password_key_matches_the_relays_reference_client() {
+        let k = Key::from_bytes(std::array::from_fn(|i| i as u8));
+        let salt: Vec<u8> = (100..116).collect();
+        let hex =
+            |key: &Key| -> String { key.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            hex(&effective_key(&k, Some(("correct horse", &salt)))),
+            "e13eb53b04ab64df56a161e8d6f10a6e0ed470d5767074c1e357cafe2376a2df"
+        );
+        // "Zöé" typed as o + combining diaeresis and e + combining acute (NFD) is the same
+        // password as the precomposed form: both are NFC-normalised first (values from Python's
+        // unicodedata.normalize("NFC", …) fed to share_client.effective_key).
+        let nfc = "2f60d8acee4d4ea0e912f2874673b6de37d2021a42bbfaefbba87b147bb32db0";
+        for pw in ["Zo\u{308}e\u{301}", "Z\u{f6}\u{e9}", "Zo\u{308}\u{e9}"] {
+            assert_eq!(hex(&effective_key(&k, Some((pw, &salt)))), nfc, "{pw:?}");
+        }
+        // Another password (mixed forms) differs, and agrees with the reference too.
+        let mixed = "520b11b572d6494626d12da64a2872481c9ab94c07eb18122cede0471b2a073e";
+        for pw in ["Zo\u{308}e\u{e9}", "Z\u{f6}e\u{e9}"] {
+            assert_eq!(hex(&effective_key(&k, Some((pw, &salt)))), mixed, "{pw:?}");
+        }
     }
 
     #[test]
