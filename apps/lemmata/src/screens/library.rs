@@ -1106,17 +1106,8 @@ fn continue_writing_row(
                 }
                 None => {
                     let inner = thumb_r.shrink(1.0);
-                    let page_bg = if p.dark { p.surface } else { Color32::WHITE };
-                    let title_bar = if p.dark {
-                        p.faint
-                    } else {
-                        Color32::from_rgb(0xa6, 0xae, 0xb6)
-                    };
-                    let line_bar = if p.dark {
-                        p.border_strong
-                    } else {
-                        Color32::from_rgb(0xdf, 0xe3, 0xe7)
-                    };
+                    let (page_bg, title_bar, line_bar) =
+                        (p.page_paper, p.thumb_title, p.thumb_line);
                     painter.rect_filled(inner, CornerRadius::same(3), page_bg);
                     let mut ly = inner.top() + 14.0;
                     painter.rect_filled(
@@ -1705,17 +1696,8 @@ fn grid(
                     }
                     None => {
                         painter.add(p.shadow_card.as_shape(page, 0));
-                        let page_bg = if p.dark { p.surface } else { Color32::WHITE };
-                        let title_bar = if p.dark {
-                            p.faint
-                        } else {
-                            Color32::from_rgb(0xa6, 0xae, 0xb6)
-                        };
-                        let line_bar = if p.dark {
-                            p.border_strong
-                        } else {
-                            Color32::from_rgb(0xdf, 0xe3, 0xe7)
-                        };
+                        let (page_bg, title_bar, line_bar) =
+                            (p.page_paper, p.thumb_title, p.thumb_line);
                         painter.rect_filled(page, 0, page_bg);
                         let mut y = page.top() + 18.0;
                         let title_w = (page.width() - 28.0) * 0.55;

@@ -1709,8 +1709,7 @@ fn modal_full<R>(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 17, 22, 107));
+            ui.painter().rect_filled(rect, 0, p.scrim_at(107));
             r
         });
     let width = width.min(screen.width() - 48.0);

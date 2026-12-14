@@ -480,7 +480,6 @@ pub fn show_actions(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Opt
             } else {
                 vec2(0.0, 0.0)
             };
-            let dark_mode = p.dark;
             let mut clicked = false;
             let mut draw = |ui: &mut Ui, rect: Rect| {
                 let painter = ui.painter();
@@ -502,7 +501,7 @@ pub fn show_actions(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Opt
                     }
                     .as_shape(rect, 0),
                 );
-                checkerboard(painter, rect, dark_mode);
+                checkerboard(painter, rect, p);
                 painter.image(
                     tex.id(),
                     rect,
@@ -595,15 +594,8 @@ pub fn show_actions(ui: &mut Ui, p: &Palette, path: &str, v: &mut Viewer) -> Opt
 }
 
 /// The 16 px checkerboard behind transparent images, adapted for light and dark themes.
-fn checkerboard(painter: &egui::Painter, rect: Rect, dark: bool) {
-    let (base, alt) = if dark {
-        (
-            Color32::from_rgb(0x20, 0x26, 0x2e),
-            Color32::from_rgb(0x28, 0x30, 0x3a),
-        )
-    } else {
-        (Color32::WHITE, Color32::from_rgb(0xec, 0xec, 0xec))
-    };
+fn checkerboard(painter: &egui::Painter, rect: Rect, p: &Palette) {
+    let (base, alt) = (p.checker_a, p.checker_b);
     painter.rect_filled(rect, 0, base);
     // Only the cells on screen: an 8192 px image at 100 % has half a million of them.
     let visible = rect.intersect(painter.clip_rect());
@@ -821,7 +813,7 @@ mod tests {
             checkerboard(
                 &painter,
                 Rect::from_min_size(pos2(0.0, 0.0), vec2(8192.0, 8192.0)),
-                false,
+                &crate::theme::LIGHT,
             );
         });
         out.textures_delta.clear();

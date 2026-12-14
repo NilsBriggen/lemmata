@@ -1709,8 +1709,8 @@ impl Workspace {
                     let h = g.size().y.max(18.0) + 2.0;
                     let (r, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
                     let fill = match kind {
-                        1 => Color32::from_rgba_unmultiplied(0xee, 0x44, 0x33, 40),
-                        2 => Color32::from_rgba_unmultiplied(0x22, 0xbb, 0x22, 34),
+                        1 => p.diff_removed,
+                        2 => p.diff_added,
                         3 => p.surface_3,
                         _ => Color32::TRANSPARENT,
                     };

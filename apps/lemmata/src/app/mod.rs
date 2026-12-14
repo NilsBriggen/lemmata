@@ -2152,6 +2152,12 @@ impl App {
                 }
                 Some(workspace::Action::Settings) => self.save_settings(&ctx),
                 Some(workspace::Action::Preferences) => self.open_prefs(),
+                Some(workspace::Action::PreferencesAt(setting)) => {
+                    self.open_prefs();
+                    if let Some(st) = &mut self.prefs {
+                        st.jump_to_setting(setting);
+                    }
+                }
                 Some(workspace::Action::Snippets) => {
                     self.open_prefs();
                     if let Some(st) = &mut self.prefs {

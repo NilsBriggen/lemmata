@@ -1117,11 +1117,7 @@ impl CitePicker {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0,
-                    egui::Color32::from_rgba_unmultiplied(12, 17, 22, 92),
-                );
+                ui.painter().rect_filled(rect, 0, p.scrim);
             });
         let area = egui::Area::new(egui::Id::unique("cite-manual-modal"))
             .kind(egui::UiKind::Modal)

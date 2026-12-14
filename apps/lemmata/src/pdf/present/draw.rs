@@ -56,11 +56,12 @@ impl Presentation {
             }
             .as_shape(at, 2),
         );
-        ui.painter().rect_filled(at, 2, Color32::WHITE);
+        ui.painter()
+            .rect_filled(at, 2, theme::fixed::stage::SLIDE_PAPER);
         ui.painter().rect_stroke(
             at,
             2,
-            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 24, 32, 22)),
+            egui::Stroke::new(1.0, theme::fixed::stage::SLIDE_EDGE),
             egui::StrokeKind::Inside,
         );
         if let Some(t) = tex {
@@ -127,11 +128,12 @@ impl Presentation {
             }
             .as_shape(at, 2),
         );
-        ui.painter().rect_filled(at, 2, Color32::WHITE);
+        ui.painter()
+            .rect_filled(at, 2, theme::fixed::stage::SLIDE_PAPER);
         if grid && at.width() >= 48.0 && at.height() >= 36.0 {
             let p = ui.painter().with_clip_rect(at);
             let step = (at.height() / 14.0).clamp(12.0, 34.0);
-            let stroke = egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(42, 113, 164, 34));
+            let stroke = egui::Stroke::new(0.8, theme::fixed::stage::SLIDE_GRID);
             let mut x = at.left() + step;
             while x < at.right() - 1.0 {
                 p.vline(x, at.y_range(), stroke);
@@ -146,7 +148,7 @@ impl Presentation {
         ui.painter().rect_stroke(
             at,
             2,
-            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 24, 32, 22)),
+            egui::Stroke::new(1.0, theme::fixed::stage::SLIDE_EDGE),
             egui::StrokeKind::Inside,
         );
         Some(at)
@@ -412,10 +414,7 @@ impl Presentation {
                 let a = (win[1].1 * 180.0) as u8;
                 painter.line_segment(
                     [win[0].0, win[1].0],
-                    egui::Stroke::new(
-                        3.5 * win[1].1 + 1.5,
-                        Color32::from_rgba_unmultiplied(255, 56, 56, a),
-                    ),
+                    egui::Stroke::new(3.5 * win[1].1 + 1.5, theme::fixed::stage::laser_trail(a)),
                 );
             }
         }
@@ -424,26 +423,14 @@ impl Presentation {
             match self.tool {
                 StageTool::Laser => {
                     let r = (slide_rect.height() * 0.014).clamp(6.0, 14.0);
-                    painter.circle_filled(
-                        center,
-                        r * 1.9,
-                        Color32::from_rgba_unmultiplied(255, 45, 45, 55),
-                    );
-                    painter.circle_filled(
-                        center,
-                        r,
-                        Color32::from_rgba_unmultiplied(255, 48, 48, 220),
-                    );
-                    painter.circle_filled(
-                        center,
-                        r * 0.42,
-                        Color32::from_rgba_unmultiplied(255, 235, 235, 255),
-                    );
+                    painter.circle_filled(center, r * 1.9, theme::fixed::stage::LASER_GLOW);
+                    painter.circle_filled(center, r, theme::fixed::stage::LASER_DOT);
+                    painter.circle_filled(center, r * 0.42, theme::fixed::stage::LASER_CORE);
                 }
                 StageTool::Spotlight => {
                     let radius = (slide_rect.height() * 0.085).clamp(24.0, 76.0);
                     let outer_r = slide_rect.width().hypot(slide_rect.height()) + 4.0;
-                    let scrim = Color32::from_rgba_unmultiplied(5, 8, 12, 165);
+                    let scrim = theme::fixed::stage::SPOTLIGHT_SCRIM;
                     let segs: u32 = 48;
                     let mut mesh = egui::Mesh::default();
                     mesh.vertices.reserve((segs * 2) as usize);
@@ -475,10 +462,7 @@ impl Presentation {
                     painter.circle_stroke(
                         center,
                         radius,
-                        egui::Stroke::new(
-                            1.75,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-                        ),
+                        egui::Stroke::new(1.75, theme::fixed::stage::SPOTLIGHT_RING),
                     );
                 }
                 StageTool::Zoom => {
@@ -619,7 +603,7 @@ impl Presentation {
         painter.rect_stroke(
             lens,
             rad,
-            egui::Stroke::new(2.0, Color32::from_rgb(0x2a, 0x71, 0xa4)),
+            egui::Stroke::new(2.0, theme::LIGHT.accent),
             egui::StrokeKind::Inside,
         );
     }

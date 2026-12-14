@@ -64,6 +64,8 @@ pub enum Action {
     /// A setting changed (layout, widths, tree sort…); save it.
     Settings,
     Preferences,
+    /// Preferences opened on the section of one setting (an index of `prefs_search::INDEX`).
+    PreferencesAt(usize),
     /// Preferences' snippet editor on its own.
     Snippets,
     /// "Report a problem…".

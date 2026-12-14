@@ -63,8 +63,9 @@ impl SidePanel {
     }
 }
 
-/// 32 px quiet sidebar header on `--app` with uppercase 11 px `faint` title and right actions.
-/// Returns the remaining rect underneath.
+/// Quiet sidebar header on `--app` with an uppercase 11 px `faint` title and right actions, sized by
+/// `theme::space` (32 px, or 28 px in a short window). The title truncates before it can run under
+/// the actions. Returns the remaining rect underneath.
 pub(crate) fn side_head(
     ui: &mut Ui,
     p: &Palette,
@@ -72,7 +73,8 @@ pub(crate) fn side_head(
     right: impl FnOnce(&mut Ui),
 ) -> Rect {
     let rect = ui.max_rect();
-    let head = Rect::from_min_size(rect.min, vec2(rect.width(), 32.0));
+    let height = theme::space::panel_header_h(ui.ctx().content_rect().height());
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), height));
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &title.to_uppercase(),
@@ -84,25 +86,36 @@ pub(crate) fn side_head(
             ..Default::default()
         },
     );
+    let bounds = Rect::from_min_max(
+        pos2(head.left() + theme::space::PANEL_INSET, head.top()),
+        pos2(
+            head.right() - theme::space::PANEL_ACTIONS_INSET,
+            head.bottom(),
+        ),
+    );
+    let mut acts = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bounds)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    acts.spacing_mut().item_spacing.x = theme::space::PANEL_ACTIONS_GAP;
+    right(&mut acts);
+    // Where the actions begin (the full width when there are none).
+    let cut = acts.min_rect().left();
+    let cut = if cut.is_finite() {
+        cut - theme::space::XS
+    } else {
+        bounds.right()
+    };
     let mut left = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
-                pos2(head.left() + 12.0, head.top()),
-                pos2(head.right() - 8.0, head.bottom()),
+                bounds.min,
+                pos2(cut.clamp(bounds.left(), bounds.right()), bounds.bottom()),
             ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    left.label(job);
-    let mut acts = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(head.left() + 12.0, head.top()),
-                pos2(head.right() - 8.0, head.bottom()),
-            ))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    acts.spacing_mut().item_spacing.x = 2.0;
-    right(&mut acts);
+    left.add(egui::Label::new(job).truncate());
     Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max)
 }
 

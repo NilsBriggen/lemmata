@@ -7,8 +7,8 @@ use crate::theme::{self, Palette};
 use crate::widgets::{self, Button, Kind, Size};
 use crate::workspace::project_settings::{self, ProjectSection, ProjectSettings};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind,
-    Ui, pos2, vec2,
+    self, Align2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 use lemmata_spell::Available;
 
@@ -33,7 +33,7 @@ pub enum AppSection {
 }
 
 impl AppSection {
-    const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Editing,
         Self::Language,
@@ -44,7 +44,7 @@ impl AppSection {
         Self::Updates,
     ];
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Editing => "Editing",
@@ -75,6 +75,8 @@ pub struct Prefs {
     pub scope: Scope,
     pub app_section: AppSection,
     pub project_section: ProjectSection,
+    /// What is typed in the search box; results replace the section while it has text.
+    pub search: String,
     /// Shown when switching from dirty Project scope to Lemmata scope.
     pub unsaved_prompt: bool,
     /// Close the window once an async project settings save succeeds; false when "Save & switch".
@@ -137,6 +139,7 @@ impl Default for Prefs {
             scope: Scope::App,
             app_section: AppSection::Appearance,
             project_section: ProjectSection::Build,
+            search: String::new(),
             unsaved_prompt: false,
             close_after_project_save: true,
             dicts: Vec::new(),
@@ -201,6 +204,21 @@ fn spawn_ai_model_fetch(
 }
 
 impl Prefs {
+    /// Opens the section that holds setting `index` of `prefs_search::INDEX` (a palette pick or a
+    /// click in the results) and ends any search.
+    pub fn jump_to_setting(&mut self, index: usize) {
+        if let Some(entry) = super::prefs_search::INDEX.get(index) {
+            self.scope = Scope::App;
+            self.app_section = entry.section;
+        }
+        self.search.clear();
+    }
+
+    /// True while the search box has words in it: the window shows results, not a section.
+    pub fn searching(&self) -> bool {
+        self.scope == Scope::App && !self.search.trim().is_empty()
+    }
+
     /// Starts a new personal-dictionary load or removal op and returns its monotonic op id.
     pub fn begin_personal_words_op(&mut self) -> u64 {
         self.personal_words_op = self.personal_words_op.wrapping_add(1).max(1);
@@ -473,22 +491,32 @@ pub fn show(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 17, 22, 82));
+            ui.painter().rect_filled(rect, 0, p.scrim_at(82));
             r
         });
 
     let mut out: Option<Out> = None;
     let mut close_requested = false;
 
-    let section_title = match st.scope {
-        Scope::App => st.app_section.title(),
-        Scope::Project => match st.project_section {
-            ProjectSection::Build => "Build",
-            ProjectSection::Trust => "Trust & safety",
-        },
+    let searching = st.searching();
+    let hits = if searching {
+        super::prefs_search::search(&st.search).len()
+    } else {
+        0
+    };
+    let section_title = if searching {
+        "Search results"
+    } else {
+        match st.scope {
+            Scope::App => st.app_section.title(),
+            Scope::Project => match st.project_section {
+                ProjectSection::Build => "Build",
+                ProjectSection::Trust => "Trust & safety",
+            },
+        }
     };
     let subtitle = match st.scope {
+        Scope::App if searching => super::prefs_search::summary(&st.search, hits),
         Scope::App => "These apply to every project.".to_owned(),
         Scope::Project => format!(
             "Only for {}.",
@@ -617,6 +645,11 @@ pub fn show(
                 .show(&mut nav, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
+                        if st.scope == Scope::App {
+                            ui.allocate_ui(vec2(170.0, 32.0), |ui| {
+                                super::prefs_search::field(ui, p, &mut st.search);
+                            });
+                        }
                         match st.scope {
                             Scope::App => {
                                 for sec in AppSection::ALL {
@@ -624,11 +657,12 @@ pub fn show(
                                         .with_icon(sec.icon())
                                         .kind(Kind::Ghost)
                                         .size(Size::Sm)
-                                        .on(st.app_section == sec)
+                                        .on(!searching && st.app_section == sec)
                                         .show(ui, p)
                                         .clicked()
                                     {
                                         st.app_section = sec;
+                                        st.search.clear();
                                     }
                                 }
                             }
@@ -654,6 +688,10 @@ pub fn show(
                 });
         } else {
             nav.spacing_mut().item_spacing.y = 2.0;
+            if st.scope == Scope::App {
+                super::prefs_search::field(&mut nav, p, &mut st.search);
+                nav.add_space(10.0);
+            }
             match st.scope {
                 Scope::App => {
                     for sec in AppSection::ALL {
@@ -663,12 +701,13 @@ pub fn show(
                             Some(sec.icon()),
                             None,
                             sec.title(),
-                            st.app_section == sec,
+                            !searching && st.app_section == sec,
                             None,
                         )
                         .clicked()
                         {
                             st.app_section = sec;
+                            st.search.clear();
                         }
                     }
                 }
@@ -818,6 +857,11 @@ pub fn show(
                 }
 
                 match st.scope {
+                    Scope::App if searching => {
+                        if let Some(i) = super::prefs_search::results(ui, p, &st.search) {
+                            st.jump_to_setting(i);
+                        }
+                    }
                     Scope::App => {
                         show_app_section(ui, p, st, s, tex, system_dark, &mut out);
                     }
@@ -973,7 +1017,12 @@ pub fn show(
         && !any_popup_open
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        close_requested = true;
+        // Escape first ends a search, then closes the window.
+        if st.searching() {
+            st.search.clear();
+        } else {
+            close_requested = true;
+        }
     }
 
     if close_requested {
@@ -3217,5 +3266,127 @@ mod tests {
         assert!(
             at("Relay / Privacy") == at("AI") + 1 && at("Relay / Privacy") + 1 == at("Updates")
         );
+    }
+
+    /// The Preferences window over a state, at `size`, as the app draws it.
+    fn prefs_harness(
+        size: [f32; 2],
+        p: Palette,
+        st: Prefs,
+    ) -> egui_kittest::Harness<'static, (Prefs, Settings)> {
+        crate::testing::cpu_harness_state(
+            size,
+            p,
+            move |ui, (st, s): &mut (Prefs, Settings)| {
+                let _ = show(ui.ctx(), &p, st, s, None, false, None);
+            },
+            (st, Settings::default()),
+        )
+    }
+
+    #[test]
+    fn typing_in_the_search_box_swaps_the_section_for_results() {
+        use egui_kittest::kittest::Queryable;
+        for (name, p) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+            let mut h = prefs_harness([1000.0, 700.0], p, Prefs::default());
+            h.run_steps(2);
+            assert!(h.query_by_label("Search results").is_none(), "{name}");
+            h.get_by_label("Search settings").click();
+            h.get_by_label("Search settings").type_text("share");
+            h.run_steps(3);
+            assert_eq!(h.state().0.search, "share", "{name}");
+            assert!(
+                h.query_all_by_label("Search results").next().is_some(),
+                "{name}"
+            );
+            assert!(
+                h.query_all_by_label("Share for review, in Relay / Privacy")
+                    .next()
+                    .is_some(),
+                "{name}: the matching setting is listed with its section"
+            );
+            // Unrelated settings are not.
+            assert!(
+                h.query_all_by_label("Indentation, in Editing")
+                    .next()
+                    .is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_opens_its_section_and_ends_the_search() {
+        use egui_kittest::kittest::Queryable;
+        let st = Prefs {
+            search: "indent".into(),
+            ..Prefs::default()
+        };
+        let mut h = prefs_harness([1000.0, 700.0], theme::LIGHT, st);
+        h.run_steps(2);
+        assert!(h.state().0.searching());
+        h.get_by_label("Indentation, in Editing").click();
+        h.run_steps(3);
+        let st = &h.state().0;
+        assert!(!st.searching(), "the search is over");
+        assert_eq!(st.app_section, AppSection::Editing);
+        assert!(h.query_all_by_label("Search results").next().is_none());
+        // The Editing section's own rows are back.
+        assert!(h.query_all_by_label("Wrap long lines").next().is_some());
+    }
+
+    #[test]
+    fn a_search_with_no_match_says_so() {
+        use egui_kittest::kittest::Queryable;
+        let st = Prefs {
+            search: "qqqzzz".into(),
+            ..Prefs::default()
+        };
+        let mut h = prefs_harness([1000.0, 700.0], theme::DARK, st);
+        h.run_steps(2);
+        assert!(
+            h.query_all_by_label("Nothing matches “qqqzzz”.")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn escape_ends_a_search_before_it_closes_the_window() {
+        let st = Prefs {
+            search: "font".into(),
+            ..Prefs::default()
+        };
+        let mut h = prefs_harness([1000.0, 700.0], theme::LIGHT, st);
+        h.run_steps(2);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().0.search.is_empty(), "the first Escape clears it");
+    }
+
+    #[test]
+    fn the_search_box_is_there_in_a_small_window_too() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = prefs_harness([560.0, 420.0], theme::LIGHT, Prefs::default());
+        h.run_steps(2);
+        assert!(h.query_all_by_label("Search settings").next().is_some());
+        crate::testing::assert_ui_geometry(&h, "compact prefs");
+    }
+
+    #[test]
+    fn jumping_to_a_setting_selects_its_section_and_clears_the_search() {
+        let mut st = Prefs {
+            search: "anything".into(),
+            scope: Scope::Project,
+            ..Prefs::default()
+        };
+        let i = super::super::prefs_search::index_of("Crash reports").unwrap();
+        st.jump_to_setting(i);
+        assert_eq!(st.scope, Scope::App);
+        assert_eq!(st.app_section, AppSection::Privacy);
+        assert!(st.search.is_empty() && !st.searching());
+        // An index out of range changes the section of nothing.
+        st.jump_to_setting(usize::MAX);
+        assert_eq!(st.app_section, AppSection::Privacy);
     }
 }

@@ -594,11 +594,7 @@ pub fn show(
             };
             if !needle.is_empty() {
                 // CodeMirror's .cm-selectionMatch colours.
-                let fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0xaa, 0xfe, 0x66, 0x1a)
-                } else {
-                    Color32::from_rgba_unmultiplied(0x99, 0xff, 0x77, 0x80)
-                };
+                let fill = p.hl_selection_match;
                 let chars: Vec<char> = text.chars().collect();
                 let mut i = 0;
                 while i + needle.len() <= chars.len() {
@@ -650,8 +646,11 @@ pub fn show(
                 if c.to <= start || c.from >= start + len {
                     continue;
                 }
-                let fill =
-                    Color32::from_rgba_unmultiplied(240, 190, 40, if c.active { 107 } else { 56 });
+                let fill = if c.active {
+                    p.hl_comment_active
+                } else {
+                    p.hl_comment
+                };
                 for_each_row_segment(
                     &l,
                     c.from.max(start) - start,
@@ -668,7 +667,7 @@ pub fn show(
                         painter.hline(
                             r.x_range(),
                             r.bottom() - 1.0,
-                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(220, 160, 20, 179)),
+                            Stroke::new(2.0, p.hl_comment_edge),
                         );
                     },
                 );
@@ -876,7 +875,7 @@ pub fn show(
                             painter.vline(
                                 pt.x,
                                 y..=(y + 1.4).min(pt.y + lh - 2.0),
-                                Stroke::new(1.4, Color32::from_gray(0x88)),
+                                Stroke::new(1.4, p.faint),
                             );
                             y += 2.8;
                         }
