@@ -2,6 +2,11 @@
 
 All notable changes to Lemmata.
 
+## 4.8.0-beta.1 (2026-12-14)
+
+### Added
+- Dockable side panels, reply-and-resolve review, quick latexdiff, shared bar tokens
+
 ## 4.7.0-beta.2 (2026-12-14)
 
 ### Fixed

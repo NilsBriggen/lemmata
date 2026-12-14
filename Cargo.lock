@@ -2748,7 +2748,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lemmata-ai"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-app"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-bib"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "biblatex",
  "lemmata-env",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-cli"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2863,14 +2863,14 @@ dependencies = [
 
 [[package]]
 name = "lemmata-env"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "lemmata-git"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "lemmata-env",
  "libc",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-grammar"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "reqwest",
  "rustls",
@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-history"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "lemmata-env",
  "lemmata-log",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-log"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "regex",
  "serde",
@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-pkgmap"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "flate2",
  "serde",
@@ -2923,7 +2923,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-project"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "base64 0.23.1",
  "lemmata-env",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-relay"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-shell"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "base64 0.23.1",
  "keyring",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-spell"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-synctex"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "flate2",
  "lemmata-env",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "lemmata-tex"
-version = "4.7.0-beta.2"
+version = "4.8.0-beta.1"
 dependencies = [
  "lemmata-env",
  "lemmata-log",
