@@ -47,6 +47,7 @@ pub fn menus(
                 "focus",
                 "",
                 "#Export",
+                "preflight",
                 "export-pdf",
                 "export-zip",
                 "export-arxiv",

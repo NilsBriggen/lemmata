@@ -358,9 +358,8 @@ pub(super) fn target_duration_popover(
                             .clicked()
                         {
                             p.store.target_minutes = val;
-                            if val.is_some() {
-                                p.store.countdown = true;
-                            }
+                            // Counting down needs a talk length; with none it counts up again.
+                            p.store.countdown = val.is_some();
                             p.mark_store_dirty();
                             p.target_menu_open = false;
                         }
@@ -401,8 +400,7 @@ pub(super) fn target_duration_popover(
                             .show(ui, pal)
                             .clicked()
                         {
-                            p.store.countdown = !p.store.countdown;
-                            p.mark_store_dirty();
+                            p.toggle_timer_mode();
                         }
                     });
                 });

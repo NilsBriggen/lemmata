@@ -410,7 +410,7 @@ impl Workspace {
         self.file_dialogs(&ctx, p, backend, settings);
         self.show_git_overlays(&ctx, p, backend);
         self.arxiv_preflight_dialog(&ctx, p, backend, settings);
-        self.preflight_dialog(&ctx, p, backend);
+        self.preflight_dialog(&ctx, p, backend, settings);
         if self.share_ui(&ctx, p, backend, settings) {
             action = Some(Action::Settings);
         }

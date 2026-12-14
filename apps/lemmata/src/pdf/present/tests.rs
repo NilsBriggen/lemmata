@@ -2030,3 +2030,205 @@ fn presentation_textures_count_into_the_process_wide_budget() {
         "the presenter must share the accountant of the viewer tabs"
     );
 }
+
+fn presenter_harness(
+    setup: impl Fn(&mut Presentation) + 'static,
+) -> egui_kittest::Harness<'static, Option<Presentation>> {
+    let mut h = crate::testing::cpu_harness_state(
+        [1200.0, 760.0],
+        crate::theme::LIGHT,
+        move |ui, state: &mut Option<Presentation>| {
+            let p = state.get_or_insert_with(|| {
+                let mut pr = test_presentation(ui.ctx());
+                setup(&mut pr);
+                pr
+            });
+            p.presenter_ui(ui, &crate::theme::LIGHT);
+        },
+        None,
+    );
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn timer_header_starts_pauses_resets_and_switches_between_elapsed_and_countdown() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = presenter_harness(|_| {});
+
+    // The mode is said in words, and with no talk length "countdown" asks for one instead of
+    // doing nothing.
+    assert!(
+        h.query_all_by_label("Switch to countdown (now elapsed)")
+            .next()
+            .is_some()
+    );
+    h.get_by_label("Switch to countdown (now elapsed)").click();
+    h.run_steps(2);
+    {
+        let p = h.state().as_ref().unwrap();
+        assert!(p.target_menu_open, "the talk-length picker opened");
+        assert!(!p.store.countdown, "no target: still counting up");
+    }
+
+    // Pick 10 minutes: the timer counts down from there.
+    h.get_by_label("10m").click();
+    h.run_steps(2);
+    {
+        let p = h.state().as_ref().unwrap();
+        assert_eq!(p.store.target_minutes, Some(10));
+        assert!(p.store.countdown && !p.target_menu_open);
+        assert_eq!(p.timer_readout().text, "10:00");
+        assert_eq!(p.timer_readout().caption, "REMAINING");
+    }
+    assert!(
+        h.query_all_by_label("Switch to elapsed time (now remaining)")
+            .next()
+            .is_some()
+    );
+    h.get_by_label("Switch to elapsed time (now remaining)")
+        .click();
+    h.run_steps(2);
+    assert!(!h.state().as_ref().unwrap().store.countdown);
+    assert_eq!(
+        h.state().as_ref().unwrap().timer_readout().caption,
+        "ELAPSED"
+    );
+
+    // Start, pause, resume and reset from the header buttons.
+    h.get_by_label("Start").click();
+    h.run_steps(2);
+    assert!(h.state().as_ref().unwrap().timer.running);
+    h.get_by_label("Pause").click();
+    h.run_steps(2);
+    {
+        let p = h.state().as_ref().unwrap();
+        assert!(!p.timer.running && p.timer.started.is_some());
+    }
+    assert!(h.query_all_by_label("Resume").next().is_some());
+    h.get_by_label("Reset timer (R)").click();
+    h.run_steps(2);
+    {
+        let p = h.state().as_ref().unwrap();
+        assert!(p.timer.started.is_none() && p.timer.elapsed() == 0.0);
+    }
+    assert!(h.query_all_by_label("Start").next().is_some());
+    let _ = h.get_by_label("Start").accesskit_node();
+    crate::testing::assert_ui_geometry(&h, "presenter timer header");
+}
+
+#[test]
+fn turning_the_talk_length_off_returns_the_timer_to_counting_up() {
+    let mut h = presenter_harness(|p| {
+        p.store.target_minutes = Some(20);
+        p.store.countdown = true;
+    });
+    assert_eq!(
+        h.state().as_ref().unwrap().timer_readout().caption,
+        "REMAINING"
+    );
+    h.get_by_label("20 min talk").click();
+    h.run_steps(2);
+    h.get_by_label("Off").click();
+    h.run_steps(2);
+    let p = h.state().as_ref().unwrap();
+    assert_eq!(p.store.target_minutes, None);
+    assert!(!p.store.countdown);
+    assert_eq!(p.timer_readout().caption, "ELAPSED");
+}
+
+#[test]
+fn the_next_slide_preview_names_its_place_and_flags_a_new_section() {
+    let mut h = presenter_harness(|p| {
+        p.sections.insert(1, "Introduction".into());
+        p.sections.insert(2, "Method".into());
+    });
+    assert!(
+        h.query_all_by_label("Next slide 2 of 3").next().is_some(),
+        "the position is announced"
+    );
+    assert!(
+        h.query_all_by_label("New section").next().is_some(),
+        "slide 2 opens a section"
+    );
+    h.state_mut().as_mut().unwrap().go(2.0);
+    h.run_steps(2);
+    assert!(h.query_all_by_label("Next slide 3 of 3").next().is_some());
+    assert!(
+        h.query_all_by_label("New section").next().is_none(),
+        "slide 3 is still in Method"
+    );
+    h.state_mut().as_mut().unwrap().go(3.0);
+    h.run_steps(2);
+    assert!(
+        h.query_all_by_label_contains("Next slide").next().is_none(),
+        "nothing follows the last slide"
+    );
+    crate::testing::assert_ui_geometry(&h, "presenter next card");
+}
+
+#[test]
+fn the_next_preview_follows_each_slides_own_aspect_ratio() {
+    let ctx = egui::Context::default();
+    let mut p = test_presentation(&ctx);
+    p.sizes = vec![vec2(400.0, 300.0), vec2(1600.0, 900.0), vec2(0.0, 0.0)];
+    assert!((p.slide_aspect(1) - 4.0 / 3.0).abs() < 1e-3);
+    assert!((p.slide_aspect(2) - 16.0 / 9.0).abs() < 1e-3);
+    assert!(
+        (p.slide_aspect(3) - 4.0 / 3.0).abs() < 1e-3,
+        "a bad size falls back"
+    );
+    assert!(
+        (p.slide_aspect(9) - 4.0 / 3.0).abs() < 1e-3,
+        "past the end too"
+    );
+}
+
+#[test]
+fn ink_colours_are_labelled_buttons_and_the_picked_one_is_selected() {
+    use egui_kittest::kittest::NodeT;
+    let is_on = |n: &egui_kittest::Node<'_>| {
+        matches!(
+            n.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True)
+        )
+    };
+    let mut h = presenter_harness(|p| p.toggle_tool(StageTool::Pen));
+    assert_eq!(h.state().as_ref().unwrap().tool, StageTool::Pen);
+    for color in PenColor::ALL {
+        assert!(
+            h.query_all_by_label(color.label()).next().is_some(),
+            "{} is announced",
+            color.label()
+        );
+    }
+    let on = h.state().as_ref().unwrap().pen_color;
+    let other = PenColor::ALL.into_iter().find(|c| *c != on).unwrap();
+    assert!(is_on(&h.get_by_label(on.label())));
+    assert!(!is_on(&h.get_by_label(other.label())));
+    h.get_by_label(other.label()).click();
+    h.run_steps(2);
+    assert_eq!(h.state().as_ref().unwrap().pen_color, other);
+    assert!(is_on(&h.get_by_label(other.label())));
+    crate::testing::assert_ui_geometry(&h, "presenter ink controls");
+}
+
+#[test]
+fn the_notes_text_buttons_step_and_switch_off_at_the_ends() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = presenter_harness(|p| {
+        p.tex_notes.insert(1, "- a talking point".into());
+        p.store.notes_font_size = 26.0;
+    });
+    h.get_by_label("A+").click();
+    h.run_steps(2);
+    assert_eq!(h.state().as_ref().unwrap().store.notes_font_size, 28.0);
+    assert!(
+        h.get_by_label("A+").accesskit_node().is_disabled(),
+        "no larger than the largest"
+    );
+    h.get_by_label("A−").click();
+    h.run_steps(2);
+    assert_eq!(h.state().as_ref().unwrap().store.notes_font_size, 26.0);
+    assert!(!h.get_by_label("A+").accesskit_node().is_disabled());
+}

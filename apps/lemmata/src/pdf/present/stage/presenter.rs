@@ -131,7 +131,7 @@ pub(super) fn presenter_header(
     }
 
     // Center & Left geometry: mathematically disjoint at every viewport width.
-    let center_w = if compact { 206.0 } else { 226.0 };
+    let center_w = if compact { 220.0 } else { 240.0 };
     let left_min_w = if compact { 82.0 } else { 126.0 };
     let gap = 8.0;
     let center_min_x = inner.left() + left_min_w + gap;
@@ -287,34 +287,61 @@ pub(super) fn presenter_header(
             PaceState::Warning => pal.warn,
             PaceState::Overtime => pal.error,
         };
-        let timer_str = if p.store.countdown
-            && let Some(mins) = p.store.target_minutes.filter(|&x| x > 0)
-        {
-            format_remaining(mins as f64 * 60.0 - p.timer.elapsed())
-        } else {
-            format_elapsed(p.timer.elapsed())
-        };
-        let t_resp = m
-            .add(
-                egui::Label::new(
-                    RichText::new(timer_str)
-                        .font(FontId::new(
-                            if compact { 16.5 } else { 19.0 },
-                            theme::font::mono_500(),
-                        ))
-                        .color(timer_color),
+        let readout = p.timer_readout();
+        let mut switch_mode = false;
+        m.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let t_resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(&readout.text)
+                            .font(FontId::new(
+                                if compact { 16.5 } else { 19.0 },
+                                theme::font::mono_500(),
+                            ))
+                            .color(timer_color),
+                    )
+                    .sense(Sense::click()),
                 )
-                .sense(Sense::click()),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if p.store.target_minutes.is_some() {
-                "Click to toggle Elapsed / Remaining"
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to switch between elapsed time and countdown");
+            switch_mode |= t_resp.clicked();
+            // What the digits count, in words: the mode is visible, not a hidden click target.
+            let caption_color = match readout.caption {
+                "OVERTIME" => pal.error,
+                _ => pal.muted,
+            };
+            let switch_label = if p.store.countdown {
+                "Switch to elapsed time"
             } else {
-                "Set a target duration to enable countdown"
+                "Switch to countdown"
+            };
+            let c_resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(readout.caption)
+                            .font(FontId::new(9.5, theme::font::sans_600()))
+                            .color(caption_color),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if p.store.target_minutes.is_some_and(|m| m > 0) {
+                    switch_label
+                } else {
+                    "Choose a talk length to count down"
+                });
+            c_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    format!("{switch_label} (now {})", readout.caption.to_lowercase()),
+                )
             });
-        if t_resp.clicked() && p.store.target_minutes.is_some() {
-            p.store.countdown = !p.store.countdown;
-            p.mark_store_dirty();
+            switch_mode |= c_resp.clicked();
+        });
+        if switch_mode {
+            p.toggle_timer_mode();
         }
         m.add_space(2.0);
         let start_lbl = if p.timer.running {

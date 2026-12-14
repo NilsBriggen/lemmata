@@ -400,7 +400,7 @@ pub fn segmented(
 }
 
 /// Colour tone for chips, pills and rail badges.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChipTone {
     Ok,
     Warn,
