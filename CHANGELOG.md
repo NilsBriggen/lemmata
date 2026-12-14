@@ -2,6 +2,16 @@
 
 All notable changes to Lemmata.
 
+## 4.7.0-beta.1 (2026-12-14)
+
+### Added
+- Optional lemmata-relay client for encrypted Share for review and opt-in crash reports
+- Semantic theme tokens, searchable Preferences, Share for review command, AI Markdown tables
+
+### Fixed
+- Align client wire protocol, HKDF info, cursor, x/y fractions and symbol upload with live lemmata-relay
+- Take over a stale instance.starting claim under an advisory lock (BUG-098)
+
 ## 4.6.0 (2026-12-14)
 
 ### Added
