@@ -102,6 +102,7 @@ impl Workspace {
             nav: nav::Nav::default(),
             lsp_tx: None,
             ai: ai::AiState::new(dirs, &root),
+            share: share::ShareUi::default(),
         };
         // Where you left off, or the main file.
         let (tabs, active) = match saved {

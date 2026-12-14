@@ -1,6 +1,12 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    // The target triple, which an opt-in crash report names so the relay can pick this build's
+    // debug symbols (crash.rs).
+    println!(
+        "cargo:rustc-env=LEMMATA_TARGET={}",
+        std::env::var("TARGET").unwrap_or_default()
+    );
     // Windows gives the main thread 1 MiB of stack, Linux and macOS 8 MiB. The interface, the
     // maths layout and the parsers recurse on that thread, so deep input that is fine elsewhere
     // overflows it on Windows (an abort no panic hook sees). Reserve the 8 MiB the others have.

@@ -68,6 +68,9 @@ pub enum Action {
     /// Open the AI sidebar with this diagnostic attached (only shown when AI is enabled).
     FixWithAi(lemmata_log::Diagnostic),
     Export,
+    /// Share for review: the Share button (or the More menu) was pressed; the rectangle is where
+    /// the active share's popover opens.
+    Share(Rect),
     OpenExternally,
     Present,
     /// Launch presentation directly with the dual-window Presenter Console open (`WF-8`).
@@ -128,6 +131,10 @@ pub struct Pane {
     last_drawn_frame: Option<u64>,
     /// Set by `Workspace` to `false` when a modal, sheet, or menu is open above the pane.
     pub allow_shortcuts: bool,
+    /// Share for review is switched on in Preferences: its button is on the bar.
+    pub share_visible: bool,
+    /// This project has an active share: the button shows as on.
+    pub share_active: bool,
 }
 
 impl Pane {
@@ -166,6 +173,8 @@ impl Pane {
             last_rect: None,
             last_drawn_frame: None,
             allow_shortcuts: true,
+            share_visible: false,
+            share_active: false,
         }
     }
 
@@ -637,6 +646,15 @@ impl Pane {
                     .clicked()
                 {
                     out.push(Action::Export);
+                }
+                if self.share_visible && self.zoom_btns_in_bar {
+                    let share = ghost(ui, p, icons::UPLOAD, "Share for review", 15.0)
+                        .on(self.share_active)
+                        .show_icon(ui, p)
+                        .on_hover_text("Share for review: an encrypted link");
+                    if share.clicked() {
+                        out.push(Action::Share(share.rect));
+                    }
                 }
                 if self.side_btns_in_bar
                     && ghost(ui, p, icons::EXTERNAL_LINK, "Open in external viewer", 15.0)
@@ -1163,6 +1181,7 @@ impl Pane {
                     Present,
                     PresentConsole,
                     External,
+                    Share,
                     PrevPage,
                     NextPage,
                 }
@@ -1214,6 +1233,11 @@ impl Pane {
                         actions.push(Some(MoreAct::External));
                     }
                 }
+                if self.share_visible && !self.zoom_btns_in_bar {
+                    push_sep(&mut items, &mut actions);
+                    items.push(MenuItem::new(icons::UPLOAD, "Share for review…"));
+                    actions.push(Some(MoreAct::Share));
+                }
                 if !self.pages_in_bar {
                     push_sep(&mut items, &mut actions);
                     items.push(
@@ -1243,6 +1267,7 @@ impl Pane {
                                 MoreAct::Present => out.push(Action::Present),
                                 MoreAct::PresentConsole => out.push(Action::PresentConsole),
                                 MoreAct::External => out.push(Action::OpenExternally),
+                                MoreAct::Share => out.push(Action::Share(anchor)),
                                 MoreAct::PrevPage => {
                                     self.view.goto_page(cur.saturating_sub(1).max(1))
                                 }

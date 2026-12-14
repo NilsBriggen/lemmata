@@ -15,6 +15,7 @@ impl Workspace {
             || self.files.dialog.is_some()
             || self.overlays.project_settings.is_some()
             || self.overlays.arxiv_preflight.is_some()
+            || self.share.create.is_some()
             || self.overlays.palette.is_some()
             || self.presenting.presentation.is_some()
             || self.presenting.post_present_export.is_some()
@@ -418,6 +419,9 @@ impl Workspace {
         self.file_dialogs(&ctx, p, backend, settings);
         self.show_git_overlays(&ctx, p, backend);
         self.arxiv_preflight_dialog(&ctx, p, backend, settings);
+        if self.share_ui(&ctx, p, backend, settings) {
+            action = Some(Action::Settings);
+        }
         self.sheets(&ctx, p, settings, &mut action);
         let mut pres_notice = None;
         if let Some(show) = &mut self.presenting.presentation {

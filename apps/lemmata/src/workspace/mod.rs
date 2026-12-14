@@ -30,6 +30,7 @@ mod rename;
 mod saves;
 mod search;
 pub mod session;
+mod share;
 mod sheets;
 mod shortcuts;
 mod sidebar;
@@ -449,6 +450,8 @@ pub struct Workspace {
     lsp_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Optional AI assistant state (dormant unless enabled in settings and allowed for this project).
     pub ai: ai::AiState,
+    /// Share for review: the create dialog, the active share's popover and their jobs.
+    pub share: share::ShareUi,
 }
 
 /// Live preamble macro sync debounce after a `.tex`/`.sty` edit (`WR-1`).

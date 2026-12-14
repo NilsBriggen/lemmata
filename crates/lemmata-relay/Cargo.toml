@@ -1,0 +1,28 @@
+[package]
+name = "lemmata-relay"
+description = "Client for the optional lemmata-relay service: end-to-end encrypted Share for Review and opt-in crash reports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+# AES-256-GCM, PBKDF2 and HKDF: ring is the only crypto stack in the tree (TLS uses it too).
+ring.workspace = true
+thiserror.workspace = true
+url.workspace = true
+# Same reqwest/rustls line as lemmata-bib and lemmata-spell: ring is the only TLS crypto stack.
+reqwest = { workspace = true }
+rustls.workspace = true
+# RFC 3339 expiry times, should a relay send them as text instead of Unix seconds.
+chrono = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "rt"] }

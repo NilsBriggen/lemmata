@@ -1292,6 +1292,8 @@ impl Workspace {
         let b = build.pane_build(combined_diags, problems_open, &source);
         self.pane.allow_shortcuts =
             !self.modal_open() && !self.app_modal_open && self.menu.is_none();
+        self.pane.share_visible = settings.share_enabled;
+        self.pane.share_active = settings.share_of(&self.root).is_some();
         let actions = self.pane.show(ui, p, &b);
         self.build.flush_missing_sources(backend, &self.info.root);
         self.handle_pane_actions(ui.ctx(), actions, backend, settings)
@@ -1399,6 +1401,7 @@ impl Workspace {
                     settings_changed = true;
                 }
                 PaneAction::Export => self.export(backend, settings, Save::Pdf),
+                PaneAction::Share(anchor) => self.open_share(settings, anchor),
                 PaneAction::OpenExternally => {
                     self.spawn(backend, |shell| Msg::Done(shell.open_pdf_externally()));
                 }

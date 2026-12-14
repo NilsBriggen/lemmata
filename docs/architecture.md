@@ -45,6 +45,9 @@ crates/
   lemmata-ai/           Optional AI assistant: direct API providers, Claude Code
                         and ACP harnesses, tool policy and approvals, sessions,
                         keychain secrets, authenticated loopback MCP server
+  lemmata-relay/        Optional lemmata-relay client: end-to-end encrypted Share
+                        for review (AES-256-GCM, key only in the link fragment)
+                        and opt-in crash reports (docs/relay-protocol.md)
   lemmata-pkgmap/       Maps missing LaTeX files to TeX Live & distro packages
   lemmata-env/          Restores host library paths when launching tools from AppImage
   lemmata-cli/          Standalone `lemmata` CLI for scripts and CI, and the
