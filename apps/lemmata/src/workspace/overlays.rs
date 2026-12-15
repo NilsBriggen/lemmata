@@ -17,6 +17,8 @@ pub struct Overlays {
     pub project_settings: Option<project_settings::ProjectSettings>,
     /// Unified `Export for arXiv…` submission preflight modal (`OV-6`).
     pub arxiv_preflight: Option<ArxivPreflight>,
+    /// The Pre-Flight Check: submission checks with click-to-jump and the arXiv CTA (`v4.9.0`).
+    pub preflight: Option<preflight::Preflight>,
     pub palette: Option<palette::Palette>,
     pub words: Option<sheets::Words>,
     /// The shortcuts sheet, with its search.

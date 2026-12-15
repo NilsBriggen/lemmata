@@ -196,6 +196,7 @@ fn a_slow_tex_probe_does_not_delay_reopening_the_project() {
     let mut settings = Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         tex_dir: Some(tex.to_string_lossy().into_owned()),
         ..Settings::default()
     };
@@ -236,6 +237,7 @@ fn settings_changes_coalesce_before_writing() {
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     }
     .save(&d)
@@ -313,6 +315,7 @@ pub(crate) fn in_library(tmp: &std::path::Path) -> Option<Harness<'static, App>>
     let mut settings = Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     };
     settings.set_trust(canonical_str(&project), Some(true));
@@ -566,6 +569,7 @@ pub(crate) fn in_article_edited(
     let mut settings = Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..settings
     };
     // The fixture is ours: the trust question has its own test.
@@ -2239,6 +2243,11 @@ fn the_palette_quick_open_sheets_and_presenting() {
     wait_for(&mut h, "method.tex", |h| {
         h.query_by_label("Text of method.tex").is_some()
     });
+    // The palette snapshot below shows the problem count, which settles (2 errors) once the live
+    // check of the newly opened file has answered: wait for it so a slow machine is not caught half-way.
+    wait_for(&mut h, "the live check of method.tex", |h| {
+        h.state().project.as_ref().unwrap().build.errors() >= 2
+    });
 
     // The command palette runs a command by name: the shortcuts sheet.
     h.key_press_modifiers(
@@ -2487,6 +2496,38 @@ fn an_update_is_offered_and_a_failed_download_says_so() {
         h.query_by_label_contains("The update failed").is_some()
     });
     assert!(AFTER_EXIT.lock().unwrap().is_none(), "nothing to start");
+}
+
+/// Regression: "Install and restart" closes the window and `main` starts the new version. The
+/// session marker must be gone by then, or the new start reports a crash that never happened.
+#[test]
+fn a_self_update_restart_ends_the_session_and_the_next_start_reports_no_crash() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |s| {
+        s.relay_onboarding_seen = true;
+        s.crash_reporting_enabled = true;
+    });
+    let logs = crate::crash::log_dir(&d.data);
+    // The running session, as `crash::install` leaves it.
+    crate::crash::start_session(&logs, env!("CARGO_PKG_VERSION"));
+    assert!(logs.join("session.running").exists());
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    // The window closing after the update was put in place.
+    eframe::App::on_exit(h.state_mut());
+    assert!(
+        !logs.join("session.running").exists(),
+        "the marker must be cleared before the process restarts"
+    );
+    drop(h);
+
+    // The restarted Lemmata: no note about an unclean end, nothing offered to send.
+    assert!(crate::crash::note_abnormal_end(&logs, env!("CARGO_PKG_VERSION")).is_none());
+    assert!(crate::crash::newest_report(&logs).is_none());
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    assert!(h.state().crash.is_none());
+    assert!(h.query_by_label("Send crash report").is_none());
 }
 
 /// A file dropped from the computer, as egui-winit hands it over.
@@ -2842,6 +2883,7 @@ fn an_unknown_project_asks_before_anything_of_it_runs() {
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     }
     .save(&d)
@@ -2896,6 +2938,7 @@ fn an_image_tab_closes_when_its_file_is_deleted() {
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         trusted_projects: vec![root],
         ..Settings::default()
     }
@@ -2940,6 +2983,7 @@ fn the_code_button_inserts_a_listing_in_the_chosen_language() {
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         trusted_projects: vec![root],
         ..Settings::default()
     }
@@ -2982,6 +3026,7 @@ fn the_compile_menu_sets_what_its_items_say() {
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         trusted_projects: vec![root],
         ..Settings::default()
     }
@@ -3078,6 +3123,7 @@ fn a_hostile_project_runs_nothing_until_trusted() {
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     }
     .save(&d)
@@ -4462,6 +4508,7 @@ fn a_returning_user_lands_in_the_last_project() {
     // This version was used before: no "What's new" in front of the project.
     let mut settings = Settings {
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     };
     settings.set_trust(canonical_str(&project), Some(true));
@@ -4509,6 +4556,7 @@ fn minimal_project(
     let mut settings = Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     };
     settings.set_trust(&root, Some(trusted));
@@ -4531,6 +4579,7 @@ fn library_900x560_header_does_not_overlap_and_folders_show_when_recents_empty()
     Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     }
     .save(&d)
@@ -5648,6 +5697,7 @@ fn bug068_cancelling_trust_dialog_does_not_leak_open_file_after_to_next_project(
     let mut settings = Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     };
     settings.set_trust(canonical_str(&proj_trusted), Some(true));
@@ -5769,6 +5819,7 @@ fn bug158_on_exit_releases_app_dirs_cache_and_create_main_runs_off_ui_thread() {
     let mut settings = Settings {
         first_run_done: true,
         last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        relay_onboarding_seen: true,
         ..Settings::default()
     };
     settings.set_trust(canonical_str(&empty_proj), Some(true));
@@ -5947,7 +5998,8 @@ fn ai_panel_content_never_runs_past_the_panel() {
     let tmp = crate::testing::tempdir().unwrap();
     let mut h = ai_panel_with_thread(tmp.path(), vec![user, asst], false);
 
-    let panel_right = h.get_by_label("Close AI panel").rect().right();
+    // The dock button is the rightmost control of every panel header.
+    let panel_right = h.get_by_label("Panel position").rect().right();
     let mut over = Vec::new();
     fn walk(node: &egui_kittest::Node<'_>, limit: f32, over: &mut Vec<String>) {
         use egui_kittest::kittest::NodeT as _;
@@ -6051,4 +6103,319 @@ fn ai_panel_markdown_renders_in_both_themes() {
                 .unwrap();
         }
     }
+}
+
+// ── lemmata-relay: the privacy card, the crash report and the Relay / Privacy section ────────
+
+/// With `LEMMATA_RELAY_PREVIEW_DIR` set, saves a picture of the current screen there (for a look
+/// at the new dialogs; the same hook the AI panel tests have).
+fn relay_preview(h: &mut Harness<App>, name: &str) {
+    if let Ok(dir) = std::env::var("LEMMATA_RELAY_PREVIEW_DIR") {
+        let _ = std::fs::create_dir_all(&dir);
+        h.render()
+            .unwrap()
+            .save(std::path::Path::new(&dir).join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+/// A returning user without a project (the library shows), with these settings.
+fn returning_user(root: &std::path::Path, relay: impl FnOnce(&mut Settings)) -> Dirs {
+    let d = dirs(root);
+    let mut settings = Settings {
+        first_run_done: true,
+        last_seen_version: env!("CARGO_PKG_VERSION").into(),
+        ..Settings::default()
+    };
+    relay(&mut settings);
+    settings.save(&d).unwrap();
+    d
+}
+
+/// Waits for the privacy card (`label` is one of its buttons). Without TeX on the machine (the
+/// macOS test runner) the TeX setup comes first: "Continue without compiling" gets past it, and
+/// the card follows.
+fn to_the_privacy_card(h: &mut Harness<App>, label: &str) {
+    wait_for(h, "the privacy card or the TeX setup", |h| {
+        h.query_by_label(label).is_some()
+            || h.query_by_label("Continue without compiling").is_some()
+    });
+    if h.query_by_label(label).is_none() {
+        h.get_by_label("Continue without compiling").click();
+        wait_for(h, "the privacy card", |h| h.query_by_label(label).is_some());
+    }
+}
+
+/// The macOS runner has no TeX, and there the card never came: the TeX setup's state stayed set
+/// after "Continue without compiling", and the card waited for it to go. On Windows it came too
+/// early instead, before the TeX check answered, and vanished under the TeX setup. Forced here,
+/// so every OS runs this path, TeX installed or not.
+#[test]
+fn without_tex_the_privacy_card_follows_continue_without_compiling() {
+    let tmp = crate::testing::tempdir().unwrap();
+    returning_user(tmp.path(), |_| {});
+    let mut h = app(tmp.path());
+    // The real check first, so its answer cannot land after the one below.
+    wait_for(&mut h, "the TeX check", |h| h.state().tex.is_some());
+    // A check in flight: the card waits for its answer.
+    h.state_mut().checking = true;
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+    {
+        let a = h.state_mut();
+        let ctx = a.backend.ctx().clone();
+        a.on_msg(&ctx, Msg::Tex(crate::screens::onboarding::tests::no_tex()));
+    }
+    wait_for(&mut h, "the TeX setup", |h| {
+        h.query_by_label("Continue without compiling").is_some()
+    });
+    // Not on top of the TeX setup.
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+    h.get_by_label("Continue without compiling").click();
+    wait_for(&mut h, "the privacy card", |h| {
+        h.query_by_label("Keep everything offline").is_some()
+    });
+}
+
+#[test]
+fn the_privacy_card_comes_once_and_keeping_everything_offline_ends_it() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |_| {});
+    let mut h = app(tmp.path());
+    to_the_privacy_card(&mut h, "Keep everything offline");
+    assert!(
+        h.query_all_by_label("Optional cloud tools — built so we can't see your work.")
+            .next()
+            .is_some()
+    );
+    // Both switches are off, and showing the card changed nothing yet.
+    let s = &h.state().settings;
+    assert!(!s.share_enabled && !s.crash_reporting_enabled && !s.relay_onboarding_seen);
+    assert_eq!(h.state().relay_card, relay::Onboarding::default());
+    relay_preview(&mut h, "privacy-card");
+
+    h.get_by_label("Keep everything offline").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+    let saved = Settings::load(&d);
+    assert!(saved.relay_onboarding_seen);
+    assert!(!saved.share_enabled && !saved.crash_reporting_enabled);
+
+    // The next start does not ask again.
+    drop(h);
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+}
+
+#[test]
+fn saving_the_privacy_card_applies_each_switch_on_its_own() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |_| {});
+    let mut h = app(tmp.path());
+    to_the_privacy_card(&mut h, "Save");
+    h.get_by_label("Ask before sending crash reports").click();
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    let saved = Settings::load(&d);
+    assert!(saved.relay_onboarding_seen);
+    assert!(saved.crash_reporting_enabled, "the ticked switch is on");
+    assert!(!saved.share_enabled, "the other stays off");
+}
+
+#[test]
+fn an_upgrade_that_already_answered_the_card_is_not_asked_again() {
+    let tmp = crate::testing::tempdir().unwrap();
+    returning_user(tmp.path(), |s| s.relay_onboarding_seen = true);
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    assert!(h.query_by_label("Keep everything offline").is_none());
+}
+
+fn write_crash_report(d: &Dirs) -> std::path::PathBuf {
+    let dir = crate::crash::log_dir(&d.data);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("crash-20261214-120000-0001-42.log");
+    std::fs::write(
+        &path,
+        "Lemmata crash report\nversion: 4.6.0\nsystem: linux x86_64\ntime: t\nthread: main\nat: src/x.rs:1:1\nmessage: boom in /home/jane/thesis/main.tex\n\nbacktrace:\n   0: frame\n",
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_crash_report_is_offered_only_when_crash_reports_are_on_and_never_sent_by_itself() {
+    // Off (the default): the report stays on disk and nothing is shown.
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |s| s.relay_onboarding_seen = true);
+    write_crash_report(&d);
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    assert!(h.state().crash.is_none());
+    assert!(h.query_by_label("Send crash report").is_none());
+    drop(h);
+
+    // On: the dialog offers it, with the payload hidden until asked and the paths scrubbed.
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |s| {
+        s.relay_onboarding_seen = true;
+        s.crash_reporting_enabled = true;
+        // Nothing listens here: if the app sent by itself the state below would not stay Idle.
+        s.relay_url = "http://127.0.0.1:9".into();
+    });
+    write_crash_report(&d);
+    let mut h = app(tmp.path());
+    wait_for(&mut h, "the crash dialog", |h| {
+        h.query_by_label("Send crash report").is_some()
+    });
+    h.run_steps(3);
+    assert_eq!(
+        h.state().crash.as_ref().unwrap().state,
+        relay::SendState::Idle
+    );
+    let json = h.state().crash.as_ref().unwrap().json.clone();
+    assert!(json.contains("\"version\": \"4.6.0\"") && json.contains("\"target\""));
+    assert!(
+        !json.contains("jane"),
+        "paths are removed before anything is shown: {json}"
+    );
+    assert!(h.query_by_label_contains("\"panic_location\"").is_none());
+    h.get_by_label("Inspect exact payload").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label(&json).is_some(),
+        "the inspected text is the sent text"
+    );
+    relay_preview(&mut h, "crash-dialog");
+
+    // "Don't send" answers it for good.
+    h.get_by_label("Don't send").click();
+    h.run_steps(3);
+    assert!(h.state().crash.is_none());
+    assert!(crate::crash::unreported(&crate::crash::log_dir(&d.data)).is_none());
+    drop(h);
+    let mut h = app(tmp.path());
+    h.run_steps(5);
+    assert!(
+        h.state().crash.is_none(),
+        "not asked again about the same crash"
+    );
+}
+
+#[test]
+fn sending_a_crash_report_posts_the_inspected_text_and_remembers_it() {
+    use std::io::{Read, Write};
+    // A relay stand-in on a thread: one request, one answer.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let n = s.read(&mut chunk).unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"crash_id\":\"cr_77\"}").unwrap();
+                    return text;
+                }
+            }
+        }
+    });
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |s| {
+        s.relay_onboarding_seen = true;
+        s.crash_reporting_enabled = true;
+        s.relay_url = format!("http://{addr}");
+    });
+    write_crash_report(&d);
+    let mut h = app(tmp.path());
+    wait_for(&mut h, "the crash dialog", |h| {
+        h.query_by_label("Send crash report").is_some()
+    });
+    let json = h.state().crash.as_ref().unwrap().json.clone();
+    h.get_by_label("Send crash report").click();
+    wait_for(&mut h, "the report to be sent", |h| {
+        h.state()
+            .crash
+            .as_ref()
+            .is_some_and(|c| c.state == relay::SendState::Sent)
+    });
+    let request = server.join().unwrap();
+    assert!(
+        request.starts_with("POST /api/v1/crashes HTTP/1.1"),
+        "{request}"
+    );
+    assert!(
+        request.ends_with(&json),
+        "the body is exactly the inspected text"
+    );
+    assert!(crate::crash::unreported(&crate::crash::log_dir(&d.data)).is_none());
+    h.run_steps(2);
+    assert!(
+        h.query_all_by_label("Send crash report").next().is_none(),
+        "the send button is gone once it was sent"
+    );
+    assert!(h.query_all_by_label("Close").next().is_some());
+}
+
+#[test]
+fn the_relay_privacy_section_has_independent_switches_and_a_checked_address() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let d = returning_user(tmp.path(), |s| s.relay_onboarding_seen = true);
+    let mut h = app(tmp.path());
+    h.run_steps(3);
+    h.state_mut().open_prefs();
+    h.run_steps(3);
+    h.get_by_label("Relay / Privacy").click();
+    h.run_steps(3);
+    relay_preview(&mut h, "prefs-relay");
+    for label in [
+        "Share for review",
+        "Crash reports",
+        "Relay address",
+        "Privacy policy",
+    ] {
+        assert!(
+            h.query_all_by_label(label).next().is_some(),
+            "{label} is in the section"
+        );
+    }
+    assert!(
+        h.query_by_label_contains("https://relay.lemmata.briggen.dev/privacy")
+            .is_some()
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Share for review")
+        .click();
+    h.run_steps(2);
+    assert!(h.state().settings.share_enabled);
+    assert!(
+        !h.state().settings.crash_reporting_enabled,
+        "the other switch did not move"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Crash reports")
+        .click();
+    h.run_steps(2);
+    assert!(h.state().settings.share_enabled && h.state().settings.crash_reporting_enabled);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Share for review")
+        .click();
+    h.run_steps(2);
+    assert!(!h.state().settings.share_enabled && h.state().settings.crash_reporting_enabled);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    h.run_steps(2);
+    let saved = Settings::load(&d);
+    assert!(!saved.share_enabled && saved.crash_reporting_enabled);
 }

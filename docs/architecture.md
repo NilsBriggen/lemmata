@@ -18,9 +18,13 @@ apps/
       workspace/        Activity rail, file tree, outline, search, problems,
                         git, history, comments, TODOs, command palette, modals,
                         citation picker and Add a source (bib.rs), the AI
-                        sidebar, hunk review and approvals (ai.rs)
+                        sidebar, hunk review and approvals (ai.rs). The big
+                        modules are directories: chrome/ (rail, toolbar, files,
+                        outline, tabs, edit bar, status bar, menus), panels/
+                        (comments, to-dos, git); dock.rs holds the panel dock and
+                        width model, quick_diff.rs the latexdiff picker.
       screens/          Library start screen, New project gallery, dialogs,
-                        Settings (prefs.rs), 4-step welcome setup (welcome.rs),
+                        Settings (prefs/: one file per section), 4-step welcome setup (welcome.rs),
                         TeX setup (onboarding.rs), What's new, updates
       writing/          Maths preview parsing and rendering, images, tables
       store.rs          Settings, recent projects, trust decisions, sessions
@@ -45,7 +49,14 @@ crates/
   lemmata-ai/           Optional AI assistant: direct API providers, Claude Code
                         and ACP harnesses, tool policy and approvals, sessions,
                         keychain secrets, authenticated loopback MCP server
+  lemmata-relay/        Optional lemmata-relay client: end-to-end encrypted Share
+                        for review (AES-256-GCM, key only in the link fragment)
+                        and opt-in crash reports (docs/relay-protocol.md)
   lemmata-pkgmap/       Maps missing LaTeX files to TeX Live & distro packages
+  lemmata-preflight/    Submission profiles (arxiv, ieee, acm, thesis, generic) and the
+                        pre-flight checks: refs, cites, overfull boxes, unused files,
+                        TODOs, page/word bounds, arXiv hygiene; one PreflightReport
+                        for the CLI and the app
   lemmata-env/          Restores host library paths when launching tools from AppImage
   lemmata-cli/          Standalone `lemmata` CLI for scripts and CI, and the
                         `lemmata mcp` stdio bridge to a running window
@@ -76,7 +87,7 @@ scripts/                Release, packaging, and fixture-check scripts
 ### Rendering & footprint
 - Reactive rendering: unfocused windows pause background repaint loops to keep idle CPU at zero.
 - `wgpu` backends are OS-gated in `apps/lemmata/Cargo.toml` (Metal on macOS; Vulkan + GLES on Linux; DX12 + Vulkan + GLES on Windows).
-- Release builds use ThinLTO, `panic = "unwind"` (so a PDF that crashes the renderer is caught) and stripped symbols; the CLI has its own `release-cli` profile that aborts on panic and optimises for size (`Cargo.toml`).
+- Release builds use ThinLTO, `panic = "unwind"` (so a PDF that crashes the renderer is caught) and line-table debug info; the CLI has its own `release-cli` profile that aborts on panic, optimises for size and is stripped (`Cargo.toml`). The shipped app is stripped too: `scripts/split-debuginfo.sh` moves its symbols into a `.debug` file (Linux), `.dSYM` (macOS) or `.pdb` (Windows), which `scripts/upload-symbols.sh` sends to lemmata-relay for crash symbolication.
 
 ### AI assistant (`crates/lemmata-ai`, `apps/lemmata/src/workspace/ai.rs`)
 - Off by default (`AiSettings.enabled = false`): no UI, shortcuts, servers or network traffic until enabled. A project can opt out in `lemmata.toml` (`[ai] disabled = true`) or per machine.

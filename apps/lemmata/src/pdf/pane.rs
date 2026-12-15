@@ -68,7 +68,12 @@ pub enum Action {
     /// Open the AI sidebar with this diagnostic attached (only shown when AI is enabled).
     FixWithAi(lemmata_log::Diagnostic),
     Export,
+    /// Share for review: the Share button (or the More menu) was pressed; the rectangle is where
+    /// the active share's popover opens.
+    Share(Rect),
     OpenExternally,
+    /// Compare the PDF with the previous build or a kept snapshot, side by side.
+    Compare,
     Present,
     /// Launch presentation directly with the dual-window Presenter Console open (`WF-8`).
     PresentConsole,
@@ -110,6 +115,7 @@ pub struct Pane {
     search_focused: bool,
     pages_in_bar: bool,
     zoom_btns_in_bar: bool,
+    share_in_bar: bool,
     side_btns_in_bar: bool,
     present_in_bar: bool,
     query: String,
@@ -128,6 +134,10 @@ pub struct Pane {
     last_drawn_frame: Option<u64>,
     /// Set by `Workspace` to `false` when a modal, sheet, or menu is open above the pane.
     pub allow_shortcuts: bool,
+    /// Share for review is switched on in Preferences: its button is on the bar.
+    pub share_visible: bool,
+    /// This project has an active share: the button shows as on.
+    pub share_active: bool,
 }
 
 impl Pane {
@@ -152,6 +162,7 @@ impl Pane {
             search_focused: false,
             pages_in_bar: true,
             zoom_btns_in_bar: true,
+            share_in_bar: true,
             side_btns_in_bar: true,
             present_in_bar: true,
             query: String::new(),
@@ -166,6 +177,8 @@ impl Pane {
             last_rect: None,
             last_drawn_frame: None,
             allow_shortcuts: true,
+            share_visible: false,
+            share_active: false,
         }
     }
 
@@ -471,18 +484,15 @@ impl Pane {
         let width = ui.max_rect().width() + 16.0;
         let has_nav = self.view.can_nav_back() || self.view.can_nav_forward();
         let eff_w = width - if has_nav { 60.0 } else { 0.0 };
-        // Progressive collapse based on actual control widths (instead of hiding everything at 660 px):
-        // - > 580 px: full bar (-/+ zoom, Outline, Thumbnails, Present, External, Export, Search)
-        // - 521..=580 px: drop -/+ zoom buttons (zoom dropdown stays); keep all 6 right-hand icons
-        // - 451..=520 px: move Outline, Thumbnails, External into `More`, keep Present on the bar
-        // - 406..=450 px: move Present into `More` as well
-        // - <= 405 px: also move page arrows into `More`
-        self.zoom_btns_in_bar = eff_w > 580.0;
-        self.side_btns_in_bar = eff_w > 520.0;
-        self.present_in_bar = eff_w > 450.0;
-        self.pages_in_bar = eff_w > 405.0;
-        let show_more = !self.side_btns_in_bar || !self.present_in_bar || !self.pages_in_bar;
-        ui.spacing_mut().item_spacing.x = if eff_w <= 620.0 { 6.0 } else { 10.0 };
+        let fit = BarFit::for_width(eff_w, self.share_visible);
+        self.zoom_btns_in_bar = fit.zoom_btns;
+        self.share_in_bar = fit.share;
+        self.side_btns_in_bar = fit.side_btns;
+        self.present_in_bar = fit.present;
+        self.pages_in_bar = fit.pages;
+        let show_more = fit.more();
+        let show_group = fit.show_group();
+        ui.spacing_mut().item_spacing.x = theme::control::gap(eff_w);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let errors = b
                 .diagnostics
@@ -538,9 +548,8 @@ impl Pane {
             if !self.has_pdf() {
                 return;
             }
-            // Thin vertical divider between issues chip and navigation/pager.
-            let (vr, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
-            ui.painter().rect_filled(vr, 0, p.border);
+            // A hairline between the issues chip and the navigation and pager.
+            widgets::bar_divider(ui, p, theme::control::DIVIDER_H);
             if has_nav {
                 group(ui, |ui| {
                     if ghost(ui, p, icons::ARROW_LEFT, "Navigate back", 15.0)
@@ -564,7 +573,9 @@ impl Pane {
             let n = self.view.page_count();
             let cur = self.view.current_page;
             if self.pages_in_bar {
-                let box_w = if eff_w <= 480.0 { 30.0 } else { 38.0 };
+                // The page box is the one control that grows with the bar; it does so only once there is
+                // room to spare, not at a width where the others have just been squeezed in.
+                let box_w = if eff_w <= 510.0 { 30.0 } else { 38.0 };
                 group(ui, |ui| {
                     if ghost(ui, p, icons::CHEVRON_LEFT, "Previous page", 16.0)
                         .enabled(cur > 1)
@@ -622,7 +633,7 @@ impl Pane {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = theme::control::GAP_GROUP;
                 if show_more {
                     let m = ghost(ui, p, icons::ELLIPSIS, "More", 15.0)
                         .show_icon(ui, p)
@@ -637,6 +648,20 @@ impl Pane {
                     .clicked()
                 {
                     out.push(Action::Export);
+                }
+                if self.share_visible && self.share_in_bar {
+                    let share = ghost(ui, p, icons::UPLOAD, "Share for review", 15.0)
+                        .on(self.share_active)
+                        .show_icon(ui, p)
+                        .on_hover_text("Share for review: an encrypted link");
+                    if share.clicked() {
+                        out.push(Action::Share(share.rect));
+                    }
+                }
+                // Right to left: take away | show | look.
+                // Too narrow for hairlines: they would only take the room of a control.
+                if fit.pages {
+                    widgets::bar_divider(ui, p, theme::control::DIVIDER_H);
                 }
                 if self.side_btns_in_bar
                     && ghost(ui, p, icons::EXTERNAL_LINK, "Open in external viewer", 15.0)
@@ -654,6 +679,9 @@ impl Pane {
                     if pr.clicked() {
                         self.menu = toggle(&self.menu, Menu::Present(pr.rect));
                     }
+                }
+                if show_group {
+                    widgets::bar_divider(ui, p, theme::control::DIVIDER_H);
                 }
                 if self.side_btns_in_bar {
                     let thumbs = self.side == Some(Side::Thumbs);
@@ -1111,6 +1139,11 @@ impl Pane {
                     let on = matches!(fit, Fit::Zoom(cur) if (cur - *z).abs() < 0.005);
                     MenuItem::check(t, on)
                 }));
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::new(
+                    icons::COLUMNS_2,
+                    "Compare with an earlier PDF…",
+                ));
                 match widgets::drop_menu(ctx, p, id, anchor, false, &items) {
                     MenuResult::Open => {}
                     MenuResult::Closed => self.menu = None,
@@ -1128,7 +1161,10 @@ impl Pane {
                                 self.view.set_layout(layout);
                                 out.push(Action::Layout(name));
                             }
-                            i if i >= 7 => self.view.set_fit(Fit::Zoom(ZOOMS[i - 7].0)),
+                            i if (7..7 + ZOOMS.len()).contains(&i) => {
+                                self.view.set_fit(Fit::Zoom(ZOOMS[i - 7].0))
+                            }
+                            i if i == 8 + ZOOMS.len() => out.push(Action::Compare),
                             _ => {}
                         }
                     }
@@ -1163,6 +1199,7 @@ impl Pane {
                     Present,
                     PresentConsole,
                     External,
+                    Share,
                     PrevPage,
                     NextPage,
                 }
@@ -1214,6 +1251,11 @@ impl Pane {
                         actions.push(Some(MoreAct::External));
                     }
                 }
+                if self.share_visible && !self.share_in_bar {
+                    push_sep(&mut items, &mut actions);
+                    items.push(MenuItem::new(icons::UPLOAD, "Share for review…"));
+                    actions.push(Some(MoreAct::Share));
+                }
                 if !self.pages_in_bar {
                     push_sep(&mut items, &mut actions);
                     items.push(
@@ -1243,6 +1285,7 @@ impl Pane {
                                 MoreAct::Present => out.push(Action::Present),
                                 MoreAct::PresentConsole => out.push(Action::PresentConsole),
                                 MoreAct::External => out.push(Action::OpenExternally),
+                                MoreAct::Share => out.push(Action::Share(anchor)),
                                 MoreAct::PrevPage => {
                                     self.view.goto_page(cur.saturating_sub(1).max(1))
                                 }
@@ -1253,6 +1296,62 @@ impl Pane {
                 }
             }
         }
+    }
+}
+
+/// What fits on the PDF toolbar at a given width. The bar gives up its controls in this order,
+/// each one while there is still a few pixels between the left controls and the right ones
+/// (the hairlines between the groups take room too):
+/// - > 644 px: everything (-/+ zoom, Share, Outline, Thumbnails, Present, External, Export, Search)
+/// - 597..=644 px: Share, when offered, moves into `More`, and the -/+ zoom buttons go with it
+/// - 546..=596 px: no -/+ zoom buttons either (the zoom menu stays)
+/// - 479..=545 px: Outline, Thumbnails and External move into `More`; Present stays
+/// - 443..=478 px: Present moves into `More` as well
+/// - <= 442 px: the page arrows move into `More` too
+///
+/// A `More` button that only exists to hold Share takes room of its own, so with Share on offer the
+/// -/+ zoom, Outline, Thumbnails and External buttons give way a little earlier (zoom with Share).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarFit {
+    share: bool,
+    /// `More` is there only because Share does not fit.
+    more_for_share: bool,
+    zoom_btns: bool,
+    side_btns: bool,
+    present: bool,
+    pages: bool,
+}
+
+impl BarFit {
+    /// Width of the `More` button and the gap before it.
+    const MORE_W: f32 = 30.0;
+
+    /// `eff_w` is the bar's width without the navigate-back/forward pair, when it is showing;
+    /// `share_offered` whether the project can be shared at all.
+    fn for_width(eff_w: f32, share_offered: bool) -> Self {
+        let share = eff_w > 644.0;
+        let more_for_share = share_offered && !share;
+        let side_w = eff_w - if more_for_share { Self::MORE_W } else { 0.0 };
+        Self {
+            share,
+            more_for_share,
+            zoom_btns: eff_w > 596.0 && !more_for_share,
+            side_btns: side_w > 545.0,
+            present: eff_w > 478.0,
+            pages: eff_w > 442.0,
+        }
+    }
+
+    /// Something moved into the `More` menu.
+    fn more(self) -> bool {
+        self.more_for_share || !self.side_btns || !self.present || !self.pages
+    }
+
+    /// The right-hand controls come in three groups (look: Search, Outline, Thumbnails; show:
+    /// Present, External; take away: Share, Export, More), a hairline between each. The middle
+    /// one has nothing left on a narrow bar, and then there is a hairline fewer.
+    fn show_group(self) -> bool {
+        self.present || self.side_btns
     }
 }
 
@@ -1270,10 +1369,10 @@ fn ghost<'a>(_ui: &Ui, _p: &Palette, icon: Icon, label: &'a str, size: f32) -> B
     Button::icon(icon, label).size(Size::Sm).icon_size(size)
 }
 
-/// `.group`: buttons 2 px apart.
+/// `.group`: buttons `control::GAP_GROUP` apart.
 fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = theme::control::GAP_GROUP;
         add(ui);
     });
 }
@@ -1460,7 +1559,9 @@ mod tests {
     #[test]
     fn pdf_bar_progressive_collapse_keeps_controls_visible_without_overlap() {
         use egui_kittest::kittest::Queryable;
-        for w in [700.0, 590.0, 560.0, 525.0, 480.0, 430.0, 360.0, 320.0] {
+        for w in [
+            700.0, 620.0, 590.0, 560.0, 525.0, 480.0, 460.0, 430.0, 360.0, 320.0,
+        ] {
             let mut h = crate::testing::cpu_harness_state(
                 [w, 400.0],
                 crate::theme::LIGHT,
@@ -1491,18 +1592,18 @@ mod tests {
             crate::testing::assert_ui_geometry(&h, &format!("pdf bar w={w}"));
 
             // Verify progressive visibility.
-            assert_eq!(h.query_by_label("Zoom in").is_some(), w > 580.0, "w={w}");
+            assert_eq!(h.query_by_label("Zoom in").is_some(), w > 596.0, "w={w}");
             assert_eq!(
                 h.query_by_label("Document outline").is_some(),
-                w > 520.0,
+                w > 545.0,
                 "w={w}"
             );
             assert_eq!(
                 h.query_by_label("Present full screen").is_some(),
-                w > 450.0,
+                w > 478.0,
                 "w={w}"
             );
-            assert_eq!(h.query_by_label("More").is_some(), w <= 520.0, "w={w}");
+            assert_eq!(h.query_by_label("More").is_some(), w <= 545.0, "w={w}");
 
             // Verify left-side controls (Zoom level / Zoom in) NEVER overlap right-side buttons!
             let left_edge = h
@@ -1512,7 +1613,7 @@ mod tests {
                 .rect()
                 .right();
             let right_edge = [
-                "Search in PDF",
+                "Search in the PDF",
                 "Document outline",
                 "Page thumbnails",
                 "Present full screen",
@@ -1523,8 +1624,8 @@ mod tests {
             .filter_map(|lbl| h.query_by_label(lbl).map(|n| n.rect().left()))
             .fold(f32::INFINITY, f32::min);
             assert!(
-                left_edge <= right_edge + 1.0,
-                "PDF toolbar controls overlapped at w={w}: left_edge={left_edge} > right_edge={right_edge}"
+                left_edge + 4.0 <= right_edge,
+                "PDF toolbar controls crowd each other at w={w}: left_edge={left_edge}, right_edge={right_edge}"
             );
         }
     }
@@ -2017,6 +2118,194 @@ mod tests {
                 "BUG-211: Previous match click must flush debounced query_at"
             );
             assert_eq!(pane.view.match_count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_bar_gives_up_its_controls_at_the_documented_widths() {
+        let fit = |w| BarFit::for_width(w, false);
+        assert_eq!(
+            fit(700.0),
+            BarFit {
+                share: true,
+                more_for_share: false,
+                zoom_btns: true,
+                side_btns: true,
+                present: true,
+                pages: true
+            }
+        );
+        // The edges are exclusive: 596 is no longer wide enough for the -/+ buttons.
+        assert!(fit(644.1).share && !fit(644.0).share);
+        assert!(fit(596.1).zoom_btns && !fit(596.0).zoom_btns);
+        assert!(fit(545.1).side_btns && !fit(545.0).side_btns);
+        assert!(fit(478.1).present && !fit(478.0).present);
+        assert!(fit(442.1).pages && !fit(442.0).pages);
+        assert!(!fit(700.0).more() && fit(545.0).more() && fit(300.0).more());
+        // Narrower never brings a control back.
+        let mut w = 700.0;
+        let mut last = fit(w);
+        while w > 100.0 {
+            w -= 7.0;
+            let now = fit(w);
+            assert!(
+                (!now.share || last.share)
+                    && (!now.zoom_btns || last.zoom_btns)
+                    && (!now.side_btns || last.side_btns)
+                    && (!now.present || last.present)
+                    && (!now.pages || last.pages),
+                "w={w}"
+            );
+            last = now;
+        }
+    }
+
+    #[test]
+    fn a_more_button_held_by_share_makes_the_side_buttons_give_way_earlier() {
+        // Without Share on offer nothing changes.
+        assert!(BarFit::for_width(560.0, false).side_btns);
+        assert!(!BarFit::for_width(560.0, false).more());
+        // With it, `More` is there as soon as Share has no room, and it takes room of its own.
+        let fit = BarFit::for_width(560.0, true);
+        assert!(fit.more_for_share && fit.more() && !fit.side_btns);
+        assert!(BarFit::for_width(580.0, true).side_btns);
+        assert!(
+            !BarFit::for_width(620.0, true).zoom_btns && BarFit::for_width(620.0, false).zoom_btns
+        );
+        // Roomy: Share is on the bar and there is no `More`.
+        let roomy = BarFit::for_width(700.0, true);
+        assert!(roomy.share && !roomy.more_for_share && !roomy.more());
+    }
+    #[test]
+    fn the_middle_group_of_the_bar_vanishes_with_its_hairline() {
+        assert!(BarFit::for_width(700.0, false).show_group());
+        // Present alone keeps the group; below 478 px there is nothing in it.
+        assert!(BarFit::for_width(500.0, false).show_group());
+        assert!(!BarFit::for_width(460.0, false).show_group());
+    }
+
+    #[test]
+    fn the_bar_spaces_its_groups_by_the_shared_tokens() {
+        assert_eq!(theme::control::gap(700.0), theme::control::GAP);
+        assert_eq!(theme::control::gap(620.0), theme::control::GAP_NARROW);
+        assert_eq!(theme::control::gap(300.0), theme::control::GAP_NARROW);
+        const { assert!(theme::control::GAP_GROUP < theme::control::GAP_NARROW) };
+    }
+
+    /// Every hairline in the PDF bar is a `bar_divider`: one fixed height, so the groups read as
+    /// one row. The full bar has: chip | pager | zoom ... take away | show | look.
+    #[test]
+    fn the_full_bar_draws_every_group_divider_at_the_shared_height() {
+        let mut h = crate::testing::cpu_harness_state(
+            [760.0, 120.0],
+            crate::theme::LIGHT,
+            |ui, pane: &mut Option<Pane>| {
+                let pane = pane.get_or_insert_with(|| {
+                    let mut pn = Pane::new(ui.ctx());
+                    pn.view.pages = vec![vec2(600.0, 800.0); 4];
+                    pn
+                });
+                let b = Build {
+                    diagnostics: &[],
+                    building: false,
+                    note: None,
+                    failed: false,
+                    status: None,
+                    pdf_freshness: PdfFreshness::Fresh,
+                    id: 0,
+                    problems_open: false,
+                    raw_log_open: false,
+                    source: &|_, _, _| Vec::new(),
+                };
+                pane.show(ui, &crate::theme::LIGHT, &b);
+            },
+            None,
+        );
+        h.run_steps(2);
+        // The three right-hand groups are in order, separated: look | show | take away.
+        let x = |label: &str| h.get_by_label(label).rect().center().x;
+        use egui_kittest::kittest::Queryable;
+        assert!(x("Search in the PDF") < x("Page thumbnails"));
+        assert!(x("Page thumbnails") < x("Present full screen"));
+        assert!(x("Present full screen") < x("Open in external viewer"));
+        assert!(x("Open in external viewer") < x("Export PDF"));
+        // A divider's slot is wider than the 2 px between buttons of a group.
+        let gap =
+            |a: &str, b: &str| h.get_by_label(b).rect().left() - h.get_by_label(a).rect().right();
+        let in_group = gap("Document outline", "Page thumbnails");
+        let across = gap("Page thumbnails", "Present full screen");
+        assert!(
+            across > in_group + theme::control::DIVIDER_SLOT - 1.0,
+            "a divider separates the groups: {across} vs {in_group}"
+        );
+    }
+
+    /// The left controls (pager, zoom) and the right ones (the groups with their hairlines) keep
+    /// a few pixels apart at every width, also where a control has just come back, and with
+    /// Share on offer.
+    #[test]
+    fn no_width_crowds_the_left_and_right_controls_of_the_bar() {
+        use egui_kittest::kittest::Queryable;
+        let mut w = 330.0_f32;
+        while w <= 900.0 {
+            let mut h = crate::testing::cpu_harness_state(
+                [w, 120.0],
+                crate::theme::LIGHT,
+                |ui, pane: &mut Option<Pane>| {
+                    let pane = pane.get_or_insert_with(|| {
+                        let mut pn = Pane::new(ui.ctx());
+                        pn.share_visible = true;
+                        pn.view.pages = vec![vec2(600.0, 800.0); 12];
+                        pn.view.current_page = 2;
+                        pn
+                    });
+                    let b = Build {
+                        diagnostics: &[],
+                        building: false,
+                        note: None,
+                        failed: false,
+                        status: None,
+                        pdf_freshness: PdfFreshness::Fresh,
+                        id: 0,
+                        problems_open: false,
+                        raw_log_open: false,
+                        source: &|_, _, _| Vec::new(),
+                    };
+                    pane.show(ui, &crate::theme::LIGHT, &b);
+                },
+                None,
+            );
+            h.run_steps(2);
+            let left_edge = h
+                .query_by_label("Zoom in")
+                .or_else(|| h.query_by_label("Zoom level"))
+                .unwrap()
+                .rect()
+                .right();
+            let right_edge = [
+                "Search in the PDF",
+                "Document outline",
+                "Page thumbnails",
+                "Present full screen",
+                "Open in external viewer",
+                "Share for review",
+                "Export PDF",
+                "More",
+            ]
+            .into_iter()
+            .filter_map(|lbl| h.query_by_label(lbl).map(|n| n.rect().left()))
+            .fold(f32::INFINITY, f32::min);
+            assert!(
+                left_edge + 4.0 <= right_edge,
+                "w={w}: left controls end at {left_edge}, right ones start at {right_edge}"
+            );
+            // Share is on the bar when there is room, and in `More` otherwise.
+            assert_eq!(
+                h.query_by_label("Share for review").is_some(),
+                w > 644.0,
+                "w={w}"
+            );
+            w += 3.0;
         }
     }
 }

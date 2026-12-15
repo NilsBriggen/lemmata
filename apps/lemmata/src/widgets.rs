@@ -137,9 +137,9 @@ impl<'a> Button<'a> {
 
     fn show_inner(self, ui: &mut Ui, p: &Palette, icon_only: bool) -> Response {
         let (height, pad, font_size) = match self.size {
-            Size::Sm => (26.0, 9.0, 12.0),
-            Size::Md => (30.0, 12.0, 13.0),
-            Size::Lg => (38.0, 18.0, 14.0),
+            Size::Sm => (theme::control::SM_H, 9.0, 12.0),
+            Size::Md => (theme::control::MD_H, 12.0, 13.0),
+            Size::Lg => (theme::control::LG_H, 18.0, 14.0),
         };
         let icon_size = self.icon_size;
         let font = FontId::new(font_size, theme::font::sans_500());
@@ -400,7 +400,7 @@ pub fn segmented(
 }
 
 /// Colour tone for chips, pills and rail badges.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChipTone {
     Ok,
     Warn,
@@ -470,6 +470,15 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) -> Respon
     } else {
         r
     }
+}
+
+/// The hairline between two groups of controls in a bar (the PDF toolbar, the presenter's header
+/// and footer): `h` tall, in a `control::DIVIDER_SLOT` wide slot, on the border colour. It is
+/// decoration only, so it is left out of the accessibility tree.
+pub fn bar_divider(ui: &mut Ui, p: &Palette, h: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(theme::control::DIVIDER_SLOT, h), Sense::hover());
+    ui.painter()
+        .vline(r.center().x, r.y_range(), Stroke::new(1.0, p.border));
 }
 
 /// `.chip` / `.pill` / `.badge-st`: compact rounded status tag.
@@ -1709,8 +1718,7 @@ fn modal_full<R>(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 17, 22, 107));
+            ui.painter().rect_filled(rect, 0, p.scrim_at(107));
             r
         });
     let width = width.min(screen.width() - 48.0);

@@ -39,6 +39,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # MiKTeX's setup, pinned: the file CTAN serves and its SHA-256 (the same on every mirror).
+  MIKTEX_SETUP: miktexsetup-5.5.0+1763023-x64.zip
+  MIKTEX_SETUP_SHA256: 0571e90f6d94353089b4f189fd82a532f9fe559a388c7e7f1102b14b3c1ae27d
+  MIKTEX_CACHE_VERSION: v1
+  # Short and fixed: the file name database holds paths under it, so a restored cache must land here.
+  MIKTEX_ROOT: C:\miktex
 
 jobs:
   # One job, so MiKTeX is installed once: the app's scenarios first, then the build scenarios.
@@ -53,79 +59,120 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Cache MiKTeX basic package repository
-        id: miktex-repo-cache
-        uses: actions/cache@v4
+      # MiKTeX, portable, in one folder and cached whole: a run that restores it touches no CTAN mirror and
+      # no api2.miktex.org (which has timed out from GitHub's runners since 2026-10-21). A shared install
+      # can't be cached (it writes to Program Files, ProgramData and the registry); a portable one keeps
+      # its binaries, packages, file name database and settings under MIKTEX_ROOT.
+      #
+      # The cache is keyed by the pinned setup and by the documents the warm-up builds: a change to
+      # either reinstalls from a mirror, otherwise every run gets the identical MiKTeX. Bump
+      # MIKTEX_CACHE_VERSION to force a fresh install (for a MiKTeX update).
+      - name: Restore MiKTeX
+        id: miktex-cache
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}\miktex-repository
-          key: miktex-basic-repo-v1
-      # Not cached: the install writes to Program Files, ProgramData and the registry, so restoring only
-      # the install dir would give a broken MiKTeX. Caching the downloaded package repository avoids
-      # re-downloading ~200 MB from CTAN mirrors on every release.
-      # MiKTeX's own setup with a fixed CTAN mirror, not Chocolatey's package: left to choose a mirror, MiKTeX
-      # asks api2.miktex.org, which has timed out from GitHub's runners since 2026-10-21.
+          path: ${{ env.MIKTEX_ROOT }}
+          key: miktex-portable-${{ env.MIKTEX_CACHE_VERSION }}-${{ env.MIKTEX_SETUP_SHA256 }}-${{ hashFiles('tests/fixtures/article/**', 'templates/example/**') }}
+          restore-keys: miktex-portable-${{ env.MIKTEX_CACHE_VERSION }}-${{ env.MIKTEX_SETUP_SHA256 }}-
       - name: Install MiKTeX
         shell: pwsh
         run: |
+          $root = $env:MIKTEX_ROOT
           # Real mirrors: MiKTeX refuses the mirrors.ctan.org redirector as "not registered".
           $mirrors = "https://ctan.math.illinois.edu", "https://mirrors.mit.edu/CTAN", "https://ftp.fau.de/ctan"
-          # The setup from the same mirrors, the first that answers.
-          $zip = "$env:RUNNER_TEMP\miktexsetup.zip"
-          $working_mirror = $mirrors[0]
-          foreach ($m in $mirrors) {
-            try {
-              $setup = "$m/systems/win32/miktex/setup/windows-x64/"
-              $name = (Invoke-WebRequest $setup -MaximumRetryCount 2).Links.href | Where-Object { $_ -match 'miktexsetup-.*-x64\.zip$' } | Select-Object -First 1
-              if (-not $name) { throw "No miktexsetup zip in the index" }
-              $name = $name -replace '^.*/', ''
-              Invoke-WebRequest "$setup$name" -OutFile $zip -MaximumRetryCount 2
-              $working_mirror = $m
-              break
-            } catch { Write-Warning "$m`: $_" }
-          }
-          if (-not (Test-Path $zip)) { throw "No mirror had miktexsetup" }
-          Expand-Archive "$env:RUNNER_TEMP\miktexsetup.zip" "$env:RUNNER_TEMP\miktexsetup"
-          $exe = "$env:RUNNER_TEMP\miktexsetup\miktexsetup_standalone.exe"
-          $local = "$env:RUNNER_TEMP\miktex-repository"
-          $repo = "$working_mirror/systems/win32/miktex/tm/packages/"
-          if (-not (Test-Path "$local\miktex-zzdb1-*.tar.lzma")) {
-            # Mirrors time out now and then: the next one is tried.
+          function Find-Bin { Get-ChildItem $root -Recurse -Filter pdflatex.exe -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          $fresh = -not (Find-Bin)
+          if ($fresh) {
+            # The pinned setup, checked against its SHA-256, from the first mirror that has it.
+            $zip = "$env:RUNNER_TEMP\miktexsetup.zip"
+            $working_mirror = $null
             foreach ($m in $mirrors) {
-              $repo = "$m/systems/win32/miktex/tm/packages/"
-              & $exe --verbose "--remote-package-repository=$repo" "--local-package-repository=$local" --package-set=basic download
-              if ($LASTEXITCODE -eq 0) { break }
+              try {
+                $url = "$m/systems/win32/miktex/setup/windows-x64/$($env:MIKTEX_SETUP -replace '\+', '%2B')"
+                Invoke-WebRequest $url -OutFile $zip -MaximumRetryCount 2
+                $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($sha -ne $env:MIKTEX_SETUP_SHA256) { throw "SHA-256 $sha, expected $env:MIKTEX_SETUP_SHA256" }
+                $working_mirror = $m
+                break
+              } catch { Write-Warning "$m`: $_"; Remove-Item $zip -ErrorAction SilentlyContinue }
             }
+            if (-not $working_mirror) {
+              # CTAN keeps only the newest setup: once the pinned one is gone this fails until
+              # MIKTEX_SETUP and MIKTEX_SETUP_SHA256 are bumped. Runs with the cache keep working.
+              throw "No mirror had $env:MIKTEX_SETUP with the pinned SHA-256: bump MIKTEX_SETUP / MIKTEX_SETUP_SHA256"
+            }
+            Expand-Archive $zip "$env:RUNNER_TEMP\miktexsetup"
+            $exe = "$env:RUNNER_TEMP\miktexsetup\miktexsetup_standalone.exe"
+            # The basic package set into a local repository (mirrors time out now and then: the next one is
+            # tried), then installed from it.
+            $local = "$env:RUNNER_TEMP\miktex-repository"
+            $downloaded = $false
+            foreach ($m in @($working_mirror) + ($mirrors | Where-Object { $_ -ne $working_mirror })) {
+              & $exe --verbose "--remote-package-repository=$m/systems/win32/miktex/tm/packages/" "--local-package-repository=$local" --package-set=basic download
+              if ($LASTEXITCODE -eq 0) { $downloaded = $true; break }
+              Write-Warning "Downloading the basic package set from $m failed; trying the next mirror"
+            }
+            if (-not $downloaded) { throw "No mirror could serve the basic package set" }
+            & $exe --verbose "--local-package-repository=$local" --package-set=basic "--portable=$root" install
+            if ($LASTEXITCODE -ne 0) { throw "miktexsetup install failed ($LASTEXITCODE)" }
+          } else {
+            Write-Host "MiKTeX restored from the cache: no download"
           }
-          & $exe --verbose "--local-package-repository=$local" --package-set=basic --shared=yes "--common-install=C:\Program Files\MiKTeX" install
-          $bin = "C:\Program Files\MiKTeX\miktex\bin\x64"
-          if (-not (Test-Path "$bin\pdflatex.exe")) { throw "MiKTeX was not installed where expected" }
+          $pdflatex = Find-Bin
+          if (-not $pdflatex) { throw "No pdflatex.exe under $root" }
+          $bin = $pdflatex.DirectoryName
           $bin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          # Packages a build asks for come from a working mirror (without asking api2.miktex.org), and
-          # install without a prompt: for the whole machine and for this user, whose settings come first.
-          # Refresh the package DB and pre-install booktabs with mirror fallback so tests never flake on a bad mirror.
-          $installed_ok = $false
-          foreach ($m in @($working_mirror) + ($mirrors | Where-Object { $_ -ne $working_mirror })) {
-            $repo = "$m/systems/win32/miktex/tm/packages/"
-            foreach ($scope in @("--admin"), @()) {
-              & "$bin\mpm.exe" @scope "--set-repository=$repo"
-              & "$bin\initexmf.exe" @scope --set-config-value "[MPM]AutoInstall=1"
+          # A package a build asks for and the cache lacks installs without a prompt, from a fixed mirror
+          # (left to choose, MiKTeX asks api2.miktex.org). Settings only: nothing is fetched here.
+          & "$bin\mpm.exe" "--set-repository=$($mirrors[0])/systems/win32/miktex/tm/packages/"
+          & "$bin\initexmf.exe" --set-config-value "[MPM]AutoInstall=1"
+          if ($fresh) {
+            # booktabs is not in the basic set and every scenario uses it: fetched now, with mirror fallback,
+            # so it lands in the cache.
+            $installed_ok = $false
+            foreach ($m in $mirrors) {
+              & "$bin\mpm.exe" "--set-repository=$m/systems/win32/miktex/tm/packages/"
+              & "$bin\mpm.exe" --update-db
+              & "$bin\mpm.exe" --install=booktabs
+              if ($LASTEXITCODE -eq 0) { $installed_ok = $true; break }
+              Write-Warning "MiKTeX mirror $m failed to install booktabs; trying the next mirror"
             }
-            & "$bin\mpm.exe" --admin --update-db
-            & "$bin\mpm.exe" --admin --install=booktabs
-            if ($LASTEXITCODE -eq 0) { $installed_ok = $true; break }
-            Write-Warning "MiKTeX mirror $repo failed to install booktabs; trying next mirror..."
+            if (-not $installed_ok) { throw "No CTAN mirror could install booktabs via mpm" }
           }
-          if (-not $installed_ok) { throw "No CTAN mirror could install booktabs via mpm" }
-      # The first build on a fresh MiKTeX installs packages for over a minute; do it before the tests' timeouts start.
+          & "$bin\pdflatex.exe" --version | Select-Object -First 1
+      # The first build on a fresh MiKTeX installs packages for over a minute: done here, before the tests'
+      # timeouts start, and for both documents the tests and the smoke script build, so the packages they
+      # need are in what gets cached.
       - name: Warm up MiKTeX
+        id: miktex-warmup
         shell: pwsh
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP "warmup"
-          Copy-Item -Recurse tests/fixtures/article $dir
-          Push-Location $dir
-          latexmk -pdf -interaction=nonstopmode main.tex
-          Pop-Location
-          exit 0 # the fixture has deliberate warnings; only the package installs matter here
+          $ok = $true
+          foreach ($src in "tests/fixtures/article", "templates/example") {
+            $dir = Join-Path $env:RUNNER_TEMP ("warmup-" + (Split-Path $src -Leaf))
+            Copy-Item -Recurse $src $dir
+            Push-Location $dir
+            # Mirrors time out now and then: a few tries. The fixture has deliberate warnings, so the
+            # PDF, not latexmk's exit code, says whether the packages are in.
+            foreach ($i in 1..3) {
+              latexmk -pdf -interaction=nonstopmode main.tex
+              if (Test-Path main.pdf) { break }
+            }
+            if (-not (Test-Path main.pdf)) { $ok = $false; Write-Warning "warm-up: no PDF for $src" }
+            Pop-Location
+          }
+          "ok=$($ok.ToString().ToLowerInvariant())" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP "warmup") | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP "warmup-article/main.pdf") (Join-Path $env:RUNNER_TEMP "warmup/main.pdf") -ErrorAction SilentlyContinue
+          exit 0
+      # Saved now, not at the end: a test that fails later must not cost the next run its MiKTeX. Only a
+      # MiKTeX that built both documents is kept, and only when the key is new.
+      - name: Save MiKTeX
+        if: ${{ steps.miktex-cache.outputs.cache-hit != 'true' && steps.miktex-warmup.outputs.ok == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.MIKTEX_ROOT }}
+          key: ${{ steps.miktex-cache.outputs.cache-primary-key }}
       # The Git panel scenario commits; runners have no git identity.
       - name: Set a git identity
         run: |

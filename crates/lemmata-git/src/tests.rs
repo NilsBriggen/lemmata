@@ -5,7 +5,9 @@ use std::sync::Once;
 fn isolate() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // Safe here: every test calls this before it starts a thread of its own.
+        // SAFETY: `set_var` is only unsound when another thread reads or writes the environment
+        // concurrently; every test calls `isolate()` before it starts a thread of its own, and
+        // `Once` runs this block a single time.
         unsafe {
             std::env::set_var(
                 "GIT_CONFIG_GLOBAL",

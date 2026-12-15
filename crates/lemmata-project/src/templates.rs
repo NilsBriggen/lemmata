@@ -243,19 +243,11 @@ pub fn default_user_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("LEMMATA_USER_TEMPLATES").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let data = if cfg!(windows) {
-        var("APPDATA")?
-    } else if cfg!(target_os = "macos") {
-        var("HOME")?.join("Library/Application Support")
-    } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))?
-    };
-    Some(data.join("dev.briggen.lemmata").join("templates"))
+    Some(
+        lemmata_env::platform::user_data_dir()?
+            .join("dev.briggen.lemmata")
+            .join("templates"),
+    )
 }
 
 /// Copies a template folder into a new project directory at `dest_dir`.

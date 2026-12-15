@@ -328,8 +328,7 @@ pub fn new_project(ctx: &egui::Context, p: &Palette, st: &mut NewProject) -> Opt
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 17, 22, 92));
+            ui.painter().rect_filled(rect, 0, p.scrim);
             r
         });
     let mut closed = false;
@@ -801,17 +800,8 @@ fn gallery_grid(ui: &mut Ui, p: &Palette, st: &mut NewProject, action: &mut Opti
                             pos2(thumb.center().x + pw / 2.0, thumb.bottom()),
                         );
                         painter.add(p.shadow_card.as_shape(page, 2));
-                        let page_bg = if p.dark { p.surface } else { Color32::WHITE };
-                        let title_bar = if p.dark {
-                            p.faint
-                        } else {
-                            Color32::from_rgb(0x9a, 0xa3, 0xad)
-                        };
-                        let line_bar = if p.dark {
-                            p.border_strong
-                        } else {
-                            Color32::from_rgb(0xdf, 0xe3, 0xe7)
-                        };
+                        let (page_bg, title_bar, line_bar) =
+                            (p.page_paper, p.thumb_title, p.thumb_line);
                         painter.rect_filled(page, 2, page_bg);
                         let mut ly = page.top() + 14.0;
                         painter.rect_filled(

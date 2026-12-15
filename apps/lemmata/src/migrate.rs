@@ -269,7 +269,12 @@ mod sqlite {
         };
         names
             .iter()
-            .find_map(|n| unsafe { libloading::Library::new(n) }.ok())
+            .find_map(|n| {
+                // SAFETY: loading the system SQLite runs its initialisers, which are the ones
+                // every program linking libsqlite3 runs; the name is a fixed system library, not
+                // user input, and the library stays loaded for as long as `query` uses it.
+                unsafe { libloading::Library::new(n) }.ok()
+            })
             .ok_or_else(|| "no libsqlite3".into())
     }
 

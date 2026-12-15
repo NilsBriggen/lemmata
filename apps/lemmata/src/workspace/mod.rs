@@ -12,6 +12,7 @@ mod build;
 mod chapters;
 mod checks;
 mod chrome;
+pub mod dock;
 pub mod files;
 mod frame;
 mod history;
@@ -23,13 +24,17 @@ mod notices;
 mod overlays;
 pub mod palette;
 pub mod panels;
+mod pdf_compare;
 mod preamble;
+pub mod preflight;
 mod presentation;
 pub mod project_settings;
+mod quick_diff;
 mod rename;
 mod saves;
 mod search;
 pub mod session;
+mod share;
 mod sheets;
 mod shortcuts;
 mod sidebar;
@@ -63,6 +68,8 @@ pub enum Action {
     /// A setting changed (layout, widths, tree sort…); save it.
     Settings,
     Preferences,
+    /// Preferences opened on the section of one setting (an index of `prefs_search::INDEX`).
+    PreferencesAt(usize),
     /// Preferences' snippet editor on its own.
     Snippets,
     /// "Report a problem…".
@@ -403,6 +410,8 @@ pub struct Workspace {
     pub cursor_col: usize,
     session_pdf: serde_json::Value,
     pub pane: crate::pdf::pane::Pane,
+    /// The side-by-side PDF comparison and what it compares with (`v4.9.0`).
+    pub compare: pdf_compare::CompareState,
     pub build: build::BuildState,
     pub pdf_current: bool,
     /// TeX was found, so builds can run; and whether it's an old TeX Live.
@@ -449,6 +458,8 @@ pub struct Workspace {
     lsp_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Optional AI assistant state (dormant unless enabled in settings and allowed for this project).
     pub ai: ai::AiState,
+    /// Share for review: the create dialog, the active share's popover and their jobs.
+    pub share: share::ShareUi,
 }
 
 /// Live preamble macro sync debounce after a `.tex`/`.sty` edit (`WR-1`).

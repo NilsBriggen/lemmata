@@ -33,6 +33,27 @@ pub fn forward(dir: &Path, args: &[String], cwd: &Path) -> bool {
     if send(dir, args, cwd) {
         return true;
     }
+    if claim_start(dir) {
+        return false;
+    }
+    wait_for_first(dir, args, cwd, 30, Duration::from_millis(100))
+}
+
+/// A claim this old was left by a launch that never got to listen.
+const STALE_AFTER: Duration = Duration::from_secs(10);
+/// Serialises stale-claim takeover. Never deleted: removing a lockfile would let two launches
+/// lock different files.
+const TAKEOVER: &str = "instance.starting.lock";
+
+/// Tries to become the launch that starts: true when this one holds `instance.starting` now.
+///
+/// A missing claim is taken with `create_new(true)`, which is atomic by itself. A stale claim
+/// cannot be taken by "check, remove, create" (BUG-098): two launches that both saw it stale
+/// would have the second remove the first's fresh claim, and both would start. The takeover
+/// therefore runs under an OS advisory lock (`flock` / `LockFileEx`, released by the OS if the
+/// holder dies), and staleness is checked again inside it. Only the launch holding the lock
+/// removes a stale claim, and whoever follows finds the fresh one.
+fn claim_start(dir: &Path) -> bool {
     let claim = dir.join(STARTING);
     let _ = std::fs::create_dir_all(dir);
     let try_claim = || {
@@ -42,24 +63,50 @@ pub fn forward(dir: &Path, args: &[String], cwd: &Path) -> bool {
             .open(&claim)
             .is_ok()
     };
-    let is_stale = |p: &Path| {
-        std::fs::metadata(p)
+    let is_stale = || {
+        std::fs::metadata(&claim)
             .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().map_or(true, |e| e >= Duration::from_secs(10)))
+            .is_ok_and(|t| t.elapsed().map_or(true, |e| e >= STALE_AFTER))
     };
     if try_claim() {
+        return true;
+    }
+    if !is_stale() {
         return false;
     }
-    if is_stale(&claim) {
-        // Left by a launch that never got to listen. Remove it and atomically re-claim via
-        // `create_new(true)` so only one launch becomes first while any concurrent launch enters
-        // the wait loop (BUG-098).
-        let _ = std::fs::remove_file(&claim);
-        if try_claim() {
-            return false;
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(TAKEOVER))
+    else {
+        return false;
+    };
+    // The critical section is a few syscalls; the bound only keeps a wedged lock from hanging a
+    // launch, which then falls back to waiting like any other.
+    let mut locked = false;
+    for _ in 0..100 {
+        match lock.try_lock() {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return false,
         }
     }
-    wait_for_first(dir, args, cwd, 30, Duration::from_millis(100))
+    if !locked {
+        return false;
+    }
+    // Under the lock: the claim may have been replaced by a fresh one while we waited.
+    if is_stale() {
+        let _ = std::fs::remove_file(&claim);
+    }
+    let won = try_claim();
+    let _ = lock.unlock();
+    won
 }
 
 /// Waits for the launch that claimed the start to listen, handing this one over meanwhile;
@@ -422,6 +469,46 @@ mod tests {
             "second launch should forward to the winner"
         );
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), args);
+    }
+
+    /// BUG-098: many launches see the same pre-aged claim at once; exactly one may take it.
+    /// Repeated, because the old check/remove/create interleaving only hit now and then.
+    #[test]
+    fn concurrent_launches_on_a_stale_claim_have_exactly_one_winner() {
+        const THREADS: usize = 16;
+        for round in 0..40 {
+            let dir = crate::testing::tempdir().unwrap();
+            let claim = dir.path().join(STARTING);
+            let f = std::fs::File::create(&claim).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+            drop(f);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (b, d) = (barrier.clone(), dir.path().to_path_buf());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        claim_start(&d)
+                    })
+                })
+                .collect();
+            let wins = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|won| *won)
+                .count();
+            assert_eq!(wins, 1, "round {round}: exactly one launch may start");
+            let age = std::fs::metadata(&claim)
+                .and_then(|m| m.modified())
+                .unwrap()
+                .elapsed()
+                .unwrap_or_default();
+            assert!(
+                age < STALE_AFTER,
+                "the claim left is the winner's fresh one"
+            );
+        }
     }
 
     #[test]

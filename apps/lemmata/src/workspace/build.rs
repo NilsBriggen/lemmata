@@ -1282,6 +1282,9 @@ impl Workspace {
     ) -> bool {
         self.pane.view.dark = settings.pdf_dark && p.dark;
         self.pane.view.layout = crate::pdf::view::Layout::from_setting(&settings.pdf_layout);
+        if self.pdf_compare_pane(ui, p, backend, settings) {
+            return false;
+        }
         self.ensure_panel_diagnostics();
         let problems_open = settings.sidebar_open
             && !self.focus_mode
@@ -1292,6 +1295,8 @@ impl Workspace {
         let b = build.pane_build(combined_diags, problems_open, &source);
         self.pane.allow_shortcuts =
             !self.modal_open() && !self.app_modal_open && self.menu.is_none();
+        self.pane.share_visible = settings.share_enabled;
+        self.pane.share_active = settings.share_of(&self.root).is_some();
         let actions = self.pane.show(ui, p, &b);
         self.build.flush_missing_sources(backend, &self.info.root);
         self.handle_pane_actions(ui.ctx(), actions, backend, settings)
@@ -1399,8 +1404,15 @@ impl Workspace {
                     settings_changed = true;
                 }
                 PaneAction::Export => self.export(backend, settings, Save::Pdf),
+                PaneAction::Share(anchor) => self.open_share(settings, anchor),
                 PaneAction::OpenExternally => {
                     self.spawn(backend, |shell| Msg::Done(shell.open_pdf_externally()));
+                }
+                PaneAction::Compare => {
+                    if self.open_pdf_compare(backend) && settings.layout == "editor" {
+                        settings.layout = "split".into();
+                        settings_changed = true;
+                    }
                 }
                 PaneAction::Present => self.present_with(ctx, backend),
                 PaneAction::PresentConsole => self.present_with_console(ctx, backend),
@@ -1637,7 +1649,9 @@ impl Workspace {
                     }
                     self.load_present_notes(backend);
                 }
+                let replaced = self.pane.view.latest_bytes();
                 self.pane.view.load(bytes);
+                self.note_build_pdf(seq, replaced);
                 self.refresh_synctex_flag(backend);
             }
             // No PDF has been built yet, or an older read answered late.
@@ -1650,7 +1664,11 @@ impl Workspace {
             Msg::EarlyPdf {
                 seq,
                 result: Ok(bytes),
-            } if seq == self.build.seq && self.build.building => self.pane.view.load(bytes),
+            } if seq == self.build.seq && self.build.building => {
+                let replaced = self.pane.view.latest_bytes();
+                self.pane.view.load(bytes);
+                self.note_build_pdf(seq, replaced);
+            }
             Msg::EarlyPdf { .. } => {}
             Msg::Synced(Ok(boxes)) => {
                 let pause_count = self.build.pending_sync_pause.take();

@@ -10,6 +10,8 @@ on:
 
 # Read-only by default: only the publish job writes the release (it says so itself). The build
 # jobs hold the signing key and run third-party actions, pinned to commits for that reason.
+# The builds are not platform-signed yet (ad hoc on macOS, none on Windows); docs/signing.md lists
+# the secrets and the exact edits that turn on Developer ID + notarization and Authenticode.
 permissions:
   contents: read
 
@@ -151,6 +153,47 @@ jobs:
           export LEMMATA_RELEASE_EPOCH=$(git log -1 --format=%ct)
           scripts/package-app.sh ${{ matrix.target }} "$bundles"
 
+      # What ships, measured (scripts/perf_report.py): every installer in the run's summary, and
+      # the app's program against its budget in scripts/perf-budget.json. Past the budget the
+      # release stops here, before anything is published: raise the baseline (with the reason)
+      # or shrink the build.
+      - name: Sizes
+        shell: bash
+        run: |
+          py=python3; [[ $RUNNER_OS == Windows ]] && py=python
+          exe=lemmata-app; [[ $RUNNER_OS == Windows ]] && exe=lemmata-app.exe
+          version=${GITHUB_REF_NAME#v}
+          $py -I scripts/perf_report.py size perf.jsonl "app-binary/${{ matrix.target }}" "target/${{ matrix.target }}/release/$exe"
+          for f in target/packager/*; do
+            [[ -f $f && $f != *.sig ]] || continue
+            # Without the version, so one installer keeps one name from release to release.
+            name=$(basename "$f"); name=${name//$version/VERSION}; name=${name//${version//-/\~}/VERSION}
+            $py -I scripts/perf_report.py size perf.jsonl "installer/${{ matrix.label }}/$name" "$f"
+          done
+          $py -I scripts/perf_report.py check perf.jsonl scripts/perf-budget.json --title "Release sizes, ${{ matrix.label }}" --summary "$GITHUB_STEP_SUMMARY"
+
+      # Optional: the build's debug symbols go to lemmata-relay, so an opt-in crash report can be
+      # symbolicated. package-app.sh has already split them from the program
+      # (scripts/split-debuginfo.sh: a .debug file on Linux, a .pdb on Windows), so what is packed
+      # stays stripped. GitHub does not allow `secrets` in a step's `if`, so this step turns
+      # `secrets.LEMMATA_SYMBOLS_TOKEN != ''` into an output; without the secret the next step is
+      # skipped, and with it a failed upload only warns (scripts/upload-symbols.sh exits 0).
+      - name: Check for the symbols token
+        id: symbols
+        shell: bash
+        env:
+          LEMMATA_SYMBOLS_TOKEN: ${{ secrets.LEMMATA_SYMBOLS_TOKEN }}
+        run: |
+          if [[ -n "$LEMMATA_SYMBOLS_TOKEN" ]]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "enabled=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Upload debug symbols to lemmata-relay
+        if: steps.symbols.outputs.enabled == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          LEMMATA_SYMBOLS_TOKEN: ${{ secrets.LEMMATA_SYMBOLS_TOKEN }}
+          LEMMATA_RELAY_URL: ${{ vars.LEMMATA_RELAY_URL }}
+        run: scripts/upload-symbols.sh ${{ matrix.target }} "${GITHUB_REF_NAME#v}"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.label }}
@@ -184,6 +227,26 @@ jobs:
           save-if: false
       # LEMMATA_RELEASE_EPOCH: the updater only installs builds signed after this commit (update.rs).
       - run: LEMMATA_RELEASE_EPOCH=$(git log -1 --format=%ct) cargo build --locked --release -p lemmata-app --target ${{ matrix.arch }}-apple-darwin
+      # The build keeps its symbols (Cargo.toml): the .dSYM stays beside the program on this
+      # runner, and the program that goes on to be packed is stripped.
+      - name: Split the debug symbols from the program
+        run: scripts/split-debuginfo.sh ${{ matrix.arch }}-apple-darwin target/${{ matrix.arch }}-apple-darwin/release/lemmata-app
+      # Optional, as in the build job.
+      - name: Check for the symbols token
+        id: symbols
+        shell: bash
+        env:
+          LEMMATA_SYMBOLS_TOKEN: ${{ secrets.LEMMATA_SYMBOLS_TOKEN }}
+        run: |
+          if [[ -n "$LEMMATA_SYMBOLS_TOKEN" ]]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "enabled=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Upload debug symbols to lemmata-relay
+        if: steps.symbols.outputs.enabled == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          LEMMATA_SYMBOLS_TOKEN: ${{ secrets.LEMMATA_SYMBOLS_TOKEN }}
+          LEMMATA_RELAY_URL: ${{ vars.LEMMATA_RELAY_URL }}
+        run: scripts/upload-symbols.sh ${{ matrix.arch }}-apple-darwin "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-bin-${{ matrix.arch }}
@@ -218,6 +281,18 @@ jobs:
         run: |
           chmod +x target/*-apple-darwin/release/lemmata-app
           PREBUILT=1 scripts/package-app.sh universal-apple-darwin app,dmg
+      # As in the build job: sizes of what ships, in the run's summary.
+      - name: Sizes
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          python3 -I scripts/perf_report.py size perf.jsonl app-binary/universal-apple-darwin target/universal-apple-darwin/release/lemmata-app
+          for f in target/packager/*; do
+            [[ -f $f && $f != *.sig ]] || continue
+            name=$(basename "$f"); name=${name//$version/VERSION}
+            python3 -I scripts/perf_report.py size perf.jsonl "installer/macos_universal/$name" "$f"
+          done
+          python3 -I scripts/perf_report.py check perf.jsonl scripts/perf-budget.json --title "Release sizes, macos_universal" --summary "$GITHUB_STEP_SUMMARY"
       # The name finalize-release.py expects.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

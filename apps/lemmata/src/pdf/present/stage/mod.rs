@@ -14,8 +14,8 @@ mod popovers;
 use popovers::*;
 mod bits;
 use super::data::{
-    DeckItem, PaceState, PenColor, Region, ScreenMode, StageTool, StrokeSize, format_elapsed,
-    format_remaining,
+    DeckItem, NOTES_FONT_MAX, NOTES_FONT_MIN, PaceState, PenColor, Region, ScreenMode, StageTool,
+    StrokeSize, format_elapsed, next_preview_height, step_notes_font,
 };
 #[allow(unused_imports)]
 use bits::*;
@@ -98,7 +98,7 @@ pub(super) fn audience_ui(
                     Align2::CENTER_CENTER,
                     e,
                     FontId::proportional(14.0),
-                    Color32::from_gray(200),
+                    theme::fixed::stage::CAPTION,
                 );
             } else if p.total() > 0
                 && let Some((slide_rect, _)) = p.draw_deck_item(ui, rect, aud_page)

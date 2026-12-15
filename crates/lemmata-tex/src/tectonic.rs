@@ -186,12 +186,7 @@ fn write_pretex_wrapper(project: &Project) -> Option<(PathBuf, String)> {
     let wrapper_stem = format!("__lemmata_pretex_{stem}");
     let rel = PathBuf::from(&project.config.outdir).join(format!("{wrapper_stem}.tex"));
     // TeX reads the name as it is, except on Windows, which wants forward slashes.
-    let main = project.main.to_string_lossy().into_owned();
-    let main = if cfg!(windows) {
-        main.replace('\\', "/")
-    } else {
-        main
-    };
+    let main = lemmata_env::platform::tex_path(&project.main.to_string_lossy());
     let body = format!("{pre}\n\\input{{{main}}}\n");
     write_build_file(&project.root.join(&rel), body).ok()?;
     Some((rel, wrapper_stem))
@@ -202,17 +197,7 @@ fn write_pretex_wrapper(project: &Project) -> Option<(PathBuf, String)> {
 const FIRST_BUILD_DONE: &str = ".lemmata-first-build";
 
 fn cache_dir() -> Option<PathBuf> {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"TectonicProject\Tectonic"))
-    } else if cfg!(target_os = "macos") {
-        home().map(|h| h.join("Library/Caches/Tectonic"))
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home().map(|h| h.join(".cache")))
-            .map(|d| d.join("tectonic"))
-    }
+    lemmata_env::platform::tectonic_cache_dir()
 }
 
 /// Ensures Tectonic's cache directory exists before writing `FIRST_BUILD_DONE` (`BUG-050`).
@@ -804,13 +789,7 @@ fn system_tool(name: &str) -> PathBuf {
 }
 
 pub fn no_window_std(cmd: &mut std::process::Command) {
-    lemmata_env::host(cmd);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let _ = cmd;
+    lemmata_env::platform::no_window(lemmata_env::host(cmd));
 }
 
 pub fn run_tool(name: &str, args: &[&OsString]) -> Result<(), String> {

@@ -657,16 +657,12 @@ impl PdfView {
                     painter.rect(
                         sr,
                         2,
-                        Color32::from_rgba_unmultiplied(0xf0, 0x8a, 0x24, 140),
-                        Stroke::new(1.5, Color32::from_rgb(0xf0, 0x8a, 0x24)),
+                        p.hl_hit_current,
+                        Stroke::new(1.5, p.hl_hit_current_edge),
                         StrokeKind::Outside,
                     );
                 } else {
-                    painter.rect_filled(
-                        sr,
-                        2,
-                        Color32::from_rgba_unmultiplied(0xf2, 0xc2, 0x30, 107),
-                    );
+                    painter.rect_filled(sr, 2, p.hl_hit);
                 }
             }
         }

@@ -76,7 +76,7 @@ impl Shell {
         };
         writable(&p, &main)?;
         let bytes = lemmata_env::fs::encode_like_disk(&main, &s.text).map_err(crate::err)?;
-        lemmata_bib::manage::write_atomic(&main, bytes).map_err(crate::err)?;
+        lemmata_env::fs::write_atomic(&main, bytes.as_ref()).map_err(crate::err)?;
         Ok(Some(SetupDone {
             main: rel_string(main.strip_prefix(&p.root).unwrap_or(&main)),
             added: s.added,

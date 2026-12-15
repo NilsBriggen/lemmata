@@ -83,6 +83,8 @@ mod unix {
     const EPERM: i32 = 1;
     const ESRCH: i32 = 3;
 
+    // SAFETY: declares libc's `int kill(pid_t, int)` (`pid_t` is `i32` on every supported Unix
+    // target); libc is always linked, and each call site documents why its arguments are valid.
     unsafe extern "C" {
         fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
     }
@@ -278,6 +280,8 @@ mod windows {
         assert!(offset_of!(JobObjectExtendedLimitInformation, peak_job_memory_used) == 108);
     };
 
+    // SAFETY: each declaration matches the Win32 prototype in `kernel32` (`HANDLE` = pointer,
+    // `BOOL` = `i32`, `DWORD` = `u32`, `LPCWSTR` = `*const u16`), and `kernel32` is always loaded.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
@@ -303,6 +307,8 @@ mod windows {
     // SAFETY: A Win32 Job Object HANDLE is a process-wide kernel object identifier; Win32 job
     // functions are thread-safe, and `CloseHandle` runs exclusively in `Drop` (`&mut self`).
     unsafe impl Send for JobHandle {}
+    // SAFETY: every `&self` method (`assign_*`, `terminate`, `as_raw_handle`) only passes the
+    // handle to thread-safe Win32 job calls and never mutates `JobHandle` itself.
     unsafe impl Sync for JobHandle {}
 
     impl JobHandle {
@@ -336,7 +342,8 @@ mod windows {
 
         /// Assigns a `std::process::Child` to this job object.
         pub fn assign_child(&self, child: &Child) -> io::Result<()> {
-            // SAFETY: `child.as_raw_handle()` is a live process handle owned by `child`.
+            // SAFETY: `child.as_raw_handle()` is an open process handle owned by `child`, which the
+            // `&Child` borrow keeps alive for the duration of the call.
             unsafe { self.assign_raw(child.as_raw_handle()) }
         }
 
@@ -619,6 +626,7 @@ mod tests {
         let Ok(p) = i32::try_from(pid) else {
             return false;
         };
+        // SAFETY: declares libc's `int kill(pid_t, int)`; libc is always linked.
         unsafe extern "C" {
             fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
         }

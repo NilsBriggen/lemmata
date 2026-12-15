@@ -126,6 +126,47 @@ impl AiProjectConfig {
     }
 }
 
+/// `[preflight]` in `lemmata.toml`: which submission profile `lemmata preflight` checks against,
+/// and per-project overrides of that profile's limits. Every key is optional; an unset key keeps
+/// the profile's own value (`lemmata-preflight` owns the profiles).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreflightConfig {
+    /// `arxiv`, `ieee`, `acm`, `thesis` or `generic`. Unset means `generic`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The PDF may not have more pages than this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_pages: Option<u32>,
+    /// The PDF may not have fewer pages than this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_pages: Option<u32>,
+    /// The document body may not have more words than this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_words: Option<u32>,
+    /// The document body may not have fewer words than this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_words: Option<u32>,
+    /// `true`: `TODO`/`FIXME` markers are reported but never block. `false`: they always do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_todos: Option<bool>,
+    /// `true`: figure files no `\includegraphics` uses are not reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_unused_figures: Option<bool>,
+    /// `true`: `.bib` entries nothing cites are not reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_unused_bib: Option<bool>,
+    /// Overfull hboxes up to this many points (whole points) are not reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overfull_tolerance_pt: Option<u32>,
+}
+
+impl PreflightConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -173,6 +214,9 @@ pub struct Config {
     /// Optional repository-level AI lock (`[ai] disabled = true`).
     #[serde(default, skip_serializing_if = "AiProjectConfig::is_default")]
     pub ai: AiProjectConfig,
+    /// Submission pre-flight profile and its overrides (`[preflight]`).
+    #[serde(skip_serializing_if = "PreflightConfig::is_default")]
+    pub preflight: PreflightConfig,
 }
 
 impl Config {
@@ -341,6 +385,7 @@ impl Default for Config {
             fast_preamble: true,
             include_only: Vec::new(),
             ai: AiProjectConfig::default(),
+            preflight: PreflightConfig::default(),
         }
     }
 }
@@ -499,7 +544,9 @@ impl Project {
                 doc.remove(key);
             }
         }
-        write_atomic(&path, &doc.to_string()).map_err(|source| Error::Io { path, source })
+        lemmata_env::fs::write_atomic(&path, doc.to_string().as_bytes())
+            .map(|_| ())
+            .map_err(|source| Error::Io { path, source })
     }
 }
 
@@ -521,12 +568,8 @@ const CONFIG_KEYS: &[&str] = &[
     "fast_preamble",
     "include_only",
     "ai",
+    "preflight",
 ];
-
-/// A crash mid-write must not leave a half-written file: see `lemmata_env::fs::write_atomic`.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    lemmata_env::fs::write_atomic(path, text.as_bytes()).map(|_| ())
-}
 
 /// `main` as written in `lemmata.toml` without its `.` components: `./main.tex` and
 /// `.\main.tex` (a Windows editor writes the latter) name `main.tex`. The interface keys its

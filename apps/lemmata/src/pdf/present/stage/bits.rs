@@ -2,12 +2,6 @@ use super::*;
 
 // ── Small Lemmata-themed presenter helpers ───────────────────────────────────
 
-pub(super) fn sep_v(ui: &mut Ui, pal: &Palette, h: f32) {
-    let (r, _) = ui.allocate_exact_size(vec2(6.0, h), Sense::hover());
-    ui.painter()
-        .vline(r.center().x, r.y_range(), Stroke::new(1.0, pal.border));
-}
-
 pub(super) fn live_status_chip(ui: &mut Ui, pal: &Palette, text: &str) {
     let g = ui.painter().layout_no_wrap(
         text.to_owned(),
@@ -15,7 +9,7 @@ pub(super) fn live_status_chip(ui: &mut Ui, pal: &Palette, text: &str) {
         pal.ok,
     );
     let width = 10.0 + 6.5 + 6.0 + g.size().x + 10.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, theme::control::SM_H), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(7), pal.ok_soft);
@@ -46,7 +40,7 @@ pub(super) fn slide_counter_pill(
     } else {
         Sense::click()
     };
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 26.0), sense);
+    let (rect, r) = ui.allocate_exact_size(vec2(width, theme::control::SM_H), sense);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !disabled, text));
     if ui.is_rect_visible(rect) {
         let fill = if r.hovered() && !disabled {
@@ -87,7 +81,10 @@ pub(super) fn end_presentation_btn(ui: &mut Ui, pal: &Palette, compact: bool) ->
         FontId::new(13.0, theme::font::sans_500()),
         pal.error,
     );
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 30.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(g.size().x + 22.0, theme::control::MD_H),
+        Sense::click(),
+    );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "End presentation"));
     if ui.is_rect_visible(rect) {
         let fill = if r.hovered() {
@@ -108,4 +105,54 @@ pub(super) fn end_presentation_btn(ui: &mut Ui, pal: &Palette, compact: bool) ->
         widgets::focus_ring(ui, &r, rect, pal, theme::R_MD);
     }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pills, chips and buttons of the presenter's bars line up on the shared control sizes.
+    #[test]
+    fn presenter_controls_share_the_bar_heights() {
+        let pal = theme::LIGHT;
+        let heights = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(&'static str, f32)>::new()));
+        let out = heights.clone();
+        let mut h = crate::testing::cpu_harness_state(
+            [600.0, 80.0],
+            pal,
+            move |ui, _: &mut ()| {
+                let mut seen = out.borrow_mut();
+                seen.clear();
+                ui.horizontal(|ui| {
+                    let before = ui.min_rect();
+                    live_status_chip(ui, &pal, "Live");
+                    seen.push(("live chip", ui.min_rect().height().max(before.height())));
+                    seen.push((
+                        "slide counter",
+                        slide_counter_pill(ui, &pal, "3 / 12", false).rect.height(),
+                    ));
+                    seen.push((
+                        "end button",
+                        end_presentation_btn(ui, &pal, false).rect.height(),
+                    ));
+                    seen.push((
+                        "small button",
+                        Button::new("Notes")
+                            .size(Size::Sm)
+                            .show(ui, &pal)
+                            .rect
+                            .height(),
+                    ));
+                });
+            },
+            (),
+        );
+        h.run_steps(2);
+        let seen = heights.borrow();
+        let get = |what: &str| seen.iter().find(|(n, _)| *n == what).unwrap().1;
+        assert_eq!(get("slide counter"), theme::control::SM_H);
+        assert_eq!(get("small button"), theme::control::SM_H);
+        assert_eq!(get("live chip"), theme::control::SM_H);
+        assert_eq!(get("end button"), theme::control::MD_H);
+    }
 }

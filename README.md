@@ -97,6 +97,7 @@ The release also has `lemmata`, a command-line tool for scripts and CI:
 |---|---|
 | `lemmata build`, `watch` | Compiles a project once, or on every change, and reports its problems. |
 | `lemmata lint` | Reports errors, missing citations and undefined labels. |
+| `lemmata preflight` | Checks a project against a journal, conference, arXiv or thesis profile before you submit it. |
 | `lemmata doctor` | Checks your TeX installation. |
 | `lemmata wordcount`, `bib`, `outline` | Word counts, bibliography checks and the section tree. |
 | `lemmata export` | Writes a zip or an arXiv bundle. |
@@ -135,7 +136,9 @@ cargo run -p lemmata-app
 | `crates/lemmata-grammar` | The LanguageTool client |
 | `crates/lemmata-bib` | `.bib` parsing, DOI and arXiv lookup, manual entries, Zotero |
 | `crates/lemmata-ai` | The optional AI assistant: providers, tools, approvals and the MCP bridge |
+| `crates/lemmata-relay` | The optional relay client: encrypted Share for review and opt-in crash reports |
 | `crates/lemmata-pkgmap` | Which TeX package provides a missing file, and how to install it |
+| `crates/lemmata-preflight` | Journal and conference pre-flight checks and their report (`lemmata preflight`, the app's Pre-flight check) |
 | `crates/lemmata-env` | Gives programs started from the AppImage the system's libraries |
 | `crates/lemmata-cli` | The `lemmata` command-line tool |
 | `data/dictionaries/` | Gzip-compressed bundled Hunspell dictionaries (`en`, `en-GB`, `de`, `fr`) |

@@ -65,7 +65,7 @@ pub(super) fn audience_hud(
     {
         p.go(p.page as f64 + 1.0);
     }
-    sep_v(&mut c, pal, 18.0);
+    widgets::bar_divider(&mut c, pal, theme::control::DIVIDER_H);
     if Button::new("Presenter")
         .with_icon(icons::PRESENTATION)
         .kind(if p.presenter {

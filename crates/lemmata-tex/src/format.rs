@@ -239,7 +239,7 @@ pub(crate) fn reject(project: &Project) {
     if let Ok(text) = lemmata_env::fs::read_to_string(&path)
         && let Some(rest) = text.strip_prefix("ok ")
     {
-        let _ = write_atomic(&path, &format!("bad {rest}"));
+        let _ = lemmata_env::fs::write_atomic(&path, format!("bad {rest}").as_bytes());
     }
 }
 
@@ -439,12 +439,7 @@ async fn make(
             let before_sources = sources(&project);
             let _ = std::fs::remove_dir_all(&tmp);
             // TeX reads the name as it is, except on Windows, which wants forward slashes.
-            let main = project.main.to_string_lossy().into_owned();
-            let main = if cfg!(windows) {
-                main.replace('\\', "/")
-            } else {
-                main
-            };
+            let main = lemmata_env::platform::tex_path(&project.main.to_string_lossy());
             std::fs::create_dir_all(&tmp).ok()?;
             std::fs::write(dir.join(SHIM_FILE), shim_for(&project, &main)).ok()?;
             Some((pre, before_sources))
@@ -540,7 +535,7 @@ async fn make(
             text.push_str(i);
             text.push('\n');
         }
-        let _ = write_atomic(&key_path(&project), &text);
+        let _ = lemmata_env::fs::write_atomic(&key_path(&project), text.as_bytes());
     })
     .await;
 }
@@ -793,10 +788,6 @@ fn without_id(pdf: &[u8]) -> Vec<u8> {
         out.drain(i..=i + j);
     }
     out
-}
-
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    lemmata_env::fs::write_atomic(path, text.as_bytes()).map(|_| ())
 }
 
 #[cfg(test)]

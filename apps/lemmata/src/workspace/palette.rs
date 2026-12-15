@@ -12,8 +12,8 @@ use crate::theme::{self, Palette as Colors};
 use crate::widgets;
 use crate::workspace::tree;
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke,
-    StrokeKind, pos2, vec2,
+    self, CornerRadius, FontId, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, StrokeKind,
+    pos2, vec2,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +26,8 @@ pub enum Kind {
     Symbols,
     GoToLine,
     Projects,
+    /// Quick latexdiff: the commits, snapshots and revisions a diff PDF can be made against.
+    DiffBase,
 }
 
 /// What picking an item does.
@@ -37,6 +39,12 @@ pub enum Cmd {
     GotoCol(String, usize, usize),
     Wrap(&'static str),
     SwitchProject(String),
+    /// A diff PDF against a Git revision (revision, label for the banner).
+    DiffGit(String, String),
+    /// A diff PDF against a snapshot (id, label for the banner).
+    DiffSnapshot(String, String),
+    /// A setting of Preferences (an index of `screens::prefs_search::INDEX`): opens its section.
+    Pref(usize),
 }
 
 #[derive(Clone)]
@@ -58,6 +66,10 @@ pub struct Palette {
     /// True only for selection-scoped `Kind::Environments` (`Mod-Shift-e`): prefix characters do
     /// not switch modes while locked.
     locked_env: bool,
+    /// A revision typed in the `DiffBase` picker, offered above the listed ones.
+    typed_item: Option<Item>,
+    /// How many snapshots and commits `items` was built from, to refresh it when more arrive.
+    diff_signature: (usize, usize),
     items: Vec<Item>,
     /// Lazily populated cache of switchable modes (`Files`, `Commands`, `Headings`, `Symbols`, `Projects`).
     cached_modes: HashMap<Kind, Vec<Item>>,
@@ -80,7 +92,7 @@ pub fn prefix_for(kind: Kind) -> &'static str {
         Kind::Symbols => "#",
         Kind::GoToLine => ":",
         Kind::Projects => "~",
-        Kind::Files | Kind::Environments => "",
+        Kind::Files | Kind::Environments | Kind::DiffBase => "",
     }
 }
 
@@ -147,8 +159,19 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("shortcuts", "Keyboard shortcuts", "shortcuts"),
     ("snapshot", "Save a snapshot", "snapshot"),
     ("history", "History", ""),
+    (
+        "diff-against",
+        "Compare the PDF with a commit or snapshot (latexdiff)…",
+        "",
+    ),
+    (
+        "diff-last-commit",
+        "Compare the PDF with the last commit (latexdiff)",
+        "",
+    ),
     ("comment", "Add a comment", "add-comment"),
     ("comments", "Comments", ""),
+    ("share-review", "Share for review", ""),
     ("bib-manager", "Bibliography manager…", ""),
     ("git", "Git", ""),
     ("todos", "TODOs", ""),
@@ -174,6 +197,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("zotero-sync", "Sync zotero.bib from Zotero", ""),
     ("export-pdf", "Export PDF…", ""),
     (
+        "compare-pdf",
+        "Compare PDF with the previous build or a snapshot…",
+        "",
+    ),
+    (
         "export-annotated-pdf",
         "Export annotated slides with notes…",
         "",
@@ -183,6 +211,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("open-external", "Open the PDF in an external viewer", ""),
     ("save-template", "Save as template…", ""),
     ("export-zip", "Export project (.zip)…", ""),
+    ("preflight", "Pre-Flight Check…", ""),
     ("export-arxiv", "Export for arXiv…", ""),
     (
         "export-arxiv-flat",
@@ -257,6 +286,22 @@ pub fn label(id: &str, focus_mode: bool) -> &'static str {
 }
 
 pub const GUIDE: &str = "https://github.com/NilsBriggen/lemmata/blob/main/docs/guide.md";
+
+/// One palette command per setting of Preferences, named like "Preferences: Dark PDF pages", with
+/// its section on the right and its search words behind it.
+fn pref_items() -> impl Iterator<Item = Item> {
+    crate::screens::prefs_search::INDEX
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Item {
+            label: format!("Preferences: {}", e.title),
+            detail: e.section.title().to_owned(),
+            search_extra: e.keywords.to_owned(),
+            mru_rank: None,
+            icon: Some(icons::SETTINGS),
+            cmd: Cmd::Pref(i),
+        })
+}
 
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut chars = s.chars();
@@ -349,8 +394,14 @@ fn project_display_name(path: &str) -> String {
 }
 
 impl Palette {
+    /// Types into the search box (tests).
+    #[cfg(test)]
+    pub(super) fn set_query(&mut self, q: &str) {
+        self.query = q.into();
+    }
+
     fn new(kind: Kind, items: Vec<Item>) -> Self {
-        let locked_env = kind == Kind::Environments;
+        let locked_env = matches!(kind, Kind::Environments | Kind::DiffBase);
         let query = prefix_for(kind).to_owned();
         let mut cached_modes = HashMap::new();
         if !locked_env && kind != Kind::GoToLine {
@@ -359,6 +410,8 @@ impl Palette {
         Palette {
             kind,
             locked_env,
+            typed_item: None,
+            diff_signature: (0, 0),
             items,
             cached_modes,
             active_file: None,
@@ -383,6 +436,15 @@ impl Palette {
     /// Synchronizes `self.kind` and `self.items` with the leading prefix of `self.query`.
     fn sync_mode(&mut self, build: &mut impl FnMut(Kind) -> Vec<Item>) {
         if self.locked_env {
+            if self.kind == Kind::DiffBase {
+                let typed = super::quick_diff::rev_candidate(&self.query)
+                    .map(|r| super::quick_diff::typed_item(&r));
+                if typed.as_ref().map(|i| &i.cmd) != self.typed_item.as_ref().map(|i| &i.cmd) {
+                    self.typed_item = typed;
+                    self.selected = 0;
+                    *self.found.borrow_mut() = None;
+                }
+            }
             return;
         }
         let (target, _) = mode_from_query(&self.query);
@@ -446,6 +508,7 @@ impl Palette {
             Kind::Symbols => "Go to a label or citation key",
             Kind::GoToLine => "Go to line (e.g. 42, 42:10, +5, 50%)",
             Kind::Projects => "Switch to a recent project",
+            Kind::DiffBase => "Compare with a commit, snapshot or revision (HEAD~2, v1.0…)",
             Kind::Commands => "Type a command",
         }
     }
@@ -507,10 +570,9 @@ impl Palette {
             };
             *found = Some((self.kind, fq.to_owned(), best));
         }
-        found
+        self.typed_item
             .iter()
-            .flat_map(|f| &f.2)
-            .map(|&n| &self.items[n])
+            .chain(found.iter().flat_map(|f| &f.2).map(|&n| &self.items[n]))
             .collect()
     }
 
@@ -523,6 +585,7 @@ impl Palette {
             Kind::Symbols => "Labels & citations",
             Kind::GoToLine => "Go to line",
             Kind::Projects => "Recent projects",
+            Kind::DiffBase => "Compare with",
         }
     }
 
@@ -535,6 +598,7 @@ impl Palette {
             Kind::Symbols => "Go to label or citation",
             Kind::GoToLine => "Go to line",
             Kind::Projects => "Switch project",
+            Kind::DiffBase => "Compare the PDF with…",
         }
     }
 
@@ -556,6 +620,7 @@ impl Palette {
             (Kind::Symbols, _) => icons::BOOK_OPEN,
             (Kind::GoToLine, _) => icons::ARROW_RIGHT,
             (Kind::Projects, _) => icons::FOLDER,
+            (Kind::DiffBase, _) => icons::HISTORY,
             (Kind::Commands, Cmd::Command(id)) => match *id {
                 "recompile" => icons::REFRESH_CW,
                 "open-file" | "new-file" | "reveal" => icons::FILE_TEXT,
@@ -563,13 +628,14 @@ impl Palette {
                 "search" | "find" => icons::SEARCH,
                 "project-settings" | "preferences" => icons::SETTINGS,
                 "git" => icons::GIT_BRANCH,
-                "history" | "snapshot" => icons::HISTORY,
+                "history" | "snapshot" | "diff-against" | "diff-last-commit" => icons::HISTORY,
                 "comments" | "comment" => icons::MESSAGE_SQUARE,
                 "todos" => icons::CIRCLE_CHECK,
                 "ai-open" | "ai-ask" => icons::SPARKLES,
                 "cite" | "bib-manager" | "zotero-cite" | "zotero-sync" => icons::BOOK_OPEN,
                 "symbols" => icons::SIGMA,
                 "present" | "present-console" => icons::PRESENTATION,
+                "share-review" => icons::UPLOAD,
                 _ => icons::SPARKLES,
             },
             _ => icons::SPARKLES,
@@ -624,8 +690,7 @@ impl Palette {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 17, 22, 82));
+                ui.painter().rect_filled(rect, 0, p.scrim_at(82));
                 r
             });
         let width = 500.0f32.min(screen.width() - 32.0).max(280.0);
@@ -936,6 +1001,7 @@ impl Palette {
                             Kind::Commands => "run",
                             Kind::GoToLine => "jump",
                             Kind::Projects => "switch",
+                            Kind::DiffBase => "compare",
                             _ => "open",
                         };
                         hint(&mut foot, "Enter", action_word);
@@ -1006,7 +1072,7 @@ impl Workspace {
                     self.tabs.editors.contains_key(a) && a.to_ascii_lowercase().ends_with(".tex")
                 });
                 let ai_on = self.ai_enabled(settings);
-                COMMANDS
+                let mut items: Vec<Item> = COMMANDS
                     .iter()
                     .filter(|c| !matches!(c.0, "ai-open" | "ai-ask") || ai_on)
                     .filter(|c| {
@@ -1045,7 +1111,10 @@ impl Workspace {
                         icon: None,
                         cmd: Cmd::Command(id),
                     })
-                    .collect()
+                    .collect();
+                // Every setting of Preferences is a command too: "Preferences: Dark PDF pages".
+                items.extend(pref_items());
+                items
             }
             Kind::Files => {
                 fn files(entries: &[lemmata_project::Entry], out: &mut Vec<String>) {
@@ -1162,6 +1231,7 @@ impl Workspace {
                     })
                     .collect()
             }
+            Kind::DiffBase => self.diff_base_items(),
             Kind::GoToLine => Vec::new(),
         }
     }
@@ -1186,6 +1256,12 @@ impl Workspace {
     ) -> Option<Action> {
         let mut pal = self.overlays.palette.take()?;
         pal.active_file = self.active_file_goto_info();
+        // The commits and snapshots may arrive after the picker opened.
+        if pal.kind == Kind::DiffBase && pal.diff_signature != self.diff_base_signature() {
+            pal.diff_signature = self.diff_base_signature();
+            pal.items = self.diff_base_items();
+            *pal.found.borrow_mut() = None;
+        }
         let picked = pal.show(ctx, p, |kind| self.build_palette_items(kind, settings));
         let Some(picked) = picked else {
             self.overlays.palette = Some(pal);
@@ -1231,6 +1307,11 @@ impl Workspace {
                 }
                 None
             }
+            Some(base @ (Cmd::DiffGit(..) | Cmd::DiffSnapshot(..))) => {
+                self.quick_diff(backend, settings, base);
+                None
+            }
+            Some(Cmd::Pref(i)) => Some(Action::PreferencesAt(i)),
             Some(Cmd::Command(id)) => {
                 self.nav.record_recent_command(id);
                 self.run_command(ctx, id, backend, settings)
@@ -1269,15 +1350,37 @@ impl Workspace {
             "symbols" => self.overlays.symbols = Some(Default::default()),
             "wrap-env" => self.open_palette(Kind::Environments, settings),
             "words" => self.open_word_count(backend),
+            "preflight" => self.open_preflight(backend),
             "shortcuts" => self.overlays.shortcut_sheet = Some(String::new()),
             "snapshot" => self.panels.history.label = Some(String::new()),
             "history" => panel(self, SidePanel::History, settings),
+            "diff-against" => self.open_diff_picker(backend, settings),
+            "diff-last-commit" => self.quick_diff(
+                backend,
+                settings,
+                Cmd::DiffGit("HEAD".into(), "HEAD (last commit)".into()),
+            ),
             "comment" => {
                 if self.add_comment(backend, settings) {
                     return Some(Action::Settings);
                 }
             }
             "comments" => panel(self, SidePanel::Comments, settings),
+            "share-review" => {
+                if settings.share_enabled {
+                    // The popover hangs under the top right of the window, where the PDF's
+                    // Share button usually is.
+                    let screen = ctx.content_rect();
+                    let anchor = Rect::from_min_size(
+                        pos2(screen.right() - 160.0, screen.top() + 96.0),
+                        vec2(32.0, 28.0),
+                    );
+                    self.open_share(settings, anchor);
+                } else if let Some(i) = crate::screens::prefs_search::index_of("Share for review") {
+                    // Off until switched on: show where.
+                    return Some(Action::PreferencesAt(i));
+                }
+            }
             "bib-manager" => self.open_bib_manager(backend, settings),
             "git" => panel(self, SidePanel::Git, settings),
             "todos" => panel(self, SidePanel::Todos, settings),
@@ -1341,6 +1444,12 @@ impl Workspace {
             "zotero-sync" => self.sync_zotero(backend, true),
             "export-pdf" => self.export(backend, settings, Save::Pdf),
             "export-annotated-pdf" => self.export_annotated_pdf(backend, true),
+            "compare-pdf" => {
+                if self.open_pdf_compare(backend) && settings.layout == "editor" {
+                    settings.layout = "split".into();
+                    action = Some(Action::Settings);
+                }
+            }
             "present" => self.present_with(ctx, backend),
             "present-console" => self.present_with_console(ctx, backend),
             "open-external" => self.spawn(backend, |s| Msg::Done(s.open_pdf_externally())),
@@ -1749,6 +1858,133 @@ mod tests {
         assert_eq!(
             h.state().0.overlays.palette.as_ref().unwrap().kind,
             Kind::Environments
+        );
+    }
+
+    /// A workspace over an empty project, for the palette tests that need no files.
+    fn bare_workspace(tmp: &std::path::Path) -> (Workspace, Backend, egui::Context) {
+        let proj = tmp.join("paper");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let dirs = crate::store::Dirs {
+            config: tmp.join("config"),
+            data: tmp.join("data"),
+            cache: tmp.join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let backend = Backend::new(ctx.clone(), &dirs);
+        let project = backend.next_project();
+        let analysis = backend
+            .shell
+            .open_project(project, proj.to_string_lossy().into_owned(), true)
+            .unwrap();
+        let ws = Workspace::open(analysis, &dirs, &backend, true, project, true);
+        (ws, backend, ctx)
+    }
+
+    #[test]
+    fn share_for_review_is_a_palette_command() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let (mut ws, backend, ctx) = bare_workspace(tmp.path());
+        let mut settings = Settings::default();
+
+        ws.open_palette(Kind::Commands, &settings);
+        let pal = ws.overlays.palette.as_ref().unwrap();
+        assert!(
+            pal.items
+                .iter()
+                .any(|i| i.cmd == Cmd::Command("share-review") && i.label == "Share for review"),
+            "the command is listed under its name"
+        );
+        assert_eq!(label("share-review", false), "Share for review");
+
+        // Sharing is off until Preferences turn it on: the command shows where.
+        assert!(!settings.share_enabled);
+        let action = ws.run_command(&ctx, "share-review", &backend, &mut settings);
+        let Some(Action::PreferencesAt(i)) = action else {
+            panic!("expected Preferences at the setting, got {action:?}");
+        };
+        assert_eq!(
+            crate::screens::prefs_search::INDEX[i].title,
+            "Share for review"
+        );
+        assert!(ws.share.create.is_none());
+
+        // Switched on: it opens the create dialog like the Share button does.
+        settings.share_enabled = true;
+        let action = ws.run_command(&ctx, "share-review", &backend, &mut settings);
+        assert_eq!(action, None);
+        assert!(ws.share.create.is_some());
+    }
+
+    #[test]
+    fn every_preference_is_searchable_in_the_command_palette() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let (mut ws, _backend, _ctx) = bare_workspace(tmp.path());
+        let settings = Settings::default();
+
+        ws.open_palette(Kind::Commands, &settings);
+        let pal = ws.overlays.palette.as_mut().unwrap();
+        let prefs: Vec<&Item> = pal
+            .items
+            .iter()
+            .filter(|i| matches!(i.cmd, Cmd::Pref(_)))
+            .collect();
+        assert_eq!(prefs.len(), crate::screens::prefs_search::INDEX.len());
+        assert!(prefs.iter().all(|i| i.label.starts_with("Preferences: ")));
+        assert!(prefs.iter().all(|i| !i.detail.is_empty()), "section shown");
+
+        // By title, and by a word that is only in its keywords.
+        for (query, title) in [
+            ("dark pdf", "Dark PDF pages"),
+            ("telemetry", "Crash reports"),
+            ("save delay", "Save delay"),
+        ] {
+            pal.query = format!(">{query}");
+            let hit = pal.results().into_iter().find_map(|i| match i.cmd {
+                Cmd::Pref(n) => Some(crate::screens::prefs_search::INDEX[n].title),
+                _ => None,
+            });
+            assert_eq!(hit, Some(title), "{query}");
+        }
+    }
+
+    #[test]
+    fn picking_a_preference_opens_preferences_at_its_section() {
+        let tmp = crate::testing::tempdir().unwrap();
+        let (mut ws, backend, ctx) = bare_workspace(tmp.path());
+        let mut settings = Settings::default();
+        let i = crate::screens::prefs_search::index_of("Beta updates").unwrap();
+
+        ws.open_palette(Kind::Commands, &settings);
+        ws.overlays.palette.as_mut().unwrap().query = ">beta updates".into();
+        let mut h =
+            crate::testing::cpu_harness_state(
+                [900.0, 600.0],
+                crate::theme::LIGHT,
+                |ui,
+                 (ws, backend, settings, out): &mut (
+                    Workspace,
+                    Backend,
+                    Settings,
+                    Option<Action>,
+                )| {
+                    let p = crate::theme::LIGHT;
+                    if let Some(a) = ws.palette_ui(ui.ctx(), &p, backend, settings) {
+                        *out = Some(a);
+                    }
+                },
+                (ws, backend, std::mem::take(&mut settings), None),
+            );
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        let _ = ctx;
+        let picked = h.state().3.as_ref();
+        // The best match for the query is the preference or the command that names it.
+        assert!(
+            matches!(picked, Some(Action::PreferencesAt(n)) if *n == i),
+            "{picked:?}"
         );
     }
 }

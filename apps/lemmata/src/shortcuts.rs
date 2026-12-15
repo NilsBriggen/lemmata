@@ -592,7 +592,7 @@ pub fn specs_clash(a: &str, b: &str) -> bool {
     matches_spec(a, mb, kb) || matches_spec(b, ma, ka)
 }
 
-const MAC: bool = cfg!(target_os = "macos");
+const MAC: bool = lemmata_env::platform::IS_MACOS;
 
 /// "Mod-Shift-p" → "Ctrl+Shift+P" (or ⌘⇧P on a Mac).
 pub fn display(keys: impl AsRef<str>) -> String {

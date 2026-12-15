@@ -16,6 +16,7 @@ pub mod lsp;
 pub mod online_templates;
 pub mod open_with;
 pub mod overleaf;
+pub mod preflight;
 pub mod projects;
 pub mod spell;
 pub mod tectonic;
@@ -143,6 +144,8 @@ pub struct Shell {
     /// Tracks whether `overleaf_sync(StashAndSync)` pushed a stash that paused on rebase
     /// conflicts, so `overleaf_abort_sync` can restore it.
     pub(crate) overleaf_stashed: Arc<Mutex<Option<PathBuf>>>,
+    /// Folder URL the template collection is fetched from, when not the published one (tests).
+    templates_base: Mutex<Option<String>>,
 }
 
 impl Shell {
@@ -175,6 +178,7 @@ impl Shell {
             git_lock: Arc::new(Mutex::new(())),
             overleaf_tokens: Arc::new(overleaf::TokenStore::new_os()),
             overleaf_stashed: Arc::new(Mutex::new(None)),
+            templates_base: Default::default(),
         };
         tectonic::init(&shell);
         shell
@@ -1189,11 +1193,7 @@ impl Shell {
         let Some(shown) = rel.unwrap_or(&file).to_str() else {
             return Err(lemmata_env::fs::non_utf8_error(&file));
         };
-        let path = if cfg!(windows) {
-            shown.replace('\\', "/")
-        } else {
-            shown.to_string()
-        };
+        let path = lemmata_env::platform::tex_path(shown);
         Ok(Some(SourceHit {
             path,
             line: loc.line,
@@ -1227,7 +1227,21 @@ impl Shell {
 
     /// Brings the template collection's templates up to date; list_templates then includes them.
     pub async fn refresh_templates(&self) -> CmdResult<usize> {
-        online_templates::refresh(&online_templates_dir(self)?).await
+        let base = self
+            .templates_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        online_templates::refresh_from(&online_templates_dir(self)?, base.as_deref()).await
+    }
+
+    /// Fetches the template collection from `base` (a folder URL) instead of GitHub. Per shell,
+    /// so tests can stay off the network without `set_var`, which races between threads.
+    pub fn set_templates_base(&self, base: impl Into<String>) {
+        *self
+            .templates_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(base.into());
     }
 
     /// Saves a project (the open one, or one from the library) as a template for new projects,
@@ -3197,6 +3211,7 @@ pub(crate) mod test_support {
     /// Keeping the directories until exit leaves nothing to vanish; an `atexit` handler
     /// removes them at the end.
     pub(crate) fn tempdir() -> std::io::Result<TempDir> {
+        // SAFETY: declares libc's `int atexit(void (*)(void))`; libc is always linked.
         unsafe extern "C" {
             fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
         }

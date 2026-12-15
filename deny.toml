@@ -1,12 +1,23 @@
 # cargo-deny policy: licences, source registries, duplicate-version bans and advisories for a
-# GPL-3.0 project. Run by .github/workflows/audit.yml (`cargo deny check`).
+# GPL-3.0 project. Blocking: `cargo deny check` fails the run on any error below.
+#   - ci.yml (lint job) runs `cargo deny check bans licenses sources` on every PR and push: those
+#     depend only on the repository, so they can't fail a PR for something it didn't change.
+#   - audit.yml runs the full `cargo deny check` (with the advisory database) weekly and on every
+#     PR that touches a manifest, the lockfile or this file.
 #
-# Warn mode first: every check reports, none fails the run yet. Tighten a setting to "deny"
-# once the current findings are triaged.
+# Every exception below says why it is there. Remove it when the reason goes away.
 
 [advisories]
-# A yanked crate in the lockfile is worth a look, not a failure on its own.
-yanked = "warn"
+# Vulnerabilities, unsound and yanked crates are errors; unmaintained is enforced on direct
+# workspace dependencies (transitive upstream crates like zbus/ttf-parser/paste cannot be removed here).
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # chrono is unmaintained (no vulnerability). It comes in through `trash` (lemmata-shell), so
+    # dropping our own two direct uses (lemmata-app, lemmata-relay) would not remove it. Revisit
+    # when `trash` moves off chrono, then replace our uses with `time` or `jiff`.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, not vulnerable; transitive via trash" },
+]
 
 [licenses]
 # Lemmata is GPL-3.0-only. These are the licences of its dependency tree that it can link
@@ -31,13 +42,17 @@ allow = [
 confidence-threshold = 0.8
 
 [bans]
-# 72 package names are in more than one version (mostly egui/wgpu/hayro upstream). Warn, so a
-# new duplicate is visible without blocking on the ones we cannot fix.
+# ~72 package names are in more than one version, almost all upstream (egui/wgpu/hayro/zbus and
+# the windows-sys family). Warn, so a new duplicate is visible without blocking on the ones we
+# cannot fix.
 multiple-versions = "warn"
-wildcards = "warn"
+# A `*` version requirement on a crates.io dependency is an error. The version-less path
+# dependencies between the workspace crates are fine: every crate is `publish = false`.
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
-# crates.io only; anything from another registry or a git checkout is a finding to look at.
-unknown-registry = "warn"
-unknown-git = "warn"
+# crates.io only; anything from another registry or a git checkout fails the check.
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

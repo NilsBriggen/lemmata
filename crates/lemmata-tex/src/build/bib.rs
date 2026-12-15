@@ -48,11 +48,7 @@ pub fn fls_outputs_bcf(project: &Project) -> Option<bool> {
         .any(|raw| {
             let norm = raw.trim().replace('\\', "/");
             let name = norm.rsplit('/').next().unwrap_or(&norm);
-            if cfg!(windows) {
-                name.eq_ignore_ascii_case(&want)
-            } else {
-                name == want
-            }
+            lemmata_env::platform::file_name_eq(name, &want)
         });
     Some(found)
 }

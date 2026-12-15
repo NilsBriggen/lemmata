@@ -59,6 +59,8 @@ Errors and warnings appear in the **Problems** panel in plain language, with a f
 
 **TODOs** (in the left activity rail or the command palette) lists every `% TODO`, `% FIXME` and `% XXX` comment and every `\todo{…}` note in the project, grouped by file. Click one to go to its line, or press **F7** to step through them. Past notices and warnings can be reviewed in the **Notifications** panel from the bell icon at the bottom of the activity rail.
 
+**Resize, dock or float a panel.** Drag the edge of the panel beside the editor to resize it (double-click it to go back to the default width, or focus it and use the arrow keys, 16 px at a time, 64 with Shift). The button at the right end of every panel's header opens a menu: **Dock on the left**, **Dock on the right**, or **Undock**, which floats the panel over the editor without taking its room (the editor and PDF stay usable beside it); **Reset width** is there too. Files and Outline share one width, the tool panels another, and the AI panel keeps its own. On a small window the panels may get narrower than usual so the editor keeps its room, and in a very narrow window (1000 px or less) the panel is always a drawer over the editor.
+
 If a save fails, the tab stays open with your text, the status bar says **Not saved** in red, and the error stays on screen until you dismiss it. With autosave on, closing the window saves unsaved files first. If a file can't be saved, or autosave is off, Lemmata asks before it closes. Switching projects saves first too, and stays where it is if a save fails.
 
 ## The editor
@@ -75,7 +77,7 @@ If a save fails, the tab stays open with your text, the status bar says **Not sa
 - **Format document** (main menu or command palette) re-indents the open file with `tex-fmt` or `latexindent` (part of TeX Live), whichever is installed, using your indentation setting. The change is a single edit, so Ctrl+Z brings the old layout back.
 - **Indentation as you type.** Enter inside an environment indents one level more than its `\begin`, and typing `\end{…}` lines it up with its `\begin` (lines directly in `document` keep their own indentation, so both styles work). **Reindent lines** (main menu, command palette or `Ctrl+Shift+I`, `⌘⇧I` on a Mac) does the same for the selected lines, or the whole file when nothing is selected, without an external formatter. Long lines wrap under their own indentation, and faint guides show the nesting.
 - **Hover cards.** Hover over `\ref`, `\eqref` or `\cref` to see what it points to: the rendered equation, the figure with its caption and image, the table caption or the section heading. Over `\cite`, you see the entry. Over `\includegraphics` or `\input`, you see the file. A citation key that's in no `.bib` file offers **Search online**, and a label that doesn't exist offers **Search the project**.
-- **Review comments.** Select the text, then click **Comment** in the editor toolbar or press Ctrl+Alt+M (**Add a comment** in the palette). The text is highlighted and the Comments panel opens for you to write. The **Comments** icon in the left activity rail opens the panel at any time; its badge shows how many comments are open, and **F9** steps through them. In the panel you can reply, **Resolve** a thread and **Reopen** it later, or **Delete** it (a second click, **Delete for good**, confirms). The **Open** and **Resolved** switch at the top picks which threads you see. Comments follow the text as you edit it. Each thread is saved in its own file, `.lemmata/comments/<id>.json`, in the project; an older single `.lemmata/comments.json` is moved over to this layout when the project opens, and renamed to `comments.json.migrated` once every comment made it across. The **⋯** menu in the Comments panel has **Copy open comments as Markdown** and **Share comments in Git**. Share in Git makes the comment files visible to git: it changes a `.lemmata/` rule in your `.gitignore` (and in `.git/info/exclude`, if it has one) to `.lemmata/*` and adds `!.lemmata/comments/`, so only the comments are tracked and the rest of `.lemmata/` stays ignored. It needs a trusted project. Afterwards the comment files show up as *Untracked* in the Git panel, so you commit and push them like any other file, and a teammate who pulls sees the same threads.
+- **Review comments.** Select the text, then click **Comment** in the editor toolbar or press Ctrl+Alt+M (**Add a comment** in the palette). The text is highlighted and the Comments panel opens for you to write. The **Comments** icon in the left activity rail opens the panel at any time; its badge shows how many comments are open, and **F9** steps through them. In the panel you can reply, **Resolve** a thread and **Reopen** it later, or **Delete** it (a second click, **Delete for good**, confirms). The **Open**, **Needs reply** and **Resolved** switch at the top picks which threads you see. **Needs reply** lists open threads whose last message, the comment or the newest reply, is from somebody else, such as a co-author's remark that came in with a `git pull`; it goes by your Git user name, so it stays empty without one. Type an answer in the reply box and **Reply & resolve** sends it and closes the thread in one step (**Reply** alone keeps it open). Comments follow the text as you edit it. Each thread is saved in its own file, `.lemmata/comments/<id>.json`, in the project; an older single `.lemmata/comments.json` is moved over to this layout when the project opens, and renamed to `comments.json.migrated` once every comment made it across. The **⋯** menu in the Comments panel has **Copy open comments as Markdown** and **Share comments in Git**. Share in Git makes the comment files visible to git: it changes a `.lemmata/` rule in your `.gitignore` (and in `.git/info/exclude`, if it has one) to `.lemmata/*` and adds `!.lemmata/comments/`, so only the comments are tracked and the rest of `.lemmata/` stays ignored. It needs a trusted project. Afterwards the comment files show up as *Untracked* in the Git panel, so you commit and push them like any other file, and a teammate who pulls sees the same threads.
 
 ## The PDF
 
@@ -85,12 +87,13 @@ If a save fails, the tab stays open with your text, the status bar says **Not sa
 - Links in the PDF work: `\ref`, the table of contents and URLs.
 - The **outline** button lists the PDF's bookmarks (load `hyperref` to get them).
 - The **page thumbnails** button shows a strip of every page beside the document; click one to go to it.
+- **Compare with an earlier PDF…** (zoom menu and command palette) shows the current build beside the previous build, or a snapshot you kept with the pin button, with a "+1 page" style length note. **Sync** keeps both sides scrolled to the same place and at the same zoom; switch it off to read them apart. Snapshots are saved under `.lemmata/pdf-snapshots` (the newest five are kept).
 - Zoom the PDF with Ctrl and the mouse wheel, or by pinching on a touchpad over it; the rest of the window stays as it is.
 - The zoom menu (the percentage button) has **Two pages**, which lays pages out side by side with page 1 on its own, like a book, and **Start with two pages**, which pairs pages 1 and 2, 3 and 4, and so on.
 - **Open in external viewer** (in the PDF toolbar) opens the PDF in your system's PDF viewer.
 - *Dark PDF pages* in Preferences → Appearance shows the pages (and thumbnails) dark. It applies only while the app has a dark theme, so it is greyed out in a light one.
 - **Present full screen** shows one page at a time for Beamer slides: arrow keys, Space or a click move on, `B` (or `.`) blacks out the screen, `W` whites out the screen, `G` opens the slide overview grid, and `Esc` leaves. Moving the pointer reveals a quick floating bar. It's also in the command palette. When the PDF pane is narrow, zoom, outline, thumbnails, presenting and the external viewer move into its **⋯** menu.
-- **Presenter view** (press **P** while presenting) opens a studio-dark second window for you: the current slide (with live synced **Laser** `L`, **Spotlight** `S`, and **Pen** `D` annotation tools), the next slide, speaker notes, a **Timer** (`T` pauses, `R` resets) with optional **Target duration** countdown and visual pacing bar, a wall clock, **Freeze** (`F`, hold the audience on the current slide while browsing ahead), a collapsible bottom **Filmstrip** (`M`), resizable panes, and `?` for the shortcut sheet. Drag the presenter window to your own screen on a dual-display setup.
+- **Presenter view** (press **P** while presenting) opens a studio-dark second window for you: the current slide (with live synced **Laser** `L`, **Spotlight** `S`, and **Pen** `D` annotation tools), the next slide, speaker notes, a **Timer** (Start, Pause, Reset; `T` and `R`) that counts up or, with a **Talk length**, counts down and shows **OVERTIME** in red (click the word under the digits to switch), a visual pacing bar, a wall clock, **Freeze** (`F`, hold the audience on the current slide while browsing ahead), a collapsible bottom **Filmstrip** (`M`), resizable panes, and `?` for the shortcut sheet. Drag the presenter window to your own screen on a dual-display setup.
 - **Speaker notes & annotated PDF export.** If your PDF uses Beamer's `\setbeameroption{show notes on second screen=right}` (or `left` with **Swap L/R**), Lemmata shows the compiled notes half automatically. For any other deck, click **Edit** in the Notes card to write per-slide talking points (or pre-seed them from `\note{…}` and `% NOTE:` comments) with `A−`/`A+` font sizing. Annotations and speaker notes are saved automatically in `.lemmata/presenter.json` without touching your `.tex` source. Click **Save PDF** during the presentation — or confirm the prompt when ending a presentation with annotations — to export **Annotated slides only** or a **Slides + speaker notes** handout PDF for sharing. You can also export anytime from the command palette (*Export annotated slides with notes…*).
 
 ## Shortcuts
@@ -174,6 +177,8 @@ The status bar shows the word count of the document body, and the number of word
 
 **PDF of the changes.** In a trusted project, **PDF of the changes** compiles the old and the current version with `latexdiff` into one PDF with insertions and deletions marked, then offers **Open PDF of the changes**. It opens in your PDF viewer. It needs `latexdiff` (part of TeX Live; with MiKTeX it also needs Perl), `latexmk` and the LaTeX package `ulem`. If one is missing, Lemmata says how to install it.
 
+**Quick compare.** **Compare the PDF with a commit or snapshot (latexdiff)…** in the command palette lists the last commit, your recent commits and your snapshots, and takes any revision you type (a hash, a tag, a branch, `HEAD~3`); pick one to get the PDF of the changes without opening History. **Compare the PDF with the last commit (latexdiff)** does the common case in one step.
+
 History is on for every project; it only needs git to be installed. A project that is a git repository keeps its snapshots on a private ref of its own, so your branches, commits and staged changes are never touched. Any other project gets a small snapshot store in its hidden `.lemmata` folder; the project folder doesn't become a git repository and nothing else in it changes. Without git, History is off, and replacing or renaming across the project says that it can't be undone.
 
 ## Git
@@ -228,8 +233,38 @@ Files changed by other programs (another editor, `git pull`) reload automaticall
 
 - **Export PDF** saves a copy of the PDF.
 - **Export project (.zip)** packs every file of the project (not hidden files or the build folder) plus the latest PDF, for a backup or to send to someone.
+- **Pre-Flight Check…** (Export menu and command palette) answers "is this ready to submit?" before you upload: unresolved references and citations (failing), overfull boxes, open TODOs and unused figure files (warnings), draft or `include_only` builds, and optional **page and word limits** you set for the venue (remembered per project in `.lemmata/preflight.json`). Each check shows a PASS, WARN or FAIL badge and lists the `.tex` lines behind it; click one to jump there. **Export arXiv bundle** builds and zips with the recommended options in one click, and **arXiv options…** opens the full packaging dialog.
 - **Export for arXiv** builds the project, then zips exactly the files the build used plus the compiled bibliography (`.bbl`), with comments removed (but not a `%` inside verbatim environments, `\verb` or URLs). If the document doesn't build without errors, Lemmata warns first and offers **Export anyway**. That's ready to upload to arXiv.
 - **Export for arXiv as one .tex file** (in the command palette and the app menu) does the same, but puts the whole document into the main file: `\input`, `\include`, `\subfile` and `\import` are replaced by the text of the file they load, and with BibTeX the `.bbl` text replaces `\bibliography`. The files that were merged are left out of the zip. With biblatex, `\printbibliography` stays and the `.bbl` is in the zip. An input that can't be found, or that lies outside the project, is left as it is.
+
+### Pre-flight check
+
+**Pre-flight check…** (command palette, app menu) and `lemmata preflight` check the project against a submission profile before you send it off. They read the last build, so build first (`lemmata preflight --build` builds for you). Each finding is a pass, a warning or a failure, with `file:line` where it has a place; in the app, click it to go there.
+
+| Check | Fails or warns on |
+|---|---|
+| Unresolved references | `\ref`, `\pageref`, `\eqref`, `\cref`… to a label that is never defined (always a failure) |
+| Unresolved citations | `\cite`… of a key in no `.bib` file, `\bibitem` or `.bbl` (always a failure) |
+| Missing input files | `\input`, `\include`, `\includegraphics`, `\bibliography`… of a file that is not there (always a failure) |
+| Overfull boxes | `Overfull \hbox` in the build log, wider than the profile's tolerance |
+| Unused figures, unused `.bib` entries | Image files no `\includegraphics` uses; entries nothing cites |
+| TODO markers | `% TODO`, `% FIXME`, `% XXX`, `\todo{…}` and `TODO`/`FIXME` in the text |
+| Page and word count | More or fewer than the profile allows (a failure) |
+| Bundle hygiene (`arxiv` only) | `.DS_Store`, build by-products, editor backups, archives, the compiled main PDF, file names arXiv rejects |
+
+The profiles: `generic` (the default; only references, citations and missing files fail), `arxiv` (adds bundle hygiene), `ieee` (at most 8 pages; TODO markers fail; any overfull box is reported), `acm` (the same, 10 pages) and `thesis` (TODO markers fail). The page limits are common defaults, not the rules of a particular call for papers: set `max_pages` for yours. Pick a profile with `--profile`, or in `lemmata.toml`, where every value can also be overridden:
+
+```toml
+[preflight]
+profile = "ieee"          # arxiv, ieee, acm, thesis or generic
+max_pages = 6             # also min_pages, max_words, min_words
+allow_todos = true        # TODO markers are still listed, but never fail
+allow_unused_figures = true
+allow_unused_bib = true
+overfull_tolerance_pt = 2 # overfull boxes up to 2pt are not reported
+```
+
+Without a build log the page count and the overfull boxes cannot be checked, which is a warning; so is a log older than the sources. `--strict` makes warnings fail too, and `--json` prints the report for scripts. This is not the arXiv export's own check (**Export for arXiv…** also checks sizes and `00README.json`).
 
 ## The AI assistant (optional)
 
@@ -274,6 +309,7 @@ Run **Report a problem** from the command palette. It shows the details it will 
 | Command | What it does |
 |---|---|
 | `lemmata lint [dir]` | Compiles, then reports errors, citations missing from every `.bib` file and undefined labels. Exits 1 on errors; `--strict` makes warnings fail too. |
+| `lemmata preflight [dir]` | Checks the project against a submission profile (`--profile arxiv`, `ieee`, `acm`, `thesis`, `generic`): unresolved references and citations, missing files, overfull boxes, unused figures and `.bib` entries, TODO markers, page and word limits. Reads the last build; `--build` compiles first. Exits 1 on failures; `--strict` makes warnings fail too. See [Pre-flight check](#pre-flight-check). |
 | `lemmata wordcount [dir]` | Counts words in the document body, in total and per file. |
 | `lemmata bib [dir]` | Lists the bibliography entries. `--unused` lists entries no `.tex` file cites. `--missing` lists keys that are cited but in no `.bib` file, and exits 1 if there are any. |
 | `lemmata outline [dir]` | Shows the section tree with line numbers and word counts. |
@@ -281,7 +317,7 @@ Run **Report a problem** from the command palette. It shows the details it will 
 | `lemmata mcp [dir]` | Connects an assistant running in a terminal to the open Lemmata window for that project (needs *External MCP bridge* on; see [The AI assistant](#the-ai-assistant-optional)). |
 | `lemmata export --arxiv out.zip [dir]` | Builds, then zips the files the build used plus the compiled bibliography, with comments removed, like Export for arXiv in the app. `--flatten` merges `\input` and `\include` files into the main file, `--keep-comments` keeps the comments, `--anyway` exports even if the build has errors. |
 
-`dir` is the project folder and defaults to the current folder. `build`, `watch`, `lint`, `wordcount`, `bib`, `outline` and `export` take `--json` for machine-readable output. The exit status is 0 on success, 1 when a check finds problems or a build fails (`doctor` exits 1 when TeX is not ready), and 2 for a usage error such as an unknown option. For example, `lemmata lint --strict && lemmata bib --missing` fails a CI job on any warning or missing citation.
+`dir` is the project folder and defaults to the current folder. `build`, `watch`, `lint`, `preflight`, `wordcount`, `bib`, `outline` and `export` take `--json` for machine-readable output. The exit status is 0 on success, 1 when a check finds problems or a build fails (`doctor` exits 1 when TeX is not ready), and 2 for a usage error such as an unknown option. For example, `lemmata lint --strict && lemmata bib --missing` fails a CI job on any warning or missing citation.
 
 ## Not in Lemmata
 

@@ -4,7 +4,9 @@
 //!
 //! `show` and the per-frame helpers live in `show`, line layout and geometry in `layout`, the
 //! event/key handling in `input`, painting helpers in `paint`, hover/tooltips in `hover` and the
-//! caches that follow document edits in `support`.
+//! caches that follow document edits in `support`. The scroll area's closure in `show` calls one
+//! module per pass over a shared `Frame`: `viewport_grammar`, `lines` (layout and paint of each
+//! line), `tooltips` (problem and hover cards), `overlays` (maths preview, cursors) and `pointer`.
 
 use super::buffer::{Doc, Range, Selection};
 use super::commands::{self as cmd, Indent};
@@ -15,7 +17,7 @@ use super::highlight::{Highlighter, Token};
 use super::popup::{self, Completion};
 use super::search::{self, Search};
 use crate::shortcuts;
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 use eframe::egui::{
     self, Color32, Event, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat,
     Ui, Vec2, epaint::text::cursor::CCursor, pos2, text::LayoutJob, vec2,
@@ -23,12 +25,23 @@ use eframe::egui::{
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod completion;
+mod conflict_bars;
+mod frame;
+mod grammar_tip;
 mod hover;
 mod input;
+mod keyboard;
 mod layout;
+mod lines;
+mod overlays;
 mod paint;
+mod pointer;
 mod show;
+mod spell_menu;
 mod support;
+mod tooltips;
+mod viewport_grammar;
 
 #[cfg(test)]
 mod tests;

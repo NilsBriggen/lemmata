@@ -24,6 +24,8 @@ const KEEP: usize = 10;
 const PER_SESSION: usize = 5;
 /// Exists while a session runs; a clean shutdown removes it.
 const MARKER: &str = "session.running";
+/// Holds the name of the newest report the user has answered at the opt-in dialog.
+const ANSWERED: &str = "relay-answered";
 const PREFIX: &str = "crash-";
 const SUFFIX: &str = ".log";
 
@@ -109,8 +111,16 @@ pub fn startup_failed(error: &dyn std::fmt::Display) {
 /// Removes the marker: this session ended on purpose.
 pub fn clean_exit() {
     if let Some(dir) = DIR.get() {
-        let _ = fs::remove_file(dir.join(MARKER));
+        end_session(dir);
     }
+}
+
+/// Removes the marker in `dir` (the log folder). The window's `on_exit` calls it, so a quit that
+/// ends in a self-update restart is clean before the window's teardown (where a graphics driver
+/// or the OS can still kill the process) and before `main` starts the new version. Calling it
+/// twice is harmless.
+pub fn end_session(dir: &Path) {
+    let _ = fs::remove_file(dir.join(MARKER));
 }
 
 fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -193,7 +203,53 @@ fn prune(dir: &Path, keep: usize) {
     }
 }
 
-fn start_session(dir: &Path, version: &str) {
+/// The newest report file (name and text), sent or not.
+pub fn newest_report(dir: &Path) -> Option<(String, String)> {
+    let name = report_names(dir).pop()?;
+    let text = fs::read_to_string(dir.join(&name)).ok()?;
+    Some((name, text))
+}
+
+/// The newest report the user has not yet answered (sent, or declined): what the opt-in dialog
+/// offers at the next start.
+pub fn unreported(dir: &Path) -> Option<(String, String)> {
+    let answered = fs::read_to_string(dir.join(ANSWERED)).unwrap_or_default();
+    let (name, text) = newest_report(dir)?;
+    (name.as_str() > answered.trim()).then_some((name, text))
+}
+
+/// Remembers that the report `name` (and every older one) was answered. The marker has a name
+/// pruning does not match, so it outlives the reports.
+pub fn mark_answered(dir: &Path, name: &str) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(dir.join(ANSWERED), name);
+}
+
+fn report_names(dir: &Path) -> Vec<String> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX))
+        .collect();
+    names.sort();
+    names
+}
+
+/// What a report file becomes when sent to the relay: the file's text with every file path
+/// removed. `log_tail` is the project's build errors, which the user may inspect too.
+pub fn relay_payload(report: &str, log_tail: Option<&str>) -> Option<lemmata_relay::CrashPayload> {
+    lemmata_relay::CrashPayload::from_report_text(
+        report,
+        env!("LEMMATA_TARGET"),
+        log_tail,
+        crate::screens::report::scrub_paths,
+    )
+}
+
+pub(crate) fn start_session(dir: &Path, version: &str) {
     let _ = fs::create_dir_all(dir);
     let _ = fs::write(
         dir.join(MARKER),
@@ -203,7 +259,7 @@ fn start_session(dir: &Path, version: &str) {
 
 /// A marker left over from the last session means it did not shut down cleanly: a crash that
 /// no panic hook sees, the process being killed, or a power cut. Writes a note saying so.
-fn note_abnormal_end(dir: &Path, version: &str) -> Option<PathBuf> {
+pub(crate) fn note_abnormal_end(dir: &Path, version: &str) -> Option<PathBuf> {
     let left = fs::read_to_string(dir.join(MARKER)).ok()?;
     let report = render(
         version,
@@ -232,6 +288,54 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// One start-up, as `install` does it: the note about the previous session, then the marker.
+    fn start(dir: &Path) -> Option<PathBuf> {
+        let note = note_abnormal_end(dir, "4.9.0");
+        start_session(dir, "4.9.0");
+        note
+    }
+
+    #[test]
+    fn a_session_that_ended_cleanly_leaves_no_note_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        assert!(
+            start(&dir).is_none(),
+            "a first start has no previous session"
+        );
+        // The self-update restart: the window closes, `end_session` runs, the new version starts.
+        end_session(&dir);
+        assert!(!dir.join(MARKER).exists());
+        assert!(start(&dir).is_none());
+        assert!(reports(&dir).is_empty(), "no false crash report");
+        assert!(unreported(&dir).is_none(), "nothing for the opt-in dialog");
+    }
+
+    #[test]
+    fn a_session_that_never_ended_is_reported_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        start(&dir);
+        // No `end_session`: the process was killed.
+        let note = start(&dir).expect("an unclean end is noted");
+        assert!(
+            fs::read_to_string(note)
+                .unwrap()
+                .contains("without a clean shutdown")
+        );
+        assert!(unreported(&dir).is_some());
+    }
+
+    #[test]
+    fn ending_a_session_twice_or_without_a_marker_is_harmless() {
+        let tmp = tempfile::tempdir().unwrap();
+        end_session(&tmp.path().join("missing"));
+        start_session(tmp.path(), "4.9.0");
+        end_session(tmp.path());
+        end_session(tmp.path());
+        assert!(note_abnormal_end(tmp.path(), "4.9.0").is_none());
     }
 
     #[test]
@@ -315,6 +419,49 @@ mod tests {
         // A clean exit removes the marker, so the next start notes nothing.
         fs::remove_file(dir.join(MARKER)).unwrap();
         assert!(note_abnormal_end(dir, "4.5.0").is_none());
+    }
+
+    #[test]
+    fn the_opt_in_dialog_offers_each_new_report_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(unreported(dir).is_none(), "no folder, no reports");
+        write_report(dir, "first").unwrap();
+        let (first, text) = unreported(dir).expect("a new report is offered");
+        assert_eq!(text, "first");
+        mark_answered(dir, &first);
+        assert!(unreported(dir).is_none(), "answered once, not asked again");
+        // The newest is what is offered, and answering it clears the older ones too.
+        write_report(dir, "second").unwrap();
+        write_report(dir, "third").unwrap();
+        let (third, text) = unreported(dir).unwrap();
+        assert_eq!(text, "third");
+        mark_answered(dir, &third);
+        assert!(unreported(dir).is_none());
+        // The marker is no report: pruning leaves it, and it is never offered.
+        for i in 0..KEEP + 3 {
+            write_report(dir, &format!("r{i}")).unwrap();
+        }
+        assert!(dir.join(ANSWERED).exists());
+        assert_eq!(unreported(dir).unwrap().1, format!("r{}", KEEP + 2));
+    }
+
+    #[test]
+    fn a_written_report_becomes_a_scrubbed_relay_payload() {
+        let text = render(
+            "4.6.0",
+            "main",
+            "src/x.rs:3:9",
+            "could not read /home/jane/Thesis/main.tex",
+            "0: frame\n   at /home/jane/.cargo/x.rs:1\n",
+        );
+        let payload = relay_payload(&text, None).expect("our own report format parses");
+        assert_eq!(payload.version, "4.6.0");
+        assert_eq!(payload.target, env!("LEMMATA_TARGET"));
+        assert!(!payload.target.is_empty(), "build.rs names the target");
+        assert_eq!(payload.panic_location, "src/x.rs:3:9");
+        let json = payload.to_json();
+        assert!(!json.contains("jane"), "paths are removed: {json}");
     }
 
     /// Panics the hook is meant to see, including one a `catch_unwind` handles afterwards. The

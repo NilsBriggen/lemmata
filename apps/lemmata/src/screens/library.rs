@@ -69,36 +69,23 @@ struct ThumbnailJob {
     ctx: egui::Context,
 }
 
-fn thumbnail_workers() -> &'static std::sync::mpsc::SyncSender<ThumbnailJob> {
-    static WORKERS: std::sync::OnceLock<std::sync::mpsc::SyncSender<ThumbnailJob>> =
-        std::sync::OnceLock::new();
-    WORKERS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbnailJob>(32);
-        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for _ in 0..2 {
-            let rx = rx.clone();
-            std::thread::spawn(move || {
-                loop {
-                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(job) = job else { break };
-                    let img = (job.read)(&job.path).and_then(|bytes| {
-                        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                            .ok()
-                            .map(|i| {
-                                let i = i.to_rgba8();
-                                let size = [i.width() as usize, i.height() as usize];
-                                egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw())
-                            })
-                    });
-                    job.decoded
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((job.path, img));
-                    job.ctx.request_repaint();
-                }
-            });
-        }
-        tx
+/// Reads and decodes one thumbnail on a [`crate::jobs::Lane::Decode`] thread.
+fn queue_thumbnail(job: ThumbnailJob) -> Result<(), crate::jobs::Rejected> {
+    crate::jobs::submit(crate::jobs::Lane::Decode, move || {
+        let img = (job.read)(&job.path).and_then(|bytes| {
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .ok()
+                .map(|i| {
+                    let i = i.to_rgba8();
+                    let size = [i.width() as usize, i.height() as usize];
+                    egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw())
+                })
+        });
+        job.decoded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((job.path, img));
+        job.ctx.request_repaint();
     })
 }
 
@@ -1106,17 +1093,8 @@ fn continue_writing_row(
                 }
                 None => {
                     let inner = thumb_r.shrink(1.0);
-                    let page_bg = if p.dark { p.surface } else { Color32::WHITE };
-                    let title_bar = if p.dark {
-                        p.faint
-                    } else {
-                        Color32::from_rgb(0xa6, 0xae, 0xb6)
-                    };
-                    let line_bar = if p.dark {
-                        p.border_strong
-                    } else {
-                        Color32::from_rgb(0xdf, 0xe3, 0xe7)
-                    };
+                    let (page_bg, title_bar, line_bar) =
+                        (p.page_paper, p.thumb_title, p.thumb_line);
                     painter.rect_filled(inner, CornerRadius::same(3), page_bg);
                     let mut ly = inner.top() + 14.0;
                     painter.rect_filled(
@@ -1540,7 +1518,7 @@ fn thumb(ui: &Ui, st: &mut State, c: &Ctx, path: &str) -> Option<egui::TextureHa
         decoded: st.decoded.clone(),
         ctx: ui.ctx().clone(),
     };
-    if thumbnail_workers().try_send(job).is_err() {
+    if queue_thumbnail(job).is_err() {
         st.pending.remove(path);
     }
     None
@@ -1705,17 +1683,8 @@ fn grid(
                     }
                     None => {
                         painter.add(p.shadow_card.as_shape(page, 0));
-                        let page_bg = if p.dark { p.surface } else { Color32::WHITE };
-                        let title_bar = if p.dark {
-                            p.faint
-                        } else {
-                            Color32::from_rgb(0xa6, 0xae, 0xb6)
-                        };
-                        let line_bar = if p.dark {
-                            p.border_strong
-                        } else {
-                            Color32::from_rgb(0xdf, 0xe3, 0xe7)
-                        };
+                        let (page_bg, title_bar, line_bar) =
+                            (p.page_paper, p.thumb_title, p.thumb_line);
                         painter.rect_filled(page, 0, page_bg);
                         let mut y = page.top() + 18.0;
                         let title_w = (page.width() - 28.0) * 0.55;

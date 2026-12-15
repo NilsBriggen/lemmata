@@ -1,6 +1,7 @@
 //! The project's bibliography: which .bib files it uses, their entries for
 //! the citation picker, and adding a reference by DOI or arXiv ID.
 
+pub mod bibitem;
 pub mod manage;
 pub mod manual;
 pub mod search;
@@ -934,7 +935,7 @@ pub fn append(path: &Path, entry: &str) -> std::io::Result<()> {
         bytes.extend_from_slice(trimmed.as_bytes());
         bytes.push(b'\n');
     }
-    manage::write_atomic(path, bytes)
+    lemmata_env::fs::write_atomic(path, bytes.as_ref()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1330,6 +1331,25 @@ mod tests {
             read_body_limited(chunked, 100).await,
             Err(BodyError::TooLarge(100))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appending_to_a_linked_bib_writes_the_shared_file_and_keeps_the_link() {
+        let proj = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let library = shared.path().join("library.bib");
+        std::fs::write(&library, "@book{a, title={A}}\n").unwrap();
+        let link = proj.path().join("refs.bib");
+        std::os::unix::fs::symlink(&library, &link).unwrap();
+
+        append(&link, "@book{b, title={B}}").unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&library).unwrap(),
+            "@book{a, title={A}}\n\n@book{b, title={B}}\n"
+        );
     }
 
     #[cfg(unix)]

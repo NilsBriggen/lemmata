@@ -232,6 +232,25 @@ impl Presentation {
         })
     }
 
+    /// Width over height of the slide shown for 1-based deck `slide_num`: its own page's slide
+    /// half for a PDF page, the first page's for a whiteboard, 4:3 before anything has loaded.
+    pub(crate) fn slide_aspect(&self, slide_num: usize) -> f32 {
+        let size = match self.deck_item(slide_num) {
+            Some(DeckItem::Pdf(idx)) => self.sizes.get(idx),
+            _ => self.sizes.first(),
+        };
+        size.map(|s| {
+            let (r, _) = regions_swapped(s.x, s.y, self.store.swap_notes_half);
+            let (w, h, _) = region_size(s.x, s.y, r);
+            if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+                w / h
+            } else {
+                4.0 / 3.0
+            }
+        })
+        .unwrap_or(4.0 / 3.0)
+    }
+
     /// Active section title for a 1-based slide number from the PDF outline.
     pub fn section_for(&self, slide: usize) -> Option<&str> {
         self.sections

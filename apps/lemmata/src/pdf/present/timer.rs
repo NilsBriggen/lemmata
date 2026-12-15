@@ -59,6 +59,32 @@ impl Presentation {
         self.slide_entered_at = Instant::now();
     }
 
+    /// What the header's timer reads, counting up or down by the talk length (`v4.9.0`).
+    pub(crate) fn timer_readout(&self) -> super::data::TimerReadout {
+        super::data::timer_readout(
+            self.timer.elapsed(),
+            self.store.target_minutes,
+            self.store.countdown,
+        )
+    }
+
+    /// Switches the timer between counting up and counting down. A countdown needs a talk length:
+    /// without one the length picker opens instead of silently doing nothing.
+    pub(crate) fn toggle_timer_mode(&mut self) {
+        if self.store.countdown {
+            self.store.countdown = false;
+            self.mark_store_dirty();
+        } else if self.store.target_minutes.is_some_and(|m| m > 0) {
+            self.store.countdown = true;
+            self.mark_store_dirty();
+        } else {
+            self.target_menu_open = true;
+            self.export_menu_open = false;
+            self.view_menu_open = false;
+            self.sections_menu_open = false;
+        }
+    }
+
     /// Total seconds spent on a logical `DeckItem` during this session (`BUG-087`).
     pub(crate) fn slide_elapsed_item(&self, item: DeckItem) -> f64 {
         let saved = self.slide_timings.get(&item).copied().unwrap_or(0.0);

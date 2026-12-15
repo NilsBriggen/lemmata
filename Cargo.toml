@@ -3,13 +3,16 @@ resolver = "3"
 members = ["crates/*", "apps/lemmata"]
 
 [workspace.package]
-version = "4.6.0"
+version = "4.9.0"
 edition = "2024"
 # The MSRV: the toolchain CI uses (dtolnay/rust-toolchain@1.99.1), pinned again in rust-toolchain.toml.
 rust-version = "1.99.1"
 license = "GPL-3.0-only"
 repository = "https://github.com/NilsBriggen/lemmata"
 authors = ["Nils Briggen"]
+# Internal crates of one GPL app, never published to crates.io. Also lets cargo-deny accept the
+# version-less path dependencies between them (deny.toml: allow-wildcard-paths).
+publish = false
 
 # What CI already enforces: `cargo clippy --workspace --all-targets -- -D warnings`
 # (CONTRIBUTING.md, .github/workflows/ci.yml). Members opt in with `[lints] workspace = true`,
@@ -21,6 +24,8 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 # clippy::all = correctness + suspicious + style + complexity + perf: the default lint set.
 all = { level = "deny", priority = -1 }
+# Every `unsafe` block carries a `// SAFETY:` comment saying why its preconditions hold.
+undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 lemmata-tex = { path = "crates/lemmata-tex" }
@@ -28,6 +33,7 @@ lemmata-log = { path = "crates/lemmata-log" }
 lemmata-synctex = { path = "crates/lemmata-synctex" }
 lemmata-project = { path = "crates/lemmata-project" }
 lemmata-pkgmap = { path = "crates/lemmata-pkgmap" }
+lemmata-preflight = { path = "crates/lemmata-preflight" }
 lemmata-history = { path = "crates/lemmata-history" }
 lemmata-git = { path = "crates/lemmata-git" }
 lemmata-spell = { path = "crates/lemmata-spell" }
@@ -35,6 +41,7 @@ lemmata-bib = { path = "crates/lemmata-bib" }
 lemmata-grammar = { path = "crates/lemmata-grammar" }
 lemmata-env = { path = "crates/lemmata-env" }
 lemmata-ai = { path = "crates/lemmata-ai" }
+lemmata-relay = { path = "crates/lemmata-relay" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
@@ -64,13 +71,22 @@ url = "2"
 lto = "thin"
 # Unwinding, so a PDF that panics the renderer (apps/lemmata/src/pdf/engine.rs) is caught, not fatal.
 panic = "unwind"
-strip = true
+# Symbols for lemmata-relay's crash symbolication, without shipping them: the build keeps line
+# tables (function names and lines; no variables, so a fraction of full debuginfo), and
+# scripts/split-debuginfo.sh moves them out of the program (Linux .debug, macOS .dSYM, Windows
+# .pdb) before it is packed. scripts/upload-symbols.sh sends the files. A plain
+# `cargo build --release` is therefore not stripped; the release scripts do that.
+debug = "line-tables-only"
+strip = "none"
 
 # CLI has no catch_unwind sites: abort and size-optimize to drop unwind tables (~10-15% smaller).
+# It is packed as built (scripts/package-cli.sh), so it keeps the old stripped settings.
 [profile.release-cli]
 inherits = "release"
 panic = "abort"
 opt-level = "z"
+debug = false
+strip = true
 
 # Size: dependencies are built for size, except the ones on every frame or keystroke
 # (drawing, text, the PDF and maths renderers, spell check, regex, image decoding), which stay
@@ -78,6 +94,9 @@ opt-level = "z"
 # or it silently gets "s"; CONTRIBUTING.md says so too.
 [profile.release.package."*"]
 opt-level = "s"
+# Line tables for our own crates only (the profile above): a third party's frames still get their
+# function names from the symbol table, and the debug file is half the size.
+debug = false
 
 [profile.release.package.aho-corasick]
 opt-level = 3
@@ -252,6 +271,9 @@ opt-level = "s"
 [profile.release.package.lemmata-pkgmap]
 opt-level = "s"
 
+[profile.release.package.lemmata-preflight]
+opt-level = "s"
+
 [profile.release.package.lemmata-grammar]
 opt-level = "s"
 
@@ -259,6 +281,9 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.release.package.lemmata-ai]
+opt-level = "s"
+
+[profile.release.package.lemmata-relay]
 opt-level = "s"
 
 [profile.dev]

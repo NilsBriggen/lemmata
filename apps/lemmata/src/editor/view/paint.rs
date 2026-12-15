@@ -41,9 +41,9 @@ pub(super) fn marks_on<'a>(
 
 pub(super) fn severity_color(s: Severity, p: &Palette) -> Color32 {
     match s {
-        Severity::Error => p.error,
-        Severity::Warning => p.warn,
-        Severity::Info => Color32::from_gray(0x99),
+        Severity::Error => p.diag_error,
+        Severity::Warning => p.diag_warning,
+        Severity::Info => p.diag_info,
     }
 }
 
@@ -117,29 +117,28 @@ pub(super) fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Col
 pub(super) fn lint_marker(painter: &egui::Painter, r: Rect, s: Severity) {
     let k = r.width() / 40.0;
     let at = |x: f32, y: f32| r.min + vec2(x * k, y * k);
-    let stroke = |c: u32| {
-        Stroke::new(
-            6.0 * k,
-            Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8),
-        )
+    let stroke = |c: Color32| Stroke::new(6.0 * k, c);
+    let (fill, edge) = match s {
+        Severity::Error => theme::fixed::LINT_ERROR,
+        Severity::Warning => theme::fixed::LINT_WARNING,
+        Severity::Info => theme::fixed::LINT_INFO,
     };
-    let fill = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
     match s {
         Severity::Error => {
-            painter.circle(r.center(), 15.0 * k, fill(0xff8877), stroke(0xff4433));
+            painter.circle(r.center(), 15.0 * k, fill, stroke(edge));
         }
         Severity::Warning => {
             painter.add(egui::Shape::convex_polygon(
                 vec![at(20.0, 6.0), at(37.0, 35.0), at(3.0, 35.0)],
-                fill(0xffee88),
-                stroke(0xffdd77),
+                fill,
+                stroke(edge),
             ));
         }
         Severity::Info => {
             painter.add(egui::Shape::convex_polygon(
                 vec![at(5.0, 5.0), at(35.0, 5.0), at(35.0, 35.0), at(5.0, 35.0)],
-                fill(0xaaaaff),
-                stroke(0x7777ee),
+                fill,
+                stroke(edge),
             ));
         }
     }

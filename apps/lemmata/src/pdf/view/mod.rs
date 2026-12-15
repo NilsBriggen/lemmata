@@ -4,6 +4,7 @@
 //! Also the text layer (selection, search), links, and the SyncTeX highlight.
 
 mod layout;
+pub mod sync;
 #[allow(unused_imports)]
 use layout::*;
 mod render;
@@ -294,6 +295,11 @@ impl PdfView {
         (self.shown == self.sent && !self.pages.is_empty())
             .then(|| self.bytes.clone())
             .flatten()
+    }
+
+    /// The newest PDF sent to the view, shown or still loading: what a build is compared with.
+    pub fn latest_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        self.bytes.clone()
     }
 
     /// Changes the zoom, keeping the same part of the document in view.

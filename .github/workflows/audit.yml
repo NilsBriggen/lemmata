@@ -1,13 +1,14 @@
 name: Audit
 
-# Known vulnerabilities in dependencies. Separate from CI so an advisory in a
-# crate we don't control never blocks a release; it opens a failing run to look at.
+# Known vulnerabilities in dependencies. Separate from CI so a new advisory in a crate we
+# don't control never blocks an unrelated PR or a release: the weekly run fails instead.
+# A PR that changes the dependency tree (lockfile, a manifest or deny.toml) is gated here.
 on:
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
   pull_request:
-    paths: ["Cargo.lock"]
+    paths: ["Cargo.lock", "**/Cargo.toml", "deny.toml"]
 
 permissions:
   contents: read
@@ -23,14 +24,13 @@ jobs:
           tool: cargo-audit
           fallback: cargo-binstall
       - run: cargo audit
-      # Licences, sources, duplicate-version bans and advisories (deny.toml). Non-blocking at
-      # first: deny.toml is in warn mode and this step is continue-on-error, so a finding opens a
-      # run to look at instead of failing the schedule.
+      # Licences, sources, wildcard bans and advisories (deny.toml). Blocking: a new advisory,
+      # yanked crate, licence or source fails this run, and on a dependency PR fails the PR.
+      # Every accepted exception lives in deny.toml with its reason.
       - name: Install cargo-deny
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
         with:
           tool: cargo-deny
           fallback: cargo-binstall
       - name: cargo deny
-        run: cargo deny check
-        continue-on-error: true
+        run: cargo deny --locked check

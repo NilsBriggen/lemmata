@@ -1351,3 +1351,415 @@ fn wf2_nav_history_cap_back_forward_and_doc_journal_tracking() {
     ws.nav.set_recent_projects(&rec);
     assert_eq!(ws.nav.projects, rec);
 }
+
+/// A project with an undefined reference (in `chapter.tex`), a TODO, a used and an unused figure.
+fn preflight_workspace(
+    tmp: &std::path::Path,
+) -> (
+    super::Workspace,
+    crate::backend::Backend,
+    eframe::egui::Context,
+) {
+    let proj = tmp.join("paper");
+    std::fs::create_dir_all(proj.join("figs")).unwrap();
+    std::fs::write(
+        proj.join("main.tex"),
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{chapter}\n\\includegraphics{figs/used.png}\n\\end{document}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("chapter.tex"),
+        "Hello.\nSee \\ref{missing}.\n% TODO: tighten this\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("figs/used.png"), b"png").unwrap();
+    std::fs::write(proj.join("figs/unused.png"), b"png").unwrap();
+    let dirs = crate::store::Dirs {
+        config: tmp.join("config"),
+        data: tmp.join("data"),
+        cache: tmp.join("cache"),
+    };
+    let ctx = eframe::egui::Context::default();
+    let backend = crate::backend::Backend::new(ctx.clone(), &dirs);
+    let project = backend.next_project();
+    let analysis = backend
+        .shell
+        .open_project(project, proj.to_string_lossy().into_owned(), true)
+        .unwrap();
+    let mut ws = super::Workspace::open(analysis, &dirs, &backend, true, project, true);
+    ws.build.outcome = Some(lemmata_tex::Outcome {
+        status: lemmata_tex::Status::Success,
+        duration_ms: 0,
+        pdf: None,
+        pdf_freshness: lemmata_tex::PdfFreshness::None,
+        last_good_pdf: None,
+        last_good_synctex: None,
+        diagnostics: vec![],
+        latexmk_failed: false,
+        profile: Default::default(),
+    });
+    ws.build.diagnostics = vec![lemmata_log::Diagnostic {
+        severity: lemmata_log::Severity::Warning,
+        kind: lemmata_log::Kind::UndefinedReference {
+            key: "missing".into(),
+        },
+        file: Some("chapter.tex".into()),
+        line: Some(2),
+        message: "Reference `missing' on page 1 undefined".into(),
+        hint: None,
+        fix: None,
+        secondary: false,
+    }];
+    ws.build.diag_gen += 1;
+    (ws, backend, ctx)
+}
+
+fn wait_preflight(ws: &mut super::Workspace, backend: &crate::backend::Backend) {
+    let settings = crate::store::Settings::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ws
+        .overlays
+        .preflight
+        .as_ref()
+        .is_some_and(|p| p.gathered.is_none())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out gathering the pre-flight data"
+        );
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(backend, &settings, msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn preflight_harness(
+    ws: super::Workspace,
+    backend: crate::backend::Backend,
+) -> egui_kittest::Harness<
+    'static,
+    (
+        super::Workspace,
+        crate::backend::Backend,
+        crate::store::Settings,
+    ),
+> {
+    crate::testing::cpu_harness_state(
+        [900.0, 760.0],
+        crate::theme::LIGHT,
+        |ui,
+         (ws, backend, settings): &mut (
+            super::Workspace,
+            crate::backend::Backend,
+            crate::store::Settings,
+        )| {
+            ws.preflight_dialog(ui.ctx(), &crate::theme::LIGHT, backend, settings);
+        },
+        (ws, backend, crate::store::Settings::default()),
+    )
+}
+
+#[test]
+fn preflight_modal_lists_badges_and_jumps_to_the_tex_line() {
+    use super::preflight::{CheckId, Status};
+    use egui_kittest::kittest::Queryable;
+
+    let tmp = crate::testing::tempdir().unwrap();
+    let (mut ws, backend, ctx) = preflight_workspace(tmp.path());
+    let mut settings = crate::store::Settings::default();
+
+    // Palette and Export menu route to the modal.
+    ws.run_command(&ctx, "preflight", &backend, &mut settings);
+    assert!(ws.modal_open() && ws.overlays.preflight.is_some());
+    wait_preflight(&mut ws, &backend);
+
+    let mut h = preflight_harness(ws, backend);
+    h.run_steps(3);
+    crate::testing::assert_ui_geometry(&h, "preflight modal open");
+    {
+        let st = h.state().0.overlays.preflight.as_ref().unwrap();
+        let status = |id| st.check(id).unwrap().status;
+        assert_eq!(status(CheckId::References), Status::Fail);
+        assert_eq!(status(CheckId::Todos), Status::Warn);
+        assert_eq!(status(CheckId::UnusedFigures), Status::Warn);
+        assert_eq!(status(CheckId::Citations), Status::Pass);
+        let unused = st.check(CheckId::UnusedFigures).unwrap();
+        assert_eq!(unused.hits.len(), 1);
+        assert_eq!(unused.hits[0].file.as_deref(), Some("figs/unused.png"));
+    }
+    // Badges are exposed to assistive tech with their check's name.
+    assert!(
+        h.query_all_by_label("Unresolved references status: FAIL")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label("Open TODOs status: WARN")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label("Citations").next().is_none(),
+        "no stray label"
+    );
+    assert!(
+        h.query_all_by_label("Unresolved citations status: PASS")
+            .next()
+            .is_some()
+    );
+    assert!(h.query_all_by_label("Export arXiv bundle").next().is_some());
+
+    // Click-to-jump: the reference lands on chapter.tex and closes the modal.
+    h.get_by_label_contains("chapter.tex:2").click();
+    h.run_steps(2);
+    assert!(h.state().0.overlays.preflight.is_none());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (ws, backend, _) = h.state_mut();
+        while let Ok(msg) = backend.rx.try_recv() {
+            ws.on_msg(backend, &crate::store::Settings::default(), msg);
+        }
+        if ws.tabs.active.as_deref() == Some("chapter.tex") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "chapter.tex never became the active tab"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn preflight_cta_exports_the_arxiv_bundle_and_is_off_in_draft_mode() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let tmp = crate::testing::tempdir().unwrap();
+    let (mut ws, backend, _) = preflight_workspace(tmp.path());
+    ws.open_preflight(&backend);
+    wait_preflight(&mut ws, &backend);
+    let mut h = preflight_harness(ws, backend);
+    h.run_steps(3);
+    h.get_by_label("Export arXiv bundle").click();
+    h.run_steps(2);
+    assert!(
+        h.state().0.overlays.preflight.is_none(),
+        "the CTA closes the modal"
+    );
+    assert!(
+        !h.state().0.saves.after_writes.is_empty(),
+        "the CTA queues Save::Arxiv like the arXiv modal does"
+    );
+
+    // With draft on the build-settings check fails and the CTA can't be pressed.
+    let (mut ws, backend, _) = preflight_workspace(tmp.path());
+    ws.info.config.draft = true;
+    ws.open_preflight(&backend);
+    wait_preflight(&mut ws, &backend);
+    let mut h = preflight_harness(ws, backend);
+    h.run_steps(3);
+    assert!(
+        h.query_all_by_label("Build settings status: FAIL")
+            .next()
+            .is_some()
+    );
+    let cta = h.get_by_label("Export arXiv bundle");
+    assert!(cta.accesskit_node().is_disabled());
+    assert!(h.state().0.overlays.preflight.is_some());
+
+    // "arXiv options…" hands over to the full packaging modal.
+    h.get_by_label("arXiv options…").click();
+    h.run_steps(2);
+    assert!(h.state().0.overlays.preflight.is_none());
+    assert!(h.state().0.overlays.arxiv_preflight.is_some());
+}
+
+#[test]
+fn preflight_limits_are_remembered_per_project() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let (mut ws, backend, _) = preflight_workspace(tmp.path());
+    let l = super::preflight::Limits {
+        pages: 8,
+        words: 4000,
+    };
+    std::fs::create_dir_all(ws.root.join(".lemmata")).unwrap();
+    std::fs::write(
+        ws.root.join(super::preflight::LIMITS_FILE),
+        super::preflight::limits_json(l),
+    )
+    .unwrap();
+    ws.open_preflight(&backend);
+    wait_preflight(&mut ws, &backend);
+    let mut st = ws.overlays.preflight.take().unwrap();
+    ws.refresh_preflight(&mut st);
+    assert_eq!(st.limits, l);
+    // 8 pages is a limit, but no PDF is loaded here: pages are unknown, not zero.
+    assert_eq!(
+        st.check(super::preflight::CheckId::Pages).unwrap().status,
+        super::preflight::Status::Warn
+    );
+}
+
+fn pump(
+    ws: &mut super::Workspace,
+    backend: &crate::backend::Backend,
+    settings: &crate::store::Settings,
+) {
+    while let Ok(msg) = backend.rx.try_recv() {
+        ws.on_msg(backend, settings, msg);
+    }
+}
+
+/// A PDF with `n` blank letter pages.
+fn blank_pdf(n: usize) -> Vec<u8> {
+    let mut objs: Vec<String> = vec!["<< /Type /Catalog /Pages 2 0 R >>".into()];
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i)).collect();
+    objs.push(format!(
+        "<< /Type /Pages /Count {n} /Kids [{}] >>",
+        kids.join(" ")
+    ));
+    for _ in 0..n {
+        objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".into());
+    }
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn pdf_compare_opens_on_the_previous_build_keeps_snapshots_and_closes() {
+    let tmp = crate::testing::tempdir().unwrap();
+    let (ws, backend, ctx) = preflight_workspace(tmp.path());
+    let mut settings = crate::store::Settings {
+        layout: "editor".into(),
+        ..Default::default()
+    };
+    // Show the first build in the PDF pane.
+    let mut ws = ws;
+    ws.build.seq = 1;
+    ws.pane.view.load(blank_pdf(2));
+    let mut h = crate::testing::cpu_harness_state(
+        [700.0, 600.0],
+        crate::theme::LIGHT,
+        |ui, ws: &mut super::Workspace| {
+            ws.pane.view.show(ui, &crate::theme::LIGHT);
+        },
+        ws,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.state().pane.view.shown_bytes().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the PDF never loaded");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (ws, _) = (h.state_mut(), ());
+
+    // No earlier PDF yet: the command opens the view anyway, and brings the PDF pane back.
+    assert!(ws.compare.previous.is_none());
+    let action = ws.run_command(&ctx, "compare-pdf", &backend, &mut settings);
+    assert_eq!(action, Some(super::Action::Settings));
+    assert_eq!(settings.layout, "split", "the PDF pane is shown for it");
+    assert!(ws.compare.open.is_some());
+    assert!(ws.compare.open.as_ref().unwrap().baselines.is_empty());
+    ws.close_pdf_compare();
+    assert!(ws.compare.open.is_none());
+
+    // A rebuild replaces the PDF: the old one is kept as the previous build.
+    ws.compare
+        .note_build(1, None, ws.pane.view.latest_bytes().unwrap(), "10:00");
+    let second = blank_pdf(3);
+    ws.on_msg(
+        &backend,
+        &settings,
+        crate::backend::Msg::Pdf {
+            seq: 1,
+            result: Ok(second.clone()),
+        },
+    );
+    // Same build number: an early/final pair, not a new build.
+    assert!(ws.compare.previous.is_none());
+    ws.build.seq = 2;
+    ws.on_msg(
+        &backend,
+        &settings,
+        crate::backend::Msg::Pdf {
+            seq: 2,
+            result: Ok(blank_pdf(4)),
+        },
+    );
+    let prev = ws
+        .compare
+        .previous
+        .as_ref()
+        .expect("the replaced PDF is kept");
+    assert_eq!(prev.title, "Previous build");
+    assert_eq!(prev.bytes.as_deref(), Some(&second));
+
+    // The new PDF finishes loading in the pane (a frame or two).
+    let want = blank_pdf(4);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.state().pane.view.shown_bytes().as_deref() != Some(&want) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the rebuild never loaded"
+        );
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ws = h.state_mut();
+
+    // Open again: the previous build is the first choice.
+    ws.run_command(&ctx, "compare-pdf", &backend, &mut settings);
+    {
+        let c = ws.compare.open.as_ref().unwrap();
+        assert_eq!(c.baselines.len(), 1);
+        assert_eq!(c.baselines[0].id, "previous");
+    }
+
+    // Keeping a snapshot writes it under .lemmata and adds it to the choices.
+    ws.pin_pdf_snapshot(&backend);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ws.compare.snapshots.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no snapshot arrived");
+        pump(ws, &backend, &settings);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let kept: Vec<_> = std::fs::read_dir(ws.root.join(super::pdf_compare::SNAPSHOT_DIR))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].file_name().to_string_lossy().ends_with(".pdf"));
+    assert!(
+        ws.notices.iter().any(|n| n.text.contains("snapshot")),
+        "the author is told"
+    );
+    let ids: Vec<String> = ws
+        .compare
+        .open
+        .as_ref()
+        .unwrap()
+        .baselines
+        .iter()
+        .map(|b| b.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_eq!(ids[0], "previous");
+}
